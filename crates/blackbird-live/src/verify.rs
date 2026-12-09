@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use blackbird_solvers::{VlmWingConfig, solve_vlm_wing};
 
 use crate::cylinder::CylinderLiveStepper;
+use crate::phase_l5::{MinerFatigueStepper, ParisCrackStepper, PodRomPreview};
 use crate::poiseuille::PoiseuilleLiveStepper;
 use crate::structures::{NewmarkCantileverStepper, hertz_two_spheres_step};
 use crate::uvlm::UvlmWingStepper;
@@ -35,6 +36,9 @@ pub fn run_live_verification() -> LiveVerificationReport {
         verify_uvlm_aoa_step_continuous(),
         verify_cantilever_live_newmark(),
         verify_hertz_sphere_contact(),
+        verify_paris_crack_live(),
+        verify_miner_fatigue_live(),
+        verify_pod_rom_convex_hull(),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     LiveVerificationReport { all_passed, cases }
@@ -317,6 +321,114 @@ pub fn verify_hertz_sphere_contact() -> LiveGateResult {
         measured_value: err,
         tolerance: 0.01,
         details: format!("sigma_zz={:.2} MPa (ref=2798.3 MPa), a={:.2} mm, F={:.2} kN", sig * 1e-6, a * 1e3, force * 1e-3),
+    }
+}
+
+/// Phase L5 Gate 1: Slow-rate incremental Paris crack growth vs closed-form
+/// integration for constant Y = 1.0 (infinite plate), m = 3.0. Tol: 1%.
+pub fn verify_paris_crack_live() -> LiveGateResult {
+    let a0 = 0.002_f64;
+    let ds = 80.0e6_f64; // 80 MPa
+    let c_paris = 1.0e-11_f64; // m/cycle/(MPa*sqrt(m))^3
+    let m = 3.0_f64;
+    let dn = 200.0_f64;
+    let n_steps = 100usize; // 20,000 cycles
+    let mut stepper = ParisCrackStepper::new(
+        a0,
+        f64::INFINITY,
+        ds,
+        c_paris,
+        m,
+        60.0e6,
+        dn,
+        0.05,
+    );
+    for _ in 0..n_steps {
+        stepper.step().unwrap();
+    }
+    let n_tot = dn * (n_steps as f64);
+    // Analytic for Y = 1, m = 3: da/dN = C * (ds_mpa * sqrt(pi))^3 * a^(3/2)
+    // a(N)^(-1/2) = a0^(-1/2) - 0.5 * K * N
+    let ds_mpa = ds / 1.0e6;
+    let k_const = c_paris * (ds_mpa * std::f64::consts::PI.sqrt()).powf(m);
+    let a_analytic = (a0.powf(-0.5) - 0.5 * k_const * n_tot).powf(-2.0);
+    let err = (stepper.a_m - a_analytic).abs() / a_analytic;
+
+    LiveGateResult {
+        name: "paris_crack_growth_live".to_string(),
+        passed: err <= 0.01 && !stepper.fractured,
+        metric_name: "crack_length_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.01,
+        details: format!(
+            "a({:.0} cyc)={:.6} m (analytic={:.6} m, err={err:.3e})",
+            n_tot, stepper.a_m, a_analytic
+        ),
+    }
+}
+
+/// Phase L5 Gate 2: Cycle-resolved Palmgren-Miner cumulative damage across a
+/// two-block variable-amplitude loading (0.4*N1 + 0.6*N2 = 1.000). Tol: 1e-6.
+pub fn verify_miner_fatigue_live() -> LiveGateResult {
+    let s_ref = 200.0e6_f64;
+    let n_ref = 1.0e5_f64;
+    let b = 5.0_f64;
+    let mut stepper = MinerFatigueStepper::new(s_ref, s_ref, n_ref, b, 1000.0, 0.02);
+    // 40 steps * 1000 cycles at s_ref -> 40,000 / 100,000 = 0.4 damage
+    for _ in 0..40 {
+        stepper.step().unwrap();
+    }
+    // Switch stress to s_2 such that N2 = 50,000 cycles -> 30 steps * 1000 = 0.6 damage
+    let s2 = s_ref * 2.0_f64.powf(1.0 / b);
+    stepper.apply_parameter_update(&ParameterUpdate::TipLoad(s2)).unwrap();
+    for _ in 0..30 {
+        stepper.step().unwrap();
+    }
+    let err = (stepper.damage - 1.0).abs();
+
+    LiveGateResult {
+        name: "miner_fatigue_live".to_string(),
+        passed: err <= 1e-6,
+        metric_name: "miner_damage_abs_err".to_string(),
+        measured_value: err,
+        tolerance: 1e-6,
+        details: format!("D_final={:.9} (ref=1.000000000, err={err:.2e})", stepper.damage),
+    }
+}
+
+/// Phase L5 Gate 3: POD ROM preview inside convex hull (< 1e-4 L2 error)
+/// and out-of-hull query flagged as `"ROM — unverified"`.
+pub fn verify_pod_rom_convex_hull() -> LiveGateResult {
+    let n_pts = 21usize;
+    let make_field = |p: f64| -> Vec<f64> {
+        (0..n_pts)
+            .map(|i| {
+                let x = i as f64 / ((n_pts - 1) as f64);
+                (std::f64::consts::PI * x).sin() + p * x * (1.0 - x)
+            })
+            .collect()
+    };
+    let snapshots = vec![
+        (0.0, make_field(0.0)),
+        (1.0, make_field(1.0)),
+        (2.0, make_field(2.0)),
+    ];
+    let rom = PodRomPreview::build(&snapshots, 3).unwrap();
+    let in_eval = rom.evaluate(0.5);
+    let exact = make_field(0.5);
+    let num: f64 = in_eval.field.iter().zip(exact.iter()).map(|(a, b)| (a - b).powi(2)).sum();
+    let den: f64 = exact.iter().map(|b| b * b).sum();
+    let rel_l2 = (num / den).sqrt();
+    let out_eval = rom.evaluate(3.0);
+    let guard_ok = !out_eval.verified && out_eval.label.contains("ROM — unverified");
+
+    LiveGateResult {
+        name: "pod_rom_convex_hull".to_string(),
+        passed: in_eval.verified && rel_l2 <= 1e-4 && guard_ok,
+        metric_name: "in_hull_rel_l2_err".to_string(),
+        measured_value: rel_l2,
+        tolerance: 1e-4,
+        details: format!("in_hull_err={rel_l2:.3e}, out_hull_label=\"{}\"", out_eval.label),
     }
 }
 

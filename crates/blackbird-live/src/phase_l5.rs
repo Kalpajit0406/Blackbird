@@ -1,0 +1,375 @@
+//! Phase L5: Slow-rate incremental crack growth (Paris law), cycle-resolved
+//! Palmgren-Miner fatigue damage accumulation, and POD Reduced-Order Model
+//! (ROM) preview with convex-hull verification guard.
+
+use std::time::Instant;
+
+use faer::Mat;
+
+use crate::{
+    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, ParameterUpdate,
+    StepOutput,
+};
+
+/// Live slow-rate incremental Paris crack-growth stepper:
+/// `solve K_I(a) -> da = C * (Delta_K)^m * dN -> advance a -> re-solve`.
+pub struct ParisCrackStepper {
+    pub a_m: f64,
+    pub half_width_m: f64,
+    pub delta_sigma_pa: f64,
+    pub paris_c: f64,
+    pub paris_m: f64,
+    pub k_ic_pa_sqrt_m: f64,
+    pub cycles_per_step: f64,
+    pub total_cycles: f64,
+    pub fractured: bool,
+    pub dt_s: f64,
+    pub sim_time_s: f64,
+    pub step_index: usize,
+    pub bc_log: Vec<BcChangeEvent>,
+}
+
+impl ParisCrackStepper {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        a0_m: f64,
+        half_width_m: f64,
+        delta_sigma_pa: f64,
+        paris_c: f64,
+        paris_m: f64,
+        k_ic_pa_sqrt_m: f64,
+        cycles_per_step: f64,
+        dt_s: f64,
+    ) -> Self {
+        Self {
+            a_m: a0_m,
+            half_width_m,
+            delta_sigma_pa,
+            paris_c,
+            paris_m,
+            k_ic_pa_sqrt_m,
+            cycles_per_step,
+            total_cycles: 0.0,
+            fractured: false,
+            dt_s,
+            sim_time_s: 0.0,
+            step_index: 0,
+            bc_log: Vec::new(),
+        }
+    }
+
+    /// Analytic center-crack stress intensity factor `Delta_K = Y * Delta_sigma * sqrt(pi * a)`
+    /// with finite-width Feddersen correction `Y = 1.0` when `half_width_m` is infinite or
+    /// `sqrt(sec(pi * a / (2 W)))` otherwise.
+    pub fn current_delta_k(&self) -> f64 {
+        let y = if self.half_width_m.is_finite() {
+            let ratio = (self.a_m / self.half_width_m).clamp(0.0, 0.92);
+            (1.0 / (std::f64::consts::FRAC_PI_2 * ratio).cos()).sqrt()
+        } else {
+            1.0
+        };
+        y * self.delta_sigma_pa * (std::f64::consts::PI * self.a_m).sqrt()
+    }
+}
+
+impl LiveStepper for ParisCrackStepper {
+    fn name(&self) -> &str {
+        "paris_crack_live"
+    }
+
+    fn fidelity_label(&self) -> String {
+        format!(
+            "Live (slow-rate crack) — Paris da/dN (m={:.2}, dN={:.0}/step), reduced fidelity — reportable numbers come from batch run",
+            self.paris_m, self.cycles_per_step
+        )
+    }
+
+    fn dt_s(&self) -> f64 {
+        self.dt_s
+    }
+
+    fn step(&mut self) -> Result<StepOutput, LiveError> {
+        let t0 = Instant::now();
+        let dk = self.current_delta_k();
+        if !self.fractured {
+            if dk >= self.k_ic_pa_sqrt_m {
+                self.fractured = true;
+            } else {
+                // Midpoint integration over `cycles_per_step`
+                let da_dn_0 = self.paris_c * (dk / 1.0e6).powf(self.paris_m);
+                let a_mid = self.a_m + 0.5 * da_dn_0 * self.cycles_per_step;
+                let dk_mid = {
+                    let save = self.a_m;
+                    self.a_m = a_mid;
+                    let k = self.current_delta_k();
+                    self.a_m = save;
+                    k
+                };
+                let da_dn_mid = self.paris_c * (dk_mid / 1.0e6).powf(self.paris_m);
+                self.a_m += da_dn_mid * self.cycles_per_step;
+                self.total_cycles += self.cycles_per_step;
+                if self.current_delta_k() >= self.k_ic_pa_sqrt_m {
+                    self.fractured = true;
+                }
+            }
+        }
+        let dk_after = self.current_delta_k();
+        self.step_index += 1;
+        self.sim_time_s += self.dt_s;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(StepOutput {
+            step_index: self.step_index,
+            sim_time_s: self.sim_time_s,
+            wall_time_ms: wall_ms,
+            monitors: MonitorSample {
+                step_index: self.step_index,
+                sim_time_s: self.sim_time_s,
+                primary_metric: self.a_m,
+                secondary_metric: dk_after / 1.0e6,
+                residual_or_error: if self.fractured { 1.0 } else { 0.0 },
+                mass_or_energy: self.total_cycles,
+                wall_time_ms: wall_ms,
+            },
+            field: LiveFieldSnapshot::PoiseuilleProfile(vec![self.a_m, dk_after / 1.0e6]),
+        })
+    }
+
+    fn apply_parameter_update(&mut self, upd: &ParameterUpdate) -> Result<Vec<BcChangeEvent>, LiveError> {
+        if let ParameterUpdate::TipLoad(new_ds_pa) = *upd {
+            let old = self.delta_sigma_pa;
+            self.delta_sigma_pa = new_ds_pa.abs().max(1.0);
+            return Ok(vec![BcChangeEvent {
+                sim_time_s: self.sim_time_s,
+                parameter: "delta_sigma_pa".to_string(),
+                old_value: old,
+                new_value: self.delta_sigma_pa,
+            }]);
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// Live cycle-resolved Palmgren-Miner cumulative fatigue damage stepper.
+pub struct MinerFatigueStepper {
+    pub stress_amp_pa: f64,
+    pub sn_sigma_ref_pa: f64,
+    pub sn_n_ref: f64,
+    pub basquin_b: f64,
+    pub cycles_per_step: f64,
+    pub damage: f64,
+    pub total_cycles: f64,
+    pub dt_s: f64,
+    pub sim_time_s: f64,
+    pub step_index: usize,
+}
+
+impl MinerFatigueStepper {
+    pub fn new(
+        stress_amp_pa: f64,
+        sn_sigma_ref_pa: f64,
+        sn_n_ref: f64,
+        basquin_b: f64,
+        cycles_per_step: f64,
+        dt_s: f64,
+    ) -> Self {
+        Self {
+            stress_amp_pa,
+            sn_sigma_ref_pa,
+            sn_n_ref,
+            basquin_b,
+            cycles_per_step,
+            damage: 0.0,
+            total_cycles: 0.0,
+            dt_s,
+            sim_time_s: 0.0,
+            step_index: 0,
+        }
+    }
+
+    pub fn cycles_to_failure(&self, stress_pa: f64) -> f64 {
+        let ratio = (stress_pa / self.sn_sigma_ref_pa).max(1e-6);
+        self.sn_n_ref * ratio.powf(-self.basquin_b)
+    }
+}
+
+impl LiveStepper for MinerFatigueStepper {
+    fn name(&self) -> &str {
+        "miner_fatigue_live"
+    }
+
+    fn fidelity_label(&self) -> String {
+        format!(
+            "Live (cycle-resolved fatigue) — Palmgren-Miner (dN={:.0}/step), reduced fidelity — reportable numbers come from batch run",
+            self.cycles_per_step
+        )
+    }
+
+    fn dt_s(&self) -> f64 {
+        self.dt_s
+    }
+
+    fn step(&mut self) -> Result<StepOutput, LiveError> {
+        let t0 = Instant::now();
+        let nf = self.cycles_to_failure(self.stress_amp_pa);
+        self.damage += self.cycles_per_step / nf;
+        self.total_cycles += self.cycles_per_step;
+        self.step_index += 1;
+        self.sim_time_s += self.dt_s;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(StepOutput {
+            step_index: self.step_index,
+            sim_time_s: self.sim_time_s,
+            wall_time_ms: wall_ms,
+            monitors: MonitorSample {
+                step_index: self.step_index,
+                sim_time_s: self.sim_time_s,
+                primary_metric: self.damage,
+                secondary_metric: nf,
+                residual_or_error: if self.damage >= 1.0 { 1.0 } else { 0.0 },
+                mass_or_energy: self.total_cycles,
+                wall_time_ms: wall_ms,
+            },
+            field: LiveFieldSnapshot::PoiseuilleProfile(vec![self.damage, nf]),
+        })
+    }
+
+    fn apply_parameter_update(&mut self, upd: &ParameterUpdate) -> Result<Vec<BcChangeEvent>, LiveError> {
+        if let ParameterUpdate::TipLoad(new_s_pa) = *upd {
+            let old = self.stress_amp_pa;
+            self.stress_amp_pa = new_s_pa.abs().max(1.0);
+            return Ok(vec![BcChangeEvent {
+                sim_time_s: self.sim_time_s,
+                parameter: "stress_amp_pa".to_string(),
+                old_value: old,
+                new_value: self.stress_amp_pa,
+            }]);
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// POD Reduced-Order Model (ROM) preview with strict convex-hull guard.
+#[derive(Debug, Clone)]
+pub struct RomEvaluation {
+    pub field: Vec<f64>,
+    pub verified: bool,
+    pub label: String,
+}
+
+pub struct PodRomPreview {
+    params: Vec<f64>,
+    p_min: f64,
+    p_max: f64,
+    u_modes: Mat<f64>,
+    modal_coeffs: Vec<Vec<f64>>,
+    n_dof: usize,
+    rank: usize,
+}
+
+impl PodRomPreview {
+    /// Builds a rank-`max_rank` POD basis from full-order snapshots `(param_i, field_i)`.
+    pub fn build(snapshots: &[(f64, Vec<f64>)], max_rank: usize) -> Result<Self, LiveError> {
+        if snapshots.len() < 2 {
+            return Err(LiveError::Solver(
+                "POD ROM requires at least 2 snapshots".to_string(),
+            ));
+        }
+        let n_dof = snapshots[0].1.len();
+        let m = snapshots.len();
+        if n_dof == 0 || snapshots.iter().any(|(_, v)| v.len() != n_dof) {
+            return Err(LiveError::Solver(
+                "POD ROM snapshots must be non-empty and uniform length".to_string(),
+            ));
+        }
+        let mut sorted = snapshots.to_vec();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let p_min = sorted.first().map(|s| s.0).unwrap_or(0.0);
+        let p_max = sorted.last().map(|s| s.0).unwrap_or(0.0);
+        let params: Vec<f64> = sorted.iter().map(|s| s.0).collect();
+
+        let mat = Mat::<f64>::from_fn(n_dof, m, |i, j| sorted[j].1[i]);
+        let svd = mat
+            .svd()
+            .map_err(|e| LiveError::Solver(format!("POD SVD failed: {e:?}")))?;
+        let rank = max_rank.clamp(1, m.min(n_dof));
+        let u_full = svd.U();
+        let u_modes = Mat::<f64>::from_fn(n_dof, rank, |i, k| u_full[(i, k)]);
+
+        let mut modal_coeffs = Vec::with_capacity(m);
+        for (_, field) in &sorted {
+            let mut c = vec![0.0_f64; rank];
+            for (k, ck) in c.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for (i, &fi) in field.iter().enumerate() {
+                    acc += u_modes[(i, k)] * fi;
+                }
+                *ck = acc;
+            }
+            modal_coeffs.push(c);
+        }
+
+        Ok(Self {
+            params,
+            p_min,
+            p_max,
+            u_modes,
+            modal_coeffs,
+            n_dof,
+            rank,
+        })
+    }
+
+    /// Evaluates the POD ROM at `param`. Queries outside `[p_min, p_max]` are clamped
+    /// and flagged `"ROM — unverified"` so out-of-hull extrapolation is never hidden.
+    pub fn evaluate(&self, param: f64) -> RomEvaluation {
+        let inside_hull = param >= self.p_min && param <= self.p_max;
+        let p_clamped = param.clamp(self.p_min, self.p_max);
+
+        // Piecewise linear interpolation in 1D parameter convex hull
+        let mut idx = 0usize;
+        for w in 0..(self.params.len() - 1) {
+            if p_clamped >= self.params[w] && p_clamped <= self.params[w + 1] {
+                idx = w;
+                break;
+            }
+        }
+        let p0 = self.params[idx];
+        let p1 = self.params[idx + 1];
+        let t = if (p1 - p0).abs() > 1e-12 {
+            (p_clamped - p0) / (p1 - p0)
+        } else {
+            0.0
+        };
+
+        let mut c_interp = vec![0.0_f64; self.rank];
+        for (k, ck) in c_interp.iter_mut().enumerate() {
+            *ck = (1.0 - t) * self.modal_coeffs[idx][k] + t * self.modal_coeffs[idx + 1][k];
+        }
+
+        let mut field = vec![0.0_f64; self.n_dof];
+        for (i, fi) in field.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            for (k, &ck) in c_interp.iter().enumerate() {
+                acc += self.u_modes[(i, k)] * ck;
+            }
+            *fi = acc;
+        }
+
+        let label = if inside_hull {
+            format!("ROM — interpolated within training hull [{:.2}, {:.2}]", self.p_min, self.p_max)
+        } else {
+            format!(
+                "ROM — unverified (query {param:.2} outside training hull [{:.2}, {:.2}]; fallback to full solve recommended)",
+                self.p_min, self.p_max
+            )
+        };
+
+        RomEvaluation {
+            field,
+            verified: inside_hull,
+            label,
+        }
+    }
+}
