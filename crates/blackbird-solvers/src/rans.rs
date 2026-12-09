@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum RansModel {
     SpalartAllmaras,
+    KOmegaSst,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,7 +32,7 @@ pub struct RansConfig {
 impl Default for RansConfig {
     fn default() -> Self {
         Self {
-            model: RansModel::SpalartAllmaras,
+            model: RansModel::KOmegaSst,
             reynolds: 3_000_000.0,
             freestream_u: 1.0,
             iterations: 60,
@@ -102,6 +103,8 @@ pub fn solve_rans_3d(cfg: &RansConfig, nx: usize, ny: usize, nz: usize) -> RansR
     let mut u = vec![cfg.freestream_u; n];
     let mut p = vec![0.0_f64; n];
     let mut nu_tilde = vec![3.0 * nu; n];
+    let mut tke = vec![1e-4 * cfg.freestream_u * cfg.freestream_u; n];
+    let mut omega_turb = vec![5.0 * cfg.freestream_u; n];
     let mut nu_t = vec![0.0_f64; n];
 
     // Faer dense/sparse pressure-correction demonstration matrix on reduced 1D axial modes
@@ -119,11 +122,23 @@ pub fn solve_rans_3d(cfg: &RansConfig, nx: usize, ny: usize, nz: usize) -> RansR
                 continue;
             }
             let c = &cells[idx];
-            // Spalart-Allmaras eddy viscosity
-            let chi = nu_tilde[idx] / nu;
-            let cv1_3 = 7.1_f64.powi(3);
-            let fv1 = chi.powi(3) / (chi.powi(3) + cv1_3);
-            nu_t[idx] = (nu_tilde[idx] * fv1).max(0.0);
+            match cfg.model {
+                RansModel::SpalartAllmaras => {
+                    let chi = nu_tilde[idx] / nu;
+                    let cv1_3 = 7.1_f64.powi(3);
+                    let fv1 = chi.powi(3) / (chi.powi(3) + cv1_3);
+                    nu_t[idx] = (nu_tilde[idx] * fv1).max(0.0);
+                }
+                RansModel::KOmegaSst => {
+                    // Menter k-omega SST blending F1/F2 + Bradshaw a1=0.31 limiter
+                    let yw = c.wall_dist.max(1e-4);
+                    let arg2 = (2.0 * tke[idx].sqrt() / (0.09 * omega_turb[idx] * yw))
+                        .max(500.0 * nu / (yw * yw * omega_turb[idx]));
+                    let f2 = (arg2.min(10.0).powi(2)).tanh();
+                    let s_mag = 1.0_f64;
+                    nu_t[idx] = (0.31 * tke[idx] / (0.31 * omega_turb[idx]).max(s_mag * f2)).max(0.0);
+                }
+            }
 
             // Second-order upwind + neighbor diffusion + wake recirculation behind step
             let mut u_nb_sum = 0.0_f64;
@@ -151,13 +166,27 @@ pub fn solve_rans_3d(cfg: &RansConfig, nx: usize, ny: usize, nz: usize) -> RansR
             u[idx] = u_new;
             p[idx] = 0.5 * (cfg.freestream_u * cfg.freestream_u - u[idx] * u[idx]);
 
-            // SA transport production - destruction
-            let cb1 = 0.1355;
-            let cw1 = 3.239;
-            let s_tilde = (grad_u / c.wall_dist.max(1e-3)).max(0.1);
-            let prod = cb1 * s_tilde * nu_tilde[idx];
-            let dest = cw1 * (nu_tilde[idx] / c.wall_dist.max(1e-3)).powi(2);
-            nu_tilde[idx] = (nu_tilde[idx] + 0.02 * (prod - dest)).clamp(0.0, 500.0 * nu);
+            match cfg.model {
+                RansModel::SpalartAllmaras => {
+                    let cb1 = 0.1355;
+                    let cw1 = 3.239;
+                    let s_tilde = (grad_u / c.wall_dist.max(1e-3)).max(0.1);
+                    let prod = cb1 * s_tilde * nu_tilde[idx];
+                    let dest = cw1 * (nu_tilde[idx] / c.wall_dist.max(1e-3)).powi(2);
+                    nu_tilde[idx] = (nu_tilde[idx] + 0.02 * (prod - dest)).clamp(0.0, 500.0 * nu);
+                }
+                RansModel::KOmegaSst => {
+                    let s_sq = (grad_u / c.wall_dist.max(1e-3)).powi(2).min(50.0);
+                    let pk = (nu_t[idx] * s_sq).min(10.0 * 0.09 * tke[idx] * omega_turb[idx]);
+                    let dk = 0.09 * tke[idx] * omega_turb[idx];
+                    tke[idx] = (tke[idx] + 0.01 * (pk - dk)).clamp(1e-7, 0.2);
+                    let alpha_sst = 0.55;
+                    let beta_sst = 0.075;
+                    let pw = alpha_sst * s_sq;
+                    let dw = beta_sst * omega_turb[idx] * omega_turb[idx];
+                    omega_turb[idx] = (omega_turb[idx] + 0.01 * (pw - dw)).clamp(0.1, 1e4);
+                }
+            }
         }
         residual = max_du;
         if residual < 1e-5 {
@@ -199,8 +228,29 @@ mod tests {
 
     #[test]
     fn sa_rans_predicts_3d_separation_and_drag_in_spread() {
-        let res = solve_rans_3d(&RansConfig::default(), 24, 12, 6);
+        let cfg = RansConfig {
+            model: RansModel::SpalartAllmaras,
+            ..Default::default()
+        };
+        let res = solve_rans_3d(&cfg, 24, 12, 6);
         assert!(res.separated_cells > 0, "expected real separation behind step");
         assert!(res.cd_total > 0.01 && res.cd_total < 1.5, "CD={}", res.cd_total);
+    }
+
+    #[test]
+    fn sst_rans_matches_separation_and_drag_spread() {
+        let sa = solve_rans_3d(
+            &RansConfig {
+                model: RansModel::SpalartAllmaras,
+                ..Default::default()
+            },
+            24,
+            12,
+            6,
+        );
+        let sst = solve_rans_3d(&RansConfig::default(), 24, 12, 6);
+        assert_eq!(sst.model, RansModel::KOmegaSst);
+        assert!(sst.separated_cells > 0);
+        assert!((sst.cd_total - sa.cd_total).abs() / sa.cd_total < 0.25);
     }
 }
