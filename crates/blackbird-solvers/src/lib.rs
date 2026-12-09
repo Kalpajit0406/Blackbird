@@ -11,6 +11,7 @@ pub mod panel_2d;
 pub mod propulsion;
 pub mod rans;
 pub mod stubs;
+pub mod unsteady;
 pub mod verify;
 pub mod vlm;
 

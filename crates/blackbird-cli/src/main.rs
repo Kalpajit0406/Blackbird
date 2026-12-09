@@ -112,6 +112,11 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         steps: u32,
     },
+    /// Run unsteady pitch + Dryden gust + Leishman-Beddoes dynamic-stall simulation
+    Unsteady {
+        #[arg(long, default_value_t = 0.10)]
+        k: f64,
+    },
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
 }
@@ -275,6 +280,23 @@ fn main() -> Result<()> {
         Commands::LbmBench { dim, steps } => {
             let res = blackbird_gpu::run_lbm_gpu_bench(dim, dim, dim, steps)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Commands::Unsteady { k } => {
+            let cfg = blackbird_solvers::unsteady::UnsteadyPitchConfig {
+                reduced_freq_k: k,
+                ..Default::default()
+            };
+            let res = blackbird_solvers::unsteady::solve_unsteady_pitch_gust(&cfg);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "peak_cl": res.peak_cl,
+                    "min_cl": res.min_cl,
+                    "hysteresis_delta_cl_at_mean": res.hysteresis_delta_cl_at_mean,
+                    "sample_count": res.samples.len(),
+                }))?
+            );
             Ok(())
         }
         Commands::Verify => cmd_verify(),
