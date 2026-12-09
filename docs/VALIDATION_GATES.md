@@ -39,3 +39,13 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
 - **Phase 1 (VLM)**: Rectangular wing (`AR 4–8`) `CL` within `3%` of AVL/AeroSandbox; full-aircraft polar within `5% CL` / `10% CD` in attached flow; 20-point α-sweep in `< 10 s`.
 - **Phase 2 (GPU LBM)**: Cylinder drag within `5%` at `Re = 25,000`; NACA 0012 3D wing `CL` within `5%` / `CD` within `10%` of wind-tunnel data; `30M`-cell case `10,000` steps in `< 10 min`; grid convergence `< 3% CL`.
 - **Phase 3 (RANS)**: NACA 0012 `CD` within `5` drag counts of Ladson TM-4074 (`Re = 6e6`); CRM coarse-grid within `20` counts of DPW-IV mean.
+
+## Measured today: Structures (`blackbird-structures`, 28 gates in `verify`)
+- **Phase 0**: 10-bar planar truss (`disp_rel_err <= 1%`, `reaction_rel_err <= 1e-6`).
+- **Phase 1**: Cantilever beam (`1%`), simply supported beam (`1%`), plate with circular hole `Kt = 3.0` (`3%`), Lamé thick-walled cylinder (`2%`), Hex8/Tet4 solid patch test (`1e-10`).
+- **Phase 2**: Cantilever modal modes 1–3 (`2%`/`3%`), free bar thermal expansion (`0.1%`), constrained bar thermal stress (`1%`), steady 1D conduction (`1%`).
+- **Phase 3**: Euler column buckling (`2%`), DKT Tri3 plate buckling (`5%`), Steel 4340 S-N fatigue scatter band, centre-cracked plate `K_I` (`5%`).
+- **Phase 4**: Large-deflection cantilever (`3%` vs Mattiasson 1981), elastic-perfectly-plastic bar, Neo-Hookean tension (`3%`), `[0/90]s` CLT ply stresses (`2%`) & first-ply failure (`5%`).
+- **Phase 5**: SDOF harmonic resonance (`2%`) & transmissibility (`3%`), cantilever base excitation (`3%`), Miles random PSD (`5%`), Newmark-β free damped decay (`3%`).
+- **Phase 6**: Elastic sphere Hertz drop test (`5%`), Taylor impact rod (`5%`), DEM wall contact + Archard wear, one-way DPM Stokes trajectory (`2%`).
+- **Phase 7**: SIMP MBB topology optimization (`>= 30%` compliance reduction, `vol_frac = 0.50 +- 0.01`), cantilever sizing + Legacy VTK export.

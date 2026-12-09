@@ -6,7 +6,7 @@
 
 - **GPU**: `NVIDIA GeForce RTX 3050 6GB Laptop GPU` (`6144 MiB` total VRAM, `~5,233 MB` usable after OS/driver).
 - **VRAM Governor Hard Ceiling**: `5,000 MB` (`5.0 GB`). Any lattice or mesh exceeding `5.0 GB` is refused before allocation with a shortfall report and a suggested fitting resolution. Never plan to `6.0 GB` and never OOM-crash mid-run.
-- **Memory Bandwidth Planning Figure**: `224 GB/s` (128-bit laptop 6 GB) vs `168 GB/s` (96-bit). Phase 2 MLUPS ceilings (`1,000–1,500 MLUPS` in FP16-storage mode) must be re-based down ~25% if the card is confirmed 96-bit (`168 GB/s`).
+- **Memory Bandwidth Planning Figure**: `144 GB/s` (RTX 3050 6 GB Laptop GPU: 2,560 CUDA cores, 96-bit GDDR6, ~7–9 TFLOPS FP32, `0.14 TFLOPS` FP64). CPU: `i5-13450HX` (10 physical cores: 6 P-cores + 4 E-cores / 16 threads, DDR5-4800 `76.8 GB/s` max). Always measure Blackbird's own MLUPS on the Dell via `blackbird lbm-bench` and re-base live budgets on the measured number.
 - **Toolchain**: Rust `1.98.1` (stable, MSVC host `x86_64-pc-windows-msvc`), VS 18 Community (toolset `14.51`).
 - **Compiler Env Guard**: The Dell host has global MinGW `CC`/`CXX` env vars. **Always** build via `.\scripts\cargo-msvc.ps1` (which clears `CC`, `CXX`, `CC_x86_64-pc-windows-msvc`, `CXX_x86_64-pc-windows-msvc`, `TARGET_CC`, `TARGET_CXX`, `HOST_CC`, `HOST_CXX`) to prevent `LNK1143`.
 
@@ -117,3 +117,22 @@ Extends `AGENTS.md` §16 (`S1–S7` aero/CFD stays separate; `C2–C5` CAD intak
 ### CAD Extensions — `C1` (STEP Import) & `C6` (B-rep Editing)
 - **Goal**: External-process STEP AP203/AP214/AP242 import (`freecadcmd` / `gmsh` CLI, never linked GPL/LGPL) feeding `blackbird-cad::load_and_validate_mesh`, plus outside-process B-rep editing operations (`blackbird cad edit ...` via external FreeCAD/OCCT CLI scripts, keeping `AGENTS.md` §16 kernel-free boundary).
 - **Gates**: Round-trip STEP → validated watertight mesh and B-rep edit operation verified by `blackbird-cad` tests.
+
+---
+
+## 5. Live Real-Time Simulation (`blackbird-live`, §3A Speed Layer & Phases L0–L5)
+
+Transforms Blackbird from a batch solver + static snapshot viewer into a live, physically stepping simulation where `step(&mut self, dt)` advances true physics and the viewport renders the current solved state each frame.
+
+### Performance Speed Layer (§3A.12 First)
+1. **Warm starts**: Seed Krylov/iterative solvers (`solve_cg_jacobi`, etc.) with `x_prev` and reuse preconditioners (`>= 50%` iteration reduction cold vs warm).
+2. **FP16 GPU storage + Dell MLUPS baseline**: `SHADER_F16` storage / FP32 arithmetic in `blackbird-gpu` (`>= 1.5x` speedup over FP32, error `< tol / 10`), measured on the Dell RTX 3050 6 GB.
+3. **Rayon pool cap + chunked assembly**: Solver thread pool capped at `8–10` threads (`76.8 GB/s` DDR5 bandwidth saturation), `1/2/4/6/8/10` thread scaling verified.
+
+### Live Phases (Strictly Gated)
+- **Phase L0 — Live Monitors + Controls**: `crates/blackbird-live` (`LiveStepper`, `LiveHandle`, bounded `sync_channel` depth 2–3, `MonitorSample`, `ParameterUpdate`, fixed-`dt` accumulator), `step()` on CPU LBM Poiseuille, `egui_plot` live charts + `Run / Pause / Step / Speed` + permanent fidelity label (`"Live — reduced fidelity"`).
+- **Phase L1 — Live GPU LBM Cylinder (`Re = 100`)**: Extend `blackbird-gpu` D3Q19 into a stepping solver (inlet/outlet/bounce-back/Bouzidi cylinder, momentum-exchange `CD`/`CL`, GPU ping-pong buffers), live vector glyphs, GPU particles/pathlines, streaklines, LIC, Q-criterion, live streamlines, online Strouhal `St` (`0.164–0.167`, `CD` `1.32–1.37`, `CL` `0.32–0.34`), live inlet-speed BC.
+- **Phase L2 — Live UVLM Wing**: Time-marching unsteady VLM with `step()`, trailing-edge wake ring shedding & convection, live AoA & gust value-BCs, live `Cp` wing colors & wake rings (`CL`/`CDi` within `5%` of steady VLM / lifting-line).
+- **Phase L3 — Live Structures**: Constant-`dt` Newmark-$\beta$ (`faer` factorized once, triangular solve per step) & modal superposition `step()`, live tip-load BC, shader displaced mesh + live $\sigma = DBu$ stress contours. Gates: cantilever `delta = 1.60 mm`, `sigma_max = 24.0 MPa` (`L=1 m, b=0.1 m, h=0.05 m, P=1000 N, E=200 GPa`); Hertz sphere contact `sigma_zz = 2798.3 MPa`.
+- **Phase L4 — Live Interaction & Visual Quality**: Value-BCs vs explicit restart-labelled type/geometry changes, lit MSAA 4x, ground grid + axes triad, live section slice/clip plane, viridis/turbo numeric updating color bar, live probes, permanent fidelity & sim-vs-wall-time banner.
+- **Phase L5 — Later**: Incremental crack growth ($da/dN$ re-solve), cycle-resolved Miner fatigue damage, and POD/ROM preview with convex-hull fallback guard.

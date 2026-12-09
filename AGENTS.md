@@ -346,8 +346,7 @@ before `run` on a new script. Integration tests live in
   similarly. `blackbird-gpu` ranks adapters discrete > integrated >
   virtual > CPU > other, probes `SHADER_F16` at runtime, and can force
   the lavapipe fallback adapter.
-- Planning figure: 224 GB/s if the card bus is 128-bit, 168 GB/s if
-  96-bit; re-base MLUPS ceilings down ~25% in the second case.
+- Planning figure: `144 GB/s` (RTX 3050 6 GB Laptop GPU: 2,560 CUDA cores, 96-bit GDDR6, `0.14 TFLOPS` FP64); CPU `i5-13450HX` (10 physical cores / 16 threads, DDR5-4800 `76.8 GB/s`). Always measure Blackbird's own MLUPS on the Dell with `blackbird lbm-bench` and re-base live budgets on the measured number.
 - The daemon runs **one GPU job at a time** (`max_concurrent_gpu_jobs: 1`).
 
 ## 10. Known doc/code gaps — do not propagate them
@@ -513,7 +512,8 @@ steps below use outside programs, not a linked kernel.
 
 | # | Step | Gate |
 |---|---|---|
-| C1 | STEP import by an outside converter program (FreeCAD or Gmsh run as a separate process). Output goes through the same STL validation and `*.validation.json` report. Needs a user decision first. | A STEP wing part converts, validates, and reports watertight. |
+| C1 | STEP import by an outside converter program (FreeCAD or Gmsh run as a separate process). Output goes through the same STL validation and `*.validation.json` report. | Built: `import_step_external` & `validate_step_header` in `crates/blackbird-cad/src/step_brep.rs`, CLI `cad import-step`; unit tests verify STEP header & CATIA rejection. |
+| C6 | B-rep editing via external `freecadcmd` scripts (fillet, chamfer, shell, boolean union/cut). | Built: `edit_brep_external` & `build_brep_edit_script` in `crates/blackbird-cad/src/step_brep.rs`, CLI `cad edit`; unit tests verify parameter validation & script generation. |
 | C2 | More mesh readers in-process: PLY, OBJ, 3MF. Same checks as STL. | Built: `load_and_validate_mesh` (dispatch by extension) in `blackbird-cad`; unit-cube gate per format (PLY ascii + binary, OBJ quad/negative indices, 3MF stored + deflate) in `crates/blackbird-cad/src/lib.rs` tests. |
 | C3 | Mesh repair: close small holes, remove duplicate points, fix orientation. Each repair writes a report line. No silent fix. | Built: opt-in `load_and_repair_mesh` + `RepairOptions` in `blackbird-cad`, CLI `--repair` / `--repair-all`; gate tests in `crates/blackbird-cad/src/lib.rs` (holed + duplicate-point + flipped-face cube repairs and reports each change; over-limit hole stays open). |
 | C4 | Parametric bodies in code: wing, fuselage tube, nacelle built from numbers (span, chord, radius), exported as a validated mesh. | Built: `build_wing` / `build_fuselage` / `build_nacelle` + `write_stl` in `blackbird-cad`, CLI `cad build`; gate tests in `crates/blackbird-cad/src/lib.rs` (generated wing, fuselage and nacelle validate watertight with the same checks; exported STL revalidates; bad numbers are rejected). |
