@@ -746,6 +746,8 @@ impl eframe::App for BlackbirdApp {
         self.render_scale = if self.last_frame_ms > 33.0 { 0.75 } else { 1.0 };
         self.frames_rendered += 1;
 
+        self.probe_ui(ctx.clone());
+
         if let Some(out_path) = self.screenshot_out.clone() {
             if !self.screenshot_requested && self.frames_rendered >= 4 {
                 self.screenshot_requested = true;
