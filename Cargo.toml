@@ -9,6 +9,7 @@ members = [
     "crates/blackbird-daemon",
     "crates/blackbird-mcp",
     "crates/blackbird-script",
+    "crates/blackbird-ui",
     "crates/blackbird-cli",
 ]
 

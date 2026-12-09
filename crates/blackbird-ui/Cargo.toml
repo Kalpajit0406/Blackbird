@@ -1,0 +1,21 @@
+[package]
+name = "blackbird-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blackbird-ui"
+path = "src/main.rs"
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+blackbird-solvers = { path = "../blackbird-solvers" }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu"] }
+egui = "0.38.0"
+egui-wgpu = "0.38.0"
+egui_plot = "0.39.0"
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
