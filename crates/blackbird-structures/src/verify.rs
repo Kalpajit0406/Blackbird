@@ -21,7 +21,9 @@ use crate::dynamics::{
     solve_newmark_transient, solve_random_psd_sdof_or_system,
 };
 use crate::explicit::{run_sphere_drop_test, run_taylor_impact_1d};
+use crate::optimize::{optimize_cantilever_sizing, run_simp_mbb_2d};
 use crate::particles::{DemParticle, run_dem_wall_impact, run_dpm_stokes_track};
+use crate::recover::export_struct_vtk_legacy;
 use crate::fatigue::{FatigueScene, MeanStressModel, run_fatigue_analysis};
 use crate::fracture::{FractureScene, k_i_from_displacement_correlation, run_fracture_analysis};
 use crate::nonlinear::{
@@ -77,6 +79,8 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         verify_taylor_impact_rod(),
         verify_dem_wall_contact(),
         verify_dpm_stokes_trajectory(),
+        verify_simp_mbb_topology(),
+        verify_cantilever_sizing_and_vtk(materials_dir),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     StructVerificationReport { all_passed, cases }
@@ -1624,6 +1628,86 @@ pub fn verify_dpm_stokes_trajectory() -> StructGateResult {
         measured_value: err,
         tolerance: 0.02,
         details: format!("u_p={:.4} m/s (analytic={u_exact:.4} m/s, rel_err={err:.4})", res.final_vel_mps[0]),
+    }
+}
+
+/// Phase 7 Gate 1: SIMP MBB beam topology optimization reduces compliance >= 30%
+/// while satisfying volume fraction target 0.50 within 1%.
+pub fn verify_simp_mbb_topology() -> StructGateResult {
+    let res = run_simp_mbb_2d(18, 6, 0.5, 3.0, 1.5, 25).unwrap();
+    let vol_err = (res.volume_fraction_achieved - 0.5).abs();
+    let passed = res.compliance_reduction_fraction >= 0.30 && vol_err <= 0.01;
+
+    StructGateResult {
+        name: "simp_mbb_topology".to_string(),
+        passed,
+        metric_name: "compliance_reduction".to_string(),
+        measured_value: res.compliance_reduction_fraction,
+        tolerance: 0.30,
+        details: format!(
+            "C_init={:.2}, C_final={:.2} (reduction={:.1}%, vol={:.4})",
+            res.initial_compliance_j,
+            res.final_compliance_j,
+            res.compliance_reduction_fraction * 100.0,
+            res.volume_fraction_achieved
+        ),
+    }
+}
+
+/// Phase 7 Gate 2: Cantilever sizing optimization + valid Legacy VTK export.
+pub fn verify_cantilever_sizing_and_vtk(materials_dir: Option<&Path>) -> StructGateResult {
+    let opt = optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1).unwrap();
+    let sizing_ok = opt.optimized_mass_kg < opt.initial_mass_kg
+        && (opt.final_tip_deflection_m - 0.001).abs() / 0.001 <= 1e-6;
+
+    let scene = StructScene {
+        schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+        case_name: "vtk_check".to_string(),
+        seed: 0,
+        analysis: StructAnalysisKind::TrussLinearStatic,
+        material: "Steel 4340".to_string(),
+        bar_area_m2: 1.0e-4,
+        sections: SectionConfig::default(),
+        mesh: StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Bar2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        },
+        dirichlet_bcs: vec![
+            DirichletBc { node: 0, dof: 0, value: 0.0 },
+            DirichletBc { node: 0, dof: 1, value: 0.0 },
+            DirichletBc { node: 0, dof: 2, value: 0.0 },
+            DirichletBc { node: 1, dof: 1, value: 0.0 },
+            DirichletBc { node: 1, dof: 2, value: 0.0 },
+        ],
+        constraint_presets: Vec::new(),
+        point_loads: vec![PointLoad { node: 1, force: [1000.0, 0.0, 0.0], moment: [0.0; 3] }],
+        beam_loads: Vec::new(),
+        face_pressures: Vec::new(),
+        aero_field: None,
+        gravity_mps2: None,
+        centrifugal: None,
+    };
+    let out = run_struct_scene(&scene, materials_dir).unwrap();
+    let vtk = export_struct_vtk_legacy(&scene.mesh, &out.results, "vtk_check");
+    let vtk_ok = vtk.contains("# vtk DataFile Version 3.0")
+        && vtk.contains("DATASET UNSTRUCTURED_GRID")
+        && vtk.contains("POINT_DATA 2")
+        && vtk.contains("CELL_DATA 1");
+
+    StructGateResult {
+        name: "sizing_and_vtk_export".to_string(),
+        passed: sizing_ok && vtk_ok,
+        metric_name: "mass_ratio".to_string(),
+        measured_value: opt.optimized_mass_kg / opt.initial_mass_kg,
+        tolerance: 1.0,
+        details: format!("opt_mass={:.2} kg (init={:.2} kg), vtk_ok={vtk_ok}", opt.optimized_mass_kg, opt.initial_mass_kg),
     }
 }
 

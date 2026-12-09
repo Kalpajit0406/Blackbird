@@ -21,6 +21,7 @@ use blackbird_structures::{
     buckling::run_linear_buckling,
     fatigue::{FatigueScene, run_fatigue_analysis},
     fracture::{FractureScene, run_fracture_analysis},
+    optimize::run_simp_mbb_2d,
     thermal::{ThermalScene, run_modal_analysis, run_thermal_analysis},
 };
 use clap::{Parser, Subcommand};
@@ -159,6 +160,15 @@ enum StructCommands {
     Fatigue { scene_file: PathBuf },
     /// Run fracture mechanics (K_I, J-integral, Paris growth) on a fracture scene JSON
     Fracture { scene_file: PathBuf },
+    /// Run 2D SIMP MBB topology optimization
+    Optimize {
+        #[arg(long, default_value_t = 18)]
+        nx: usize,
+        #[arg(long, default_value_t = 6)]
+        ny: usize,
+        #[arg(long, default_value_t = 0.5)]
+        vol_frac: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -366,6 +376,7 @@ fn main() -> Result<()> {
             StructCommands::Buckling { scene_file, modes } => cmd_struct_buckling(&scene_file, modes),
             StructCommands::Fatigue { scene_file } => cmd_struct_fatigue(&scene_file),
             StructCommands::Fracture { scene_file } => cmd_struct_fracture(&scene_file),
+            StructCommands::Optimize { nx, ny, vol_frac } => cmd_struct_optimize(nx, ny, vol_frac),
         },
         Commands::Verify => cmd_verify(),
     }
@@ -834,6 +845,12 @@ fn cmd_struct_fracture(scene_file: &Path) -> Result<()> {
         .with_context(|| format!("reading fracture scene {}", scene_file.display()))?;
     let scene: FractureScene = serde_json::from_str(&raw)?;
     let res = run_fracture_analysis(&scene, Some(Path::new("materials")))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+fn cmd_struct_optimize(nx: usize, ny: usize, vol_frac: f64) -> Result<()> {
+    let res = run_simp_mbb_2d(nx, ny, vol_frac, 3.0, 1.5, 25)?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }

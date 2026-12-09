@@ -416,3 +416,54 @@ pub fn run_struct_scene(
 
     Ok(StructRunOutput { receipt, results })
 }
+
+/// Exports structural mesh, nodal displacements, and element von Mises stress
+/// to an ASCII Legacy VTK (`UNSTRUCTURED_GRID`) file for ParaView.
+pub fn export_struct_vtk_legacy(
+    mesh: &StructMesh,
+    results: &StructResults,
+    title: &str,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "# vtk DataFile Version 3.0");
+    let _ = writeln!(out, "{title}");
+    let _ = writeln!(out, "ASCII");
+    let _ = writeln!(out, "DATASET UNSTRUCTURED_GRID");
+    let _ = writeln!(out, "POINTS {} double", mesh.nodes.len());
+    for p in &mesh.nodes {
+        let _ = writeln!(out, "{:.8e} {:.8e} {:.8e}", p[0], p[1], p[2]);
+    }
+    let total_ints: usize = mesh.elements.iter().map(|e| 1 + e.nodes.len()).sum();
+    let _ = writeln!(out, "CELLS {} {}", mesh.elements.len(), total_ints);
+    for e in &mesh.elements {
+        let _ = write!(out, "{}", e.nodes.len());
+        for &nid in &e.nodes {
+            let _ = write!(out, " {nid}");
+        }
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "CELL_TYPES {}", mesh.elements.len());
+    for e in &mesh.elements {
+        let vtk_type = match e.kind {
+            ElementKind::Bar2 | ElementKind::Beam2 => 3,
+            ElementKind::Tri3 => 5,
+            ElementKind::Quad4 => 9,
+            ElementKind::Tet4 => 10,
+            ElementKind::Hex8 => 12,
+        };
+        let _ = writeln!(out, "{vtk_type}");
+    }
+    let _ = writeln!(out, "POINT_DATA {}", mesh.nodes.len());
+    let _ = writeln!(out, "VECTORS displacement_m double");
+    for u in &results.nodal_displacements_m {
+        let _ = writeln!(out, "{:.8e} {:.8e} {:.8e}", u[0], u[1], u[2]);
+    }
+    let _ = writeln!(out, "CELL_DATA {}", mesh.elements.len());
+    let _ = writeln!(out, "SCALARS von_mises_pa double 1");
+    let _ = writeln!(out, "LOOKUP_TABLE default");
+    for es in &results.element_stresses {
+        let _ = writeln!(out, "{:.8e}", es.von_mises_pa);
+    }
+    out
+}
