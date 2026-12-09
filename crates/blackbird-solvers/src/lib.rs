@@ -23,5 +23,5 @@ pub use propulsion::{BemtResult, PropellerConfig, PropwashWingResult, solve_bemt
 pub use scene_run::{
     SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil, run_scene,
 };
-pub use verify::{VerificationReport, run_canonical_verification};
+pub use verify::{VerificationReport, run_canonical_verification, run_scene_verification};
 pub use vlm::{VlmError, VlmResult, VlmWingConfig, solve_vlm_wing};

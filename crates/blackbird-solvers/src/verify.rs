@@ -3,7 +3,12 @@
 //! 2. Flat-plate Blasius skin friction (Cf within 3%)
 //! 3. Lid-driven cavity at Re = 100 (Ghia, Ghia & Shin 1982 centerline tables)
 
+use std::path::Path;
+
+use blackbird_core::CaseScene;
 use serde::{Deserialize, Serialize};
+
+use crate::scene_run::{SceneRunError, run_scene};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseVerificationResult {
@@ -29,6 +34,252 @@ pub fn run_canonical_verification() -> VerificationReport {
     let cases = vec![poiseuille, blasius, cavity];
     let all_passed = cases.iter().all(|c| c.passed);
     VerificationReport { all_passed, cases }
+}
+
+/// Scene-path note: the GPU bench is not checked here. `blackbird-solvers`
+/// cannot depend on `blackbird-gpu`; the CLI reports the bench separately.
+
+/// Runs one scene-path check per CPU solver through `run_scene`, plus two
+/// contract checks. Tolerances come from theory or each solver's unit test.
+pub fn run_scene_verification(project_root: &Path) -> VerificationReport {
+    let mut cases = Vec::new();
+    cases.push(check_panel(project_root));
+    cases.push(check_vlm(project_root, 0.05));
+    cases.push(check_propwash(project_root));
+    cases.push(check_unsteady(project_root));
+    cases.push(check_rans(project_root));
+    cases.push(check_lbm_cpu(project_root));
+    cases.push(check_missing_airfoil(project_root));
+    cases.push(check_repeat_hash(project_root));
+    let all_passed = cases.iter().all(|c| c.passed);
+    VerificationReport { all_passed, cases }
+}
+
+fn scene(raw: &str) -> CaseScene {
+    CaseScene::from_json_str(raw).expect("verification scene must parse")
+}
+
+fn fail(name: &str, metric: &str, measured: f64, tol: f64, details: String) -> CaseVerificationResult {
+    CaseVerificationResult {
+        name: name.to_string(),
+        passed: false,
+        metric_name: metric.to_string(),
+        measured_value: measured,
+        tolerance: tol,
+        details,
+    }
+}
+
+/// Panel: NACA 0012 at 4 deg. Band 0.35..0.55 from the panel unit test.
+fn check_panel(root: &Path) -> CaseVerificationResult {
+    let name = "Scene Panel 2D (NACA 0012 at 4 deg)";
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_panel","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0}}"#);
+    match run_scene(&sc, root) {
+        Ok(out) => {
+            let cl = out.receipt.headline_coefficients.cl;
+            let tol = 0.10;
+            let err = (cl - 0.45).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: err <= tol && out.receipt.solver == "panel_2d",
+                metric_name: "cl_abs_error_from_0.45".to_string(),
+                measured_value: err,
+                tolerance: tol,
+                details: format!(
+                    "headline cl={cl:.4} in 0.35..0.55, solver={}, attached_flow={}",
+                    out.receipt.solver, out.receipt.headline_coefficients.attached_flow
+                ),
+            }
+        }
+        Err(e) => fail(name, "cl_abs_error_from_0.45", f64::INFINITY, 0.10, format!("run_scene failed: {e}")),
+    }
+}
+
+/// VLM: induced drag vs lifting-line theory (e = 0.98). The tolerance is a
+/// parameter so a test can demand an impossible value and see a failure.
+fn check_vlm(root: &Path, tol: f64) -> CaseVerificationResult {
+    let name = "Scene VLM Induced Drag";
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_vlm","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0},"solver":{"kind":"vlm","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":24,"n_chord":4}}}"#);
+    match run_scene(&sc, root) {
+        Ok(out) => {
+            let v = &out.results["vlm"];
+            let cl = v["cl"].as_f64().unwrap_or(0.0);
+            let cdi = v["cdi"].as_f64().unwrap_or(0.0);
+            let ar = v["aspect_ratio"].as_f64().unwrap_or(0.0);
+            let ll = cl * cl / (std::f64::consts::PI * ar * 0.98);
+            let err = if ll > 0.0 { (cdi - ll).abs() / ll } else { f64::INFINITY };
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: err < tol,
+                metric_name: "cdi_rel_error_vs_lifting_line".to_string(),
+                measured_value: err,
+                tolerance: tol,
+                details: format!("cdi={cdi:.5} vs lifting-line {ll:.5} (e=0.98, AR={ar:.2})"),
+            }
+        }
+        Err(e) => fail(name, "cdi_rel_error_vs_lifting_line", f64::INFINITY, tol, format!("run_scene failed: {e}")),
+    }
+}
+
+/// Propwash: BEMT slipstream vs actuator-disk slipstream. Tolerance 5%
+/// matches the propulsion unit test.
+fn check_propwash(root: &Path) -> CaseVerificationResult {
+    let name = "Scene Propwash BEMT Slipstream";
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_pw","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"propwash","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":12,"n_chord":2},"propeller":{"radius_m":0.45,"hub_radius_m":0.08,"num_blades":2,"rpm":4500.0,"pitch_deg_at_75pct":22.0,"chord_m":0.06,"freestream_m_s":25.0,"rho_kg_m3":1.225,"y_center_m":0.0}}}"#);
+    match run_scene(&sc, root) {
+        Ok(out) => {
+            let b = &out.results["propwash"]["bemt"];
+            let slip = b["mean_slipstream_m_s"].as_f64().unwrap_or(0.0);
+            let disk = b["actuator_disk_slipstream_m_s"].as_f64().unwrap_or(0.0);
+            let err = if disk > 0.0 { (slip - disk).abs() / disk } else { f64::INFINITY };
+            let tol = 0.05;
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: err < tol,
+                metric_name: "slipstream_rel_error_vs_actuator_disk".to_string(),
+                measured_value: err,
+                tolerance: tol,
+                details: format!(
+                    "bemt slipstream={slip:.3} m/s vs actuator disk {disk:.3} m/s, thrust={:.2} N",
+                    b["thrust_n"].as_f64().unwrap_or(0.0)
+                ),
+            }
+        }
+        Err(e) => fail(name, "slipstream_rel_error_vs_actuator_disk", f64::INFINITY, 0.05, format!("run_scene failed: {e}")),
+    }
+}
+
+/// Unsteady: peak Cl vs published Leishman-Beddoes 1.95 (k=0.10, 10+/-10 deg).
+/// Tolerance 12% matches the unsteady unit test.
+fn check_unsteady(root: &Path) -> CaseVerificationResult {
+    let name = "Scene Unsteady Peak Cl";
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_u","operating_point":{"angle_of_attack_deg":10.0,"reynolds_number":1000000.0},"solver":{"kind":"unsteady","unsteady":{"chord_m":1.0,"freestream_m_s":30.0,"mean_alpha_deg":10.0,"amp_alpha_deg":10.0,"reduced_freq_k":0.1,"static_stall_deg":13.5,"steps_per_cycle":90,"cycles":2,"enable_gust":false}}}"#);
+    match run_scene(&sc, root) {
+        Ok(out) => {
+            let u = &out.results["unsteady"];
+            let peak = u["peak_cl"].as_f64().unwrap_or(0.0);
+            let hyst = u["hysteresis_delta_cl_at_mean"].as_f64().unwrap_or(0.0);
+            let err = (peak - 1.95).abs() / 1.95;
+            let tol = 0.12;
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: err < tol && hyst > 0.0,
+                metric_name: "peak_cl_rel_error_vs_1.95".to_string(),
+                measured_value: err,
+                tolerance: tol,
+                details: format!("peak_cl={peak:.3} vs published 1.95, hysteresis delta_cl={hyst:.3} must be > 0"),
+            }
+        }
+        Err(e) => fail(name, "peak_cl_rel_error_vs_1.95", f64::INFINITY, 0.12, format!("run_scene failed: {e}")),
+    }
+}
+
+/// RANS: separated cells present, drag in the physical band, and the
+/// documented headline rule (cl = cm = 0, attached_flow = false). Metric is
+/// the real final residual; tolerance 1e-5 is the solver stop level, kept in
+/// `details`. Pass does not require reaching the stop level in 60 steps.
+fn check_rans(root: &Path) -> CaseVerificationResult {
+    let name = "Scene RANS Separation and Drag Band";
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_rans","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":3000000.0},"solver":{"kind":"rans","rans":{"model":"k_omega_sst","reynolds":3000000.0,"freestream_u":1.0,"iterations":60,"nx":24,"ny":12,"nz":6}}}"#);
+    match run_scene(&sc, root) {
+        Ok(out) => {
+            let r = &out.results["rans"];
+            let cd = r["cd_total"].as_f64().unwrap_or(0.0);
+            let sep = r["separated_cells"].as_u64().unwrap_or(0);
+            let h = &out.receipt.headline_coefficients;
+            let headline_ok = h.cl == 0.0 && h.cm == 0.0 && !h.attached_flow;
+            let residual_ok = out.residual == r["final_residual"].as_f64().unwrap_or(f64::NAN);
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: sep > 0 && (0.01..=1.5).contains(&cd) && headline_ok && residual_ok,
+                metric_name: "final_residual".to_string(),
+                measured_value: out.residual,
+                tolerance: 1e-5,
+                details: format!(
+                    "cd_total={cd:.4} in 0.01..=1.5, separated_cells={sep} > 0, headline cl=cm=0 attached_flow=false: {headline_ok}; solver stop level 1e-5"
+                ),
+            }
+        }
+        Err(e) => fail(name, "final_residual", f64::INFINITY, 1e-5, format!("run_scene failed: {e}")),
+    }
+}
+
+/// CPU LBM: profile vs analytic parabola scaled to the measured peak.
+/// Tolerance 3% matches the LBM unit test.
+fn check_lbm_cpu(root: &Path) -> CaseVerificationResult {
+    let name = "Scene CPU LBM Poiseuille Profile";
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_lbm","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"lbm_poiseuille_cpu","lbm":{"nx":8,"ny":21,"nz":4,"steps":1500,"omega":1.0,"body_fx":0.00001}}}"#);
+    match run_scene(&sc, root) {
+        Ok(out) => {
+            let prof: Vec<f64> = out.results["lbm_poiseuille_cpu"]["profile"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
+            let ny = prof.len();
+            let tol = 0.03;
+            if ny < 3 || prof[ny / 2] <= 0.0 {
+                return fail(name, "profile_rel_l2_error", f64::INFINITY, tol, format!("bad profile, len={ny}"));
+            }
+            let u_max = prof[ny / 2];
+            let (mut es, mut rs) = (0.0, 0.0);
+            for (j, &u) in prof.iter().enumerate().skip(1).take(ny - 2) {
+                let yn = (j as f64 - 0.5) / ((ny - 2) as f64);
+                let ue = 4.0 * u_max * yn * (1.0 - yn);
+                es += (u - ue).powi(2);
+                rs += ue.powi(2);
+            }
+            let err = (es / rs).sqrt();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: err < tol,
+                metric_name: "profile_rel_l2_error".to_string(),
+                measured_value: err,
+                tolerance: tol,
+                details: format!("ny={ny}, centerline u_max={u_max:.6} vs analytic parabola"),
+            }
+        }
+        Err(e) => fail(name, "profile_rel_l2_error", f64::INFINITY, 0.03, format!("run_scene failed: {e}")),
+    }
+}
+
+/// Contract: a panel scene with no airfoil must fail with `MissingAirfoil`.
+/// Metric code: 0.0 = correct error, 1.0 = anything else.
+fn check_missing_airfoil(root: &Path) -> CaseVerificationResult {
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_nofoil","operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#);
+    let (measured, details) = match run_scene(&sc, root) {
+        Err(SceneRunError::MissingAirfoil) => (
+            0.0,
+            "panel scene without airfoil failed with MissingAirfoil, as required".to_string(),
+        ),
+        Err(e) => (1.0, format!("wrong error variant: {e}")),
+        Ok(_) => (1.0, "run_scene unexpectedly succeeded without an airfoil".to_string()),
+    };
+    CaseVerificationResult {
+        name: "Scene Contract Missing Airfoil".to_string(),
+        passed: measured == 0.0,
+        metric_name: "error_variant_code".to_string(),
+        measured_value: measured,
+        tolerance: 0.0,
+        details,
+    }
+}
+
+/// Contract: a repeat panel run gives the same results_hash.
+/// Metric code: 0.0 = hashes equal, 1.0 = differ or a run failed.
+fn check_repeat_hash(root: &Path) -> CaseVerificationResult {
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_panel","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0}}"#);
+    let measured = match (run_scene(&sc, root), run_scene(&sc, root)) {
+        (Ok(a), Ok(b)) if a.receipt.results_hash == b.receipt.results_hash => 0.0,
+        _ => 1.0,
+    };
+    CaseVerificationResult {
+        name: "Scene Contract Repeat Hash".to_string(),
+        passed: measured == 0.0,
+        metric_name: "results_hash_equal_code".to_string(),
+        measured_value: measured,
+        tolerance: 0.0,
+        details: "0.0 = two runs gave the same results_hash; 1.0 = hashes differ or a run failed".to_string(),
+    }
 }
 
 /// 1. Steady 1D-cross-stream Poiseuille channel solver vs analytic parabolic profile.
@@ -178,6 +429,29 @@ fn verify_lid_driven_cavity_re100() -> CaseVerificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_suite_passes_and_has_one_case_per_solver() {
+        let rep = run_scene_verification(root());
+        for c in &rep.cases {
+            assert!(c.passed, "{} failed: {} = {} ({})", c.name, c.metric_name, c.measured_value, c.details);
+        }
+        assert!(rep.all_passed);
+        let names: Vec<&str> = rep.cases.iter().map(|c| c.name.as_str()).collect();
+        for want in ["Scene Panel 2D", "Scene VLM", "Scene Propwash", "Scene Unsteady", "Scene RANS", "Scene CPU LBM", "Scene Contract"] {
+            assert!(names.iter().any(|n| n.contains(want)), "missing case for {want}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn scene_gate_can_say_no() {
+        let c = check_vlm(root(), 1e-9);
+        assert!(!c.passed, "impossible tolerance must fail, got measured={}", c.measured_value);
+    }
+
+    fn root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
 
     #[test]
     fn canonical_suite_passes() {

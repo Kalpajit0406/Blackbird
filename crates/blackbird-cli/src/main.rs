@@ -11,7 +11,7 @@ use blackbird_gpu::{probe_gpu, validate_lattice_budget};
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
     NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
-    run_canonical_verification, solve_airfoil_2d,
+    run_canonical_verification, run_scene_verification, solve_airfoil_2d,
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -505,7 +505,9 @@ fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
 }
 
 fn cmd_verify() -> Result<()> {
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let canonical = run_canonical_verification();
+    let scene_verification = run_scene_verification(&project_root);
 
     let naca_cases = [
         ("0012", "cases/naca0012_re1e6/xfoil_ref.json"),
@@ -559,15 +561,49 @@ fn cmd_verify() -> Result<()> {
         }));
     }
 
+    // GPU bench smoke check (adapter level only; solvers cannot call gpu).
+    // A tiny grid keeps verify fast. Success means "ran and reported MLUPS",
+    // not a validated flow solve. Failure is reported, never faked as a pass.
+    let gpu_bench = match blackbird_gpu::run_lbm_gpu_bench(32, 32, 32, 5) {
+        Ok(b) => serde_json::json!({
+            "checked": true,
+            "passed": b.mlups.is_finite() && b.mlups >= 0.0,
+            "adapter": b.adapter_name,
+            "mlups": b.mlups,
+            "note": "benchmark smoke check only; not a validated body-flow solve",
+        }),
+        Err(e) => serde_json::json!({
+            "checked": true,
+            "passed": false,
+            "error": e.to_string(),
+            "note": "adapter-level only; see lbm-bench command",
+        }),
+    };
+    let gpu_ok = gpu_bench["passed"].as_bool().unwrap_or(false);
+
+    let phase_0_all_green = canonical.all_passed && all_airfoils_ok;
+    let all_green = phase_0_all_green && scene_verification.all_passed && gpu_ok;
     let report = serde_json::json!({
-        "phase_0_all_green": canonical.all_passed && all_airfoils_ok,
+        "all_green": all_green,
+        "phase_0_all_green": phase_0_all_green,
         "canonical_verification": canonical,
         "airfoil_gates": airfoil_gates,
+        "scene_verification": scene_verification,
+        "gpu_lbm_bench": gpu_bench,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
 
-    if !canonical.all_passed || !all_airfoils_ok {
-        anyhow::bail!("one or more Phase 0 verification gates failed");
+    if !all_green {
+        let group = if !canonical.all_passed {
+            "canonical"
+        } else if !all_airfoils_ok {
+            "airfoil"
+        } else if !report["scene_verification"]["all_passed"].as_bool().unwrap_or(false) {
+            "scene"
+        } else {
+            "gpu_lbm_bench"
+        };
+        anyhow::bail!("one or more verification gates failed (group: {group})");
     }
     Ok(())
 }
