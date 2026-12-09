@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use blackbird_cad::{CadUnits, RepairOptions, load_and_repair_mesh, load_and_validate_mesh};
+use blackbird_cad::{
+    CadUnits, FuselageParams, NacelleParams, RepairOptions, WingParams, build_and_write_body,
+    load_and_repair_mesh, load_and_validate_mesh,
+};
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene};
 use blackbird_gpu::{probe_gpu, validate_lattice_budget};
@@ -138,6 +141,17 @@ enum CadCommands {
         #[arg(long)]
         repair_all: bool,
     },
+    /// Build a parametric body (wing, fuselage, or nacelle) from
+    /// numbers, validate it, and write STL plus a validation report
+    Build {
+        /// Body kind: wing, fuselage, or nacelle
+        kind: String,
+        /// Output STL path
+        out_file: PathBuf,
+        /// JSON file with the body numbers; defaults are used when omitted
+        #[arg(long)]
+        params: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -234,6 +248,9 @@ fn main() -> Result<()> {
                     repair_all,
                 },
         } => cmd_cad_validate(&mesh_file, &units, repair, repair_all),
+        Commands::Cad {
+            action: CadCommands::Build { kind, out_file, params },
+        } => cmd_cad_build(&kind, &out_file, params.as_deref()),
         Commands::GpuInfo {
             check_dims,
             bytes_per_cell,
@@ -509,6 +526,46 @@ fn cmd_cad_validate(
     println!("{json}");
     if !validated.report.valid_for_solver {
         anyhow::bail!("CAD validation failed; see {}", report_path.display());
+    }
+    Ok(())
+}
+
+fn cmd_cad_build(kind: &str, out_file: &Path, params_file: Option<&Path>) -> Result<()> {
+    let read_params = |default_json: serde_json::Value| -> Result<serde_json::Value> {
+        match params_file {
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .with_context(|| format!("reading body parameters {} ", p.display()))?;
+                Ok(serde_json::from_str(&text)
+                    .with_context(|| format!("parsing body parameters {} ", p.display()))?)
+            }
+            None => Ok(default_json),
+        }
+    };
+    let (label, value) = match kind {
+        "wing" => (
+            "wing",
+            read_params(serde_json::to_value(WingParams::default())?)?,
+        ),
+        "fuselage" => (
+            "fuselage",
+            read_params(serde_json::to_value(FuselageParams::default())?)?,
+        ),
+        "nacelle" => (
+            "nacelle",
+            read_params(serde_json::to_value(NacelleParams::default())?)?,
+        ),
+        other => anyhow::bail!("unknown body kind '{other}'; use wing, fuselage, or nacelle"),
+    };
+    let built = build_and_write_body(label, &value, out_file)
+        .map_err(|e| anyhow::anyhow!("building {label} body: {e}"))?;
+    let json = serde_json::to_string_pretty(&built.report)?;
+    println!("{json}");
+    if !built.report.valid_for_solver {
+        anyhow::bail!(
+            "generated {label} body is invalid; see {}",
+            out_file.with_extension("validation.json").display()
+        );
     }
     Ok(())
 }

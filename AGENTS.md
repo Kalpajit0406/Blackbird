@@ -309,6 +309,14 @@ before `run` on a new script. Integration tests live in
   writes `*.validation.json` next to the file and refuses invalid
   meshes for the solver. Those reports are gitignored
   (`*.validation.json` in `.gitignore`).
+- **Parametric bodies (C4)**: `build_wing`, `build_fuselage`, and
+  `build_nacelle` in `blackbird-cad` build closed bodies from numbers
+  (span, chord, radius, length, station counts) in metres. Each one
+  runs the same validation as a loaded file. `write_stl` refuses an
+  invalid mesh. CLI: `cad build <wing|fuselage|nacelle> <out.stl>
+  [--params <json>]` writes the STL and `<name>.validation.json`.
+  Impossible numbers fail with `CadError::InvalidBody`; nothing is
+  guessed.
 - **Mesh repair (opt-in, C3)**: `cad validate --repair` applies small
   fixes in memory only (`blackbird_cad::load_and_repair_mesh` with
   `RepairOptions`): merge exactly-equal duplicate points, drop
@@ -508,7 +516,7 @@ steps below use outside programs, not a linked kernel.
 | C1 | STEP import by an outside converter program (FreeCAD or Gmsh run as a separate process). Output goes through the same STL validation and `*.validation.json` report. Needs a user decision first. | A STEP wing part converts, validates, and reports watertight. |
 | C2 | More mesh readers in-process: PLY, OBJ, 3MF. Same checks as STL. | Built: `load_and_validate_mesh` (dispatch by extension) in `blackbird-cad`; unit-cube gate per format (PLY ascii + binary, OBJ quad/negative indices, 3MF stored + deflate) in `crates/blackbird-cad/src/lib.rs` tests. |
 | C3 | Mesh repair: close small holes, remove duplicate points, fix orientation. Each repair writes a report line. No silent fix. | Built: opt-in `load_and_repair_mesh` + `RepairOptions` in `blackbird-cad`, CLI `--repair` / `--repair-all`; gate tests in `crates/blackbird-cad/src/lib.rs` (holed + duplicate-point + flipped-face cube repairs and reports each change; over-limit hole stays open). |
-| C4 | Parametric bodies in code: wing, fuselage tube, nacelle built from numbers (span, chord, radius), exported as a validated mesh. | Generated wing validates with no hand editing. |
+| C4 | Parametric bodies in code: wing, fuselage tube, nacelle built from numbers (span, chord, radius), exported as a validated mesh. | Built: `build_wing` / `build_fuselage` / `build_nacelle` + `write_stl` in `blackbird-cad`, CLI `cad build`; gate tests in `crates/blackbird-cad/src/lib.rs` (generated wing, fuselage and nacelle validate watertight with the same checks; exported STL revalidates; bad numbers are rejected). |
 | C5 | UI: case tree (scene, mesh, solver, results), units on every field, contour and streamline views tied to a saved receipt. No solver logic in the UI. | A run opens in the UI with its receipt shown. |
 
 ### Simulation side (toward Ansys level), in order

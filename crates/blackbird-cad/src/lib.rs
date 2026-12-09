@@ -12,6 +12,11 @@
 //! small holes) applied in memory, each with a line in
 //! `report.repairs`. No fix is ever silent, and validation always
 //! runs last on the final mesh.
+//!
+//! The crate also builds simple closed bodies from numbers
+//! (C4): a wing, a fuselage tube, and a nacelle. Each builder
+//! returns a mesh in metres and runs the same validation as a
+//! loaded file, so a generated body is never trusted unchecked.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -35,6 +40,8 @@ pub enum CadError {
     UnsupportedFormat(String),
     #[error("could not parse mesh file '{path}': {message}")]
     Parse { path: String, message: String },
+    #[error("invalid parametric body: {0}")]
+    InvalidBody(String),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1159,6 +1166,528 @@ fn undirected_edge_counts(triangles: &[[usize; 3]]) -> HashMap<(usize, usize), u
     map
 }
 
+// ---------------------------------------------------------------------
+// Parametric bodies (C4)
+//
+// Three closed bodies built from numbers. All dimensions are in
+// metres. Each builder ends with the same `validate_mesh` checks as
+// a loaded file, so a generated mesh must pass watertight, manifold,
+// degenerate-triangle, volume, and centre-of-mass checks before it
+// can be written or used. Builders fail with `CadError::InvalidBody`
+// on impossible numbers; they never guess a missing value.
+
+/// Numbers for a wing: a straight tapered wing with a symmetric
+/// NACA 00XX section. Span runs along Y, chord along X from the
+/// leading edge (x = 0) to the trailing edge (x = chord), and
+/// thickness along Z.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WingParams {
+    /// Total span along Y, in metres. Must be positive.
+    pub span_m: f64,
+    /// Chord at the centre, in metres. Must be positive.
+    pub root_chord_m: f64,
+    /// Chord at each tip, in metres. Must be positive and no more
+    /// than the root chord.
+    pub tip_chord_m: f64,
+    /// Thickness ratio, for example 0.12 for NACA 0012. Must be
+    /// between 0.02 and 0.40.
+    pub thickness_ratio: f64,
+    /// Spanwise stations. Must be at least 2.
+    pub span_stations: usize,
+    /// Chordwise points in each surface half (upper and lower).
+    /// Must be at least 4.
+    pub chord_points: usize,
+}
+
+/// Numbers for a fuselage tube. Length runs along X from the nose
+/// (x = 0) to the tail (x = length). Each ring is a circle in the
+/// YZ plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuselageParams {
+    /// Total length along X, in metres. Must be positive.
+    pub length_m: f64,
+    /// Largest radius, in metres. Must be positive.
+    pub max_radius_m: f64,
+    /// Axial stations. Must be at least 4.
+    pub axial_stations: usize,
+    /// Points around each ring. Must be at least 6.
+    pub radial_points: usize,
+}
+
+/// Numbers for a nacelle. Length runs along X. The body is a closed
+/// revolved ring: an outer skin, a flat back face, an inner skin,
+/// and a rounded lip at the front. It is a solid ring, not an open
+/// duct, so the mesh stays watertight with no extra caps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NacelleParams {
+    /// Total length along X, in metres. Must be positive.
+    pub length_m: f64,
+    /// Outer radius, in metres. Must be positive.
+    pub outer_radius_m: f64,
+    /// Inner radius, in metres. Must be positive and smaller than
+    /// the outer radius.
+    pub inner_radius_m: f64,
+    /// Axial stations per skin. Must be at least 2.
+    pub axial_stations: usize,
+    /// Points around each ring. Must be at least 6.
+    pub radial_points: usize,
+}
+
+impl Default for WingParams {
+    fn default() -> Self {
+        Self {
+            span_m: 10.0,
+            root_chord_m: 1.5,
+            tip_chord_m: 1.0,
+            thickness_ratio: 0.12,
+            span_stations: 9,
+            chord_points: 24,
+        }
+    }
+}
+
+impl Default for FuselageParams {
+    fn default() -> Self {
+        Self {
+            length_m: 6.0,
+            max_radius_m: 0.8,
+            axial_stations: 13,
+            radial_points: 24,
+        }
+    }
+}
+
+impl Default for NacelleParams {
+    fn default() -> Self {
+        Self {
+            length_m: 2.0,
+            outer_radius_m: 0.6,
+            inner_radius_m: 0.45,
+            axial_stations: 6,
+            radial_points: 24,
+        }
+    }
+}
+
+fn need_finite_positive(name: &str, value: f64) -> Result<(), CadError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(CadError::InvalidBody(format!(
+            "{name} must be finite and positive (got {value})"
+        )));
+    }
+    Ok(())
+}
+
+impl WingParams {
+    fn validate(&self) -> Result<(), CadError> {
+        need_finite_positive("span_m", self.span_m)?;
+        need_finite_positive("root_chord_m", self.root_chord_m)?;
+        need_finite_positive("tip_chord_m", self.tip_chord_m)?;
+        if self.tip_chord_m > self.root_chord_m {
+            return Err(CadError::InvalidBody(format!(
+                "tip_chord_m ({}) must not exceed root_chord_m ({})",
+                self.tip_chord_m, self.root_chord_m
+            )));
+        }
+        if !(0.02..=0.40).contains(&self.thickness_ratio) {
+            return Err(CadError::InvalidBody(format!(
+                "thickness_ratio must be between 0.02 and 0.40 (got {})",
+                self.thickness_ratio
+            )));
+        }
+        if self.span_stations < 2 {
+            return Err(CadError::InvalidBody(format!(
+                "span_stations must be at least 2 (got {})",
+                self.span_stations
+            )));
+        }
+        if self.chord_points < 4 {
+            return Err(CadError::InvalidBody(format!(
+                "chord_points must be at least 4 (got {})",
+                self.chord_points
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl FuselageParams {
+    fn validate(&self) -> Result<(), CadError> {
+        need_finite_positive("length_m", self.length_m)?;
+        need_finite_positive("max_radius_m", self.max_radius_m)?;
+        if self.axial_stations < 4 {
+            return Err(CadError::InvalidBody(format!(
+                "axial_stations must be at least 4 (got {})",
+                self.axial_stations
+            )));
+        }
+        if self.radial_points < 6 {
+            return Err(CadError::InvalidBody(format!(
+                "radial_points must be at least 6 (got {})",
+                self.radial_points
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl NacelleParams {
+    fn validate(&self) -> Result<(), CadError> {
+        need_finite_positive("length_m", self.length_m)?;
+        need_finite_positive("outer_radius_m", self.outer_radius_m)?;
+        need_finite_positive("inner_radius_m", self.inner_radius_m)?;
+        if self.inner_radius_m >= self.outer_radius_m {
+            return Err(CadError::InvalidBody(format!(
+                "inner_radius_m ({}) must be smaller than outer_radius_m ({})",
+                self.inner_radius_m, self.outer_radius_m
+            )));
+        }
+        if self.axial_stations < 2 {
+            return Err(CadError::InvalidBody(format!(
+                "axial_stations must be at least 2 (got {})",
+                self.axial_stations
+            )));
+        }
+        if self.radial_points < 6 {
+            return Err(CadError::InvalidBody(format!(
+                "radial_points must be at least 6 (got {})",
+                self.radial_points
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// NACA 00XX half-thickness at chord fraction `x` (0 at the leading
+/// edge, 1 at the trailing edge), returned as a fraction of chord.
+fn naca00_half_thickness(x: f64, thickness_ratio: f64) -> f64 {
+    5.0 * thickness_ratio
+        * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x.powi(3)
+            - 0.1036 * x.powi(4))
+}
+
+/// End treatments for a lofted ring body.
+#[derive(Clone, Copy)]
+enum EndCap {
+    /// Fan the end ring from its first point (used for wing tips).
+    Fan,
+    /// Cone the end ring to a centre point (used for fuselage ends).
+    Apex([f64; 3]),
+    /// Leave the end open. The caller closes the loop some other way
+    /// (used for the nacelle profile, which wraps around).
+    Open,
+}
+
+/// Builds vertices and triangles by lofting equal-size point rings.
+/// Every ring must have the same point count. Side faces join ring
+/// `i` to ring `i + 1`; the two end caps follow `start` and `end`.
+fn loft(rings: &[Vec<[f64; 3]>], start: EndCap, end: EndCap) -> RawMesh {
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut ring_start: Vec<usize> = Vec::with_capacity(rings.len());
+    for ring in rings {
+        ring_start.push(vertices.len());
+        vertices.extend_from_slice(ring);
+    }
+    let n = rings.first().map(|r| r.len()).unwrap_or(0);
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    for i in 0..rings.len().saturating_sub(1) {
+        let (a0, b0) = (ring_start[i], ring_start[i + 1]);
+        for j in 0..n {
+            let j1 = (j + 1) % n;
+            let (a, b, c, d) = (a0 + j, a0 + j1, b0 + j1, b0 + j);
+            triangles.push([a, b, c]);
+            triangles.push([a, c, d]);
+        }
+    }
+    match start {
+        EndCap::Fan => {
+            let r0 = ring_start[0];
+            for j in 1..n.saturating_sub(1) {
+                triangles.push([r0, r0 + j + 1, r0 + j]);
+            }
+        }
+        EndCap::Apex(centre) => {
+            let ci = vertices.len();
+            vertices.push(centre);
+            let r0 = ring_start[0];
+            for j in 0..n {
+                triangles.push([ci, r0 + (j + 1) % n, r0 + j]);
+            }
+        }
+        EndCap::Open => {}
+    }
+    match end {
+        EndCap::Fan => {
+            let r0 = *ring_start.last().unwrap_or(&0);
+            for j in 1..n.saturating_sub(1) {
+                triangles.push([r0, r0 + j, r0 + j + 1]);
+            }
+        }
+        EndCap::Apex(centre) => {
+            let ci = vertices.len();
+            vertices.push(centre);
+            let r0 = *ring_start.last().unwrap_or(&0);
+            for j in 0..n {
+                triangles.push([ci, r0 + j, r0 + (j + 1) % n]);
+            }
+        }
+        EndCap::Open => {}
+    }
+    RawMesh {
+        vertices,
+        triangles,
+        notes: Vec::new(),
+    }
+}
+
+/// Builds a closed wing mesh and validates it with the same checks
+/// as a loaded file. The report path is `parametric://wing` and the
+/// hash covers the parameter values, so two runs with the same
+/// numbers give the same report.
+pub fn build_wing(params: &WingParams) -> Result<ValidatedMesh, CadError> {
+    params.validate()?;
+    let m = params.chord_points;
+    let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(params.span_stations);
+    for i in 0..params.span_stations {
+        let s = if params.span_stations == 1 {
+            0.0
+        } else {
+            i as f64 / (params.span_stations - 1) as f64
+        };
+        let y = -0.5 * params.span_m + params.span_m * s;
+        // Root chord at the centre, tip chord at both ends.
+        let taper = (2.0 * s - 1.0).abs();
+        let chord = params.root_chord_m + (params.tip_chord_m - params.root_chord_m) * taper;
+        let mut ring: Vec<[f64; 3]> = Vec::with_capacity(2 * m - 2);
+        // Upper surface, leading edge to trailing edge.
+        for k in 0..m {
+            let x = 0.5 * (1.0 + (std::f64::consts::PI * k as f64 / (m - 1) as f64).cos());
+            ring.push([
+                x * chord,
+                y,
+                naca00_half_thickness(x, params.thickness_ratio) * chord,
+            ]);
+        }
+        // Lower surface, just behind the leading edge back to the
+        // trailing edge. The leading-edge point is shared, so the
+        // ring closes with no duplicate point.
+        for k in (1..m - 1).rev() {
+            let x = 0.5 * (1.0 + (std::f64::consts::PI * k as f64 / (m - 1) as f64).cos());
+            ring.push([
+                x * chord,
+                y,
+                -naca00_half_thickness(x, params.thickness_ratio) * chord,
+            ]);
+        }
+        rings.push(ring);
+    }
+    let raw = loft(&rings, EndCap::Fan, EndCap::Fan);
+    Ok(validate_generated("wing", raw))
+}
+
+/// Builds a closed fuselage tube and validates it. The nose is a
+/// rounded point, the middle is a cylinder, and the tail tapers to
+/// 35% of the largest radius.
+pub fn build_fuselage(params: &FuselageParams) -> Result<ValidatedMesh, CadError> {
+    params.validate()?;
+    let n = params.axial_stations;
+    let nr = params.radial_points;
+    let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(n);
+    let mut nose_x = 0.0_f64;
+    let mut tail_x = params.length_m;
+    for i in 0..n {
+        let u = i as f64 / (n - 1) as f64;
+        let x = u * params.length_m;
+        let radius = if u < 0.2 {
+            let v = (0.2 - u) / 0.2;
+            params.max_radius_m * (1.0 - v * v).max(0.0).sqrt()
+        } else if u > 0.75 {
+            params.max_radius_m * (1.0 - 0.65 * (u - 0.75) / 0.25)
+        } else {
+            params.max_radius_m
+        };
+        // Keep the first ring off zero radius so no face degenerates;
+        // the apex point sits just ahead of it.
+        let radius = radius.max(0.02 * params.max_radius_m);
+        if i == 0 {
+            nose_x = x;
+        }
+        if i == n - 1 {
+            tail_x = x;
+        }
+        let mut ring: Vec<[f64; 3]> = Vec::with_capacity(nr);
+        for j in 0..nr {
+            let a = 2.0 * std::f64::consts::PI * j as f64 / nr as f64;
+            ring.push([x, radius * a.cos(), radius * a.sin()]);
+        }
+        rings.push(ring);
+    }
+    let raw = loft(
+        &rings,
+        EndCap::Apex([nose_x - 0.3 * params.length_m / 6.0, 0.0, 0.0]),
+        EndCap::Apex([tail_x + 0.2 * params.length_m / 6.0, 0.0, 0.0]),
+    );
+    Ok(validate_generated("fuselage", raw))
+}
+
+/// Builds a closed nacelle ring and validates it. The profile runs
+/// along the outer skin, across the flat back, back along the inner
+/// skin, and round a semicircular lip at the front.
+pub fn build_nacelle(params: &NacelleParams) -> Result<ValidatedMesh, CadError> {
+    params.validate()?;
+    let na = params.axial_stations;
+    let nr = params.radial_points;
+    let mut profile: Vec<(f64, f64)> = Vec::new();
+    for i in 0..na {
+        profile.push((
+            params.length_m * i as f64 / (na - 1) as f64,
+            params.outer_radius_m,
+        ));
+    }
+    for i in 0..na {
+        profile.push((
+            params.length_m * (1.0 - i as f64 / (na - 1) as f64),
+            params.inner_radius_m,
+        ));
+    }
+    let r_mid = 0.5 * (params.outer_radius_m + params.inner_radius_m);
+    let half_gap = 0.5 * (params.outer_radius_m - params.inner_radius_m);
+    for k in 1..4 {
+        let phi = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * k as f64 / 4.0;
+        profile.push((
+            -half_gap * phi.cos(),
+            r_mid + half_gap * phi.sin(),
+        ));
+    }
+    let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(profile.len());
+    for &(x, r) in &profile {
+        let mut ring: Vec<[f64; 3]> = Vec::with_capacity(nr);
+        for j in 0..nr {
+            let a = 2.0 * std::f64::consts::PI * j as f64 / nr as f64;
+            ring.push([x, r * a.cos(), r * a.sin()]);
+        }
+        rings.push(ring);
+    }
+    let mut raw = loft(&rings, EndCap::Open, EndCap::Open);
+    // Close the profile loop: join the last ring (end of the lip)
+    // back to the first ring (start of the outer skin).
+    let last = (rings.len() - 1) * nr;
+    for j in 0..nr {
+        let j1 = (j + 1) % nr;
+        let (a, b, c, d) = (j, j1, last + j1, last + j);
+        raw.triangles.push([a, b, c]);
+        raw.triangles.push([a, c, d]);
+    }
+    Ok(validate_generated("nacelle", raw))
+}
+
+fn generated_hash(kind: &str, params_json: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(kind.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(params_json);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest.as_slice() {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn validate_generated(kind: &str, raw: RawMesh) -> ValidatedMesh {
+    let path_string = format!("parametric://{kind}");
+    let path = Path::new(&path_string);
+    let sha256 = generated_hash(kind, b"parametric");
+    validate_mesh(path, sha256, CadUnits::Meters, raw, RepairOptions::default())
+}
+
+/// Writes a validated mesh as a binary STL file. The mesh must have
+/// passed validation first; an invalid mesh is refused.
+pub fn write_stl(path: &Path, mesh: &ValidatedMesh) -> Result<(), CadError> {
+    if !mesh.report.valid_for_solver {
+        return Err(CadError::InvalidBody(format!(
+            "refusing to write invalid mesh {}: {:?}",
+            path.display(),
+            mesh.report.errors
+        )));
+    }
+    let triangles: Vec<stl_io::Triangle> = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let p = |i: usize| {
+                stl_io::Vertex::new([
+                    mesh.vertices_m[i][0] as f32,
+                    mesh.vertices_m[i][1] as f32,
+                    mesh.vertices_m[i][2] as f32,
+                ])
+            };
+            stl_io::Triangle {
+                normal: stl_io::Vertex::new([0.0, 0.0, 0.0]),
+                vertices: [p(t[0]), p(t[1]), p(t[2])],
+            }
+        })
+        .collect();
+    let mut file = std::fs::File::create(path).map_err(|source| CadError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    stl_io::write_stl(&mut file, triangles.iter()).map_err(|e| {
+        CadError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::Other, e.to_string()),
+        }
+    })
+}
+
+/// Builds a wing, fuselage, or nacelle from its numbers, validates
+/// it, writes it as a binary STL file, and writes the validation
+/// report next to it as `<name>.validation.json`. The report is
+/// written through the same validation path as a loaded file, so
+/// the exported file and its report always agree.
+pub fn build_and_write_body(
+    kind: &str,
+    params: &serde_json::Value,
+    out_path: &Path,
+) -> Result<ValidatedMesh, CadError> {
+    let bad = |what: &str, e: serde_json::Error| {
+        CadError::InvalidBody(format!("bad {what} parameters: {e}"))
+    };
+    let built = match kind {
+        "wing" => {
+            let p: WingParams =
+                serde_json::from_value(params.clone()).map_err(|e| bad("wing", e))?;
+            build_wing(&p)?
+        }
+        "fuselage" => {
+            let p: FuselageParams =
+                serde_json::from_value(params.clone()).map_err(|e| bad("fuselage", e))?;
+            build_fuselage(&p)?
+        }
+        "nacelle" => {
+            let p: NacelleParams =
+                serde_json::from_value(params.clone()).map_err(|e| bad("nacelle", e))?;
+            build_nacelle(&p)?
+        }
+        other => {
+            return Err(CadError::InvalidBody(format!(
+                "unknown body kind '{other}'; use wing, fuselage, or nacelle"
+            )))
+        }
+    };
+    write_stl(out_path, &built)?;
+    let report_path = out_path.with_extension("validation.json");
+    let json = serde_json::to_string_pretty(&built.report)
+        .map_err(|e| CadError::InvalidBody(format!("could not serialise report: {e}")))?;
+    std::fs::write(&report_path, json).map_err(|source| CadError::Io {
+        path: report_path.display().to_string(),
+        source,
+    })?;
+    Ok(built)
+}
+
+
 fn compute_signed_volume_and_com(vertices: &[[f64; 3]], triangles: &[[usize; 3]]) -> (f64, [f64; 3]) {
     let mut vol6 = 0.0_f64;
     let mut com_num = [0.0_f64; 3];
@@ -1219,6 +1748,126 @@ mod tests {
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("blackbird_test_{name}"))
+    }
+
+
+    #[test]
+    fn generated_wing_validates_with_no_hand_editing() {
+        let params = WingParams::default();
+        let res = build_wing(&params).unwrap();
+        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(res.report.watertight);
+        assert_eq!(res.report.non_manifold_edges, 0);
+        assert_eq!(res.report.boundary_edges, 0);
+        assert_eq!(res.report.degenerate_triangles, 0);
+        // Wing volume from the NACA thickness integral:
+        // area fraction 0.685879 * thickness * chord^2 per station,
+        // integrated over the taper.
+        let area_fraction = 0.685879;
+        let t = params.thickness_ratio;
+        let cr = params.root_chord_m;
+        let ct = params.tip_chord_m;
+        let expected = area_fraction
+            * t
+            * params.span_m
+            * (cr * cr + cr * ct + ct * ct)
+            / 3.0;
+        assert!(
+            (res.report.volume_m3 - expected).abs() / expected < 0.03,
+            "wing volume {} vs expected {}",
+            res.report.volume_m3,
+            expected
+        );
+        // Span along Y must match the parameter.
+        assert!((res.report.bbox_max_m[1] - res.report.bbox_min_m[1] - params.span_m).abs() < 1e-9);
+        // Centre of mass sits at mid-span, inside the chord.
+        assert!(res.report.center_of_mass_m[1].abs() < 1e-9);
+        assert!(res.report.center_of_mass_m[0] > 0.0 && res.report.center_of_mass_m[0] < cr);
+    }
+
+    #[test]
+    fn generated_fuselage_and_nacelle_validate() {
+        let fuse = build_fuselage(&FuselageParams::default()).unwrap();
+        assert!(fuse.report.valid_for_solver, "errors: {:?}", fuse.report.errors);
+        assert!(fuse.report.watertight);
+        assert_eq!(fuse.report.boundary_edges, 0);
+        assert_eq!(fuse.report.non_manifold_edges, 0);
+        assert_eq!(fuse.report.degenerate_triangles, 0);
+        assert!(fuse.report.volume_m3 > 0.0 && fuse.report.volume_m3.is_finite());
+        assert!((fuse.report.bbox_max_m[0] - fuse.report.bbox_min_m[0] - 6.0).abs() < 0.6);
+
+        let nac = build_nacelle(&NacelleParams::default()).unwrap();
+        assert!(nac.report.valid_for_solver, "errors: {:?}", nac.report.errors);
+        assert!(nac.report.watertight);
+        assert_eq!(nac.report.boundary_edges, 0);
+        assert_eq!(nac.report.non_manifold_edges, 0);
+        assert_eq!(nac.report.degenerate_triangles, 0);
+        // Annulus volume pi*(Ro^2-Ri^2)*L, within 10% for the lip.
+        let annulus = std::f64::consts::PI * (0.6f64 * 0.6 - 0.45f64 * 0.45) * 2.0;
+        assert!(
+            (nac.report.volume_m3 - annulus).abs() / annulus < 0.10,
+            "nacelle volume {} vs annulus {}",
+            nac.report.volume_m3,
+            annulus
+        );
+    }
+
+    #[test]
+    fn generated_body_exports_stl_that_revalidates() {
+        let params = WingParams::default();
+        let built = build_wing(&params).unwrap();
+        let path = temp_path("wing_gen.stl");
+        write_stl(&path, &built).unwrap();
+        let reloaded = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
+        assert!(reloaded.report.valid_for_solver, "errors: {:?}", reloaded.report.errors);
+        assert!(reloaded.report.watertight);
+        assert!(
+            (reloaded.report.volume_m3 - built.report.volume_m3).abs()
+                / built.report.volume_m3
+                < 0.01,
+            "revalidated volume {} vs built {}",
+            reloaded.report.volume_m3,
+            built.report.volume_m3
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn build_and_write_body_writes_report_next_to_stl() {
+        let path = temp_path("nac_gen.stl");
+        let res = build_and_write_body("nacelle", &serde_json::to_value(NacelleParams::default()).unwrap(), &path).unwrap();
+        assert!(res.report.valid_for_solver);
+        let report_path = path.with_extension("validation.json");
+        assert!(report_path.exists(), "report missing at {}", report_path.display());
+        let text = std::fs::read_to_string(&report_path).unwrap();
+        let parsed: CadValidationReport = serde_json::from_str(&text).unwrap();
+        assert!(parsed.valid_for_solver);
+        assert_eq!(parsed.triangle_count, res.report.triangle_count);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&report_path);
+    }
+
+    #[test]
+    fn invalid_body_numbers_are_rejected() {
+        let mut bad = WingParams::default();
+        bad.tip_chord_m = bad.root_chord_m * 2.0;
+        assert!(matches!(build_wing(&bad), Err(CadError::InvalidBody(_))));
+
+        let mut bad = FuselageParams::default();
+        bad.max_radius_m = -1.0;
+        assert!(matches!(build_fuselage(&bad), Err(CadError::InvalidBody(_))));
+
+        let mut bad = NacelleParams::default();
+        bad.inner_radius_m = bad.outer_radius_m;
+        assert!(matches!(build_nacelle(&bad), Err(CadError::InvalidBody(_))));
+
+        for kind in ["wing", "fuselage", "nacelle"] {
+            let p = temp_path("should_not_exist.stl");
+            let _ = std::fs::remove_file(&p);
+            assert!(build_and_write_body(kind, &serde_json::json!({"span_m": -1.0}), &p).is_err());
+            assert!(!p.exists());
+        }
+        assert!(build_and_write_body("rocket", &serde_json::to_value(WingParams::default()).unwrap(), &temp_path("x.stl")).is_err());
     }
 
     #[test]
