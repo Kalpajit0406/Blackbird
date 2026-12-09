@@ -2,8 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use blackbird_solvers::{VlmWingConfig, solve_vlm_wing};
+
 use crate::cylinder::CylinderLiveStepper;
 use crate::poiseuille::PoiseuilleLiveStepper;
+use crate::uvlm::UvlmWingStepper;
 use crate::{LiveStepper, ParameterUpdate};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +30,8 @@ pub fn run_live_verification() -> LiveVerificationReport {
         verify_poiseuille_live_steps(),
         verify_live_monitor_determinism(),
         verify_cylinder_re100_live(),
+        verify_uvlm_settled_matches_vlm(),
+        verify_uvlm_aoa_step_continuous(),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     LiveVerificationReport { all_passed, cases }
@@ -155,6 +160,84 @@ pub fn verify_cylinder_re100_live() -> LiveGateResult {
             "St={st:.4}, mean_Cd={cd_mean:.4}, Cl_amp={cl_amp:.4}, wall={wall_per_step:.3} ms/frame (70 LBM steps, dt=10 ms), {}",
             stepper.fidelity_label()
         ),
+    }
+}
+
+/// Phase L2 Gate 1: Settled UVLM matches steady VLM CL within 5% (and lifting-line CDi).
+pub fn verify_uvlm_settled_matches_vlm() -> LiveGateResult {
+    let mut stepper = UvlmWingStepper::new(6.0, 1.0, 12, 2, 30.0, 4.0, 0.02);
+    let mut last_cl = 0.0;
+    let mut last_cdi = 0.0;
+    let mut total_wall_ms = 0.0;
+    for _ in 0..45 {
+        let out = stepper.step().unwrap();
+        last_cl = out.monitors.primary_metric;
+        last_cdi = out.monitors.secondary_metric;
+        total_wall_ms += out.wall_time_ms;
+    }
+
+    let steady = solve_vlm_wing(&VlmWingConfig {
+        span_m: 6.0,
+        root_chord_m: 1.0,
+        tip_chord_m: 1.0,
+        n_span: 12,
+        n_chord: 2,
+        alpha_deg: 4.0,
+        mach: 0.0,
+        ground_height_m: None,
+    })
+    .unwrap();
+    let cl_err = (last_cl - steady.cl).abs() / steady.cl.abs();
+    let cdi_ll = last_cl * last_cl / (std::f64::consts::PI * 6.0 * 0.98);
+    let cdi_err = (last_cdi - cdi_ll).abs() / cdi_ll.max(1e-6);
+    let wall_per_step = total_wall_ms / 45.0;
+
+    LiveGateResult {
+        name: "uvlm_settled_matches_vlm".to_string(),
+        passed: cl_err <= 0.05 && cdi_err <= 0.15 && wall_per_step <= 20.0,
+        metric_name: "cl_rel_err_vs_steady_vlm".to_string(),
+        measured_value: cl_err,
+        tolerance: 0.05,
+        details: format!(
+            "UVLM CL={last_cl:.4} vs VLM {:.4} (err={cl_err:.4}), CDi={last_cdi:.5} vs LL {cdi_ll:.5}, wall={wall_per_step:.3} ms/step (dt=20 ms)",
+            steady.cl
+        ),
+    }
+}
+
+/// Phase L2 Gate 2: Mid-run AoA step (4 -> 8 deg) responds continuously and settles to 8 deg VLM.
+pub fn verify_uvlm_aoa_step_continuous() -> LiveGateResult {
+    let mut stepper = UvlmWingStepper::new(6.0, 1.0, 12, 2, 30.0, 4.0, 0.02);
+    let mut cl_before = 0.0;
+    for _ in 0..35 {
+        cl_before = stepper.step().unwrap().monitors.primary_metric;
+    }
+    stepper.apply_parameter_update(&ParameterUpdate::AoA(8.0)).unwrap();
+    let mut cl_after = Vec::new();
+    for _ in 0..45 {
+        cl_after.push(stepper.step().unwrap().monitors.primary_metric);
+    }
+    let settled_cl = *cl_after.last().unwrap();
+    let steady_8 = solve_vlm_wing(&VlmWingConfig {
+        span_m: 6.0,
+        root_chord_m: 1.0,
+        tip_chord_m: 1.0,
+        n_span: 12,
+        n_chord: 2,
+        alpha_deg: 8.0,
+        mach: 0.0,
+        ground_height_m: None,
+    })
+    .unwrap();
+    let err = (settled_cl - steady_8.cl).abs() / steady_8.cl.abs();
+
+    LiveGateResult {
+        name: "uvlm_aoa_step_continuous".to_string(),
+        passed: err <= 0.05 && cl_after[0] > cl_before,
+        metric_name: "settled_8deg_cl_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.05,
+        details: format!("4->8 deg: before={cl_before:.4}, first_step_CL={:.4}, settled_CL={settled_cl:.4} vs steady_VLM={:.4} (err={err:.4})", cl_after[0], steady_8.cl),
     }
 }
 

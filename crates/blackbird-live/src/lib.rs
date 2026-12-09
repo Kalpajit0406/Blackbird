@@ -12,6 +12,7 @@ use thiserror::Error;
 
 pub mod cylinder;
 pub mod poiseuille;
+pub mod uvlm;
 pub mod verify;
 
 #[derive(Debug, Error)]
