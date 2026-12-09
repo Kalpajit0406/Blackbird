@@ -6,7 +6,7 @@
 //! - Includes a `rayon`-parallel CPU fallback path and WGSL parity check
 
 pub mod lbm;
-pub use lbm::{LbmGpuBenchResult, run_lbm_gpu_bench};
+pub use lbm::{LbmGpuBenchResult, run_lbm_gpu_bench, run_lbm_gpu_bench_with_mode};
 
 use std::future::Future;
 use std::pin::Pin;

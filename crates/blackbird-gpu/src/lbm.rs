@@ -27,8 +27,30 @@ pub struct LbmGpuBenchResult {
     pub ny: u32,
     pub nz: u32,
     pub steps: u32,
+    pub use_f16: bool,
     pub elapsed_ms: f64,
     pub mlups: f64,
+}
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp == 0 {
+        return sign;
+    }
+    if exp == 0xff {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        return sign;
+    }
+    sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
 }
 
 const W19: [f32; 19] = [
@@ -40,8 +62,21 @@ const W19: [f32; 19] = [
 
 /// Runs a D3Q19 LBM GPU benchmark on the active `wgpu` adapter, enforcing the VRAM governor.
 pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpuBenchResult, GpuError> {
+    run_lbm_gpu_bench_with_mode(nx, ny, nz, steps, false)
+}
+
+/// Runs a D3Q19 LBM GPU benchmark with optional `force_fp32` for FP16 vs FP32 comparison.
+pub fn run_lbm_gpu_bench_with_mode(
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    steps: u32,
+    force_fp32: bool,
+) -> Result<LbmGpuBenchResult, GpuError> {
     let report = probe_gpu()?;
-    let _plan = validate_lattice_budget(nx as u64, ny as u64, nz as u64, report.storage_bytes_per_cell)?;
+    let use_f16 = report.supports_f16 && !force_fp32;
+    let bytes_per_cell = if use_f16 { 55 } else { 93 };
+    let _plan = validate_lattice_budget(nx as u64, ny as u64, nz as u64, bytes_per_cell)?;
 
     let instance = wgpu::Instance::default();
     let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -76,17 +111,34 @@ pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpu
         }
     }
 
-    let buf_a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("lbm_a"),
-        contents: bytemuck::cast_slice(&f_init),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    });
-    let buf_b = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("lbm_b"),
-        size: (f_init.len() * 4) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
+    let (buf_a, buf_b) = if use_f16 {
+        let f_init_f16: Vec<u16> = f_init.iter().map(|&v| f32_to_f16_bits(v)).collect();
+        let ba = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lbm_a_f16"),
+            contents: bytemuck::cast_slice(&f_init_f16),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let bb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lbm_b_f16"),
+            size: (f_init_f16.len() * 2) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        (ba, bb)
+    } else {
+        let ba = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lbm_a_f32"),
+            contents: bytemuck::cast_slice(&f_init),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let bb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lbm_b_f32"),
+            size: (f_init.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        (ba, bb)
+    };
     let flag_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("lbm_flags"),
         contents: bytemuck::cast_slice(&flags),
@@ -107,9 +159,14 @@ pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpu
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
+    let shader_src = if use_f16 {
+        include_str!("lbm_d3q19_f16.wgsl")
+    } else {
+        include_str!("lbm_d3q19.wgsl")
+    };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("lbm_d3q19"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("lbm_d3q19.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -190,7 +247,8 @@ pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpu
         cache: None,
     });
 
-    let wg = (n_cells as u32).div_ceil(64);
+    let wg_size = if use_f16 { 128 } else { 64 };
+    let wg = (n_cells as u32).div_ceil(wg_size);
     let t0 = Instant::now();
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     for s in 0..steps {
@@ -210,6 +268,7 @@ pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpu
         ny,
         nz,
         steps,
+        use_f16,
         elapsed_ms,
         mlups,
     })

@@ -17,6 +17,7 @@ pub mod verify;
 pub mod vlm;
 
 pub use gust::{DrydenConfig, DrydenGustFilter};
+pub use lbm::{LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille_cpu};
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
 pub use propulsion::{BemtResult, PropellerConfig, PropwashWingResult, solve_bemt_actuator_disk, solve_propwash_vlm};

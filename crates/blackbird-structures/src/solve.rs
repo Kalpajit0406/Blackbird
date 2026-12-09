@@ -213,15 +213,16 @@ pub fn solve_generalized_eigen(
     })
 }
 
-/// Phase 5: Jacobi-preconditioned Conjugate Gradient solver for SPD systems
-/// (used above the dense-solver size cap or when iterative solve is requested).
-pub fn solve_cg_jacobi(
+/// Phase 5 / 3A.1: Jacobi-preconditioned Conjugate Gradient solver for SPD systems
+/// with optional warm-start initial guess `x_init` (`x_prev`). Returns `(x, iterations)`.
+pub fn solve_cg_jacobi_warm(
     a: &[f64],
     b: &[f64],
+    x_init: Option<&[f64]>,
     n: usize,
     tol: f64,
     max_iter: usize,
-) -> Result<Vec<f64>, SolveError> {
+) -> Result<(Vec<f64>, usize), SolveError> {
     if n == 0 {
         return Err(SolveError::NoFreeDofs);
     }
@@ -234,17 +235,27 @@ pub fn solve_cg_jacobi(
         inv_diag[i] = 1.0 / d;
     }
 
-    let mut x = vec![0.0_f64; n];
-    let mut r = b.to_vec();
+    let mut x = match x_init {
+        Some(init) if init.len() == n => init.to_vec(),
+        _ => vec![0.0_f64; n],
+    };
+    let mut r = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut ax_i = 0.0;
+        for (j, &xj) in x.iter().enumerate() {
+            ax_i += a[i * n + j] * xj;
+        }
+        r[i] = b[i] - ax_i;
+    }
     let mut z: Vec<f64> = (0..n).map(|i| inv_diag[i] * r[i]).collect();
     let mut p = z.clone();
     let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
     let mut rz_old: f64 = r.iter().zip(z.iter()).map(|(ri, zi)| ri * zi).sum();
 
-    for _ in 0..max_iter {
+    for iter in 0..max_iter {
         let r_norm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
         if r_norm / b_norm <= tol {
-            return Ok(x);
+            return Ok((x, iter));
         }
         let mut ap = vec![0.0_f64; n];
         for (i, ap_i) in ap.iter_mut().enumerate() {
@@ -271,6 +282,19 @@ pub fn solve_cg_jacobi(
         }
         rz_old = rz_new;
     }
+    Ok((x, max_iter))
+}
+
+/// Phase 5: Jacobi-preconditioned Conjugate Gradient solver for SPD systems
+/// (cold start wrapper).
+pub fn solve_cg_jacobi(
+    a: &[f64],
+    b: &[f64],
+    n: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Result<Vec<f64>, SolveError> {
+    let (x, _) = solve_cg_jacobi_warm(a, b, None, n, tol, max_iter)?;
     Ok(x)
 }
 

@@ -1,6 +1,20 @@
-//! CPU `rayon` D3Q19 LBM reference solver (Step 7) matching `lbm_d3q19.wgsl`.
+//! CPU `rayon` D3Q19 LBM reference & live-stepping solver (matching `lbm_d3q19.wgsl`).
+
+use std::sync::Once;
 
 use rayon::prelude::*;
+
+static RAYON_INIT: Once = Once::new();
+
+/// Caps the global Rayon solver thread pool at 8 threads to avoid bandwidth
+/// saturation and E-core straggling on the 10-core / 76.8 GB/s DDR5 host (§3A.4).
+pub fn init_solver_rayon_pool() {
+    RAYON_INIT.call_once(|| {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build_global();
+    });
+}
 
 const CX: [i32; 19] = [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0];
 const CY: [i32; 19] = [0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1];
@@ -13,24 +27,59 @@ const W: [f64; 19] = [
     1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
 ];
 
-/// Runs `steps` of D3Q19 BGK LBM for Poiseuille channel flow (`y=0` and `y=ny-1` bounce-back walls)
-/// and returns the centerline `ux(y)` profile.
-pub fn solve_lbm_poiseuille_cpu(nx: usize, ny: usize, nz: usize, steps: usize, omega: f64, body_fx: f64) -> Vec<f64> {
-    let n_cells = nx * ny * nz;
-    let mut f_in = vec![0.0_f64; 19 * n_cells];
-    let mut f_out = vec![0.0_f64; 19 * n_cells];
-    for q in 0..19 {
-        f_in[q * n_cells..(q + 1) * n_cells].fill(W[q]);
-    }
-    let mut flags = vec![0u8; n_cells];
-    for z in 0..nz {
-        for x in 0..nx {
-            flags[z * nx * ny + x] = 1;
-            flags[z * nx * ny + (ny - 1) * nx + x] = 1;
+/// Stateful D3Q19 Poiseuille LBM solver supporting single-step `step()` execution.
+pub struct LbmPoiseuilleStepper {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub omega: f64,
+    pub body_fx: f64,
+    pub step_index: usize,
+    f_in: Vec<f64>,
+    f_out: Vec<f64>,
+    flags: Vec<u8>,
+}
+
+impl LbmPoiseuilleStepper {
+    pub fn new(nx: usize, ny: usize, nz: usize, omega: f64, body_fx: f64) -> Self {
+        init_solver_rayon_pool();
+        let n_cells = nx * ny * nz;
+        let mut f_in = vec![0.0_f64; 19 * n_cells];
+        let f_out = vec![0.0_f64; 19 * n_cells];
+        for (q, &wq) in W.iter().enumerate() {
+            f_in[q * n_cells..(q + 1) * n_cells].fill(wq);
+        }
+        let mut flags = vec![0u8; n_cells];
+        for z in 0..nz {
+            for x in 0..nx {
+                flags[z * nx * ny + x] = 1;
+                flags[z * nx * ny + (ny - 1) * nx + x] = 1;
+            }
+        }
+        Self {
+            nx,
+            ny,
+            nz,
+            omega,
+            body_fx,
+            step_index: 0,
+            f_in,
+            f_out,
+            flags,
         }
     }
 
-    for _ in 0..steps {
+    /// Advances exactly one collide+stream LBM step and returns total fluid mass.
+    pub fn step(&mut self) -> f64 {
+        let nx = self.nx;
+        let ny = self.ny;
+        let nz = self.nz;
+        let n_cells = nx * ny * nz;
+        let omega = self.omega;
+        let body_fx = self.body_fx;
+        let f_in = &self.f_in;
+        let flags = &self.flags;
+
         let mut next_vals = vec![[0.0_f64; 19]; n_cells];
         next_vals.par_iter_mut().enumerate().for_each(|(idx, out_q)| {
             if flags[idx] != 0 {
@@ -75,27 +124,49 @@ pub fn solve_lbm_poiseuille_cpu(nx: usize, ny: usize, nz: usize, steps: usize, o
             }
         });
 
+        let mut total_mass = 0.0_f64;
         for (idx, cell) in next_vals.iter().enumerate() {
+            let is_fluid = self.flags[idx] == 0;
             for (q, &v) in cell.iter().enumerate() {
-                f_out[q * n_cells + idx] = v;
+                self.f_out[q * n_cells + idx] = v;
+                if is_fluid {
+                    total_mass += v;
+                }
             }
         }
-        std::mem::swap(&mut f_in, &mut f_out);
+        std::mem::swap(&mut self.f_in, &mut self.f_out);
+        self.step_index += 1;
+        total_mass
     }
 
-    let mut ux_prof = vec![0.0_f64; ny];
-    for (y, u_out) in ux_prof.iter_mut().enumerate().take(ny - 1).skip(1) {
-        let idx = y * nx + nx / 2;
-        let mut rho = 0.0_f64;
-        let mut ux = 0.0_f64;
-        for q in 0..19 {
-            let fq = f_in[q * n_cells + idx];
-            rho += fq;
-            ux += fq * CX[q] as f64;
+    pub fn centerline_ux_profile(&self) -> Vec<f64> {
+        let nx = self.nx;
+        let ny = self.ny;
+        let n_cells = nx * ny * self.nz;
+        let mut ux_prof = vec![0.0_f64; ny];
+        for (y, u_out) in ux_prof.iter_mut().enumerate().take(ny - 1).skip(1) {
+            let idx = y * nx + nx / 2;
+            let mut rho = 0.0_f64;
+            let mut ux = 0.0_f64;
+            for q in 0..19 {
+                let fq = self.f_in[q * n_cells + idx];
+                rho += fq;
+                ux += fq * CX[q] as f64;
+            }
+            *u_out = (ux + 0.5 * self.body_fx) / rho.max(1e-6);
         }
-        *u_out = (ux + 0.5 * body_fx) / rho.max(1e-6);
+        ux_prof
     }
-    ux_prof
+}
+
+/// Runs `steps` of D3Q19 BGK LBM for Poiseuille channel flow (`y=0` and `y=ny-1` bounce-back walls)
+/// and returns the centerline `ux(y)` profile.
+pub fn solve_lbm_poiseuille_cpu(nx: usize, ny: usize, nz: usize, steps: usize, omega: f64, body_fx: f64) -> Vec<f64> {
+    let mut stepper = LbmPoiseuilleStepper::new(nx, ny, nz, omega, body_fx);
+    for _ in 0..steps {
+        stepper.step();
+    }
+    stepper.centerline_ux_profile()
 }
 
 #[cfg(test)]
