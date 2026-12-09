@@ -188,9 +188,10 @@ fn default_gpu_lbm() -> LbmParams {
 
 /// Solver selected by a scene. `panel_2d` is the default for old scenes
 /// and is not serialized, so old scene hashes do not change.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SolverChoice {
+    #[default]
     Panel2d,
     Vlm {
         #[serde(default)]
@@ -218,12 +219,6 @@ pub enum SolverChoice {
         #[serde(default = "default_gpu_lbm")]
         lbm: LbmParams,
     },
-}
-
-impl Default for SolverChoice {
-    fn default() -> Self {
-        SolverChoice::Panel2d
-    }
 }
 
 impl SolverChoice {

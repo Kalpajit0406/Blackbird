@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene, JournalEntry, RunReceipt};
 use blackbird_data::FrozenWeatherProvenance;
 use blackbird_solvers::{NeuralFoilSurrogate, Panel2dConfig, solve_airfoil_2d};
