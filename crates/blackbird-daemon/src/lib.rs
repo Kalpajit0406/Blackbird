@@ -166,7 +166,6 @@ impl PersistentJobQueue {
 
         std::thread::spawn(move || {
             let _gpu_guard = gpu_lock.lock().unwrap();
-            let _gov = VramBudget::default();
 
             {
                 let mut g = jobs.lock().unwrap();
