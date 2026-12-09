@@ -1,0 +1,13 @@
+[package]
+name = "blackbird-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+serde.workspace = true
+
+[[bin]]
+name = "blackbird-mcp"
+path = "src/main.rs"

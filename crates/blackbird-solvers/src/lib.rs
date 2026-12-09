@@ -1,0 +1,14 @@
+//! Aerodynamic & fluid dynamics solvers for Project Blackbird:
+//! - Phase 0: 2D linear-vorticity panel method + integral boundary layer (`panel_2d`)
+//! - Phase 0: NeuralFoil MLP second opinion (`neuralfoil`)
+//! - Phase 0: Canonical verification suite (`verify`)
+//! - Phase 1–3: Trait stubs (`stubs`)
+
+pub mod neuralfoil;
+pub mod panel_2d;
+pub mod stubs;
+pub mod verify;
+
+pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
+pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
+pub use verify::{VerificationReport, run_canonical_verification};

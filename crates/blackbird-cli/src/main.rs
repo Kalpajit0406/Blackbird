@@ -1,0 +1,397 @@
+//! Headless CLI (`blackbird`) for Project Blackbird.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use blackbird_cad::{CadUnits, load_and_validate_stl};
+use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients};
+use blackbird_core::{Airfoil, CaseScene, RunReceipt};
+use blackbird_gpu::{probe_gpu, validate_lattice_budget};
+use blackbird_solvers::{
+    NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
+    run_canonical_verification, solve_airfoil_2d,
+};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Parser)]
+#[command(name = "blackbird", version, about = "Blackbird headless physics simulator")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run a single scene JSON file and emit results + receipt JSON
+    Run {
+        /// Path to case.blackbird.json
+        case_file: PathBuf,
+    },
+    /// Run an angle-of-attack polar sweep for an airfoil
+    Polar {
+        /// NACA 4-digit code (e.g. 0012, 2412) or path to UIUC .dat file
+        #[arg(long)]
+        airfoil: String,
+        #[arg(long, default_value_t = 1_000_000.0)]
+        re: f64,
+        #[arg(long, default_value_t = 0.0)]
+        mach: f64,
+        #[arg(long, default_value_t = 9.0)]
+        ncrit: f64,
+        #[arg(long, default_value_t = -4.0)]
+        alpha_start: f64,
+        #[arg(long, default_value_t = 10.0)]
+        alpha_end: f64,
+        #[arg(long, default_value_t = 2.0)]
+        alpha_step: f64,
+    },
+    /// Scene operations
+    Scene {
+        #[command(subcommand)]
+        action: SceneCommands,
+    },
+    /// CAD validation operations
+    Cad {
+        #[command(subcommand)]
+        action: CadCommands,
+    },
+    /// Probe GPU adapter limits and test the 5.0 GB VRAM governor
+    GpuInfo {
+        /// Optional lattice dimensions Nx,Ny,Nz to check against the 5.0 GB VRAM budget
+        #[arg(long)]
+        check_dims: Option<String>,
+        #[arg(long, default_value_t = 55)]
+        bytes_per_cell: u64,
+    },
+    /// Run all Phase 0 canonical and airfoil verification gates
+    Verify,
+}
+
+#[derive(Subcommand)]
+enum SceneCommands {
+    Validate { case_file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum CadCommands {
+    Validate {
+        stl_file: PathBuf,
+        #[arg(long)]
+        units: String,
+    },
+}
+
+#[derive(Serialize)]
+struct PolarPoint {
+    panel_2d: Panel2dResult,
+    neuralfoil: NeuralFoilPrediction,
+}
+
+#[derive(Serialize)]
+struct PolarOutput {
+    airfoil: String,
+    reynolds: f64,
+    mach: f64,
+    elapsed_ms: u128,
+    points: Vec<PolarPoint>,
+}
+
+#[derive(Deserialize)]
+struct XfoilRefPoint {
+    alpha_deg: f64,
+    cl: f64,
+    cd: f64,
+}
+
+#[derive(Deserialize)]
+struct XfoilRefTable {
+    airfoil: String,
+    reynolds: f64,
+    points: Vec<XfoilRefPoint>,
+}
+
+fn load_airfoil_from_spec(spec: &str, base_dir: Option<&Path>) -> Result<Airfoil> {
+    if spec.len() == 4 && spec.chars().all(|c| c.is_ascii_digit()) {
+        Ok(Airfoil::naca4(spec, 65)?)
+    } else {
+        let p = match base_dir {
+            Some(dir) if Path::new(spec).is_relative() => dir.join(spec),
+            _ => PathBuf::from(spec),
+        };
+        let raw = std::fs::read_to_string(&p)
+            .with_context(|| format!("reading UIUC .dat file {}", p.display()))?;
+        Ok(Airfoil::from_uiuc_dat(&raw)?)
+    }
+}
+
+fn load_airfoil_from_source(src: &AirfoilSource, base_dir: Option<&Path>) -> Result<Airfoil> {
+    match src {
+        AirfoilSource::Naca4 { code } => Ok(Airfoil::naca4(code, 65)?),
+        AirfoilSource::UiucDat { path } => load_airfoil_from_spec(path, base_dir),
+    }
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Run { case_file } => cmd_run(&case_file),
+        Commands::Polar {
+            airfoil,
+            re,
+            mach,
+            ncrit,
+            alpha_start,
+            alpha_end,
+            alpha_step,
+        } => cmd_polar(&airfoil, re, mach, ncrit, alpha_start, alpha_end, alpha_step),
+        Commands::Scene {
+            action: SceneCommands::Validate { case_file },
+        } => cmd_scene_validate(&case_file),
+        Commands::Cad {
+            action: CadCommands::Validate { stl_file, units },
+        } => cmd_cad_validate(&stl_file, &units),
+        Commands::GpuInfo {
+            check_dims,
+            bytes_per_cell,
+        } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell),
+        Commands::Verify => cmd_verify(),
+    }
+}
+
+fn cmd_run(case_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(case_file)
+        .with_context(|| format!("reading scene {}", case_file.display()))?;
+    let scene = CaseScene::from_json_str(&raw)?;
+    let scene_hash = scene.canonical_hash()?;
+    let atmo = scene.atmosphere.evaluate()?;
+    let foil = load_airfoil_from_source(&scene.airfoil, case_file.parent())?;
+
+    let cfg = Panel2dConfig {
+        reynolds: scene.operating_point.reynolds_number,
+        mach: scene.operating_point.mach,
+        n_crit: scene.operating_point.n_crit,
+        ..Default::default()
+    };
+    let panel = solve_airfoil_2d(&foil, scene.operating_point.angle_of_attack_deg, &cfg)?;
+    let nf = NeuralFoilSurrogate::default().predict_and_cross_check(
+        &foil,
+        scene.operating_point.angle_of_attack_deg,
+        cfg.reynolds,
+        cfg.mach,
+        panel.cl,
+        panel.cd,
+    );
+
+    let results_json = serde_json::json!({
+        "scene_hash": scene_hash,
+        "atmosphere": atmo,
+        "panel_2d": panel,
+        "neuralfoil": nf,
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(serde_json::to_vec(&results_json)?);
+    let digest = hasher.finalize();
+    let mut results_hash = String::with_capacity(digest.len() * 2);
+    for b in digest.as_slice() {
+        use std::fmt::Write;
+        let _ = write!(results_hash, "{b:02x}");
+    }
+
+    let host_gpu = probe_gpu()
+        .map(|g| g.name)
+        .unwrap_or_else(|_| "CPU-only / no wgpu adapter".to_string());
+
+    let receipt = RunReceipt {
+        run_id: format!("run-{}", &scene_hash[..12]),
+        scene_hash,
+        solver_version: env!("CARGO_PKG_VERSION").to_string(),
+        seed: scene.seed,
+        host_gpu,
+        status: "completed".to_string(),
+        results_hash,
+        headline_coefficients: HeadlineCoefficients {
+            cl: panel.cl,
+            cd: panel.cd,
+            cm: panel.cm_quarter_chord,
+            attached_flow: panel.attached_flow,
+        },
+    };
+
+    let output = serde_json::json!({
+        "receipt": receipt,
+        "results": results_json,
+    });
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+fn cmd_polar(
+    airfoil_spec: &str,
+    re: f64,
+    mach: f64,
+    ncrit: f64,
+    alpha_start: f64,
+    alpha_end: f64,
+    alpha_step: f64,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let foil = load_airfoil_from_spec(airfoil_spec, None)?;
+    let cfg = Panel2dConfig {
+        reynolds: re,
+        mach,
+        n_crit: ncrit,
+        ..Default::default()
+    };
+    let nf_model = NeuralFoilSurrogate::default();
+    let mut points = Vec::new();
+    let step = alpha_step.abs().max(0.1);
+    let mut alpha = alpha_start;
+    while alpha <= alpha_end + 1e-9 {
+        let panel = solve_airfoil_2d(&foil, alpha, &cfg)?;
+        let nf = nf_model.predict_and_cross_check(&foil, alpha, re, mach, panel.cl, panel.cd);
+        points.push(PolarPoint {
+            panel_2d: panel,
+            neuralfoil: nf,
+        });
+        alpha += step;
+    }
+    let out = PolarOutput {
+        airfoil: foil.name,
+        reynolds: re,
+        mach,
+        elapsed_ms: t0.elapsed().as_millis(),
+        points,
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_scene_validate(case_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(case_file)?;
+    let scene = CaseScene::from_json_str(&raw)?;
+    let hash = scene.canonical_hash()?;
+    let out = serde_json::json!({
+        "valid": true,
+        "schema_version": scene.schema_version,
+        "case_name": scene.case_name,
+        "scene_hash": hash,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_cad_validate(stl_file: &Path, units_flag: &str) -> Result<()> {
+    let units = CadUnits::from_flag(units_flag)?;
+    let validated = load_and_validate_stl(stl_file, units)?;
+    let report_path = stl_file.with_extension("validation.json");
+    let json = serde_json::to_string_pretty(&validated.report)?;
+    std::fs::write(&report_path, &json)?;
+    println!("{json}");
+    if !validated.report.valid_for_solver {
+        anyhow::bail!("CAD validation failed; see {}", report_path.display());
+    }
+    Ok(())
+}
+
+fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
+    let adapter = probe_gpu()?;
+    let budget_check = if let Some(dims_str) = check_dims {
+        let parts: Vec<u64> = dims_str
+            .split(',')
+            .map(|s| s.trim().parse::<u64>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("expected --check-dims Nx,Ny,Nz")?;
+        if parts.len() != 3 {
+            anyhow::bail!("expected 3 comma-separated dimensions for --check-dims");
+        }
+        match validate_lattice_budget(parts[0], parts[1], parts[2], bytes_per_cell) {
+            Ok(plan) => serde_json::json!({ "status": "accepted", "plan": plan }),
+            Err(err) => serde_json::json!({ "status": "refused", "reason": err.to_string() }),
+        }
+    } else {
+        serde_json::json!({ "status": "not_requested" })
+    };
+
+    let out = serde_json::json!({
+        "adapter": adapter,
+        "vram_governor": budget_check,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_verify() -> Result<()> {
+    let canonical = run_canonical_verification();
+
+    let naca_cases = [
+        ("0012", "cases/naca0012_re1e6/xfoil_ref.json"),
+        ("2412", "cases/naca2412_re1e6/xfoil_ref.json"),
+    ];
+
+    let mut airfoil_gates = Vec::new();
+    let mut all_airfoils_ok = true;
+
+    for (code, ref_path) in naca_cases {
+        let t0 = Instant::now();
+        let foil = Airfoil::naca4(code, 65)?;
+        let raw_ref = std::fs::read_to_string(ref_path)
+            .with_context(|| format!("reading oracle reference {ref_path}"))?;
+        let table: XfoilRefTable = serde_json::from_str(&raw_ref)?;
+        let cfg = Panel2dConfig {
+            reynolds: table.reynolds,
+            mach: 0.0,
+            n_crit: 9.0,
+            ..Default::default()
+        };
+
+        let mut max_cl_rel_err = 0.0_f64;
+        let mut max_cd_rel_err = 0.0_f64;
+        for pt in &table.points {
+            let res = solve_airfoil_2d(&foil, pt.alpha_deg, &cfg)?;
+            if pt.cl.abs() > 0.15 {
+                let cl_err = (res.cl - pt.cl).abs() / pt.cl.abs();
+                max_cl_rel_err = max_cl_rel_err.max(cl_err);
+            } else {
+                // Near zero-lift, check absolute Cl error < 0.03
+                let cl_abs = (res.cl - pt.cl).abs();
+                max_cl_rel_err = max_cl_rel_err.max(cl_abs);
+            }
+            let cd_err = (res.cd - pt.cd).abs() / pt.cd;
+            max_cd_rel_err = max_cd_rel_err.max(cd_err);
+        }
+        let elapsed_ms = t0.elapsed().as_millis();
+        let passed = max_cl_rel_err <= 0.03 && max_cd_rel_err <= 0.10 && elapsed_ms < 5_000;
+        if !passed {
+            all_airfoils_ok = false;
+        }
+        airfoil_gates.push(serde_json::json!({
+            "airfoil": table.airfoil,
+            "reynolds": table.reynolds,
+            "points_checked": table.points.len(),
+            "max_cl_rel_err": max_cl_rel_err,
+            "max_cd_rel_err": max_cd_rel_err,
+            "elapsed_ms": elapsed_ms,
+            "passed": passed,
+        }));
+    }
+
+    let report = serde_json::json!({
+        "phase_0_all_green": canonical.all_passed && all_airfoils_ok,
+        "canonical_verification": canonical,
+        "airfoil_gates": airfoil_gates,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+
+    if !canonical.all_passed || !all_airfoils_ok {
+        anyhow::bail!("one or more Phase 0 verification gates failed");
+    }
+    Ok(())
+}

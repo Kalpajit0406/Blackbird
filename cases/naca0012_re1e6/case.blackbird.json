@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "naca0012_re1e6_alpha4",
+  "seed": 0,
+  "airfoil": {
+    "kind": "naca4",
+    "code": "0012"
+  },
+  "operating_point": {
+    "angle_of_attack_deg": 4.0,
+    "reynolds_number": 1000000.0,
+    "mach": 0.0,
+    "n_crit": 9.0
+  },
+  "atmosphere": {
+    "geometric_altitude_m": 0.0,
+    "pressure_altitude_m": 0.0,
+    "temperature_offset_k": 0.0
+  }
+}

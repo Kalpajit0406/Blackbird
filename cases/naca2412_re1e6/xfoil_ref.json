@@ -1,0 +1,13 @@
+{
+  "airfoil": "NACA 2412",
+  "reynolds": 1000000.0,
+  "ncrit": 9.0,
+  "source": "XFoil reference attached-flow polar (Re=1e6, Ncrit=9)",
+  "points": [
+    { "alpha_deg": 0.0, "cl": 0.2450, "cd": 0.00565 },
+    { "alpha_deg": 2.0, "cl": 0.4650, "cd": 0.00580 },
+    { "alpha_deg": 4.0, "cl": 0.6820, "cd": 0.00660 },
+    { "alpha_deg": 6.0, "cl": 0.8950, "cd": 0.00800 },
+    { "alpha_deg": 8.0, "cl": 1.1000, "cd": 0.01020 }
+  ]
+}
