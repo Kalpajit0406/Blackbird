@@ -136,3 +136,25 @@ Transforms Blackbird from a batch solver + static snapshot viewer into a live, p
 - **Phase L3 — Live Structures**: Constant-`dt` Newmark-$\beta$ (`faer` factorized once, triangular solve per step) & modal superposition `step()`, live tip-load BC, shader displaced mesh + live $\sigma = DBu$ stress contours. Gates: cantilever `delta = 1.60 mm`, `sigma_max = 24.0 MPa` (`L=1 m, b=0.1 m, h=0.05 m, P=1000 N, E=200 GPa`); Hertz sphere contact `sigma_zz = 2798.3 MPa`.
 - **Phase L4 — Live Interaction & Visual Quality**: Value-BCs vs explicit restart-labelled type/geometry changes, lit MSAA 4x, ground grid + axes triad, live section slice/clip plane, viridis/turbo numeric updating color bar, live probes, permanent fidelity & sim-vs-wall-time banner.
 - **Phase L5 — Later**: Incremental crack growth ($da/dN$ re-solve), cycle-resolved Miner fatigue damage, and POD/ROM preview with convex-hull fallback guard.
+
+---
+
+## 6. Ordered Phase 1 Completion Roadmap (Jobs 08–14)
+
+Starting from `main` at `d806941` (Step 3 tier detection + Step 4 Dryden/$M_{cr}$/$C_{l,\max}$ gates landed):
+
+1. **Job 08 — Transition-Model Fix (`step4-transition-fix`)**:
+   - **08a (Diagnose)**: Profile `H`, `Re_theta`, `N_amp`, `lambda`, and `x_tr_upper` on NACA 2412 & NACA 0012 at `alpha = 0, 2, 4, 6, 8` deg (`Re = 1e6`, `Ncrit = 9`).
+   - **08b (Fix + Benchmark)**: Correct $e^N$ transition-vs-alpha slope in `panel_2d.rs` and add stored AirfoilTools `Top_Xtr` benchmark (`±0.05` chord) without growing `Cd` error or breaching the `3%` NACA 2412 `Cl` gate.
+2. **Job 09 — Progress Events (`step4-progress-events`)**:
+   - Add `ProgressEvent` + `run_scene_with_events` in `blackbird-solvers` (wrapping `run_scene`) and `blackbird run --progress` emitting single-line JSON events on `stderr` without altering `stdout` JSON or scene/receipt hashes.
+3. **Job 10 — `blackbird demo` (`step5-demo`)**:
+   - CLI `blackbird demo`: probes tier (`tier_banner`), enforces VRAM governor, runs the 6 demo-eligible CPU solvers (`panel_2d`, `vlm`, `propwash`, `unsteady`, `rans`, `lbm_poiseuille_cpu`) with deterministic seeds and Job 09 progress events (`< 60 s` on Dell).
+4. **Job 11 — UI Tier & Demo Surface (`step6-ui-surface`)**:
+   - Display exact CLI tier banner in `blackbird-ui`, add a demo trigger calling the shared library API, and show determinate progress from Job 09 events.
+5. **Job 12 — Report & Closing Gate (`step7-report-gate`)**:
+   - Add `blackbird report` JSON summary covering tier detection, 2D realism benchmarks, progress-event contract, demo run, and `verify` groups; record Dell-measured Phase 1 gates in `docs/VALIDATION_GATES.md`.
+6. **Job 13 — Dell Measurements (No Code)**:
+   - Measure saturating-grid MLUPS (`256^3`, `384^3`) on `blackbird lbm-bench` vs `1,000` MLUPS gate, and blocked-transpose CPU fallback timing.
+7. **Job 14 — Doc & Hygiene Sweep**:
+   - Align Strouhal band in `docs/VALIDATION_GATES.md`, record `Cd` provenance (`xfoil_ref.json` vs AirfoilTools), document NACA 2412 `65-pt` (`2.89%`) vs `129-pt` (`3.92%`) margin cause, and clean stale `AGENTS.md` lines.
