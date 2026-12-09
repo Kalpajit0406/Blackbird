@@ -4,11 +4,13 @@
 //! - Phase 0: Canonical verification suite (`verify`)
 //! - Phase 1–3: Trait stubs (`stubs`)
 
+pub mod gust;
 pub mod neuralfoil;
 pub mod panel_2d;
 pub mod stubs;
 pub mod verify;
 
+pub use gust::{DrydenConfig, DrydenGustFilter};
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
 pub use verify::{VerificationReport, run_canonical_verification};

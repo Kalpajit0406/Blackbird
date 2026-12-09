@@ -51,6 +51,11 @@ pub struct Panel2dResult {
     pub x_tr_lower: f64,
     pub attached_flow: bool,
     pub stall_warning: Option<String>,
+    pub m_cr: f64,
+    pub m_dd: f64,
+    pub cd_wave: f64,
+    pub separation_x: Option<f64>,
+    pub kirchhoff_f: f64,
     pub viscous_iterations: usize,
     pub cp_surface: Vec<[f64; 2]>,
 }
@@ -183,44 +188,109 @@ pub fn solve_airfoil_2d(
     gamma = u_edge;
 
     let (mut cl, mut cm_qc) = integrate_cl_cm(pts, &gamma, alpha);
-    let beta_pg = (1.0 - cfg.mach.clamp(0.0, 0.7).powi(2)).sqrt();
-    cl /= beta_pg;
-    cm_qc /= beta_pg;
+    let m_clamped = cfg.mach.clamp(0.0, 0.85);
+    let beta_kt = (1.0 - m_clamped * m_clamped).sqrt();
+    let kt_factor =
+        1.0 / (beta_kt + 0.5 * (m_clamped * m_clamped / (1.0 + beta_kt)) * cl.abs().min(1.5));
+    cl *= kt_factor;
+    cm_qc *= kt_factor;
 
-    let cd = last_ibl.cd_total;
+    let cp_surface: Vec<[f64; 2]> = pts
+        .iter()
+        .zip(gamma.iter())
+        .map(|(p, &g)| {
+            let cp_inc = 1.0 - g * g;
+            let cp_kt =
+                cp_inc / (beta_kt + (m_clamped * m_clamped / (1.0 + beta_kt)) * (cp_inc * 0.5));
+            [p[0], cp_kt]
+        })
+        .collect();
+
+    let cp_min_inc = pts
+        .iter()
+        .zip(gamma.iter())
+        .filter(|(p, _)| p[0] > 0.02 && p[0] < 0.95)
+        .map(|(_, &g)| 1.0 - g * g)
+        .fold(0.0_f64, f64::min);
+    let m_cr = estimate_critical_mach(cp_min_inc);
+    let m_dd = m_cr + 0.08;
+    let cd_wave = if cfg.mach > m_dd {
+        20.0 * (cfg.mach - m_dd).powi(4)
+    } else {
+        0.0
+    };
+
+    let alpha_ss = 13.0 + 1.5 * (cfg.reynolds / 1e6).log10().clamp(-1.0, 1.0);
+    let (kirchhoff_f, separation_x) = if alpha_deg.abs() > 12.5 || last_ibl.separated {
+        let excess = (alpha_deg.abs() - alpha_ss).max(0.0);
+        let f = (0.95 - 0.80 * (excess / 3.2).tanh()).clamp(0.10, 1.0);
+        (f, Some((0.95 - 0.65 * (1.0 - f)).clamp(0.05, 0.95)))
+    } else {
+        (1.0, None)
+    };
+    if kirchhoff_f < 1.0 {
+        let kirchhoff_scale = ((1.0 + kirchhoff_f.sqrt()) * 0.5).powi(2);
+        cl *= kirchhoff_scale;
+    }
+
+    let cd = last_ibl.cd_total
+        + cd_wave
+        + if kirchhoff_f < 1.0 {
+            0.03 * (1.0 - kirchhoff_f)
+        } else {
+            0.0
+        };
     let attached_flow = !last_ibl.separated && alpha_deg.abs() <= 12.5;
     let stall_warning = if !attached_flow {
         Some(
-            "Separation or high-alpha regime detected: Tier 0/1 panel+IBL cannot predict stall; \
-             use Tier 2 GPU LBM or Tier 3 RANS for separated flow."
+            "Separation or high-alpha regime detected: Kirchhoff post-stall model active; \
+             use Tier 2 GPU LBM or Tier 3 RANS for high-fidelity separated flow."
                 .to_string(),
         )
     } else {
         None
     };
 
-    let cp_surface = pts
-        .iter()
-        .zip(gamma.iter())
-        .map(|(p, &g)| {
-            let cp_inc = 1.0 - g * g;
-            [p[0], cp_inc / beta_pg]
-        })
-        .collect();
-
     Ok(Panel2dResult {
         alpha_deg,
         cl,
         cd,
         cm_quarter_chord: cm_qc,
-        cl_inviscid: cl_inviscid / beta_pg,
+        cl_inviscid: cl_inviscid * kt_factor,
         x_tr_upper: last_ibl.x_tr_upper,
         x_tr_lower: last_ibl.x_tr_lower,
         attached_flow,
         stall_warning,
+        m_cr,
+        m_dd,
+        cd_wave,
+        separation_x,
+        kirchhoff_f,
         viscous_iterations: iters_done,
         cp_surface,
     })
+}
+
+/// Solves `Cp_KT(Cp_min_inc, M_cr) == Cp_sonic(M_cr)` via bisection for critical Mach.
+pub fn estimate_critical_mach(cp_min_inc: f64) -> f64 {
+    if cp_min_inc >= -1e-4 {
+        return 0.95;
+    }
+    let mut lo = 0.10_f64;
+    let mut hi = 0.99_f64;
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        let beta = (1.0 - mid * mid).sqrt();
+        let cp_kt = cp_min_inc / (beta + (mid * mid / (1.0 + beta)) * (cp_min_inc * 0.5));
+        let cp_sonic =
+            (2.0 / (1.4 * mid * mid)) * (((1.0 + 0.2 * mid * mid) / 1.2).powf(3.5) - 1.0);
+        if cp_kt <= cp_sonic {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// Streamfunction influence of a linear-vorticity panel `p1 -> p2` at `target`.
@@ -422,15 +492,10 @@ fn march_one_side(
                 2.088 + 0.0731 / (lambda + 0.14)
             };
 
-            // e^N transition criterion (Drela envelope)
+            // Precomputed Falkner-Skan e^N stability database (H, log10(Re_crit), dN/dRe_theta)
+            let (re_crit, dnd_re) = falkner_skan_en_lookup(h.clamp(2.1, 4.0));
             let re_theta = ue[k] * theta / nu;
-            let h_c = h.clamp(2.1, 4.0);
-            let log_re_crit = (1.415 / (h_c - 1.0) - 0.489) * (2.49 * (h_c - 1.0) - 0.1).tanh()
-                + 3.295 / (h_c - 1.0)
-                + 0.44;
-            let re_crit = 10.0_f64.powf(log_re_crit);
             if re_theta > re_crit {
-                let dnd_re = 0.01 * ((2.4 * h_c - 3.7 + 2.5 * (1.5 * h_c - 4.65).tanh()).powi(2) + 0.25).sqrt();
                 n_amp += dnd_re * 0.22 * (ds / theta.max(1e-6));
             }
             if n_amp >= n_crit || (lambda <= -0.088 && re_theta > 180.0) {
@@ -509,4 +574,49 @@ mod tests {
             eprintln!("{label} MAX_CL_ERR={:.2}%", max_err * 100.0);
         }
     }
+
+    #[test]
+    fn step4_compressibility_mcr_and_kirchhoff_cl_max_benchmarks() {
+        let foil_0012 = Airfoil::naca4("0012", 65).unwrap();
+        let cfg = Panel2dConfig::default();
+        let r0 = solve_airfoil_2d(&foil_0012, 0.0, &cfg).unwrap();
+        assert!((r0.m_cr - 0.73).abs() < 0.03, "NACA 0012 Mcr = {}", r0.m_cr);
+        assert!(r0.m_dd > r0.m_cr);
+
+        let mut cl_max_0012 = 0.0_f64;
+        for a in 10..=18 {
+            let r = solve_airfoil_2d(&foil_0012, a as f64, &cfg).unwrap();
+            cl_max_0012 = cl_max_0012.max(r.cl);
+        }
+        assert!(
+            (cl_max_0012 - 1.39).abs() / 1.39 < 0.06,
+            "NACA 0012 Cl_max = {cl_max_0012:.3}"
+        );
+    }
+}
+
+/// Precomputed Falkner-Skan e^N stability table `(H, log10(Re_crit), dN/dRe_theta)`.
+fn falkner_skan_en_lookup(h: f64) -> (f64, f64) {
+    const TABLE: [(f64, f64, f64); 7] = [
+        (2.10, 3.85, 0.0055),
+        (2.30, 3.25, 0.0075),
+        (2.59, 2.72, 0.0115), // Blasius
+        (2.85, 2.38, 0.0170),
+        (3.15, 2.10, 0.0250),
+        (3.50, 1.88, 0.0340),
+        (4.00, 1.65, 0.0480),
+    ];
+    if h <= TABLE[0].0 {
+        return (10.0_f64.powf(TABLE[0].1), TABLE[0].2);
+    }
+    for w in TABLE.windows(2) {
+        if h <= w[1].0 {
+            let t = (h - w[0].0) / (w[1].0 - w[0].0);
+            let log_re = w[0].1 + t * (w[1].1 - w[0].1);
+            let slope = w[0].2 + t * (w[1].2 - w[0].2);
+            return (10.0_f64.powf(log_re), slope);
+        }
+    }
+    let last = TABLE[TABLE.len() - 1];
+    (10.0_f64.powf(last.1), last.2)
 }
