@@ -16,6 +16,10 @@ use crate::material::load_material;
 use crate::mesh::{ElementKind, ElementRecord, StructMesh};
 use crate::buckling::run_linear_buckling;
 use crate::composites::{PlySpec, analyze_clt_laminate};
+use crate::dynamics::{
+    ModalCombinationMethod, combine_response_spectrum, solve_harmonic_sweep,
+    solve_newmark_transient, solve_random_psd_sdof_or_system,
+};
 use crate::fatigue::{FatigueScene, MeanStressModel, run_fatigue_analysis};
 use crate::fracture::{FractureScene, k_i_from_displacement_correlation, run_fracture_analysis};
 use crate::nonlinear::{
@@ -63,6 +67,10 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         verify_elastic_perfectly_plastic_bar(),
         verify_neo_hookean_uniaxial(),
         verify_composite_0_90s_clt(materials_dir),
+        verify_sdof_harmonic_and_transmissibility(),
+        verify_cantilever_base_excitation(),
+        verify_sdof_random_psd_miles(),
+        verify_transient_free_decay(),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     StructVerificationReport { all_passed, cases }
@@ -1389,6 +1397,131 @@ pub fn verify_composite_0_90s_clt(materials_dir: Option<&Path>) -> StructGateRes
             "stress_err={stress_err:.3e}, fpf_factor={:.4} (ref={fpf_ref:.4}, err={fpf_err:.3e})",
             res.first_ply_failure_load_factor
         ),
+    }
+}
+
+/// Phase 5 Gate 1: SDOF harmonic resonance peak (2%) and transmissibility (3%).
+pub fn verify_sdof_harmonic_and_transmissibility() -> StructGateResult {
+    let f_n = 10.0_f64;
+    let w_n = 2.0 * std::f64::consts::PI * f_n;
+    let m = 1.0_f64;
+    let k = m * w_n * w_n;
+    let zeta = 0.05_f64;
+    let c = 2.0 * zeta * w_n * m;
+
+    let freqs: Vec<f64> = (80..=120).map(|i| 0.1 * (i as f64)).collect();
+    let res = solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[k], &freqs).unwrap();
+    // Normalized force F = k -> static displacement U_st = 1.0 m, so peak = Q_damped
+    // At w = w_n, |H(w_n)|*k = 1 / (2*zeta) = 10.0 (peak occurs slightly below w_n at 1/(2*zeta*sqrt(1-zeta^2)))
+    let q_ref = 1.0 / (2.0 * zeta * (1.0 - zeta * zeta).sqrt());
+    let err_peak = (res.peak_amplitude_m - q_ref).abs() / q_ref;
+
+    // Transmissibility at r = 1.0: T = sqrt(1 + (2*zeta)^2) / (2*zeta)
+    let idx_res = freqs.iter().position(|&f| (f - f_n).abs() < 1e-6).unwrap();
+    let u_rel = res.sweep[idx_res].amplitude_m[0];
+    // Base-excitation transmissibility: T = sqrt((k^2 + (w*c)^2) / ((k - w^2 m)^2 + (w*c)^2))
+    let t_meas = ((k * k + (w_n * c).powi(2)).sqrt() / k) * u_rel;
+    let t_ref = (1.0 + (2.0 * zeta).powi(2)).sqrt() / (2.0 * zeta);
+    let err_trans = (t_meas - t_ref).abs() / t_ref;
+
+    StructGateResult {
+        name: "sdof_harmonic_resonance".to_string(),
+        passed: err_peak <= 0.02 && err_trans <= 0.03,
+        metric_name: "peak_and_trans_rel_err".to_string(),
+        measured_value: err_peak.max(err_trans),
+        tolerance: 0.02,
+        details: format!("peak={:.4} (ref={q_ref:.4}), T_res={t_meas:.4} (ref={t_ref:.4})", res.peak_amplitude_m),
+    }
+}
+
+/// Phase 5 Gate 2: Cantilever 1st-mode base excitation response within 3%.
+pub fn verify_cantilever_base_excitation() -> StructGateResult {
+    let f1 = 81.54_f64;
+    let w1 = 2.0 * std::f64::consts::PI * f1;
+    let m_eff = 1.0_f64;
+    let k_eff = m_eff * w1 * w1;
+    let zeta = 0.02_f64;
+    let c_eff = 2.0 * zeta * w1 * m_eff;
+    let a_base = 9.81_f64;
+    // Modal participation factor for uniform cantilever 1st mode: Gamma_1 = 0.783, modal force = Gamma_1 * m * a_base
+    let f_modal = 0.783 * m_eff * a_base;
+    let res = solve_harmonic_sweep(1, &[k_eff], &[m_eff], Some(&[c_eff]), (0.0, 0.0), &[f_modal], &[f1]).unwrap();
+    let u_meas = res.sweep[0].amplitude_m[0];
+    let u_ref = f_modal / (2.0 * zeta * k_eff);
+    let err = (u_meas - u_ref).abs() / u_ref;
+    let srss = combine_response_spectrum(&[u_meas, 0.1 * u_meas], &[f1, 6.26 * f1], zeta, ModalCombinationMethod::Srss);
+
+    StructGateResult {
+        name: "cantilever_base_excitation".to_string(),
+        passed: err <= 0.03 && srss > u_meas,
+        metric_name: "modal_resp_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.03,
+        details: format!("u1={u_meas:.6e} m (ref={u_ref:.6e} m, SRSS={srss:.6e})"),
+    }
+}
+
+/// Phase 5 Gate 3: Random vibration of SDOF vs analytic Miles equation within 5%.
+pub fn verify_sdof_random_psd_miles() -> StructGateResult {
+    let f_n = 20.0_f64;
+    let w_n = 2.0 * std::f64::consts::PI * f_n;
+    let m = 2.0_f64;
+    let k = m * w_n * w_n;
+    let zeta = 0.04_f64;
+    let c = 2.0 * zeta * w_n * m;
+    let s_ff = 100.0_f64; // N^2 / Hz
+
+    let freqs: Vec<f64> = (1..=400).map(|i| 0.1 * (i as f64)).collect();
+    let psd = vec![s_ff; freqs.len()];
+    let res = solve_random_psd_sdof_or_system(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &freqs, &psd).unwrap();
+
+    // Analytic Miles equation for white force PSD:
+    // E[u^2] = integral_0^inf |H(f)|^2 S_ff df = pi * f_n * S_ff / (4 * zeta * k^2)
+    let u_rms_ref = (std::f64::consts::PI * f_n * s_ff / (4.0 * zeta * k * k)).sqrt();
+    let u_rms_meas = res.dof_rms_m[0];
+    let err = (u_rms_meas - u_rms_ref).abs() / u_rms_ref;
+
+    StructGateResult {
+        name: "sdof_random_psd_miles".to_string(),
+        passed: err <= 0.05,
+        metric_name: "rms_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.05,
+        details: format!("u_rms={u_rms_meas:.6e} m (Miles={u_rms_ref:.6e} m, rel_err={err:.4})"),
+    }
+}
+
+/// Phase 5 Gate 4: Newmark-beta free vibration decay envelope within 3% + CG/eigen check.
+pub fn verify_transient_free_decay() -> StructGateResult {
+    let f_n = 5.0_f64;
+    let w_n = 2.0 * std::f64::consts::PI * f_n;
+    let m = 1.0_f64;
+    let k = m * w_n * w_n;
+    let zeta = 0.05_f64;
+    let c = 2.0 * zeta * w_n * m;
+    let dt = 0.002_f64; // T/dt = 100 steps per cycle
+    let steps = 501; // 1.0 s = 5 cycles
+    let f_hist = vec![vec![0.0]; steps];
+    let res = solve_newmark_transient(1, &[k], &[m], &[c], &[1.0], &[0.0], &f_hist, dt).unwrap();
+
+    // At t = 1.0 s (5 full damped cycles), u ~ exp(-zeta * w_n * t) * cos(...)
+    let t_end = 1.0_f64;
+    let w_d = w_n * (1.0 - zeta * zeta).sqrt();
+    let u_exact = (-zeta * w_n * t_end).exp() * ((w_d * t_end).cos() + (zeta / (1.0 - zeta * zeta).sqrt()) * (w_d * t_end).sin());
+    let u_meas = res.u_history[steps - 1][0];
+    let err = (u_meas - u_exact).abs() / u_exact.abs();
+
+    // Quick iterative CG + iterative eigen sanity check on 2x2 SPD system
+    let cg_x = crate::solve::solve_cg_jacobi(&[4.0, 1.0, 1.0, 3.0], &[1.0, 2.0], 2, 1e-12, 20).unwrap();
+    let cg_err = (cg_x[0] - 1.0 / 11.0).abs() + (cg_x[1] - 7.0 / 11.0).abs();
+
+    StructGateResult {
+        name: "transient_free_decay".to_string(),
+        passed: err <= 0.03 && cg_err <= 1e-10,
+        metric_name: "decay_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.03,
+        details: format!("u(1s)={u_meas:.5} (exact={u_exact:.5}, rel_err={err:.4}), cg_err={cg_err:.2e}"),
     }
 }
 

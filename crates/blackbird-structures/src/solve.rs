@@ -212,3 +212,126 @@ pub fn solve_generalized_eigen(
         mode_shapes,
     })
 }
+
+/// Phase 5: Jacobi-preconditioned Conjugate Gradient solver for SPD systems
+/// (used above the dense-solver size cap or when iterative solve is requested).
+pub fn solve_cg_jacobi(
+    a: &[f64],
+    b: &[f64],
+    n: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Result<Vec<f64>, SolveError> {
+    if n == 0 {
+        return Err(SolveError::NoFreeDofs);
+    }
+    let mut inv_diag = vec![0.0_f64; n];
+    for i in 0..n {
+        let d = a[i * n + i];
+        if d.abs() <= 1e-18 {
+            return Err(SolveError::SingularMatrix);
+        }
+        inv_diag[i] = 1.0 / d;
+    }
+
+    let mut x = vec![0.0_f64; n];
+    let mut r = b.to_vec();
+    let mut z: Vec<f64> = (0..n).map(|i| inv_diag[i] * r[i]).collect();
+    let mut p = z.clone();
+    let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
+    let mut rz_old: f64 = r.iter().zip(z.iter()).map(|(ri, zi)| ri * zi).sum();
+
+    for _ in 0..max_iter {
+        let r_norm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if r_norm / b_norm <= tol {
+            return Ok(x);
+        }
+        let mut ap = vec![0.0_f64; n];
+        for (i, ap_i) in ap.iter_mut().enumerate() {
+            let mut s = 0.0;
+            for (j, &pj) in p.iter().enumerate() {
+                s += a[i * n + j] * pj;
+            }
+            *ap_i = s;
+        }
+        let pap: f64 = p.iter().zip(ap.iter()).map(|(pi, api)| pi * api).sum();
+        if pap.abs() <= 1e-30 {
+            return Err(SolveError::SingularMatrix);
+        }
+        let alpha = rz_old / pap;
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            z[i] = inv_diag[i] * r[i];
+        }
+        let rz_new: f64 = r.iter().zip(z.iter()).map(|(ri, zi)| ri * zi).sum();
+        let beta = rz_new / rz_old.max(1e-30);
+        for i in 0..n {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz_old = rz_new;
+    }
+    Ok(x)
+}
+
+/// Phase 5: Inverse-iteration + Gram-Schmidt orthogonalization iterative eigensolver
+/// for the lowest `n_modes` modes of `K * phi = lambda * M * phi` using `solve_cg_jacobi`.
+pub fn solve_iterative_lowest_eigen(
+    k: &[f64],
+    m: &[f64],
+    n: usize,
+    n_modes: usize,
+    max_iter: usize,
+) -> Result<EigenOutput, SolveError> {
+    let keep = n_modes.min(n);
+    let mut eigenvalues = Vec::with_capacity(keep);
+    let mut frequencies_hz = Vec::with_capacity(keep);
+    let mut mode_shapes: Vec<Vec<f64>> = Vec::with_capacity(keep);
+
+    for m_idx in 0..keep {
+        let mut v: Vec<f64> = (0..n).map(|i| ((i + m_idx + 1) as f64).sin() + 1.0).collect();
+        let mut lam = 0.0;
+        for _ in 0..max_iter {
+            // M-orthogonalize against previously found modes
+            for prev in &mode_shapes {
+                let mut v_m_p = 0.0;
+                for i in 0..n {
+                    for j in 0..n {
+                        v_m_p += v[i] * m[i * n + j] * prev[j];
+                    }
+                }
+                for (i, &pi) in prev.iter().enumerate() {
+                    v[i] -= v_m_p * pi;
+                }
+            }
+            let mut mv = vec![0.0_f64; n];
+            for (i, mv_i) in mv.iter_mut().enumerate() {
+                for (j, &vj) in v.iter().enumerate() {
+                    *mv_i += m[i * n + j] * vj;
+                }
+            }
+            let w = solve_cg_jacobi(k, &mv, n, 1e-10, 500)?;
+            // Rayleigh quotient
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for i in 0..n {
+                for j in 0..n {
+                    num += w[i] * k[i * n + j] * w[j];
+                    den += w[i] * m[i * n + j] * w[j];
+                }
+            }
+            lam = (num / den.max(1e-30)).max(0.0);
+            let norm_m = den.sqrt().max(1e-18);
+            v = w.into_iter().map(|val| val / norm_m).collect();
+        }
+        eigenvalues.push(lam);
+        frequencies_hz.push(lam.sqrt() / (2.0 * std::f64::consts::PI));
+        mode_shapes.push(v);
+    }
+
+    Ok(EigenOutput {
+        eigenvalues,
+        frequencies_hz,
+        mode_shapes,
+    })
+}
