@@ -225,12 +225,11 @@ impl BlackbirdApp {
     /// the last geometry stays and the panel says so in plain
     /// words. No solve is run here.
     fn apply_run(&mut self, run: SavedRun) {
-        // A fresh open resets the geometry flag first. The snapshot
-        // only switches to run geometry when a case matches by hash
-        // and its airfoil loads; otherwise the last geometry stays
-        // and the panel says it is not part of this run.
-        self.geometry_is_demo = true;
+        // A saved run takes over the 3D view, so stop the live
+        // solver first. The two modes never share the view.
+        self.stop_live_mode();
         let matched = find_scene_by_hash(&run.receipt.scene_hash, self.scene_path.as_deref());
+        let mut built_run_geometry = false;
         let (scene_opt, geometry_note) = match &matched {
             Some(m) => {
                 let scene = m.scene.clone();
@@ -253,7 +252,7 @@ impl BlackbirdApp {
                         let n = run.cp_surface.len();
                         self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
                         self.snapshot = snap;
-                        self.geometry_is_demo = false;
+                        built_run_geometry = true;
                         let note = if n > 0 {
                             format!(
                                 "3D view shows this run: saved Cp ({n} points) on {} from the matched case.",
@@ -272,6 +271,22 @@ impl BlackbirdApp {
             }
             None => (None, "3D geometry is not part of this run.".to_string()),
         };
+        if !built_run_geometry {
+            // Show the built-in first-flight mesh, never the
+            // geometry of an earlier run. The panel says in plain
+            // words that this geometry is not part of this run.
+            self.snapshot_version += 1;
+            let (mut snap, _) = first_flight_snapshot();
+            Arc::get_mut(&mut snap).map(|s| s.version = self.snapshot_version);
+            self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+            self.snapshot = snap;
+            self.scalar_range = ScalarRange {
+                label: "Cp".to_string(),
+                min_val: -1.5,
+                max_val: 1.0,
+            };
+        }
+        self.geometry_is_demo = !built_run_geometry;
         self.logs.push(geometry_note);
         if matched.is_some() && run.cp_surface.is_empty() {
             self.logs.push(
@@ -288,16 +303,28 @@ impl BlackbirdApp {
         self.run.as_ref().map(|r| &r.receipt)
     }
 
-    fn spawn_live_mode(&mut self, mode: LiveSimMode, start_running: bool) {
+    /// Stops the live solver. Safe to call when no solver runs.
+    fn stop_live_mode(&mut self) {
+        self.live_running = false;
+        self.live_latest_frame = None;
         if let Some(old) = self.live_handle.take() {
             let _ = old.send(LiveCommand::Shutdown);
         }
-        // The saved run stays open; its snapshot stays in the 3D
-        // view. Live frames do not overwrite it while it is open.
+    }
+
+    fn spawn_live_mode(&mut self, mode: LiveSimMode, start_running: bool) {
+        // Live mode and a saved run are two modes of one view.
+        // Refuse live mode while a saved run is open. Open a run
+        // while live mode runs instead stops the live solver;
+        // see `apply_run`.
         if self.run.is_some() {
-            self.live_latest_frame = None;
-            self.logs.push("Live mode stopped. The saved run stays in the 3D view.".to_string());
+            self.logs.push(
+                "Live mode not started. A saved run is open in the 3D view."
+                    .to_string(),
+            );
+            return;
         }
+        self.stop_live_mode();
         self.live_mode = mode;
         self.live_monitors.clear();
         self.live_latest_frame = None;
@@ -368,20 +395,19 @@ impl eframe::App for BlackbirdApp {
                 }
             }
             if let Some(f) = h.poll_latest_frame() {
-                // A live frame must not overwrite the 3D view of an
-                // opened saved run. Drain and drop it while a run is
-                // open; the saved-run path keeps its snapshot.
-                if self.run.is_none() {
-                    self.snapshot_version += 1;
-                    let (snap, range) = build_live_snapshot(self.snapshot_version, &f, self.colormap);
-                    if self.live_frame_needs_camera {
-                        self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
-                        self.live_frame_needs_camera = false;
-                    }
-                    self.snapshot = Arc::new(snap);
-                    self.scalar_range = range;
-                    self.live_latest_frame = Some(f);
+                // No saved run can be open here: `spawn_live_mode`
+                // refuses to start while one is open, and opening a
+                // run stops the live solver. So a live frame always
+                // owns the 3D view while it runs.
+                self.snapshot_version += 1;
+                let (snap, range) = build_live_snapshot(self.snapshot_version, &f, self.colormap);
+                if self.live_frame_needs_camera {
+                    self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                    self.live_frame_needs_camera = false;
                 }
+                self.snapshot = Arc::new(snap);
+                self.scalar_range = range;
+                self.live_latest_frame = Some(f);
             }
             if self.live_running {
                 ctx.request_repaint();
@@ -409,6 +435,10 @@ impl eframe::App for BlackbirdApp {
                 self.spawn_live_mode(self.live_mode, true);
                 ctx.request_repaint();
             }
+            // Live controls act only with no saved run open. With a
+            // run open, start refuses with a log line (see
+            // `spawn_live_mode`) and no solver handle exists, so the
+            // pause and slider controls stay hidden.
             ui.horizontal(|ui| {
                 if self.live_handle.is_none() && ui.button("Start Live").clicked() {
                     self.spawn_live_mode(self.live_mode, true);
