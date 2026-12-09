@@ -48,6 +48,9 @@ enum Commands {
         /// Deterministic seed override (default 0)
         #[arg(long, default_value_t = 0)]
         seed: u64,
+        /// Emit single-line JSON progress events on stderr
+        #[arg(long)]
+        progress: bool,
     },
     /// Rune scripting utilities (admission check, formatter)
     Script {
@@ -295,7 +298,8 @@ fn main() -> Result<()> {
             case_file,
             scene,
             seed,
-        } => cmd_run(&case_file, scene.as_deref(), seed),
+            progress,
+        } => cmd_run(&case_file, scene.as_deref(), seed, progress),
         Commands::Script { action } => match action {
             ScriptCommands::Check { script_file } => cmd_script_check(&script_file),
             ScriptCommands::Fmt { script_file, check } => cmd_script_fmt(&script_file, check),
@@ -427,7 +431,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64) -> Result<()> {
+fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64, progress: bool) -> Result<()> {
     if target_file
         .extension()
         .and_then(|e| e.to_str())
@@ -490,7 +494,13 @@ fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64) -> Resu
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
-    let out = blackbird_solvers::run_scene(&scene, &base_dir)?;
+    let out = blackbird_solvers::run_scene_with_events(&scene, &base_dir, |ev| {
+        if progress {
+            if let Ok(line) = serde_json::to_string(&ev) {
+                eprintln!("{line}");
+            }
+        }
+    })?;
     let host_gpu = probe_gpu()
         .map(|g| g.name)
         .unwrap_or_else(|_| "CPU-only / no wgpu adapter".to_string());

@@ -22,7 +22,8 @@ pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
 pub use propulsion::{BemtResult, PropellerConfig, PropwashWingResult, solve_bemt_actuator_disk, solve_propwash_vlm};
 pub use scene_run::{
-    SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil, run_scene,
+    ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
+    run_scene, run_scene_with_events,
 };
 pub use verify::{VerificationReport, run_canonical_verification, run_scene_verification};
 pub use vlm::{VlmError, VlmResult, VlmWingConfig, solve_vlm_wing};

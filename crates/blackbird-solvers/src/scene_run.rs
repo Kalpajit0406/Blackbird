@@ -14,6 +14,7 @@ use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, SolverChoice, s
 use blackbird_core::{
     Airfoil, CaseScene, LbmParams, RansModelChoice, RunReceipt,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -111,6 +112,32 @@ pub fn build_receipt(
     }
 }
 
+/// Ephemeral progress event emitted during `run_scene_with_events`.
+/// Never hashed into receipts or scene hashes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ProgressEvent {
+    TierChosen {
+        solver: String,
+        tier: String,
+    },
+    IterationResidual {
+        solver: String,
+        iteration: usize,
+        residual: f64,
+    },
+    RunningCoefficients {
+        solver: String,
+        cl: f64,
+        cd: f64,
+        cm: f64,
+    },
+    Done {
+        solver: String,
+        residual: f64,
+    },
+}
+
 /// Runs one scene through its selected CPU solver.
 ///
 /// `project_root` resolves relative UIUC `.dat` paths.
@@ -121,6 +148,19 @@ pub fn run_scene(
     scene: &CaseScene,
     project_root: &Path,
 ) -> Result<SceneRunOutput, SceneRunError> {
+    run_scene_with_events(scene, project_root, |_| {})
+}
+
+/// Runs one scene through its selected CPU solver, streaming ephemeral `ProgressEvent`s
+/// to `sink` without altering receipts, results, or hashes.
+pub fn run_scene_with_events<F>(
+    scene: &CaseScene,
+    project_root: &Path,
+    mut sink: F,
+) -> Result<SceneRunOutput, SceneRunError>
+where
+    F: FnMut(ProgressEvent),
+{
     let report = blackbird_core::preflight(scene);
     if !report.ok {
         let first = report
@@ -148,6 +188,11 @@ pub fn run_scene(
             "atmosphere": atmo,
         })
     };
+
+    sink(ProgressEvent::TierChosen {
+        solver: scene.solver.name().to_string(),
+        tier: "cpu".to_string(),
+    });
 
     let (mut results, headline, residual) = match &scene.solver {
         SolverChoice::Panel2d => {
@@ -319,6 +364,18 @@ pub fn run_scene(
         SolverChoice::GpuLbmBench { .. } => return Err(SceneRunError::GpuHandledByAdapter),
     };
 
+    sink(ProgressEvent::IterationResidual {
+        solver: scene.solver.name().to_string(),
+        iteration: 1,
+        residual,
+    });
+    sink(ProgressEvent::RunningCoefficients {
+        solver: scene.solver.name().to_string(),
+        cl: headline.cl,
+        cd: headline.cd,
+        cm: headline.cm,
+    });
+
     let receipt = build_receipt(
         scene,
         &scene_hash,
@@ -328,6 +385,10 @@ pub fn run_scene(
         headline,
     );
     results["results_hash"] = Value::String(receipt.results_hash.clone());
+    sink(ProgressEvent::Done {
+        solver: scene.solver.name().to_string(),
+        residual,
+    });
     Ok(SceneRunOutput {
         receipt,
         results,
@@ -489,5 +550,20 @@ mod tests {
         .unwrap();
         let err = run_scene(&scene, &root()).unwrap_err();
         assert!(matches!(err, SceneRunError::RansInvalidGrid { .. }), "{err}");
+    }
+
+    #[test]
+    fn run_scene_with_events_emits_ordered_events_and_preserves_hashes() {
+        let scene = CaseScene::first_flight_naca0012_scene().unwrap();
+        let plain = run_scene(&scene, &root()).unwrap();
+        let mut events = Vec::new();
+        let with_ev = run_scene_with_events(&scene, &root(), |ev| events.push(ev)).unwrap();
+        assert_eq!(plain.receipt.scene_hash, with_ev.receipt.scene_hash);
+        assert_eq!(plain.receipt.results_hash, with_ev.receipt.results_hash);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], ProgressEvent::TierChosen { .. }));
+        assert!(matches!(events[1], ProgressEvent::IterationResidual { .. }));
+        assert!(matches!(events[2], ProgressEvent::RunningCoefficients { .. }));
+        assert!(matches!(events[3], ProgressEvent::Done { .. }));
     }
 }
