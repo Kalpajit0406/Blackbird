@@ -81,6 +81,13 @@ pub enum CylinderBackend {
     Cpu {
         f_in: Vec<f32>,
         f_out: Vec<f32>,
+        // Persistent collide+stream scratch, allocated once. Reused every
+        // substep: the old code allocated this ~9 MB buffer fresh per substep
+        // (31,500 allocations over one live cylinder gate) and then copied it
+        // back serially. Every cell's (populations, macroscopic) pair is fully
+        // overwritten each substep (solid cells get mac = 0 explicitly), so
+        // reuse is safe and bit-identical for the kernel output.
+        next_vals: Vec<([f32; 19], [f32; 4])>,
     },
 }
 
@@ -110,6 +117,11 @@ impl CylinderLbmStepper {
         re: f64,
         u_inlet: f64,
     ) -> Result<Self, GpuError> {
+        if nx == 0 || ny == 0 || nz == 0 {
+            return Err(GpuError::DeviceRequest(
+                "zero-size cylinder grid: nx, ny and nz must all be > 0".to_string(),
+            ));
+        }
         let diam = 2.0 * cyl_radius + 1.0; // half-way bounce-back sits at r + 0.5
         let nu = u_inlet * diam / re.max(1.0);
         let omega = 1.0 / (3.0 * nu + 0.5);
@@ -161,6 +173,7 @@ impl CylinderLbmStepper {
             Err(GpuError::NoAdapter) => CylinderBackend::Cpu {
                 f_in: f_init.clone(),
                 f_out: f_init,
+                next_vals: vec![([0.0_f32; 19], [0.0_f32; 4]); n_cells],
             },
             Err(e) => return Err(e),
         };
@@ -453,7 +466,11 @@ impl CylinderLbmStepper {
                     uy,
                 }
             }
-            CylinderBackend::Cpu { f_in, f_out } => {
+            CylinderBackend::Cpu {
+                f_in,
+                f_out,
+                next_vals,
+            } => {
                 let omega = self.omega as f32;
                 let u_in = self.u_inlet as f32;
                 let flags = &self.flags;
@@ -465,7 +482,8 @@ impl CylinderLbmStepper {
 
                 for sub in 0..n_substeps.max(1) {
                     let is_last = sub + 1 == n_substeps.max(1);
-                    let mut next_vals = vec![([0.0_f32; 19], [0.0_f32; 4]); n_cells];
+                    // `next_vals` is the persistent scratch buffer (see the
+                    // `Cpu` variant): no allocation per substep.
                     next_vals.par_iter_mut().enumerate().for_each(|(idx, (out_q, mac))| {
                         let flag = flags[idx];
                         let x = (idx % nx) as i32;
@@ -473,6 +491,10 @@ impl CylinderLbmStepper {
                         let z = (idx / (nx * ny)) as i32;
                         if flag == 1 {
                             *out_q = W;
+                            // Required: `next_vals` is reused across substeps,
+                            // so mac must be written explicitly here (a fresh
+                            // allocation used to zero it for free).
+                            *mac = [0.0; 4];
                             return;
                         }
                         if flag == 2 {
@@ -542,21 +564,52 @@ impl CylinderLbmStepper {
                         *mac = [ux, uy, fx_c, fy_c];
                     });
 
-                    for (idx, (cell, mac)) in next_vals.iter().enumerate() {
-                        for (q, &v) in cell.iter().enumerate() {
-                            f_out[q * n_cells + idx] = v;
-                            if is_last && flags[idx] != 1 {
-                                total_mass += v as f64;
+                    // Blocked transpose: process `next_vals` in ~1024-cell blocks so each
+                    // block stays in cache across the 19 plane writes. Within a block the
+                    // 19 planes run in parallel; blocks run in sequence.
+                    const BLOCK: usize = 1024;
+                    let mut start = 0;
+                    while start < n_cells {
+                        let end = (start + BLOCK).min(n_cells);
+                        f_out.par_chunks_mut(n_cells).enumerate().for_each(|(q, plane)| {
+                            for idx in start..end {
+                                plane[idx] = next_vals[idx].0[q];
                             }
-                        }
-                        if is_last {
-                            if idx < nx * ny {
-                                ux_out[idx] = mac[0] as f64;
-                                uy_out[idx] = mac[1] as f64;
-                            }
-                            fx_sum += mac[2] as f64;
-                            fy_sum += mac[3] as f64;
-                        }
+                        });
+                        start = end;
+                    }
+                    if is_last {
+                        // Parallel reductions for mass and momentum-exchange
+                        // force. Summation order differs from the old serial
+                        // loop, so results agree to ~1e-12 relative, well
+                        // inside the St / Cd / Cl gate bands.
+                        let (mass, fx, fy) = next_vals
+                            .par_iter()
+                            .enumerate()
+                            .map(|(idx, (cell, mac))| {
+                                let m = if flags[idx] != 1 {
+                                    cell.iter().map(|&v| v as f64).sum::<f64>()
+                                } else {
+                                    0.0
+                                };
+                                (m, mac[2] as f64, mac[3] as f64)
+                            })
+                            .reduce(
+                                || (0.0, 0.0, 0.0),
+                                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                            );
+                        total_mass = mass;
+                        fx_sum = fx;
+                        fy_sum = fy;
+                        // Mid-plane (z = 0) macroscopic velocities.
+                        ux_out
+                            .par_iter_mut()
+                            .enumerate()
+                            .for_each(|(idx, v)| *v = next_vals[idx].1[0] as f64);
+                        uy_out
+                            .par_iter_mut()
+                            .enumerate()
+                            .for_each(|(idx, v)| *v = next_vals[idx].1[1] as f64);
                     }
                     std::mem::swap(f_in, f_out);
                     self.step_index += 1;

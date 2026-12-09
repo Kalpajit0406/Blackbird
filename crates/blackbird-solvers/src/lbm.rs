@@ -38,6 +38,10 @@ pub struct LbmPoiseuilleStepper {
     f_in: Vec<f64>,
     f_out: Vec<f64>,
     flags: Vec<u8>,
+    // Persistent collide+stream scratch, allocated once in `new()`. The old
+    // code allocated this buffer fresh on every `step()` call. Every cell is
+    // fully overwritten each step, so reuse is safe and bit-identical.
+    next_vals: Vec<[f64; 19]>,
 }
 
 impl LbmPoiseuilleStepper {
@@ -66,6 +70,7 @@ impl LbmPoiseuilleStepper {
             f_in,
             f_out,
             flags,
+            next_vals: vec![[0.0_f64; 19]; n_cells],
         }
     }
 
@@ -80,7 +85,8 @@ impl LbmPoiseuilleStepper {
         let f_in = &self.f_in;
         let flags = &self.flags;
 
-        let mut next_vals = vec![[0.0_f64; 19]; n_cells];
+        // Persistent scratch buffer (see the struct field): no allocation here.
+        let next_vals = &mut self.next_vals;
         next_vals.par_iter_mut().enumerate().for_each(|(idx, out_q)| {
             if flags[idx] != 0 {
                 *out_q = W;

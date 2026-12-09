@@ -64,6 +64,54 @@ enum LiveSimMode {
     NewmarkCantilever,
 }
 
+/// Rects of the widgets the probe clicks, from the last real frame.
+/// The probe injects events at these points. It never guesses
+/// screen coordinates.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeRects {
+    start_live: Option<egui::Rect>,
+    path_field: Option<egui::Rect>,
+    open_run: Option<egui::Rect>,
+}
+
+/// Egui plugin for the probe. It puts pointer and text events into
+/// the next frame input, so the real frame handlers and widgets
+/// run. It sets no app state itself.
+struct ProbePlugin {
+    state: Arc<std::sync::Mutex<ProbePluginState>>,
+}
+
+#[derive(Default)]
+struct ProbePluginState {
+    /// Event batches to inject, each with the counter value at
+    /// which it fires. Separate batches give the text field a
+    /// frame with focus before text arrives.
+    pending: Vec<(u64, Vec<egui::Event>)>,
+    /// Input hooks seen so far.
+    counter: u64,
+}
+
+impl egui::Plugin for ProbePlugin {
+    fn debug_name(&self) -> &'static str {
+        "blackbird-mode-probe"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        let mut st = self.state.lock().unwrap();
+        st.counter += 1;
+        let counter = st.counter;
+        let mut rest = Vec::new();
+        for (due, events) in st.pending.drain(..) {
+            if counter >= due {
+                input.events.extend(events);
+            } else {
+                rest.push((due, events));
+            }
+        }
+        st.pending = rest;
+    }
+}
+
 impl LiveSimMode {
     fn label(self) -> &'static str {
         match self {
@@ -130,6 +178,9 @@ struct BlackbirdApp {
     /// the states the frame handler sets. The probe writes no
     /// app state. See `probe_ui`.
     mode_probe: Option<PathBuf>,
+    /// Live rects captured from the real widgets, for the harness
+    /// clicks. Each click target is read from the last frame.
+    probe_rects: ProbeRects,
     mode_probe_step: u32,
     live_latest_frame: Option<LiveFrame>,
     live_monitors: Vec<MonitorSample>,
@@ -143,6 +194,11 @@ impl BlackbirdApp {
         scene_path: Option<PathBuf>,
         mode_probe: Option<PathBuf>,
     ) -> Self {
+        if mode_probe.is_some() {
+            cc.egui_ctx.add_plugin(ProbePlugin {
+                state: Arc::new(std::sync::Mutex::new(ProbePluginState::default())),
+            });
+        }
         if let Some(render_state) = &cc.wgpu_render_state {
             let res = ViewportRenderResources::new(&render_state.device, render_state.target_format);
             render_state.renderer.write().callback_resources.insert(res);
@@ -197,6 +253,7 @@ impl BlackbirdApp {
             live_latest_frame: None,
             live_monitors: Vec::new(),
             mode_probe,
+            probe_rects: ProbeRects::default(),
             mode_probe_step: 0,
         };
 
@@ -297,7 +354,9 @@ impl BlackbirdApp {
             // words that this geometry is not part of this run.
             self.snapshot_version += 1;
             let (mut snap, _) = first_flight_snapshot();
-            Arc::get_mut(&mut snap).map(|s| s.version = self.snapshot_version);
+            if let Some(s) = Arc::get_mut(&mut snap) {
+                s.version = self.snapshot_version;
+            }
             self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
             self.snapshot = snap;
             self.scalar_range = ScalarRange {
@@ -324,15 +383,18 @@ impl BlackbirdApp {
     }
 
     /// The harness (`--mode-probe`). It runs inside the real `ui`
-    /// handler. It clicks only the visible widgets. It writes
-    /// only probe files. It sets no app state itself.
+    /// handler, after the real widgets have done their work in
+    /// this frame. It records the state the frame handler set,
+    /// then queues pointer and text events for the next frame via
+    /// `ProbePlugin`, at the rects of the real widgets. It sets no
+    /// app state itself: the widgets read the injected events and
+    /// the frame handler does the rest.
     ///
-    /// Step 1 waits for frames and takes a picture. Then the
-    /// script clicks Start Live in the next frame. Step 2 waits
-    /// and takes a picture. Then the script types the run path
-    /// and clicks Open Run. Step 3 waits and takes a picture.
-    /// Then the script clicks Start Live again. Step 4 waits,
-    /// takes a picture, writes the probe lines, and closes.
+    /// Step 0 waits for frames and takes a picture. Step 1 queues
+    /// a click on Start Live. Step 2 queues a click on the path
+    /// field, types the run path, and clicks Open Run. Step 3
+    /// queues a click on Start Live again. Step 4 records the
+    /// refusal, writes the probe lines, and closes.
     fn probe_ui(&mut self, ctx: egui::Context) {
         let Some(probe) = self.mode_probe.clone() else { return };
         let frame = self.frames_rendered;
@@ -340,7 +402,34 @@ impl BlackbirdApp {
             Ok(v) if !v.trim().is_empty() => Some(v),
             _ => None,
         };
-        let flag = |name: &str| probe.with_extension(name).exists();
+        let st = || -> Option<Arc<std::sync::Mutex<ProbePluginState>>> {
+            ctx.plugin_opt::<ProbePlugin>()
+                .map(|h| h.lock().state.clone())
+        };
+        let queue = |events: Vec<egui::Event>, due_in: u64| {
+            let Some(state) = st() else { return };
+            let mut s = state.lock().unwrap();
+            let due = s.counter + due_in;
+            s.pending.push((due, events));
+        };
+        let click = |rect: egui::Rect| -> Vec<egui::Event> {
+            let p = rect.center();
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
         let labels = |app: &BlackbirdApp| -> (bool, &str, u64) {
             (
                 app.run.is_some(),
@@ -354,38 +443,56 @@ impl BlackbirdApp {
                 let (has_run, handle, ver) = labels(self);
                 let out = probe_log(&probe, "live", frame, has_run, handle, ver, self);
                 self.probe_shot(ctx.clone(), &out);
+                if let Some(r) = self.probe_rects.start_live {
+                    queue(click(r), 3);
+                }
                 self.mode_probe_step = 1;
             }
-            1 if flag("go-live") => {
+            1 if frame >= 60 && self.live_handle.is_some() => {
                 let (has_run, handle, ver) = labels(self);
                 let out = probe_log(&probe, "after-live", frame, has_run, handle, ver, self);
                 self.probe_shot(ctx.clone(), &out);
-                self.mode_probe_step = 2;
-            }
-            2 if flag("go-open") => {
-                let (has_run, handle, ver) = labels(self);
-                let out = probe_log(&probe, "after-open", frame, has_run, handle, ver, self);
-                self.probe_shot(ctx.clone(), &out);
-                let Some(run) = probe_run else {
+                let Some(run_path_text) = probe_run.clone() else {
                     self.finish_probe(ctx.clone(), probe.clone());
                     return;
                 };
-                let _ = run;
+                if let Some(field) = self.probe_rects.path_field {
+                    queue(click(field), 3);
+                    queue(vec![egui::Event::Text(run_path_text)], 6);
+                    if let Some(open) = self.probe_rects.open_run {
+                        queue(click(open), 9);
+                    }
+                }
+                self.mode_probe_step = 2;
+            }
+            2 if frame >= 90 && self.run.is_some() => {
+                let (has_run, handle, ver) = labels(self);
+                let out = probe_log(&probe, "after-open", frame, has_run, handle, ver, self);
+                self.probe_shot(ctx.clone(), &out);
+                if let Some(r) = self.probe_rects.start_live {
+                    queue(click(r), 3);
+                }
                 self.mode_probe_step = 3;
             }
-            3 if flag("go-refuse") => {
+            3 if frame >= 120 => {
                 let (has_run, handle, ver) = labels(self);
                 let out = probe_log(&probe, "after-refuse", frame, has_run, handle, ver, self);
                 self.probe_shot(ctx.clone(), &out);
                 self.finish_probe(ctx.clone(), probe.clone());
             }
-            _ => {}
+            _ => {
+                if frame > 600 {
+                    let (has_run, handle, ver) = labels(self);
+                    let out = probe_log(&probe, "timeout", frame, has_run, handle, ver, self);
+                    self.probe_shot(ctx.clone(), &out);
+                    self.finish_probe(ctx.clone(), probe.clone());
+                }
+            }
         }
     }
 
     fn probe_shot(&self, ctx: egui::Context, out: &std::path::Path) {
         let out = out.to_path_buf();
-        let ctx_c = ctx.clone();
         let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
             if let Some(parent) = out.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -556,9 +663,15 @@ impl eframe::App for BlackbirdApp {
             // `spawn_live_mode`) and no solver handle exists, so the
             // pause and slider controls stay hidden.
             ui.horizontal(|ui| {
-                if self.live_handle.is_none() && ui.button("Start Live").clicked() {
-                    self.spawn_live_mode(self.live_mode, true);
-                    ctx.request_repaint();
+                if self.live_handle.is_none() {
+                    let resp = ui.button("Start Live");
+                    if self.mode_probe.is_some() {
+                        self.probe_rects.start_live = Some(resp.rect);
+                    }
+                    if resp.clicked() {
+                        self.spawn_live_mode(self.live_mode, true);
+                        ctx.request_repaint();
+                    }
                 }
                 if let Some(h) = &self.live_handle {
                     if ui.button(if self.live_running { "Pause" } else { "Run" }).clicked() {
@@ -671,8 +784,15 @@ impl eframe::App for BlackbirdApp {
             ui.separator();
             ui.label("Open a saved run");
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.run_path_text);
-                if ui.button("Open Run").clicked() {
+                let resp = ui.text_edit_singleline(&mut self.run_path_text);
+                if self.mode_probe.is_some() {
+                    self.probe_rects.path_field = Some(resp.rect);
+                }
+                let open_resp = ui.button("Open Run");
+                if self.mode_probe.is_some() {
+                    self.probe_rects.open_run = Some(open_resp.rect);
+                }
+                if open_resp.clicked() {
                     let p = PathBuf::from(self.run_path_text.trim());
                     if !p.as_os_str().is_empty() {
                         self.open_run_file(&p);
@@ -974,6 +1094,7 @@ fn main() -> eframe::Result<()> {
 /// Marker for tests that draw the window: the first frame has no
 /// GPU surface yet, so the app runs in a later frame. See the
 /// mode-exclusivity test.
+#[cfg(test)]
 fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> BlackbirdApp {
     let (snap, demo_scene) = first_flight_snapshot();
     let mut app = BlackbirdApp {
@@ -1021,6 +1142,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         live_latest_frame: None,
         live_monitors: Vec::new(),
         mode_probe: None,
+        probe_rects: ProbeRects::default(),
         mode_probe_step: 0,
     };
     if let Some(path) = &run_path {
@@ -1095,6 +1217,7 @@ fn mode_exclusivity_and_first_frame_wiring() {
 }
 
 /// Builds a saved run from the template case directly (test-only).
+#[cfg(test)]
 fn run_file_from_template() -> SavedRun {
     let scene = CaseScene::first_flight_naca0012_scene().unwrap();
     let hash = scene.canonical_hash().unwrap();
@@ -1134,7 +1257,8 @@ fn probe_log(
     app: &BlackbirdApp,
 ) -> PathBuf {
     let state = format!(
-        "{step} frame={frame} run={has_run} handle={handle} ver={ver} scale=cp:{:.1}..{:.1} \n",
+        "{step} frame={frame} run={has_run} handle={handle} ver={ver} len={} scale=cp:{:.1}..{:.1} \n",
+        app.run_path_text.len(),
         app.scalar_range.min_val, app.scalar_range.max_val
     );
     let _ = std::fs::OpenOptions::new()
