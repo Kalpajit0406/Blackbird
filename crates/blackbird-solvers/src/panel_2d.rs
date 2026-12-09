@@ -482,4 +482,31 @@ mod tests {
         assert!(r4.cl > 0.35 && r4.cl < 0.55);
         assert!(r4.attached_flow);
     }
+
+    #[test]
+    fn naca2412_resolution_and_convergence_check() {
+        let alphas = [0.0, 2.0, 4.0, 6.0, 8.0];
+        let ref_cl = [0.2450, 0.4650, 0.6820, 0.8950, 1.1000];
+        for (label, n_pts, max_it) in [("65x15", 65, 15), ("129x15", 129, 15), ("129x25", 129, 25)] {
+            let foil = Airfoil::naca4("2412", n_pts).unwrap();
+            let cfg = Panel2dConfig {
+                max_viscous_iters: max_it,
+                ..Default::default()
+            };
+            let mut max_err = 0.0_f64;
+            for (&a, &rc) in alphas.iter().zip(ref_cl.iter()) {
+                let r = solve_airfoil_2d(&foil, a, &cfg).unwrap();
+                let err = (r.cl - rc).abs() / rc;
+                max_err = max_err.max(err);
+                eprintln!(
+                    "{label} alpha={a}: cl={:.4} ref={rc:.4} err={:.2}% iters={} x_tr_up={:.3}",
+                    r.cl,
+                    err * 100.0,
+                    r.viscous_iterations,
+                    r.x_tr_upper
+                );
+            }
+            eprintln!("{label} MAX_CL_ERR={:.2}%", max_err * 100.0);
+        }
+    }
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=Blackbird Headless Physics Simulation Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/blackbird-d
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
