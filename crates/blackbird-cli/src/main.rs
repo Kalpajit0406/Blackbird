@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use blackbird_cad::{
-    CadUnits, FuselageParams, NacelleParams, RepairOptions, WingParams, build_and_write_body,
-    load_and_repair_mesh, load_and_validate_mesh,
+    BrepEditOp, CadUnits, FuselageParams, NacelleParams, RepairOptions, StepConverter, WingParams,
+    build_and_write_body, edit_brep_external, import_step_external, load_and_repair_mesh,
+    load_and_validate_mesh,
 };
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene};
@@ -200,6 +201,27 @@ enum CadCommands {
         #[arg(long)]
         params: Option<PathBuf>,
     },
+    /// Import a STEP AP203/AP214/AP242 file via external FreeCAD or Gmsh CLI
+    ImportStep {
+        step_file: PathBuf,
+        #[arg(long)]
+        units: String,
+        #[arg(long, default_value = "freecad")]
+        tool: String,
+        #[arg(long)]
+        out_stl: Option<PathBuf>,
+    },
+    /// Edit a STEP B-rep model via external FreeCAD CLI (fillet, chamfer, shell, union, cut)
+    Edit {
+        in_step: PathBuf,
+        out_step: PathBuf,
+        #[arg(long)]
+        op: String,
+        #[arg(long, default_value_t = 0.005)]
+        value: f64,
+        #[arg(long)]
+        tool_step: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -299,6 +321,25 @@ fn main() -> Result<()> {
         Commands::Cad {
             action: CadCommands::Build { kind, out_file, params },
         } => cmd_cad_build(&kind, &out_file, params.as_deref()),
+        Commands::Cad {
+            action:
+                CadCommands::ImportStep {
+                    step_file,
+                    units,
+                    tool,
+                    out_stl,
+                },
+        } => cmd_cad_import_step(&step_file, &units, &tool, out_stl.as_deref()),
+        Commands::Cad {
+            action:
+                CadCommands::Edit {
+                    in_step,
+                    out_step,
+                    op,
+                    value,
+                    tool_step,
+                },
+        } => cmd_cad_edit(&in_step, &out_step, &op, value, tool_step.as_deref()),
         Commands::GpuInfo {
             check_dims,
             bytes_per_cell,
@@ -625,6 +666,62 @@ fn cmd_cad_build(kind: &str, out_file: &Path, params_file: Option<&Path>) -> Res
             out_file.with_extension("validation.json").display()
         );
     }
+    Ok(())
+}
+
+fn cmd_cad_import_step(
+    step_file: &Path,
+    units_flag: &str,
+    tool: &str,
+    out_stl: Option<&Path>,
+) -> Result<()> {
+    let units = CadUnits::from_flag(units_flag)?;
+    let conv = match tool.to_ascii_lowercase().as_str() {
+        "freecad" | "freecadcmd" => StepConverter::FreeCadCmd,
+        "gmsh" => StepConverter::Gmsh,
+        other => anyhow::bail!("unknown STEP converter '{other}'; use freecad or gmsh"),
+    };
+    let stl_path = out_stl
+        .map(PathBuf::from)
+        .unwrap_or_else(|| step_file.with_extension("stl"));
+    let validated = import_step_external(step_file, &stl_path, units, conv)?;
+    println!("{}", serde_json::to_string_pretty(&validated.report)?);
+    Ok(())
+}
+
+fn cmd_cad_edit(
+    in_step: &Path,
+    out_step: &Path,
+    op_str: &str,
+    value: f64,
+    tool_step: Option<&str>,
+) -> Result<()> {
+    let op = match op_str.to_ascii_lowercase().as_str() {
+        "fillet" => BrepEditOp::Fillet { radius_m: value },
+        "chamfer" => BrepEditOp::Chamfer { distance_m: value },
+        "shell" => BrepEditOp::Shell { thickness_m: value },
+        "union" => BrepEditOp::BooleanUnion {
+            tool_step: tool_step
+                .context("--tool-step is required for union")?
+                .to_string(),
+        },
+        "cut" => BrepEditOp::BooleanCut {
+            tool_step: tool_step
+                .context("--tool-step is required for cut")?
+                .to_string(),
+        },
+        other => anyhow::bail!("unknown B-rep op '{other}'; use fillet, chamfer, shell, union, or cut"),
+    };
+    edit_brep_external(in_step, out_step, &op)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "edited": true,
+            "in_step": in_step.display().to_string(),
+            "out_step": out_step.display().to_string(),
+            "op": op_str,
+        }))?
+    );
     Ok(())
 }
 

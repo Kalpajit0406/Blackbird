@@ -26,6 +26,12 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::info;
 
+pub mod step_brep;
+pub use step_brep::{
+    BrepEditOp, StepConverter, build_brep_edit_script, edit_brep_external, import_step_external,
+    validate_step_header,
+};
+
 #[derive(Debug, Error)]
 pub enum CadError {
     #[error("I/O error reading '{path}': {source}")]
@@ -100,7 +106,7 @@ pub struct CadValidationReport {
 /// Small, opt-in mesh fixes. All off by default; validation alone
 /// never changes the mesh apart from the long-standing inward-normal
 /// flip, which is also reported in `repairs`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RepairOptions {
     /// Merge points that are exactly equal, and rebuild the vertex list.
     pub merge_duplicate_vertices: bool,
@@ -110,17 +116,6 @@ pub struct RepairOptions {
     pub fix_orientation: bool,
     /// Fan-fill boundary loops of at most this many edges. 0 disables.
     pub max_hole_edges: usize,
-}
-
-impl Default for RepairOptions {
-    fn default() -> Self {
-        Self {
-            merge_duplicate_vertices: false,
-            drop_degenerate_triangles: false,
-            fix_orientation: false,
-            max_hole_edges: 0,
-        }
-    }
 }
 
 impl RepairOptions {
@@ -851,7 +846,7 @@ fn repair_mesh(
 /// its winding; each neighbour that disagrees is flipped. Faces in a
 /// separate island keep their own first-face winding. A fully inward
 /// mesh stays inward here; validation flips it and reports that.
-fn fix_orientation(triangles: &mut Vec<[usize; 3]>, repairs: &mut Vec<String>) {
+fn fix_orientation(triangles: &mut [[usize; 3]], repairs: &mut Vec<String>) {
     let mut visited = vec![false; triangles.len()];
     let mut flipped = 0usize;
     for start in 0..triangles.len() {
@@ -1652,7 +1647,7 @@ pub fn write_stl(path: &Path, mesh: &ValidatedMesh) -> Result<(), CadError> {
     stl_io::write_stl(&mut file, triangles.iter()).map_err(|e| {
         CadError::Io {
             path: path.display().to_string(),
-            source: std::io::Error::new(std::io::ErrorKind::Other, e.to_string()),
+            source: std::io::Error::other(e.to_string()),
         }
     })
 }
@@ -1832,21 +1827,27 @@ mod tests {
     fn generated_hash_covers_parameter_values() {
         let wing_a = build_wing(&WingParams::default()).unwrap();
         let wing_a2 = build_wing(&WingParams::default()).unwrap();
-        let mut wing_params = WingParams::default();
-        wing_params.span_m = 12.0;
+        let wing_params = WingParams {
+            span_m: 12.0,
+            ..Default::default()
+        };
         let wing_b = build_wing(&wing_params).unwrap();
         assert_eq!(wing_a.report.sha256, wing_a2.report.sha256);
         assert_ne!(wing_a.report.sha256, wing_b.report.sha256, "wing hash ignores span");
 
         let fuse_a = build_fuselage(&FuselageParams::default()).unwrap();
-        let mut fuse_params = FuselageParams::default();
-        fuse_params.max_radius_m = 1.0;
+        let fuse_params = FuselageParams {
+            max_radius_m: 1.0,
+            ..Default::default()
+        };
         let fuse_b = build_fuselage(&fuse_params).unwrap();
         assert_ne!(fuse_a.report.sha256, fuse_b.report.sha256, "fuselage hash ignores radius");
 
         let nac_a = build_nacelle(&NacelleParams::default()).unwrap();
-        let mut nac_params = NacelleParams::default();
-        nac_params.inner_radius_m = 0.3;
+        let nac_params = NacelleParams {
+            inner_radius_m: 0.3,
+            ..Default::default()
+        };
         let nac_b = build_nacelle(&nac_params).unwrap();
         assert_ne!(nac_a.report.sha256, nac_b.report.sha256, "nacelle hash ignores inner radius");
 
@@ -1896,8 +1897,10 @@ mod tests {
         bad.tip_chord_m = bad.root_chord_m * 2.0;
         assert!(matches!(build_wing(&bad), Err(CadError::InvalidBody(_))));
 
-        let mut bad = FuselageParams::default();
-        bad.max_radius_m = -1.0;
+        let bad = FuselageParams {
+            max_radius_m: -1.0,
+            ..Default::default()
+        };
         assert!(matches!(build_fuselage(&bad), Err(CadError::InvalidBody(_))));
 
         let mut bad = NacelleParams::default();
