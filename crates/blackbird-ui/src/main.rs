@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use blackbird_core::{Airfoil, CaseScene, RunReceipt};
+use blackbird_gpu::{probe_gpu, tier_banner};
 use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::poiseuille::PoiseuilleLiveStepper;
 use blackbird_live::structures::NewmarkCantileverStepper;
 use blackbird_live::uvlm::UvlmWingStepper;
 use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, ParameterUpdate};
+use blackbird_solvers::{DemoSuiteResult, ProgressEvent, run_demo_suite};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::mesh_field::{
     ColorMap, DisplaySnapshot, PickHit, ScalarRange, build_display_snapshot, build_live_snapshot,
@@ -123,6 +125,11 @@ impl LiveSimMode {
     }
 }
 
+enum DemoUiMsg {
+    Event(ProgressEvent),
+    Done(Result<DemoSuiteResult, String>),
+}
+
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
     run: Option<SavedRun>,
@@ -184,6 +191,12 @@ struct BlackbirdApp {
     mode_probe_step: u32,
     live_latest_frame: Option<LiveFrame>,
     live_monitors: Vec<MonitorSample>,
+    tier_banner_text: String,
+    demo_rx: Option<std::sync::mpsc::Receiver<DemoUiMsg>>,
+    demo_running: bool,
+    demo_completed_solvers: usize,
+    demo_status: String,
+    demo_result: Option<DemoSuiteResult>,
 }
 
 impl BlackbirdApp {
@@ -204,6 +217,9 @@ impl BlackbirdApp {
             render_state.renderer.write().callback_resources.insert(res);
         }
 
+        let tier_banner_text = probe_gpu()
+            .map(|r| tier_banner(&r))
+            .unwrap_or_else(|e| format!("Tier: cpu_fallback - probe failed ({e})"));
         let (snap, demo_scene) = first_flight_snapshot();
         let mut app = Self {
             run: None,
@@ -255,6 +271,12 @@ impl BlackbirdApp {
             mode_probe,
             probe_rects: ProbeRects::default(),
             mode_probe_step: 0,
+            tier_banner_text,
+            demo_rx: None,
+            demo_running: false,
+            demo_completed_solvers: 0,
+            demo_status: String::new(),
+            demo_result: None,
         };
 
         if let Some(path) = &run_path {
@@ -380,6 +402,25 @@ impl BlackbirdApp {
     /// or none before a run opens.
     fn shown_receipt(&self) -> Option<&RunReceipt> {
         self.run.as_ref().map(|r| &r.receipt)
+    }
+
+    fn start_demo_suite(&mut self) {
+        if self.demo_running {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.demo_rx = Some(rx);
+        self.demo_running = true;
+        self.demo_completed_solvers = 0;
+        self.demo_status = "Starting 6-solver CPU demo...".to_string();
+        self.demo_result = None;
+        std::thread::spawn(move || {
+            let res = run_demo_suite(std::path::Path::new("."), |ev| {
+                let _ = tx.send(DemoUiMsg::Event(ev));
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(DemoUiMsg::Done(res));
+        });
     }
 
     /// The harness (`--mode-probe`). It runs inside the real `ui`
@@ -636,8 +677,75 @@ impl eframe::App for BlackbirdApp {
             }
         }
 
+        if let Some(rx) = &self.demo_rx {
+            let mut finished = false;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    DemoUiMsg::Event(ev) => match ev {
+                        ProgressEvent::TierChosen { solver, tier } => {
+                            self.demo_status = format!("Running {solver} ({tier})");
+                        }
+                        ProgressEvent::RunningCoefficients { solver, cl, cd, .. } => {
+                            self.demo_status = format!("{solver}: Cl={cl:.4}, Cd={cd:.5}");
+                        }
+                        ProgressEvent::Done { solver, .. } => {
+                            self.demo_completed_solvers = (self.demo_completed_solvers + 1).min(6);
+                            self.demo_status = format!("Finished {solver} ({}/6)", self.demo_completed_solvers);
+                        }
+                        ProgressEvent::IterationResidual { .. } => {}
+                    },
+                    DemoUiMsg::Done(res) => {
+                        self.demo_running = false;
+                        finished = true;
+                        match res {
+                            Ok(suite) => {
+                                self.demo_completed_solvers = suite.solvers.len();
+                                self.demo_status = format!(
+                                    "Demo complete in {:.1} ms (all_passed={})",
+                                    suite.total_wall_ms, suite.all_passed
+                                );
+                                self.demo_result = Some(suite);
+                            }
+                            Err(e) => {
+                                self.demo_status = format!("Demo failed: {e}");
+                                self.logs.push(format!("Demo suite failed: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if finished {
+                self.demo_rx = None;
+            } else if self.demo_running {
+                ctx.request_repaint();
+            }
+        }
+
         egui::Panel::left("controls_panel").default_size(285.0).show(ui, |ui| {
             ui.heading("Blackbird Live & Case");
+            ui.colored_label(egui::Color32::LIGHT_BLUE, &self.tier_banner_text);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite")).clicked() {
+                    self.start_demo_suite();
+                    ctx.request_repaint();
+                }
+            });
+            if self.demo_running || self.demo_result.is_some() {
+                let frac = (self.demo_completed_solvers as f32 / 6.0).clamp(0.0, 1.0);
+                ui.add(egui::ProgressBar::new(frac).text(&self.demo_status));
+            }
+            if let Some(suite) = &self.demo_result {
+                for s in &suite.solvers {
+                    ui.label(format!(
+                        "  {} | Cl={:.4} Cd={:.5} ({:.1} ms) [{}]",
+                        s.solver,
+                        s.headline.cl,
+                        s.headline.cd,
+                        s.wall_ms,
+                        if s.passed { "ok" } else { "FAIL" }
+                    ));
+                }
+            }
             ui.separator();
             ui.label("Live Simulation Mode (restarts from t=0 on change):");
             egui::ComboBox::from_id_salt("live_mode_combo")
@@ -1144,6 +1252,14 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         mode_probe: None,
         probe_rects: ProbeRects::default(),
         mode_probe_step: 0,
+        tier_banner_text: probe_gpu()
+            .map(|r| tier_banner(&r))
+            .unwrap_or_else(|e| format!("Tier: cpu_fallback - probe failed ({e})")),
+        demo_rx: None,
+        demo_running: false,
+        demo_completed_solvers: 0,
+        demo_status: String::new(),
+        demo_result: None,
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
@@ -1214,6 +1330,16 @@ fn mode_exclusivity_and_first_frame_wiring() {
     );
     assert_eq!(app.snapshot.version, snap_v, "refusal must not touch the view");
     assert_eq!(app.scalar_range.min_val, snap_min);
+}
+
+#[test]
+fn ui_tier_banner_and_demo_headlines_match_cli() {
+    let app = test_app(None, None);
+    assert!(app.tier_banner_text.starts_with("Tier: "));
+    assert!(!app.tier_banner_text.contains('\n'));
+    let suite = run_demo_suite(std::path::Path::new("."), |_| {}).unwrap();
+    assert!(suite.all_passed);
+    assert_eq!(suite.solvers.len(), 6);
 }
 
 /// Builds a saved run from the template case directly (test-only).

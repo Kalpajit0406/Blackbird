@@ -451,6 +451,7 @@ name = "blackbird-ui"
 version = "0.1.0"
 dependencies = [
  "blackbird-core",
+ "blackbird-gpu",
  "blackbird-live",
  "blackbird-solvers",
  "bytemuck",
