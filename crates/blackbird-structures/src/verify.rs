@@ -15,8 +15,13 @@ use crate::element::{BeamSection, hex8_recover_center_stress, stress_invariants,
 use crate::material::load_material;
 use crate::mesh::{ElementKind, ElementRecord, StructMesh};
 use crate::buckling::run_linear_buckling;
+use crate::composites::{PlySpec, analyze_clt_laminate};
 use crate::fatigue::{FatigueScene, MeanStressModel, run_fatigue_analysis};
 use crate::fracture::{FractureScene, k_i_from_displacement_correlation, run_fracture_analysis};
+use crate::nonlinear::{
+    bilinear_plastic_1d, evaluate_penalty_contact, neo_hookean_uniaxial_stress,
+    solve_large_deflection_cantilever,
+};
 use crate::recover::{StructAnalysisKind, StructScene, run_struct_scene};
 use crate::solve::solve_linear_system;
 use crate::thermal::{TemperatureBc, ThermalScene, run_bar_thermal_stress, run_modal_analysis, run_thermal_analysis};
@@ -54,6 +59,10 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         verify_plate_buckling(materials_dir),
         verify_fatigue_sn_life(materials_dir),
         verify_fracture_center_crack_ki(materials_dir),
+        verify_large_deflection_cantilever(),
+        verify_elastic_perfectly_plastic_bar(),
+        verify_neo_hookean_uniaxial(),
+        verify_composite_0_90s_clt(materials_dir),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     StructVerificationReport { all_passed, cases }
@@ -1257,6 +1266,129 @@ pub fn verify_fracture_center_crack_ki(materials_dir: Option<&Path>) -> StructGa
         measured_value: err.max(err_dc),
         tolerance: 0.05,
         details: format!("K_I={:.4e} Pa*sqrt(m) (analytic={ref_ki:.4e}, rel_err={err:.3e})", res.k_i_pa_sqrt_m),
+    }
+}
+
+/// Phase 4 Gate 1: Large-deflection cantilever (Mattiasson 1981 IJNME 17:145-153).
+/// Load parameter P*L^2/(E*I) = 4.0 -> tip vertical deflection v/L = 0.66996. Tol: 3%.
+pub fn verify_large_deflection_cantilever() -> StructGateResult {
+    let l = 1.0_f64;
+    let e_pa = 200.0e9;
+    let sec = BeamSection::rectangular(0.02, 0.02);
+    let p_tip = 4.0 * e_pa * sec.iz_m4 / (l * l);
+    let res = solve_large_deflection_cantilever(l, e_pa, 0.3, sec, -p_tip, 20, 10).unwrap();
+    let ref_vy_over_l = 0.66996_f64;
+    let meas_vy_over_l = res.tip_y_m.abs() / l;
+    let err = (meas_vy_over_l - ref_vy_over_l).abs() / ref_vy_over_l;
+
+    StructGateResult {
+        name: "large_deflection_cantilever".to_string(),
+        passed: err <= 0.03,
+        metric_name: "tip_y_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.03,
+        details: format!("|v_tip|/L={meas_vy_over_l:.4} (Mattiasson={ref_vy_over_l:.4}, rel_err={err:.4})"),
+    }
+}
+
+/// Phase 4 Gate 2: Elastic-perfectly-plastic bar under tension + contact sanity check.
+pub fn verify_elastic_perfectly_plastic_bar() -> StructGateResult {
+    let e_pa = 200.0e9;
+    let sigma_y = 400.0e6;
+    let eps_y = sigma_y / e_pa;
+    let (s_y, ep_y, _) = bilinear_plastic_1d(eps_y, e_pa, sigma_y, 0.0);
+    let (s_post, ep_post, e_tan) = bilinear_plastic_1d(3.0 * eps_y, e_pa, sigma_y, 0.0);
+    let c_res = evaluate_penalty_contact(-1e-4, 1e-5, 1e8, 1e7, 0.3);
+
+    let err_y = (s_y - sigma_y).abs() / sigma_y;
+    let err_post = (s_post - sigma_y).abs() / sigma_y;
+    let passed = err_y <= 1e-12 && err_post <= 1e-12 && e_tan == 0.0 && ep_y == 0.0 && ep_post > 0.0 && c_res.normal_force_n > 0.0;
+
+    StructGateResult {
+        name: "elastic_perfectly_plastic_bar".to_string(),
+        passed,
+        metric_name: "yield_and_post_yield_err".to_string(),
+        measured_value: err_y.max(err_post),
+        tolerance: 1e-9,
+        details: format!("s_y={s_y:.3e} Pa, s_post={s_post:.3e} Pa, E_tan={e_tan:.1e}"),
+    }
+}
+
+/// Phase 4 Gate 3: Neo-Hookean uniaxial tension vs analytic curve (tol 3%).
+pub fn verify_neo_hookean_uniaxial() -> StructGateResult {
+    let mu = 1.5e6_f64;
+    let lam = 1.8_f64;
+    let (sigma_c, _p_nom) = neo_hookean_uniaxial_stress(lam, mu).unwrap();
+    let ref_c = mu * (lam * lam - 1.0 / lam);
+    let err = (sigma_c - ref_c).abs() / ref_c;
+
+    StructGateResult {
+        name: "neo_hookean_uniaxial".to_string(),
+        passed: err <= 0.03,
+        metric_name: "cauchy_stress_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.03,
+        details: format!("sigma_cauchy={sigma_c:.4e} Pa (ref={ref_c:.4e} Pa)"),
+    }
+}
+
+/// Phase 4 Gate 4: Composite [0/90]s CFRP UD laminate under uniaxial Nx.
+/// Analytic CLT ply stresses within 2%; first-ply failure load within 5%.
+pub fn verify_composite_0_90s_clt(materials_dir: Option<&Path>) -> StructGateResult {
+    let t_ply = 1.25e-4_f64;
+    let plies = vec![
+        PlySpec { angle_deg: 0.0, thickness_m: t_ply },
+        PlySpec { angle_deg: 90.0, thickness_m: t_ply },
+        PlySpec { angle_deg: 90.0, thickness_m: t_ply },
+        PlySpec { angle_deg: 0.0, thickness_m: t_ply },
+    ];
+    let nx = 1.0e5_f64; // N/m
+    let res = analyze_clt_laminate(
+        "cfrp_0_90s_gate",
+        "CFRP Unidirectional",
+        &plies,
+        [nx, 0.0, 0.0],
+        [0.0; 3],
+        materials_dir,
+    )
+    .unwrap();
+
+    // Exact analytic CLT for symmetric balanced [0/90]s under uniaxial Nx:
+    // A11 = A22 = 2*t*(Q11 + Q22), A12 = 4*t*Q12
+    // eps_x = Nx * A11 / (A11^2 - A12^2), eps_y = -Nx * A12 / (A11^2 - A12^2)
+    let e1 = 142.0e9;
+    let e2 = 10.3e9;
+    let nu12 = 0.27;
+    let nu21 = nu12 * e2 / e1;
+    let denom = 1.0 - nu12 * nu21;
+    let q11 = e1 / denom;
+    let q22 = e2 / denom;
+    let q12 = nu12 * e2 / denom;
+    let a11 = 2.0 * t_ply * (q11 + q22);
+    let a12 = 4.0 * t_ply * q12;
+    let eps_x = nx * a11 / (a11 * a11 - a12 * a12);
+    let eps_y = -nx * a12 / (a11 * a11 - a12 * a12);
+    let s1_ply0_ref = q11 * eps_x + q12 * eps_y;
+    let s2_ply90_ref = q12 * eps_y + q22 * eps_x; // transverse stress in 90-deg ply
+
+    let err_s1 = (res.plies[0].stress_12_pa[0] - s1_ply0_ref).abs() / s1_ply0_ref;
+    let err_s2 = (res.plies[1].stress_12_pa[1] - s2_ply90_ref).abs() / s2_ply90_ref;
+    let stress_err = err_s1.max(err_s2);
+
+    // First-ply failure governed by 90-deg ply transverse tension Yt = 57 MPa
+    let fpf_ref = 57.0e6 / s2_ply90_ref;
+    let fpf_err = (res.first_ply_failure_load_factor - fpf_ref).abs() / fpf_ref;
+
+    StructGateResult {
+        name: "composite_0_90s_clt".to_string(),
+        passed: stress_err <= 0.02 && fpf_err <= 0.05,
+        metric_name: "ply_stress_and_fpf_rel_err".to_string(),
+        measured_value: stress_err.max(fpf_err),
+        tolerance: 0.02,
+        details: format!(
+            "stress_err={stress_err:.3e}, fpf_factor={:.4} (ref={fpf_ref:.4}, err={fpf_err:.3e})",
+            res.first_ply_failure_load_factor
+        ),
     }
 }
 

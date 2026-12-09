@@ -5,6 +5,7 @@
 
 pub mod assemble;
 pub mod buckling;
+pub mod composites;
 pub mod dynamics;
 pub mod element;
 pub mod explicit;
@@ -12,6 +13,7 @@ pub mod fatigue;
 pub mod fracture;
 pub mod material;
 pub mod mesh;
+pub mod nonlinear;
 pub mod optimize;
 pub mod particles;
 pub mod preflight;
