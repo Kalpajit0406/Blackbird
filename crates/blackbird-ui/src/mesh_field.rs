@@ -1,8 +1,13 @@
 //! Display mesh builder (<= 200k tris), diverging Cp colormap, CPU RK2 streamlines,
 //! mid-span velocity slice, and CPU ray-cast picking (AABB + Moller-Trumbore).
+//!
+//! The colours and picked Cp values come from saved run data only:
+//! a list of `(x, cp)` pairs in Selig order (upper TE -> LE -> lower
+//! TE). This module holds no solver logic. Streamlines and the
+//! mid-span slice are display aids fed by the saved angle of attack
+//! and lift coefficient; they are not saved data.
 
 use blackbird_core::Airfoil;
-use blackbird_solvers::Panel2dResult;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
@@ -62,11 +67,19 @@ pub fn cp_to_rgb(cp: f32) -> [f32; 4] {
     }
 }
 
-/// Builds an extruded 3D finite-wing display mesh + streamlines + mid-span slice from a 2D solve.
+/// Builds an extruded 3D finite-wing display mesh + streamlines + mid-span slice.
+///
+/// `cp` holds saved `(x, cp)` pairs in Selig order, matching the
+/// airfoil points the run was solved on. The same saved Cp value is
+/// shown at every span station (2D data extruded across the span).
+/// `alpha_deg` and `cl` feed the display streamlines and slice
+/// only; pass 0 when the run saved neither.
 pub fn build_display_snapshot(
     version: u64,
     airfoil: &Airfoil,
-    panel: &Panel2dResult,
+    cp: &[(f64, f64)],
+    alpha_deg: f64,
+    cl: f64,
     span_m: f32,
     span_panels: usize,
 ) -> DisplaySnapshot {
@@ -79,17 +92,13 @@ pub fn build_display_snapshot(
     let mut pick_positions = Vec::with_capacity(n_sec * (n_span + 1));
     let mut pick_cp = Vec::with_capacity(n_sec * (n_span + 1));
 
+    let cp_at = cp_values_at_points(pts, n_sec, cp);
     for j in 0..=n_span {
         let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
-        let tip_atten = (1.0 - (z / half_b).powi(4)).max(0.2);
         for i in 0..n_sec {
             let x = pts[i][0] as f32;
             let y = pts[i][1] as f32;
-            let cp = panel
-                .cp_surface
-                .get(i)
-                .map(|c| (c[1] as f32) * tip_atten)
-                .unwrap_or(0.0);
+            let cp = cp_at[i];
             let prev = pts[i.saturating_sub(1)];
             let next = pts[(i + 1).min(n_sec - 1)];
             let dx = (next[0] - prev[0]) as f32;
@@ -132,9 +141,10 @@ pub fn build_display_snapshot(
         }
     }
 
-    // CPU RK2 streamlines seeded from an upstream rake at mid-span (z = 0)
-    let alpha = (panel.alpha_deg as f32).to_radians();
-    let cl = panel.cl as f32;
+    // CPU RK2 streamlines seeded from an upstream rake at mid-span (z = 0).
+    // Display aid only: fed by the saved alpha and cl, not saved data.
+    let alpha = (alpha_deg as f32).to_radians();
+    let cl = cl as f32;
     let vel_at = |p: Vec3| -> Vec3 {
         let u_inf = Vec3::new(alpha.cos(), alpha.sin(), 0.0);
         // Bound vortex + doublet approximation around quarter-chord (0.25, 0, 0)
@@ -206,6 +216,55 @@ pub fn build_display_snapshot(
         pick_cp,
         pick_tris,
     }
+}
+
+
+/// Maps saved `(x, cp)` pairs to airfoil point indices.
+///
+/// Same count: same index. Different count: nearest saved `x` on
+/// the same surface branch (upper surface up to and including the
+/// leading-edge point, lower surface after it). Missing or
+/// non-finite entries give Cp 0.
+fn cp_values_at_points(pts: &[[f64; 2]], n_sec: usize, cp: &[(f64, f64)]) -> Vec<f32> {
+    if cp.len() == n_sec {
+        return (0..n_sec)
+            .map(|i| {
+                let v = cp[i].1;
+                if v.is_finite() { v as f32 } else { 0.0 }
+            })
+            .collect();
+    }
+    if cp.is_empty() {
+        return vec![0.0; n_sec];
+    }
+    let le = (0..n_sec)
+        .min_by(|&a, &b| pts[a][0].total_cmp(&pts[b][0]))
+        .unwrap_or(0);
+    let xs: Vec<f64> = cp.iter().map(|c| c.0).collect();
+    let saved_le = (0..xs.len())
+        .min_by(|&a, &b| xs[a].total_cmp(&xs[b]))
+        .unwrap_or(0);
+    let branch = |idx: usize| -> usize {
+        // Index range in the saved list for this branch, in list order.
+        let range = if idx <= le {
+            0..saved_le + 1
+        } else {
+            saved_le..xs.len()
+        };
+        range
+            .min_by(|&a, &b| (xs[a] - pts[idx][0]).abs().total_cmp(&(xs[b] - pts[idx][0]).abs()))
+            .unwrap_or(usize::MAX)
+    };
+    (0..n_sec)
+        .map(|i| {
+            let j = branch(i);
+            if j == usize::MAX || !cp[j].1.is_finite() {
+                0.0
+            } else {
+                cp[j].1 as f32
+            }
+        })
+        .collect()
 }
 
 fn push_ribbon_segment(out: &mut Vec<RibbonVertex>, p0: Vec3, p1: Vec3, color: [f32; 4]) {
@@ -286,17 +345,63 @@ fn moller_trumbore(ro: Vec3, rd: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blackbird_solvers::{Panel2dConfig, solve_airfoil_2d};
+
+    fn saved_cp(n: usize) -> Vec<(f64, f64)> {
+        // Hand-made saved Cp in Selig order: steep suction at one
+        // upper point, calm values elsewhere.
+        let mut v: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 / n as f64, -0.2)).collect();
+        v[8] = (v[8].0, -1.2);
+        v
+    }
 
     #[test]
-    fn display_snapshot_builds_and_picks_cleanly() {
-        let foil = Airfoil::naca4("0012", 40).unwrap();
-        let panel = solve_airfoil_2d(&foil, 4.0, &Panel2dConfig::default()).unwrap();
-        let snap = build_display_snapshot(1, &foil, &panel, 2.0, 8);
+    fn saved_cp_shows_in_colours_and_pick_with_no_span_scaling() {
+        let foil = Airfoil::naca4("0012", 20).unwrap();
+        let cp = saved_cp(foil.points.len());
+        assert_eq!(cp.len(), foil.points.len());
+        let snap = build_display_snapshot(1, &foil, &cp, 4.0, 0.44, 2.0, 8);
         assert!(snap.pick_tris.len() <= MAX_DISPLAY_TRIS);
         assert!(!snap.stream_vertices.is_empty());
 
-        let hit = pick_mesh(&snap, Vec3::new(0.4, 2.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
-        assert!(hit.is_some());
+        // Every span station holds the same saved value (no tip factor).
+        let n_sec = foil.points.len();
+        let le = (0..n_sec).min_by(|&a, &b| foil.points[a][0].total_cmp(&foil.points[b][0])).unwrap();
+        let want = cp[8].1 as f32;
+        for station in 0..=8usize {
+            let idx = station * n_sec + 8;
+            assert_eq!(snap.pick_cp[idx], want, "station {station} scaled the saved Cp");
+            assert_eq!(snap.mesh_vertices[idx].color, cp_to_rgb(want));
+        }
+
+        // A ray down onto that station picks the saved Cp.
+        let hit = pick_mesh(&snap, Vec3::new(foil.points[8][0] as f32, 2.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
+        let hit = hit.expect("ray must hit the wing");
+        assert!((hit.cp - want).abs() < 0.35, "picked {} want {}", hit.cp, want);
+        let _ = le;
+    }
+
+    #[test]
+    fn mismatched_cp_count_maps_by_branch() {
+        let foil = Airfoil::naca4("0012", 65).unwrap();
+        // Coarse saved list: strong suction at x=0.05 only.
+        let cp = vec![(1.0, 0.0), (0.05, -1.4), (0.0, -0.9), (0.05, 0.3), (1.0, 0.0)];
+        let snap = build_display_snapshot(1, &foil, &cp, 4.0, 0.4, 2.0, 4);
+        let n_sec = foil.points.len();
+        let min_cp = snap.pick_cp[..n_sec].iter().copied().fold(f32::INFINITY, f32::min);
+        assert_eq!(min_cp, -1.4);
+        // Lower surface near x=0.05 must not take the upper suction value.
+        let le = (0..n_sec).min_by(|&a, &b| foil.points[a][0].total_cmp(&foil.points[b][0])).unwrap();
+        let lower_near = (le + 1..n_sec)
+            .min_by(|&a, &b| (foil.points[a][0] - 0.05).abs().total_cmp(&(foil.points[b][0] - 0.05).abs()))
+            .unwrap();
+        assert_eq!(snap.pick_cp[lower_near], 0.3);
+    }
+
+    #[test]
+    fn empty_cp_gives_zero_mesh() {
+        let foil = Airfoil::naca4("0012", 20).unwrap();
+        let snap = build_display_snapshot(1, &foil, &[], 0.0, 0.0, 2.0, 8);
+        assert!(!snap.pick_tris.is_empty());
+        assert!(snap.pick_cp.iter().all(|&v| v == 0.0));
     }
 }

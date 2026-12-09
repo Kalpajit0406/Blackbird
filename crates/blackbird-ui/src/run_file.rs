@@ -4,60 +4,44 @@
 //! `receipt` and `results` keys, saved by the shell
 //! (`blackbird run case.json > run.json`). This module reads that
 //! file and shapes it for display. It holds no solver logic and
-//! never runs a solve. Panels without usable data (no surface
-//! pressure, another solver, no saved file) report that plainly
-//! instead of inventing values.
+//! never runs a solve. Only panel runs carry surface pressure
+//! data; other runs report that plainly instead of inventing values.
+//!
+//! A run file holds no case name and no operating point. The case
+//! behind a run is found again by the receipt scene hash, which is
+//! the SHA-256 of the case file (`CaseScene::canonical_hash`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use blackbird_core::{RunReceipt};
+use blackbird_core::{Airfoil, CaseScene, RunReceipt};
 use serde_json::Value;
 
 /// One Cp point on the surface, for the contour view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CpPoint {
     pub x: f64,
-    pub y: f64,
     pub cp: f64,
 }
 
-/// One streamline point, for the streamline view.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StreamPoint {
-    pub x: f64,
-    pub y: f64,
-}
-
-/// A saved run, ready to show: its receipt, its scene summary, and
-/// the display data taken from its saved results.
+/// A saved run, ready to show: its receipt and the display data
+/// taken from its saved results.
 #[derive(Debug, Clone)]
 pub struct SavedRun {
     /// Source path as given, or a short label for built-in data.
     pub source: String,
     pub receipt: RunReceipt,
-    /// `scene_hash` from the results, when present.
-    pub scene_hash: Option<String>,
-    /// `solver` from the results, when present.
-    pub solver_name: Option<String>,
     /// Cp surface points (panel runs only).
     pub cp_surface: Vec<CpPoint>,
-    /// Streamline points (panel runs only).
-    pub streamlines: Vec<StreamPoint>,
-    /// Polar samples `[[alpha_deg, cl], ...]` (panel runs only).
-    pub polar: Vec<[f64; 2]>,
-    /// Panel headline coefficients, when the results carry them.
-    pub headline: Option<HeadlineView>,
-    /// The full results JSON, kept for the raw view.
-    pub results: Value,
+    /// Saved angle of attack in degrees (panel runs only).
+    pub alpha_deg: Option<f64>,
 }
 
-/// Headline numbers shown in the case tree.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HeadlineView {
-    pub cl: f64,
-    pub cd: f64,
-    pub cm: f64,
-    pub attached_flow: bool,
+/// A case whose hash matches a run receipt, plus the folder that
+/// holds it. The folder resolves relative airfoil data paths.
+#[derive(Debug, Clone)]
+pub struct MatchedScene {
+    pub scene: CaseScene,
+    pub base_dir: PathBuf,
 }
 
 #[derive(Debug)]
@@ -91,57 +75,24 @@ pub fn load_run_file(path: &Path) -> Result<SavedRun, RunFileError> {
     // Shells on Windows (PowerShell Out-File) write a UTF-8 BOM.
     // serde_json rejects it, so drop one leading BOM before parsing.
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let value: Value = serde_json::from_str(raw)
-        .map_err(|e| RunFileError::NotJson(e.to_string()))?;
+    let value: Value =
+        serde_json::from_str(raw).map_err(|e| RunFileError::NotJson(e.to_string()))?;
     saved_run_from_value(path.display().to_string(), &value)
 }
 
 /// Shapes an already-parsed run object (`{"receipt": ..., "results": ...}`).
 pub fn saved_run_from_value(source: String, value: &Value) -> Result<SavedRun, RunFileError> {
-    let receipt_value = value
-        .get("receipt")
-        .ok_or(RunFileError::MissingReceipt)?;
+    let receipt_value = value.get("receipt").ok_or(RunFileError::MissingReceipt)?;
     let receipt: RunReceipt = serde_json::from_value(receipt_value.clone())
         .map_err(|e| RunFileError::BadReceipt(e.to_string()))?;
     let results = value.get("results").cloned().unwrap_or(Value::Null);
-
-    let scene_hash = results
-        .get("scene_hash")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let solver_name = results
-        .get("solver")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
     let panel = results.get("panel_2d");
-    // `cp_surface` rows are [x, cp] pairs in the saved results.
     let cp_surface = panel_points(panel);
-    // Saved panel results carry no streamline field; the 3D view
-    // draws its own display streamlines. Keep this empty so the
-    // saved-streamline view reports that plainly.
-    let streamlines: Vec<StreamPoint> = Vec::new();
-    let polar = polar_points(panel);
-    let headline = panel.and_then(|p| {
-        Some(HeadlineView {
-            cl: p.get("cl")?.as_f64()?,
-            cd: p.get("cd")?.as_f64()?,
-            cm: p.get("cm_quarter_chord")?.as_f64()?,
-            attached_flow: p.get("attached_flow")?.as_bool()?,
-        })
-    });
-
-    Ok(SavedRun {
-        source,
-        receipt,
-        scene_hash,
-        solver_name,
-        cp_surface,
-        streamlines,
-        polar,
-        headline,
-        results,
-    })
+    let alpha_deg = panel
+        .and_then(|p| p.get("alpha_deg"))
+        .and_then(|v| v.as_f64())
+        .filter(|a| a.is_finite());
+    Ok(SavedRun { source, receipt, cp_surface, alpha_deg })
 }
 
 /// Reads `cp_surface` rows. Each row is `[x, cp]` in the saved
@@ -156,41 +107,110 @@ fn panel_points(panel: Option<&Value>) -> Vec<CpPoint> {
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(a) = item.as_array() else { continue };
-        let (x, y, cp) = match a.len() {
+        let (x, cp) = match a.len() {
             2 => {
-                let (Some(x), Some(cp)) = (a[0].as_f64(), a[1].as_f64()) else {
-                    continue;
-                };
-                (x, 0.0, cp)
+                let (Some(x), Some(cp)) = (a[0].as_f64(), a[1].as_f64()) else { continue };
+                (x, cp)
             }
             n if n >= 3 => {
-                let (Some(x), Some(y), Some(cp)) =
-                    (a[0].as_f64(), a[1].as_f64(), a[2].as_f64())
-                else {
-                    continue;
-                };
-                (x, y, cp)
+                let (Some(x), Some(cp)) = (a[0].as_f64(), a[2].as_f64()) else { continue };
+                (x, cp)
             }
             _ => continue,
         };
-        if x.is_finite() && y.is_finite() && cp.is_finite() {
-            out.push(CpPoint { x, y, cp });
+        if x.is_finite() && cp.is_finite() {
+            out.push(CpPoint { x, cp });
         }
     }
     out
 }
 
-fn polar_points(panel: Option<&Value>) -> Vec<[f64; 2]> {
-    // A saved panel result is one alpha point, so the polar view is
-    // that single point. The UI never solves other alphas itself.
-    let Some(p) = panel else { return Vec::new() };
-    let (Some(alpha), Some(cl)) = (p.get("alpha_deg").and_then(|v| v.as_f64()), p.get("cl").and_then(|v| v.as_f64())) else {
-        return Vec::new();
-    };
-    if alpha.is_finite() && cl.is_finite() {
-        vec![[alpha, cl]]
-    } else {
-        Vec::new()
+/// Finds the case whose canonical hash equals `scene_hash`.
+///
+/// Candidates, in order: the `--scene` file when given, the bundled
+/// first-flight template, and every `scene.json` under a `cases`
+/// folder below the current folder (or its parent, which is the
+/// workspace root when tests run inside a crate). This is a lookup
+/// only: it parses case files and never runs a solver.
+pub fn find_scene_by_hash(scene_hash: &str, extra_scene: Option<&Path>) -> Option<MatchedScene> {
+    let mut candidates: Vec<(CaseScene, PathBuf)> = Vec::new();
+
+    if let Some(path) = extra_scene {
+        if let Some(m) = parse_scene_file(path) {
+            candidates.push(m);
+        }
+    }
+    if let Ok(scene) = CaseScene::first_flight_naca0012_scene() {
+        candidates.push((scene, PathBuf::from(".")));
+    }
+    for root in search_roots() {
+        let cases = root.join("cases");
+        if cases.is_dir() {
+            let mut files = Vec::new();
+            collect_scene_files(&cases, &mut files);
+            for f in files {
+                if let Some(m) = parse_scene_file(&f) {
+                    candidates.push(m);
+                }
+            }
+        }
+    }
+
+    candidates.into_iter().find(|(scene, _)| {
+        scene.canonical_hash().map(|h| h == scene_hash).unwrap_or(false)
+    }).map(|(scene, base_dir)| MatchedScene { scene, base_dir })
+}
+
+fn search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.clone());
+        if let Some(parent) = cwd.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots
+}
+
+fn collect_scene_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_scene_files(&path, out);
+        } else if path.file_name().is_some_and(|n| n == "scene.json") {
+            out.push(path);
+        }
+    }
+}
+
+fn parse_scene_file(path: &Path) -> Option<(CaseScene, PathBuf)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let scene = CaseScene::from_json_str(&raw).ok()?;
+    let base_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    Some((scene, base_dir))
+}
+
+/// Loads the airfoil geometry for a matched scene. This reads
+/// geometry only; it never solves. Relative data paths resolve
+/// against `base_dir` (the folder that holds the case file).
+pub fn resolve_airfoil(scene: &CaseScene, base_dir: &Path) -> Result<Airfoil, String> {
+    use blackbird_core::scene::AirfoilSource;
+    match &scene.airfoil {
+        None => Err("this case has no airfoil".to_string()),
+        Some(AirfoilSource::Naca4 { code }) => {
+            Airfoil::naca4(code, 65).map_err(|e| e.to_string())
+        }
+        Some(AirfoilSource::UiucDat { path }) => {
+            let full = if Path::new(path).is_absolute() {
+                Path::new(path).to_path_buf()
+            } else {
+                base_dir.join(path)
+            };
+            let raw = std::fs::read_to_string(&full)
+                .map_err(|e| format!("could not read {}: {e}", full.display()))?;
+            Airfoil::from_uiuc_dat(&raw).map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -198,7 +218,8 @@ fn polar_points(panel: Option<&Value>) -> Vec<[f64; 2]> {
 /// the tree without a window.
 pub fn case_tree_lines(run: &SavedRun) -> Vec<String> {
     let r = &run.receipt;
-    let mut lines = vec![
+    let h = &r.headline_coefficients;
+    vec![
         format!("Run {}", short_hash(&r.run_id)),
         format!("  Solver: {} (v{})", r.solver, r.solver_version),
         format!("  Status: {}", r.status),
@@ -206,35 +227,59 @@ pub fn case_tree_lines(run: &SavedRun) -> Vec<String> {
         format!("  Host: {}", r.host_gpu),
         format!("  Scene hash: {}", short_hash(&r.scene_hash)),
         format!("  Results hash: {}", short_hash(&r.results_hash)),
-    ];
-    if let Some(name) = &run.solver_name {
-        lines.push(format!("  Results solver: {name}"));
+        format!("  Cl {:.4} | Cd {:.5} | Cm {:.4}", h.cl, h.cd, h.cm),
+        format!("  Attached flow: {}", h.attached_flow),
+        format!("  Cp points: {}", run.cp_surface.len()),
+    ]
+}
+
+/// Lines for the scene panel of an open run.
+///
+/// With a matched case: its name, solver, operating point, airfoil,
+/// and seed. Without one: what the run file itself proves (receipt
+/// hash, saved alpha when present) plus the plain not-found line.
+/// Demo values never appear here as run values.
+pub fn scene_lines(run: &SavedRun, matched: Option<&CaseScene>) -> Vec<String> {
+    match matched {
+        Some(scene) => {
+            use blackbird_core::scene::AirfoilSource;
+            let op = &scene.operating_point;
+            let airfoil = match &scene.airfoil {
+                Some(AirfoilSource::Naca4 { code }) => format!("NACA {code}"),
+                Some(AirfoilSource::UiucDat { path }) => path.clone(),
+                None => "no airfoil".to_string(),
+            };
+            vec![
+                format!("  {} (solver {})", scene.case_name, scene.solver.name()),
+                format!(
+                    "  Alpha {:.2} deg | Re {:.2} | Mach {:.2} | n_crit {:.1}",
+                    op.angle_of_attack_deg, op.reynolds_number, op.mach, op.n_crit
+                ),
+                format!("  Airfoil: {airfoil}"),
+                format!("  Seed: {}", scene.seed),
+            ]
+        }
+        None => {
+            let mut lines = vec![
+                format!("  Case hash: {}", short_hash(&run.receipt.scene_hash)),
+                "  Case file not found for this run.".to_string(),
+            ];
+            if let Some(alpha) = run.alpha_deg {
+                lines.push(format!("  Alpha {alpha:.2} deg (saved in run)"));
+            }
+            lines
+        }
     }
-    if let Some(h) = &run.headline {
-        lines.push(format!("  Cl {:.4} | Cd {:.5} | Cm {:.4}", h.cl, h.cd, h.cm));
-        lines.push(format!("  Attached flow: {}", h.attached_flow));
-    } else {
-        lines.push(format!(
-            "  Cl {:.4} | Cd {:.5} | Cm {:.4}",
-            r.headline_coefficients.cl, r.headline_coefficients.cd, r.headline_coefficients.cm
-        ));
-    }
-    lines.push(format!("  Cp points: {}", run.cp_surface.len()));
-    lines.push(format!("  Streamline points: {}", run.streamlines.len()));
-    lines
 }
 
 fn short_hash(s: &str) -> String {
-    if s.len() > 12 {
-        s[..12].to_string()
-    } else {
-        s.to_string()
-    }
+    if s.len() > 12 { s[..12].to_string() } else { s.to_string() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn panel_run_json() -> Value {
         serde_json::json!({
@@ -262,6 +307,10 @@ mod tests {
         })
     }
 
+    fn template_hash() -> String {
+        CaseScene::first_flight_naca0012_scene().unwrap().canonical_hash().unwrap()
+    }
+
     #[test]
     fn saved_panel_run_shapes_views() {
         let run = saved_run_from_value("test".to_string(), &panel_run_json()).unwrap();
@@ -269,10 +318,7 @@ mod tests {
         assert_eq!(run.receipt.run_id, "run-0123456789abcdef");
         assert_eq!(run.cp_surface.len(), 3);
         assert_eq!(run.cp_surface[0].cp, -1.2);
-        assert!(run.streamlines.is_empty(), "saved panel results carry no streamline field");
-        assert_eq!(run.polar, vec![[4.0, 0.5]]);
-        let h = run.headline.as_ref().expect("headline");
-        assert!((h.cl - 0.5).abs() < 1e-12);
+        assert_eq!(run.alpha_deg, Some(4.0));
         let lines = case_tree_lines(&run);
         assert!(lines.iter().any(|l| l.contains("0.5")));
         assert!(lines.iter().any(|l| l.contains("Cp points: 3")));
@@ -290,14 +336,42 @@ mod tests {
         });
         let run = saved_run_from_value("test".to_string(), &value).unwrap();
         assert!(run.cp_surface.is_empty());
-        assert!(run.streamlines.is_empty());
-        assert!(run.polar.is_empty());
-        assert!(run.headline.is_none());
+        assert_eq!(run.alpha_deg, None);
+        let lines = case_tree_lines(&run);
+        assert!(lines.iter().any(|l| l.contains("Cp points: 0")));
+    }
+
+    #[test]
+    fn matched_template_scene_lines_show_run_case() {
+        let mut value = panel_run_json();
+        let hash = template_hash();
+        value["receipt"]["scene_hash"] = Value::String(hash.clone());
+        value["results"]["scene_hash"] = Value::String(hash);
+        let run = saved_run_from_value("test".to_string(), &value).unwrap();
+        let matched = find_scene_by_hash(&run.receipt.scene_hash, None)
+            .expect("bundled template must be found by hash");
+        assert_eq!(matched.scene.case_name, "first_flight_naca0012");
+        let lines = scene_lines(&run, Some(&matched.scene));
+        assert!(lines.iter().any(|l| l.contains("first_flight_naca0012")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Alpha 4.00 deg")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Re 1000000.00")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("NACA 0012")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("not found")), "{lines:?}");
+    }
+
+    #[test]
+    fn unknown_hash_lines_never_show_demo_values() {
+        let run = saved_run_from_value("test".to_string(), &panel_run_json()).unwrap();
+        assert!(find_scene_by_hash(&run.receipt.scene_hash, None).is_none());
+        let lines = scene_lines(&run, None);
+        assert!(lines.iter().any(|l| l.contains("Case file not found for this run.")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Alpha 4.00 deg (saved in run)")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("first_flight")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("1000000")), "{lines:?}");
     }
 
     #[test]
     fn run_file_with_utf8_bom_loads() {
-        use std::io::Write;
         let path = std::env::temp_dir().join("blackbird_bom_run.json");
         let mut bytes = vec![0xefu8, 0xbb, 0xbf];
         bytes.extend_from_slice(panel_run_json().to_string().as_bytes());

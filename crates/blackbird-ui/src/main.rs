@@ -1,11 +1,12 @@
 //! Blackbird 3D Viewport binary (`blackbird-ui`).
 //!
 //! The UI shows a saved run. It opens a run file made by
-//! `blackbird run` (receipt plus results) and shows the receipt in
-//! the case tree and the saved pressure and streamline lines in the
-//! 2D views. With no run file it shows the first-flight scene
-//! (NACA 0012, alpha 4 deg) as a display mesh only. The UI holds no
-//! solver logic: it never calls a solver and never makes a receipt.
+//! `blackbird run` (receipt plus results), finds the case behind
+//! the run by the receipt hash, and shows that case in the scene
+//! panel and (when the run saved surface pressure) in the 3D view.
+//! With no run file it shows the first-flight scene (NACA 0012,
+//! alpha 4 deg) as a display mesh only. The UI holds no solver
+//! logic: it never calls a solver and never makes a receipt.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +15,10 @@ use std::time::Instant;
 use blackbird_core::{Airfoil, CaseScene, RunReceipt};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::mesh_field::{DisplaySnapshot, PickHit, build_display_snapshot, pick_mesh};
-use blackbird_ui::run_file::{SavedRun, case_tree_lines, load_run_file};
+use blackbird_ui::run_file::{
+    SavedRun, case_tree_lines, find_scene_by_hash, load_run_file, resolve_airfoil,
+    scene_lines,
+};
 use blackbird_ui::viewport::{ViewportCallback, ViewportRenderResources};
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -27,36 +31,17 @@ fn first_flight_scene() -> CaseScene {
 }
 
 /// Builds the display mesh for the first-flight scene from its saved
-/// geometry. The pressure colours come from a zero-alpha panel
-/// result stored in the scene file set; when that data is absent the
-/// mesh shows with no pressure colour. This path renders geometry
-/// only and writes no receipt.
+/// geometry. It shows no pressure colour (Cp = 0 everywhere). This
+/// path renders geometry only and writes no receipt.
 fn first_flight_snapshot() -> (Arc<DisplaySnapshot>, CaseScene) {
     let scene = first_flight_scene();
     let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
-    // Empty pressure data: the snapshot builder falls back to Cp = 0.
-    let empty_panel = blackbird_solvers::Panel2dResult {
-        alpha_deg: scene.operating_point.angle_of_attack_deg,
-        cl: 0.0,
-        cd: 0.0,
-        cm_quarter_chord: 0.0,
-        cl_inviscid: 0.0,
-        x_tr_upper: 0.0,
-        x_tr_lower: 0.0,
-        attached_flow: true,
-        stall_warning: None,
-        m_cr: 0.0,
-        m_dd: 0.0,
-        cd_wave: 0.0,
-        separation_x: None,
-        kirchhoff_f: 0.0,
-        viscous_iterations: 0,
-        cp_surface: Vec::new(),
-    };
     let snap = Arc::new(build_display_snapshot(
         1,
         &foil,
-        &empty_panel,
+        &[],
+        scene.operating_point.angle_of_attack_deg,
+        0.0,
         2.0,
         12,
     ));
@@ -66,6 +51,14 @@ fn first_flight_snapshot() -> (Arc<DisplaySnapshot>, CaseScene) {
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
     run: Option<SavedRun>,
+    /// The case matched to the open run by receipt hash, if found.
+    matched_scene: Option<blackbird_core::CaseScene>,
+    /// True when the shown 3D geometry is not part of the open run.
+    geometry_is_demo: bool,
+    /// Bumped on every successful open so the viewport re-uploads.
+    snapshot_version: u64,
+    /// Optional `--scene <file>` candidate for the hash lookup.
+    scene_path: Option<PathBuf>,
     /// The built-in first-flight scene, shown before any run opens.
     demo_scene: CaseScene,
     camera: OrbitCamera,
@@ -73,7 +66,6 @@ struct BlackbirdApp {
     show_slice: bool,
     show_wireframe: bool,
     show_contour: bool,
-    show_run_streamlines: bool,
     snapshot: Arc<DisplaySnapshot>,
     logs: Vec<String>,
     hover_hit: Option<PickHit>,
@@ -91,6 +83,7 @@ impl BlackbirdApp {
         cc: &eframe::CreationContext<'_>,
         screenshot_out: Option<PathBuf>,
         run_path: Option<PathBuf>,
+        scene_path: Option<PathBuf>,
     ) -> Self {
         if let Some(render_state) = &cc.wgpu_render_state {
             let res = ViewportRenderResources::new(&render_state.device, render_state.target_format);
@@ -100,13 +93,16 @@ impl BlackbirdApp {
         let (snap, demo_scene) = first_flight_snapshot();
         let mut app = Self {
             run: None,
+            matched_scene: None,
+            geometry_is_demo: true,
+            snapshot_version: 1,
+            scene_path: scene_path.clone(),
             demo_scene,
             camera: OrbitCamera::default(),
             show_streamlines: true,
             show_slice: true,
             show_wireframe: false,
             show_contour: true,
-            show_run_streamlines: true,
             snapshot: snap,
             logs: vec!["Opened Blackbird viewport. No run file open; showing the first-flight scene (display mesh only, no solve).".to_string()],
             hover_hit: None,
@@ -135,22 +131,82 @@ impl BlackbirdApp {
             Ok(run) => {
                 let rid = run.receipt.run_id.clone();
                 let cp = run.cp_surface.len();
-                let st = run.streamlines.len();
                 self.logs.push(format!(
-                    "Opened run {} from {} (solver {}, Cp points {}, streamline points {})",
+                    "Opened run {} from {} (solver {}, Cp points {})",
                     rid,
                     path.display(),
                     run.receipt.solver,
-                    cp,
-                    st
+                    cp
                 ));
-                self.run = Some(run);
+                self.apply_run(run);
             }
             Err(e) => {
                 self.logs
                     .push(format!("Could not open run file {}: {e}", path.display()));
             }
         }
+    }
+
+    /// Shows an opened run in the 3D view and the scene panel.
+    ///
+    /// When the case behind the run is found by receipt hash and
+    /// carries an airfoil, the 3D view is rebuilt from that
+    /// airfoil plus the run's saved Cp values. Panel runs show
+    /// their saved values; other runs show that case geometry with
+    /// Cp 0. When no case is found, or the case has no airfoil,
+    /// the last geometry stays and the panel says so in plain
+    /// words. No solve is run here.
+    fn apply_run(&mut self, run: SavedRun) {
+        let matched = find_scene_by_hash(&run.receipt.scene_hash, self.scene_path.as_deref());
+        let (scene_opt, geometry_note) = match &matched {
+            Some(m) => {
+                let scene = m.scene.clone();
+                match resolve_airfoil(&scene, &m.base_dir) {
+                    Ok(foil) => {
+                        self.snapshot_version += 1;
+                        let cp_pairs: Vec<(f64, f64)> =
+                            run.cp_surface.iter().map(|p| (p.x, p.cp)).collect();
+                        let alpha = run.alpha_deg.unwrap_or(0.0);
+                        let cl = run.receipt.headline_coefficients.cl;
+                        let snap = Arc::new(build_display_snapshot(
+                            self.snapshot_version,
+                            &foil,
+                            &cp_pairs,
+                            alpha,
+                            cl,
+                            2.0,
+                            12,
+                        ));
+                        let n = run.cp_surface.len();
+                        self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                        self.snapshot = snap;
+                        self.geometry_is_demo = false;
+                        let note = if n > 0 {
+                            format!(
+                                "3D view shows this run: saved Cp ({n} points) on {} from the matched case.",
+                                foil.name
+                            )
+                        } else {
+                            format!(
+                                "3D view shows {} from the matched case. This run saved no surface data.",
+                                foil.name
+                            )
+                        };
+                        (Some(scene), note)
+                    }
+                    Err(reason) => (Some(scene), format!("Could not load case geometry: {reason}")),
+                }
+            }
+            None => (None, "3D geometry is not part of this run.".to_string()),
+        };
+        self.logs.push(geometry_note);
+        if matched.is_some() && run.cp_surface.is_empty() {
+            self.logs.push(
+                "This run saved no surface pressure data (panel runs only).".to_string(),
+            );
+        }
+        self.matched_scene = scene_opt;
+        self.run = Some(run);
     }
 
     /// The receipt shown in the case tree: the saved run's receipt,
@@ -170,13 +226,22 @@ impl eframe::App for BlackbirdApp {
             ui.separator();
             // Case tree: scene, solver, results. Units on every field.
             ui.label("Scene");
-            let op = &self.demo_scene.operating_point;
-            ui.label(format!("  {} (solver {})", self.demo_scene.case_name, self.demo_scene.solver.name()));
-            ui.label(format!("  Alpha {:.2} deg | Re {:.2} | Mach {:.2} | n_crit {:.1}", op.angle_of_attack_deg, op.reynolds_number, op.mach, op.n_crit));
-            if let Some(run) = &self.run {
-                ui.label(format!("  Run file: {}", run.source));
-            } else {
-                ui.label("  Run file: none open");
+            match &self.run {
+                Some(run) => {
+                    for line in scene_lines(run, self.matched_scene.as_ref()) {
+                        ui.label(line);
+                    }
+                    if self.geometry_is_demo {
+                        ui.label("  3D geometry is not part of this run.");
+                    }
+                    ui.label(format!("  Run file: {}", run.source));
+                }
+                None => {
+                    let op = &self.demo_scene.operating_point;
+                    ui.label(format!("  {} (solver {})", self.demo_scene.case_name, self.demo_scene.solver.name()));
+                    ui.label(format!("  Alpha {:.2} deg | Re {:.2} | Mach {:.2} | n_crit {:.1}", op.angle_of_attack_deg, op.reynolds_number, op.mach, op.n_crit));
+                    ui.label("  Run file: none open");
+                }
             }
             ui.separator();
             ui.label("Open a saved run");
@@ -204,11 +269,10 @@ impl eframe::App for BlackbirdApp {
             }
             ui.separator();
             ui.label("View");
-            ui.checkbox(&mut self.show_streamlines, "Streamlines (RK2 quads)");
-            ui.checkbox(&mut self.show_slice, "Mid-span velocity slice");
+            ui.checkbox(&mut self.show_streamlines, "Display streamlines (RK2 quads)");
+            ui.checkbox(&mut self.show_slice, "Display mid-span slice");
             ui.checkbox(&mut self.show_wireframe, "Wireframe");
             ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
-            ui.checkbox(&mut self.show_run_streamlines, "Streamlines (saved run)");
             if ui.button("Frame Model (F)").clicked() {
                 self.camera.frame_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
             }
@@ -221,38 +285,25 @@ impl eframe::App for BlackbirdApp {
 
         egui::Panel::bottom("results_panel").default_size(180.0).show(ui, |ui| {
             ui.columns(2, |cols| {
-                cols[0].heading("Saved run: Cp and streamlines");
-                if self.show_contour || self.show_run_streamlines {
-                    let mut drew = false;
-                    if self.show_contour {
-                        if let Some(run) = &self.run {
-                            if !run.cp_surface.is_empty() {
-                                let pts: PlotPoints<'_> =
-                                    run.cp_surface.iter().map(|p| [p.x, p.cp]).collect();
-                                Plot::new("cp_plot").height(135.0).show(&mut cols[0], |plot_ui| {
-                                    plot_ui.line(Line::new("Cp", pts));
-                                });
-                                drew = true;
-                            }
+                cols[0].heading("Saved run: Cp");
+                if self.show_contour {
+                    match &self.run {
+                        Some(run) if !run.cp_surface.is_empty() => {
+                            let pts: PlotPoints<'_> =
+                                run.cp_surface.iter().map(|p| [p.x, p.cp]).collect();
+                            Plot::new("cp_plot").height(135.0).show(&mut cols[0], |plot_ui| {
+                                plot_ui.line(Line::new("Cp", pts));
+                            });
                         }
-                    }
-                    if self.show_run_streamlines {
-                        if let Some(run) = &self.run {
-                            if !run.streamlines.is_empty() {
-                                let pts: PlotPoints<'_> =
-                                    run.streamlines.iter().map(|p| [p.x, p.y]).collect();
-                                Plot::new("stream_plot").height(135.0).show(&mut cols[0], |plot_ui| {
-                                    plot_ui.line(Line::new("streamline", pts));
-                                });
-                                drew = true;
-                            }
+                        Some(_) => {
+                            cols[0].label("No saved surface data in this run (panel runs only).");
                         }
-                    }
-                    if !drew {
-                        cols[0].label("No saved surface data in this run (panel runs only).");
+                        None => {
+                            cols[0].label("No run open. Open a saved run to see its Cp plot.");
+                        }
                     }
                 } else {
-                    cols[0].label("Contour and streamline views are off.");
+                    cols[0].label("Contour view is off.");
                 }
                 cols[1].heading("Run receipt & Logs");
                 egui::ScrollArea::vertical().max_height(135.0).show(&mut cols[1], |ui| {
@@ -438,6 +489,7 @@ fn crc32(data: &[u8]) -> u32 {
 fn main() -> eframe::Result<()> {
     let mut screenshot_out = None;
     let mut run_path = None;
+    let mut scene_path = None;
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--screenshot-out") {
         if let Some(p) = args.get(pos + 1) {
@@ -449,6 +501,11 @@ fn main() -> eframe::Result<()> {
             run_path = Some(PathBuf::from(p));
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--scene") {
+        if let Some(p) = args.get(pos + 1) {
+            scene_path = Some(PathBuf::from(p));
+        }
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 650.0]),
@@ -457,7 +514,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Project Blackbird — 3D Aerodynamics Viewport",
         options,
-        Box::new(move |cc| Ok(Box::new(BlackbirdApp::new(cc, screenshot_out, run_path)))),
+        Box::new(move |cc| Ok(Box::new(BlackbirdApp::new(cc, screenshot_out, run_path, scene_path)))),
     )
 }
 
