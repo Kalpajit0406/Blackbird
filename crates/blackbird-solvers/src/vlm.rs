@@ -186,7 +186,7 @@ pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
     for j in 0..cfg.n_span {
         let y_mid = span_y[j];
         let mut w_trefftz = 0.0_f64;
-        for k in 0..cfg.n_span {
+        for (k, gamma_k) in span_gamma.iter().enumerate() {
             let y1 = -half_b + (k as f64) * dy;
             let y2 = y1 + dy;
             let mut dw = (1.0 / (y_mid - y1) - 1.0 / (y_mid - y2)) / (4.0 * std::f64::consts::PI);
@@ -195,7 +195,7 @@ pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
                 let d2 = (y_mid - y2).powi(2) + (2.0 * h).powi(2);
                 dw -= ((y_mid - y1) / d1 - (y_mid - y2) / d2) / (4.0 * std::f64::consts::PI);
             }
-            w_trefftz += span_gamma[k] * dw;
+            w_trefftz += gamma_k * dw;
         }
         total_drag_i += span_gamma[j] * w_trefftz * dy;
     }

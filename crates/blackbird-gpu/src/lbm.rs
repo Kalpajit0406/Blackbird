@@ -64,9 +64,9 @@ pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpu
     let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
 
     let mut f_init = vec![0.0_f32; 19 * n_cells];
-    for q in 0..19 {
+    for (q, w) in W19.iter().enumerate() {
         let off = q * n_cells;
-        f_init[off..off + n_cells].fill(W19[q]);
+        f_init[off..off + n_cells].fill(*w);
     }
     let mut flags = vec![0u32; n_cells];
     for z in 0..nz as usize {

@@ -85,7 +85,7 @@ pub fn solve_lbm_poiseuille_cpu(nx: usize, ny: usize, nz: usize, steps: usize, o
 
     let mut ux_prof = vec![0.0_f64; ny];
     for (y, u_out) in ux_prof.iter_mut().enumerate().take(ny - 1).skip(1) {
-        let idx = (ny * nx / 2).min(0) + y * nx + nx / 2;
+        let idx = y * nx + nx / 2;
         let mut rho = 0.0_f64;
         let mut ux = 0.0_f64;
         for q in 0..19 {

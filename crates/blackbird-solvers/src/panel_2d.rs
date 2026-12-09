@@ -531,6 +531,32 @@ fn march_one_side(
     }
 }
 
+/// Precomputed Falkner-Skan e^N stability table `(H, log10(Re_crit), dN/dRe_theta)`.
+fn falkner_skan_en_lookup(h: f64) -> (f64, f64) {
+    const TABLE: [(f64, f64, f64); 7] = [
+        (2.10, 3.85, 0.0055),
+        (2.30, 3.25, 0.0075),
+        (2.59, 2.72, 0.0115), // Blasius
+        (2.85, 2.38, 0.0170),
+        (3.15, 2.10, 0.0250),
+        (3.50, 1.88, 0.0340),
+        (4.00, 1.65, 0.0480),
+    ];
+    if h <= TABLE[0].0 {
+        return (10.0_f64.powf(TABLE[0].1), TABLE[0].2);
+    }
+    for w in TABLE.windows(2) {
+        if h <= w[1].0 {
+            let t = (h - w[0].0) / (w[1].0 - w[0].0);
+            let log_re = w[0].1 + t * (w[1].1 - w[0].1);
+            let slope = w[0].2 + t * (w[1].2 - w[0].2);
+            return (10.0_f64.powf(log_re), slope);
+        }
+    }
+    let last = TABLE[TABLE.len() - 1];
+    (10.0_f64.powf(last.1), last.2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,28 +621,3 @@ mod tests {
     }
 }
 
-/// Precomputed Falkner-Skan e^N stability table `(H, log10(Re_crit), dN/dRe_theta)`.
-fn falkner_skan_en_lookup(h: f64) -> (f64, f64) {
-    const TABLE: [(f64, f64, f64); 7] = [
-        (2.10, 3.85, 0.0055),
-        (2.30, 3.25, 0.0075),
-        (2.59, 2.72, 0.0115), // Blasius
-        (2.85, 2.38, 0.0170),
-        (3.15, 2.10, 0.0250),
-        (3.50, 1.88, 0.0340),
-        (4.00, 1.65, 0.0480),
-    ];
-    if h <= TABLE[0].0 {
-        return (10.0_f64.powf(TABLE[0].1), TABLE[0].2);
-    }
-    for w in TABLE.windows(2) {
-        if h <= w[1].0 {
-            let t = (h - w[0].0) / (w[1].0 - w[0].0);
-            let log_re = w[0].1 + t * (w[1].1 - w[0].1);
-            let slope = w[0].2 + t * (w[1].2 - w[0].2);
-            return (10.0_f64.powf(log_re), slope);
-        }
-    }
-    let last = TABLE[TABLE.len() - 1];
-    (10.0_f64.powf(last.1), last.2)
-}
