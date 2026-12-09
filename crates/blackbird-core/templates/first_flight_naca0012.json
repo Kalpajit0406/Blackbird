@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "first_flight_naca0012",
+  "seed": 0,
+  "airfoil": {
+    "code": "0012",
+    "kind": "naca4"
+  },
+  "solver": {
+    "kind": "panel2d"
+  },
+  "operating_point": {
+    "angle_of_attack_deg": 4.0,
+    "mach": 0.0,
+    "n_crit": 9.0,
+    "reynolds_number": 1000000.0
+  },
+  "atmosphere": {
+    "geometric_altitude_m": 0.0,
+    "pressure_altitude_m": 0.0,
+    "temperature_offset_k": 0.0
+  }
+}

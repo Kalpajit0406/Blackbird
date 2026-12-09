@@ -146,7 +146,7 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 
 | Crate | Contents |
 |---|---|
-| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + ΔISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers) |
+| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + ΔISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary) |
 | `blackbird-cad` | STL intake via `stl_io`; mandatory validation; writes `<name>.validation.json` beside the STL (`load_and_validate_stl` in `src/lib.rs`) |
 | `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + `lbm_d3q19.wgsl`) |
@@ -216,7 +216,9 @@ units are never guessed), `script check|fmt <file.rn>`,
 NACA 0012 and 2412 polars against `cases/*/xfoil_ref.json`
 (`Cl` within 3%, `Cd` within 10%, full sweep < 5 s) and exits non-zero
 on any failure. `run` on a scene prints `{receipt, results}` with the
-panel result, NeuralFoil cross-check, and atmosphere state.
+panel result, NeuralFoil cross-check, and atmosphere state. `scene
+validate` runs the pre-flight checker (`blackbird-core::preflight`) and
+prints `valid` plus the report; it exits non-zero when blockers exist.
 
 ### MCP server (`blackbird-mcp`, stdio JSON-RPC)
 
@@ -326,14 +328,25 @@ Full table: `docs/VALIDATION_GATES.md`. Phase 0 gates:
   `Cl` vs published 1.95 (12%), RANS separation present with drag in
   0.01..=1.5 and headline `cl=cm=0`, `attached_flow=false`, CPU LBM
   Poiseuille profile (3%). Plus contracts: a panel scene without an
-  airfoil fails with `MissingAirfoil`; a repeat run hashes the same.
+  airfoil fails at preflight with `missing_airfoil`; a panel scene with
+  Reynolds number 0.0 fails at preflight with `bad_reynolds`; a repeat
+  run hashes the same.
   `verify` reports `phase_0_all_green` (canonical + XFoil gates,
   unchanged shape for old consumers) and `all_green` (phase 0 plus
   scene cases plus the GPU bench smoke check). The GPU bench is
   adapter-level only (`blackbird-solvers` cannot depend on
   `blackbird-gpu`); `verify` runs a tiny 32^3 bench as a smoke check
   ("ran and reported MLUPS" only, never a validated flow solve, and a
-  failure is reported, not hidden).
+  failure is reported, not hidden). When no GPU adapter exists, the bench
+  is reported as skipped (`checked=false`, `skipped=true`, with the
+  reason) and does not block `all_green`; a bench failure with an adapter
+  present still fails the gate.
+- Pre-flight (`blackbird-core::preflight`): blockers are missing airfoil
+  for panel, non-positive or non-finite Reynolds number, Mach outside
+  [0, 1), non-positive Ncrit, and non-finite angle of attack; the only
+  warning is alpha outside the -5..10 degree verified band. `scene
+  validate` prints the report; `run_scene` admits only blocker-free
+  scenes (first blocker, as `SceneRunError::Preflight`).
 - VRAM governor refusal demonstrated on an oversize lattice.
 - `cargo test --workspace --locked` and clippy `-D warnings` clean.
 
@@ -397,14 +410,15 @@ deploy/systemd/blackbird-d.service  stale unit; no matching binary (Section 10)
   files parse unchanged and keep their hash (the field is not written
   when default). Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`,
   `rans`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`.
-- `airfoil` is now optional. Panel scenes fail with a clear error when
-  it is missing. VLM, RANS, and LBM scenes need no airfoil.
+- `airfoil` is now optional. Panel scenes fail at preflight
+  (`missing_airfoil`) when it is missing. VLM, RANS, and LBM scenes need no airfoil.
 - `RunReceipt.solver` names the solver. Old receipts default to
   `panel_2d`.
 - `blackbird_solvers::run_scene(scene, project_root)` is the one CPU
   dispatch. CLI `run`, the daemon queue, and the script host all call
-  it. It loads the airfoil, runs the solver, and builds the receipt and
-  results JSON. Results JSON keeps `panel_2d`/`neuralfoil` keys for
+  it. It runs the pre-flight checker first (blockers fail the run with
+  the first blocker's code and message), then loads the airfoil, runs
+  the solver, and builds the receipt and results JSON. Results JSON keeps `panel_2d`/`neuralfoil` keys for
   panel and adds `solver` plus the native result key.
 - Headline rules: VLM uses CL, induced CD, leading-edge CM. RANS has
   drag only, so headline CL/CM stay zero and `attached_flow` is false;

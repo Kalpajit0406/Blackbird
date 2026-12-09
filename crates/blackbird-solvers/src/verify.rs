@@ -50,6 +50,7 @@ pub fn run_scene_verification(project_root: &Path) -> VerificationReport {
         check_rans(project_root),
         check_lbm_cpu(project_root),
         check_missing_airfoil(project_root),
+        check_preflight_bad_re(project_root),
         check_repeat_hash(project_root),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
@@ -243,20 +244,43 @@ fn check_lbm_cpu(root: &Path) -> CaseVerificationResult {
     }
 }
 
-/// Contract: a panel scene with no airfoil must fail with `MissingAirfoil`.
+/// Contract: a panel scene with no airfoil must fail at preflight with `missing_airfoil`.
 /// Metric code: 0.0 = correct error, 1.0 = anything else.
 fn check_missing_airfoil(root: &Path) -> CaseVerificationResult {
     let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_nofoil","operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#);
     let (measured, details) = match run_scene(&sc, root) {
-        Err(SceneRunError::MissingAirfoil) => (
+        Err(SceneRunError::Preflight { code, .. }) if code == "missing_airfoil" => (
             0.0,
-            "panel scene without airfoil failed with MissingAirfoil, as required".to_string(),
+            "panel scene without airfoil failed at preflight with missing_airfoil, as required".to_string(),
         ),
         Err(e) => (1.0, format!("wrong error variant: {e}")),
         Ok(_) => (1.0, "run_scene unexpectedly succeeded without an airfoil".to_string()),
     };
     CaseVerificationResult {
         name: "Scene Contract Missing Airfoil".to_string(),
+        passed: measured == 0.0,
+        metric_name: "error_variant_code".to_string(),
+        measured_value: measured,
+        tolerance: 0.0,
+        details,
+    }
+}
+
+/// Contract: a panel scene with a valid airfoil but Reynolds number 0.0 must
+/// fail at preflight with `bad_reynolds`.
+/// Metric code: 0.0 = correct error, 1.0 = anything else.
+fn check_preflight_bad_re(root: &Path) -> CaseVerificationResult {
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_preflight_bad_re","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":0.0}}"#);
+    let (measured, details) = match run_scene(&sc, root) {
+        Err(SceneRunError::Preflight { code, .. }) if code == "bad_reynolds" => (
+            0.0,
+            "panel scene with Reynolds number 0.0 failed at preflight with bad_reynolds, as required".to_string(),
+        ),
+        Err(e) => (1.0, format!("wrong error variant: {e}")),
+        Ok(_) => (1.0, "run_scene unexpectedly succeeded with Reynolds number 0.0".to_string()),
+    };
+    CaseVerificationResult {
+        name: "Scene Contract Preflight Bad Re".to_string(),
         passed: measured == 0.0,
         metric_name: "error_variant_code".to_string(),
         measured_value: measured,
@@ -448,6 +472,22 @@ mod tests {
     fn scene_gate_can_say_no() {
         let c = check_vlm(&root(), 1e-9);
         assert!(!c.passed, "impossible tolerance must fail, got measured={}", c.measured_value);
+    }
+
+    #[test]
+    fn first_flight_naca0012_template_runs_deterministically() {
+        let sc = CaseScene::first_flight_naca0012_scene()
+            .expect("bundled first-flight template must parse");
+        assert!(CaseScene::first_flight_naca0012_json().contains("\"panel2d\""));
+        let root = root();
+        let first = run_scene(&sc, &root).expect("first flight run should succeed");
+        let second = run_scene(&sc, &root).expect("first flight run should succeed");
+        assert_eq!(first.receipt.results_hash, second.receipt.results_hash);
+        let cl = first.receipt.headline_coefficients.cl;
+        assert!(
+            cl.is_finite() && cl > 0.0,
+            "lift coefficient must be finite and positive, got {cl}"
+        );
     }
 
     fn root() -> std::path::PathBuf {

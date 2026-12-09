@@ -294,6 +294,16 @@ impl CaseScene {
         Ok(serde_json::from_value(val)?)
     }
 
+    /// Bundled "First flight" template scene for a NACA 0012 airfoil.
+    pub fn first_flight_naca0012_json() -> &'static str {
+        include_str!("../templates/first_flight_naca0012.json")
+    }
+
+    /// Parsed bundled "First flight" template scene for a NACA 0012 airfoil.
+    pub fn first_flight_naca0012_scene() -> Result<Self, SceneError> {
+        CaseScene::from_json_str(Self::first_flight_naca0012_json())
+    }
+
     /// Canonical SHA-256 hex digest of the serialized scene.
     pub fn canonical_hash(&self) -> Result<String, SceneError> {
         let bytes = serde_json::to_vec(self)?;

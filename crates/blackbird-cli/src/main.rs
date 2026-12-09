@@ -454,13 +454,22 @@ fn cmd_scene_validate(case_file: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(case_file)?;
     let scene = CaseScene::from_json_str(&raw)?;
     let hash = scene.canonical_hash()?;
+    let report = blackbird_core::preflight(&scene);
+    let first_blocker = report
+        .blockers
+        .first()
+        .map(|blocker| (blocker.code.clone(), blocker.message.clone()));
     let out = serde_json::json!({
-        "valid": true,
+        "valid": report.ok,
         "schema_version": scene.schema_version,
         "case_name": scene.case_name,
         "scene_hash": hash,
+        "preflight": report,
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
+    if let Some((code, message)) = first_blocker {
+        anyhow::bail!("preflight blocker {code}: {message}");
+    }
     Ok(())
 }
 
@@ -564,6 +573,7 @@ fn cmd_verify() -> Result<()> {
     // GPU bench smoke check (adapter level only; solvers cannot call gpu).
     // A tiny grid keeps verify fast. Success means "ran and reported MLUPS",
     // not a validated flow solve. Failure is reported, never faked as a pass.
+    // NoAdapter is skipped (checked=false, skipped=true), not a failure.
     let gpu_bench = match blackbird_gpu::run_lbm_gpu_bench(32, 32, 32, 5) {
         Ok(b) => serde_json::json!({
             "checked": true,
@@ -572,6 +582,12 @@ fn cmd_verify() -> Result<()> {
             "mlups": b.mlups,
             "note": "benchmark smoke check only; not a validated body-flow solve",
         }),
+        Err(blackbird_gpu::GpuError::NoAdapter) => serde_json::json!({
+            "checked": false,
+            "skipped": true,
+            "reason": "no suitable GPU adapter found via wgpu",
+            "note": "bench was not run because this machine has no GPU adapter",
+        }),
         Err(e) => serde_json::json!({
             "checked": true,
             "passed": false,
@@ -579,7 +595,7 @@ fn cmd_verify() -> Result<()> {
             "note": "adapter-level only; see lbm-bench command",
         }),
     };
-    let gpu_ok = gpu_bench["passed"].as_bool().unwrap_or(false);
+    let gpu_ok = gpu_bench["passed"].as_bool().unwrap_or(false) || gpu_bench["skipped"].as_bool().unwrap_or(false);
 
     let phase_0_all_green = canonical.all_passed && all_airfoils_ok;
     let all_green = phase_0_all_green && scene_verification.all_passed && gpu_ok;

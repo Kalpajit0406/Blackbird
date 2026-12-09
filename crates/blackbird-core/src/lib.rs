@@ -7,6 +7,7 @@
 pub mod airfoil;
 pub mod atmosphere;
 pub mod governor;
+pub mod preflight;
 pub mod scene;
 
 pub use airfoil::{Airfoil, CstAirfoil};
@@ -17,3 +18,4 @@ pub use scene::{
     RansModelChoice, RansParams, RunReceipt, SceneError, SolverChoice, UnsteadyParams, WingConfig,
 };
 pub use scene::{AirfoilSource, sha256_hex};
+pub use preflight::{PreflightIssue, PreflightReport, preflight};

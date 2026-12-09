@@ -30,8 +30,8 @@ pub enum SceneRunError {
     SceneHash(String),
     #[error("atmosphere failed: {0}")]
     Atmosphere(String),
-    #[error("panel_2d scene needs an airfoil, but the scene has none")]
-    MissingAirfoil,
+    #[error("preflight blocker {code}: {message}")]
+    Preflight { code: String, message: String },
     #[error("reading UIUC .dat file '{path}': {source}")]
     ReadDat { path: String, source: std::io::Error },
     #[error("airfoil load failed: {0}")]
@@ -121,6 +121,18 @@ pub fn run_scene(
     scene: &CaseScene,
     project_root: &Path,
 ) -> Result<SceneRunOutput, SceneRunError> {
+    let report = blackbird_core::preflight(scene);
+    if !report.ok {
+        let first = report
+            .blockers
+            .first()
+            .expect("a failed preflight report must contain at least one blocker");
+        return Err(SceneRunError::Preflight {
+            code: first.code.clone(),
+            message: first.message.clone(),
+        });
+    }
+
     let scene_hash = scene
         .canonical_hash()
         .map_err(|e| SceneRunError::SceneHash(e.to_string()))?;
@@ -139,7 +151,10 @@ pub fn run_scene(
 
     let (mut results, headline, residual) = match &scene.solver {
         SolverChoice::Panel2d => {
-            let source = scene.airfoil.as_ref().ok_or(SceneRunError::MissingAirfoil)?;
+            let source = scene
+                .airfoil
+                .as_ref()
+                .expect("preflight guarantees an airfoil");
             let foil = load_airfoil(source, project_root)?;
             let cfg = Panel2dConfig {
                 reynolds: scene.operating_point.reynolds_number,
@@ -398,13 +413,16 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_panel_without_airfoil_fails_loudly() {
+    fn dispatch_panel_without_airfoil_fails_at_preflight() {
         let scene = CaseScene::from_json_str(
             r#"{"schema_version":"0.1.0","case_name":"nofoil","operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#,
         )
         .unwrap();
         let err = run_scene(&scene, &root()).unwrap_err();
-        assert!(matches!(err, SceneRunError::MissingAirfoil), "{err}");
+        assert!(
+            matches!(&err, SceneRunError::Preflight { code, .. } if code.as_str() == "missing_airfoil"),
+            "{err}"
+        );
     }
 
     #[test]
