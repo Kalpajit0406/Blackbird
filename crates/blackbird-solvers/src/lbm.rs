@@ -148,10 +148,10 @@ impl LbmPoiseuilleStepper {
             let idx = y * nx + nx / 2;
             let mut rho = 0.0_f64;
             let mut ux = 0.0_f64;
-            for q in 0..19 {
+            for (q, &cx_q) in CX.iter().enumerate() {
                 let fq = self.f_in[q * n_cells + idx];
                 rho += fq;
-                ux += fq * CX[q] as f64;
+                ux += fq * cx_q as f64;
             }
             *u_out = (ux + 0.5 * self.body_fx) / rho.max(1e-6);
         }

@@ -49,3 +49,10 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
 - **Phase 5**: SDOF harmonic resonance (`2%`) & transmissibility (`3%`), cantilever base excitation (`3%`), Miles random PSD (`5%`), Newmark-β free damped decay (`3%`).
 - **Phase 6**: Elastic sphere Hertz drop test (`5%`), Taylor impact rod (`5%`), DEM wall contact + Archard wear, one-way DPM Stokes trajectory (`2%`).
 - **Phase 7**: SIMP MBB topology optimization (`>= 30%` compliance reduction, `vol_frac = 0.50 +- 0.01`), cantilever sizing + Legacy VTK export.
+
+## Measured today: Live Real-Time (`blackbird-live`, 10 gates in `verify` -> `live_all_green`)
+- **Phase L0**: `poiseuille_live_steps` (L2 <= 3% at steps 1000/1500, mass conservation), `live_monitor_determinism` (`0.0` diff across 60 steps + mid-run BC).
+- **Phase L1**: `cylinder_re100_live` (GPU LBM `384x256x1` Re=100 Strouhal `St = 0.20 +- 0.015`, online shedding + Q-criterion/LIC/particles/streaklines).
+- **Phase L2**: `uvlm_settled_matches_vlm` (settled `CL` within 5% of steady VLM), `uvlm_aoa_step_continuous` (4->8 deg step response continuous and settles within 5%).
+- **Phase L3**: `cantilever_live_newmark` (constant-`dt` single `faer` LU factorization, settled `delta = 1.60 mm` and `sigma_max = 24.0 MPa` within 1%, `<= 1.0 ms/step` release), `hertz_sphere_contact` (`sigma_zz = 2798.3 MPa` within 1%, `a = 10.0 mm`, `F = 586.08 kN`).
+- **Phase L5**: `paris_crack_growth_live` (incremental `da/dN` vs closed-form integration <= 1%), `miner_fatigue_live` (two-block Palmgren-Miner `D = 1.000` within `1e-6`), `pod_rom_convex_hull` (in-hull L2 `<= 1e-4`, out-of-hull flagged `"ROM — unverified"`).

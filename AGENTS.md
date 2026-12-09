@@ -534,3 +534,13 @@ steps below use outside programs, not a linked kernel.
 Nothing in this section is built. Do not mark any row done without
 its gate passing on the Dell host through `blackbird verify` or the
 matching test.
+
+## 17. Live Real-Time Tier (`blackbird-live`, Phases L0–L5)
+
+`crates/blackbird-live` provides the `LiveStepper` trait (`step()`, `apply_parameter_update()`), bounded `sync_channel` solver-to-UI transport, `LiveHandle`, and 10 verification gates (`live_all_green` in `blackbird verify`):
+- **L0**: `PoiseuilleLiveStepper` + `LiveHandle` (`Run/Pause/Step/Speed`) + deterministic mid-run BC log.
+- **L1**: `CylinderLiveStepper` (`blackbird-gpu::cylinder_lbm` WGSL + CPU Rayon fallback, `384x256x1` Re=100 vortex shedding, Strouhal, Q-criterion, LIC, particles, streaklines).
+- **L2**: `UvlmWingStepper` (precomputed `faer` bound-AIC LU, trailing-edge wake ring shedding & convection, live AoA & gust BCs).
+- **L3**: `NewmarkCantileverStepper` (constant-`dt` single `faer` LU factorization, live tip load BC) + `hertz_two_spheres_step`.
+- **L4**: `blackbird-ui` live mode selector (`Poiseuille`, `Cylinder GPU LBM`, `UVLM Wing`, `Newmark Cantilever`), value-BC sliders, restart-labelled mode/geometry switch, offscreen 4x MSAA + `Depth24Plus` Z-buffer, lit normal shading, `Viridis`/`Turbo`/`Blue-White-Red` colormaps, section clip plane, ground grid & axes triad, and permanent fidelity + real-time ratio banner.
+- **L5**: `ParisCrackStepper` (slow-rate `da/dN` re-solve), `MinerFatigueStepper` (cycle-resolved Palmgren-Miner damage), and `PodRomPreview` (`faer` SVD + convex-hull guard flagging out-of-hull queries as `"ROM — unverified"`).
