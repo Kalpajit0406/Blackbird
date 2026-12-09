@@ -56,3 +56,7 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
 - **Phase L2**: `uvlm_settled_matches_vlm` (settled `CL` within 5% of steady VLM), `uvlm_aoa_step_continuous` (4->8 deg step response continuous and settles within 5%).
 - **Phase L3**: `cantilever_live_newmark` (constant-`dt` single `faer` LU factorization, settled `delta = 1.60 mm` and `sigma_max = 24.0 MPa` within 1%, `<= 1.0 ms/step` release), `hertz_sphere_contact` (`sigma_zz = 2798.3 MPa` within 1%, `a = 10.0 mm`, `F = 586.08 kN`).
 - **Phase L5**: `paris_crack_growth_live` (incremental `da/dN` vs closed-form integration <= 1%), `miner_fatigue_live` (two-block Palmgren-Miner `D = 1.000` within `1e-6`), `pod_rom_convex_hull` (in-hull L2 `<= 1e-4`, out-of-hull flagged `"ROM — unverified"`).
+
+## Measured today: Tier detection (Phase 1 Step 3, in `verify` -> `tier_all_green`)
+- `blackbird tier` prints the one-line banner to stderr (`Tier: <tier> - <adapter> (<budget> MB budget, FP16 <yes|no>) - <note>`) and JSON to stdout.
+- `tier_verification` checks: banner is one line, names the tier and adapter, is deterministic across two calls; demo whitelist admits `panel_2d`, `vlm`, `propwash`, `unsteady`, `rans`, `lbm_poiseuille_cpu` and excludes `gpu_lbm_bench` (benchmark-only).

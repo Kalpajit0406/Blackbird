@@ -217,6 +217,7 @@ Subcommands: `run <scene.json | script.rn> [--scene S] [--seed N]`,
 `scene validate <file>`, `cad validate <stl|ply|obj|3mf> --units <flag>` (required;
 units are never guessed), `script check|fmt <file.rn>`,
 `gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
+`tier` (detect the hardware tier, print the one-line banner to stderr and JSON to stdout),
 `weather --lat .. --lon .. [--out-dir data]`, `vlm`, `propwash`,
 `lbm-bench [--dim 128] [--steps 40]`, `unsteady`, and `verify`.
 
@@ -407,6 +408,7 @@ Full table: `docs/VALIDATION_GATES.md`. Phase 0 gates:
   scenes (first blocker, as `SceneRunError::Preflight`).
 - VRAM governor refusal demonstrated on an oversize lattice.
 - `cargo test --workspace --locked` and clippy `-D warnings` clean.
+- Tier detection (`blackbird tier`, `tier_verification` in `verify` -> `tier_all_green`): the one-line banner names the detected tier, adapter, governor budget and FP16 support, is deterministic across two calls, and the demo whitelist admits every solver except `gpu_lbm_bench` (benchmark-only).
 
 ## 12. Code conventions
 

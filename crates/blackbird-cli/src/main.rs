@@ -10,8 +10,8 @@ use blackbird_cad::{
     load_and_validate_mesh,
 };
 use blackbird_core::scene::sha256_hex;
-use blackbird_core::{Airfoil, CaseScene};
-use blackbird_gpu::{probe_gpu, validate_lattice_budget};
+use blackbird_core::{Airfoil, CaseScene, HardwareTier};
+use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::verify::run_live_verification;
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
@@ -90,6 +90,8 @@ enum Commands {
         #[arg(long, default_value_t = 55)]
         bytes_per_cell: u64,
     },
+    /// Detect the hardware tier and print the one-line banner
+    Tier,
     /// Import real weather from Open-Meteo and freeze to data/ with provenance
     Weather {
         #[arg(long)]
@@ -345,6 +347,7 @@ fn main() -> Result<()> {
             check_dims,
             bytes_per_cell,
         } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell),
+        Commands::Tier => cmd_tier(),
         Commands::Weather { lat, lon, out_dir } => {
             let wx = blackbird_data::import_open_meteo(lat, lon)?;
             let path = blackbird_data::freeze_weather_to_dir(&out_dir, &wx)?;
@@ -753,6 +756,119 @@ fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
     Ok(())
 }
 
+fn cmd_tier() -> Result<()> {
+    let report = probe_gpu()?;
+    let banner = tier_banner(&report);
+    eprintln!("{banner}");
+    let tier = match report.chosen_tier {
+        HardwareTier::DiscreteGpu => "discrete_gpu",
+        HardwareTier::IntegratedGpu => "integrated_gpu",
+        HardwareTier::CpuFallback => "cpu_fallback",
+        HardwareTier::SoftwareFallback => "software_fallback",
+    };
+    let out = serde_json::json!({
+        "tier": tier,
+        "adapter": report.name,
+        "supports_f16": report.supports_f16,
+        "governor_limit_mb": report.governor_limit_mb,
+        "os_pool_mb": report.os_pool_mb,
+        "banner": banner,
+        "demo_eligible_solvers": blackbird_core::scene::SolverChoice::demo_eligible_solver_names(),
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn tier_verification() -> serde_json::Value {
+    let report = match probe_gpu() {
+        Ok(report) => report,
+        Err(e) => {
+            return serde_json::json!({
+                "checked": false,
+                "all_passed": false,
+                "error": e.to_string(),
+            });
+        }
+    };
+    let banner = tier_banner(&report);
+    let banner_second = tier_banner(&report);
+    let tier = match report.chosen_tier {
+        HardwareTier::DiscreteGpu => "discrete_gpu",
+        HardwareTier::IntegratedGpu => "integrated_gpu",
+        HardwareTier::CpuFallback => "cpu_fallback",
+        HardwareTier::SoftwareFallback => "software_fallback",
+    };
+    let sanitized_adapter: String = report
+        .name
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let banner_one_line = !banner.is_empty() && !banner.contains('\n') && !banner.contains('\r');
+    let banner_names_tier = banner.contains(tier);
+    let banner_names_adapter = banner.contains(&sanitized_adapter);
+    let banner_deterministic = banner == banner_second;
+    let whitelist_excludes_bench = !blackbird_core::scene::SolverChoice::GpuLbmBench {
+        lbm: Default::default(),
+    }
+    .is_demo_eligible();
+    let whitelist_includes_panel = blackbird_core::scene::SolverChoice::Panel2d.is_demo_eligible()
+        && blackbird_core::scene::SolverChoice::Vlm {
+            wing: Default::default(),
+        }
+        .is_demo_eligible()
+        && blackbird_core::scene::SolverChoice::Propwash {
+            wing: Default::default(),
+            propeller: Default::default(),
+        }
+        .is_demo_eligible()
+        && blackbird_core::scene::SolverChoice::Unsteady {
+            unsteady: Default::default(),
+        }
+        .is_demo_eligible()
+        && blackbird_core::scene::SolverChoice::Rans {
+            rans: Default::default(),
+        }
+        .is_demo_eligible()
+        && blackbird_core::scene::SolverChoice::LbmPoiseuilleCpu {
+            lbm: Default::default(),
+        }
+        .is_demo_eligible();
+    let eligible_names = blackbird_core::scene::SolverChoice::demo_eligible_solver_names();
+    let eligible_names_exact = eligible_names
+        == vec![
+            "panel_2d",
+            "vlm",
+            "propwash",
+            "unsteady",
+            "rans",
+            "lbm_poiseuille_cpu",
+        ];
+    let all_passed = banner_one_line
+        && banner_names_tier
+        && banner_names_adapter
+        && banner_deterministic
+        && whitelist_excludes_bench
+        && whitelist_includes_panel
+        && eligible_names_exact;
+    serde_json::json!({
+        "checked": true,
+        "tier": tier,
+        "adapter": report.name,
+        "banner": banner,
+        "demo_eligible": eligible_names,
+        "checks": {
+            "banner_one_line": banner_one_line,
+            "banner_names_tier": banner_names_tier,
+            "banner_names_adapter": banner_names_adapter,
+            "banner_deterministic": banner_deterministic,
+            "whitelist_excludes_bench": whitelist_excludes_bench,
+            "whitelist_includes_panel": whitelist_includes_panel,
+            "eligible_names_exact": eligible_names_exact,
+        },
+        "all_passed": all_passed,
+    })
+}
+
 fn cmd_verify() -> Result<()> {
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let canonical = run_canonical_verification();
@@ -841,20 +957,25 @@ fn cmd_verify() -> Result<()> {
 
     let phase_0_all_green = canonical.all_passed && all_airfoils_ok;
     let live_all_green = live_verification.all_passed;
+    let tier_verification = tier_verification();
+    let tier_all_green = tier_verification["all_passed"].as_bool().unwrap_or(false);
     let all_green = phase_0_all_green
         && scene_verification.all_passed
         && structures_verification.all_passed
         && live_all_green
+        && tier_all_green
         && gpu_ok;
     let report = serde_json::json!({
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
         "live_all_green": live_all_green,
+        "tier_all_green": tier_all_green,
         "canonical_verification": canonical,
         "airfoil_gates": airfoil_gates,
         "scene_verification": scene_verification,
         "structures_verification": structures_verification,
         "live_verification": live_verification,
+        "tier_verification": tier_verification,
         "gpu_lbm_bench": gpu_bench,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -870,6 +991,8 @@ fn cmd_verify() -> Result<()> {
             "structures"
         } else if !live_all_green {
             "live"
+        } else if !tier_all_green {
+            "tier"
         } else {
             "gpu_lbm_bench"
         };

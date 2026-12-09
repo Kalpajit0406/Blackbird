@@ -226,6 +226,42 @@ impl SolverChoice {
         matches!(self, SolverChoice::Panel2d)
     }
 
+    /// Whether the demo may auto-select this solver. `gpu_lbm_bench` is a
+    /// benchmark, not a case type, so the demo never auto-selects it.
+    pub fn is_demo_eligible(&self) -> bool {
+        !matches!(self, SolverChoice::GpuLbmBench { .. })
+    }
+
+    /// Names of the demo-eligible solvers, in enum order, via `name()`.
+    pub fn demo_eligible_solver_names() -> Vec<&'static str> {
+        [
+            SolverChoice::Panel2d,
+            SolverChoice::Vlm {
+                wing: Default::default(),
+            },
+            SolverChoice::Propwash {
+                wing: Default::default(),
+                propeller: Default::default(),
+            },
+            SolverChoice::Unsteady {
+                unsteady: Default::default(),
+            },
+            SolverChoice::Rans {
+                rans: Default::default(),
+            },
+            SolverChoice::LbmPoiseuilleCpu {
+                lbm: Default::default(),
+            },
+            SolverChoice::GpuLbmBench {
+                lbm: Default::default(),
+            },
+        ]
+        .iter()
+        .filter(|s| s.is_demo_eligible())
+        .map(|s| s.name())
+        .collect()
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             SolverChoice::Panel2d => "panel_2d",
@@ -410,5 +446,39 @@ mod tests {
         let s1 = CaseScene::from_json_str(valid).unwrap();
         let s2 = CaseScene::from_json_str(valid).unwrap();
         assert_eq!(s1.canonical_hash().unwrap(), s2.canonical_hash().unwrap());
+    }
+
+    #[test]
+    fn solver_choice_demo_eligibility() {
+        assert!(SolverChoice::Panel2d.is_demo_eligible());
+        assert!(SolverChoice::Vlm {
+            wing: Default::default()
+        }
+        .is_demo_eligible());
+        assert!(SolverChoice::Propwash {
+            wing: Default::default(),
+            propeller: Default::default()
+        }
+        .is_demo_eligible());
+        assert!(SolverChoice::Unsteady {
+            unsteady: Default::default()
+        }
+        .is_demo_eligible());
+        assert!(SolverChoice::Rans {
+            rans: Default::default()
+        }
+        .is_demo_eligible());
+        assert!(SolverChoice::LbmPoiseuilleCpu {
+            lbm: Default::default()
+        }
+        .is_demo_eligible());
+        assert!(!SolverChoice::GpuLbmBench {
+            lbm: Default::default()
+        }
+        .is_demo_eligible());
+        assert_eq!(
+            SolverChoice::demo_eligible_solver_names(),
+            vec!["panel_2d", "vlm", "propwash", "unsteady", "rans", "lbm_poiseuille_cpu"]
+        );
     }
 }

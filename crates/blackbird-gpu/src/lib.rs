@@ -96,6 +96,28 @@ fn tier_for_device_type(dt: wgpu::DeviceType) -> HardwareTier {
     }
 }
 
+/// Format a GPU probe report as exactly one banner line.
+pub fn tier_banner(report: &GpuAdapterReport) -> String {
+    let adapter_name: String = report
+        .name
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let (tier, note) = match report.chosen_tier {
+        HardwareTier::DiscreteGpu => ("discrete_gpu", "live LBM available"),
+        HardwareTier::IntegratedGpu => ("integrated_gpu", "live LBM available"),
+        HardwareTier::CpuFallback => ("cpu_fallback", "CPU fallback, live LBM on CPU"),
+        HardwareTier::SoftwareFallback => {
+            ("software_fallback", "software fallback, live LBM on CPU")
+        }
+    };
+    let fp16 = if report.supports_f16 { "yes" } else { "no" };
+    format!(
+        "Tier: {} - {} ({} MB budget, FP16 {}) - {}",
+        tier, adapter_name, report.governor_limit_mb, fp16, note
+    )
+}
+
 /// Queries OS system RAM [MB] without external crates.
 pub fn query_system_ram_mb() -> u64 {
     #[cfg(target_os = "linux")]
@@ -497,5 +519,67 @@ mod tests {
                 assert!((c - g).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn tier_banner_discrete_exact() {
+        let report = GpuAdapterReport {
+            chosen_tier: HardwareTier::DiscreteGpu,
+            selection_reason: "test".to_string(),
+            name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+            backend: "Vulkan".to_string(),
+            device_type: "DiscreteGpu".to_string(),
+            driver: "test".to_string(),
+            driver_info: "".to_string(),
+            supports_f16: true,
+            storage_bytes_per_cell: 96,
+            max_buffer_size_bytes: 0,
+            max_storage_buffer_binding_size_bytes: 0,
+            max_compute_invocations_per_workgroup: 0,
+            recommended_chunk_mib: 256,
+            os_pool_mb: 5233,
+            governor_limit_mb: 5000,
+            candidates: vec![],
+        };
+        let banner = tier_banner(&report);
+        assert_eq!(
+            banner,
+            "Tier: discrete_gpu - NVIDIA GeForce RTX 3050 Laptop GPU (5000 MB budget, FP16 yes) - live LBM available"
+        );
+        assert_eq!(tier_banner(&report), tier_banner(&report));
+        assert!(!banner.contains('\n'));
+        assert!(!banner.contains('\r'));
+        assert!(!banner.is_empty());
+    }
+
+    #[test]
+    fn tier_banner_cpu_fallback_exact() {
+        let report = GpuAdapterReport {
+            chosen_tier: HardwareTier::CpuFallback,
+            selection_reason: "test".to_string(),
+            name: "CPU (rayon)".to_string(),
+            backend: "Vulkan".to_string(),
+            device_type: "DiscreteGpu".to_string(),
+            driver: "test".to_string(),
+            driver_info: "".to_string(),
+            supports_f16: false,
+            storage_bytes_per_cell: 96,
+            max_buffer_size_bytes: 0,
+            max_storage_buffer_binding_size_bytes: 0,
+            max_compute_invocations_per_workgroup: 0,
+            recommended_chunk_mib: 256,
+            os_pool_mb: 16384,
+            governor_limit_mb: 1024,
+            candidates: vec![],
+        };
+        let banner = tier_banner(&report);
+        assert_eq!(
+            banner,
+            "Tier: cpu_fallback - CPU (rayon) (1024 MB budget, FP16 no) - CPU fallback, live LBM on CPU"
+        );
+        assert_eq!(tier_banner(&report), tier_banner(&report));
+        assert!(!banner.contains('\n'));
+        assert!(!banner.contains('\r'));
+        assert!(!banner.is_empty());
     }
 }
