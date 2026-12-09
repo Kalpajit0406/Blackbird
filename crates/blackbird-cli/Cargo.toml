@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 blackbird-cad = { path = "../blackbird-cad" }
 blackbird-core = { path = "../blackbird-core" }
+blackbird-data = { path = "../blackbird-data" }
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-script = { path = "../blackbird-script" }
 blackbird-solvers = { path = "../blackbird-solvers" }

@@ -1,0 +1,32 @@
+{
+  "provenance": {
+    "source": "open-meteo.com/v1/forecast",
+    "url": "https://api.open-meteo.com/v1/forecast?latitude=22.5726&longitude=88.3639&hourly=temperature_2m,surface_pressure,wind_speed_10m,wind_direction_10m,wind_speed_1000hPa,wind_speed_850hPa,wind_speed_700hPa,wind_speed_500hPa&forecast_days=1",
+    "fetched_utc": "2026-12-09T00:00",
+    "sha256": "18742a98f419e2222ae1c8e416b996e1b68c21a2d40c6b430905d98a6427702b"
+  },
+  "latitude": 22.5726,
+  "longitude": 88.3639,
+  "surface_temperature_k": 290.95,
+  "surface_pressure_pa": 101260.0,
+  "reference_wind_10m_m_s": 0.9166666666666666,
+  "wind_direction_10m_deg": 264.0,
+  "pressure_levels": [
+    {
+      "pressure_hpa": 1000.0,
+      "wind_speed_m_s": 1.2777777777777777
+    },
+    {
+      "pressure_hpa": 850.0,
+      "wind_speed_m_s": 6.361111111111111
+    },
+    {
+      "pressure_hpa": 700.0,
+      "wind_speed_m_s": 20.88888888888889
+    },
+    {
+      "pressure_hpa": 500.0,
+      "wind_speed_m_s": 28.361111111111107
+    }
+  ]
+}

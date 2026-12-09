@@ -353,21 +353,43 @@ impl ScriptHostState {
         if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return Err(format!("invalid lat/lon ({lat}, {lon})"));
         }
-        // Deterministic frozen provenance record (never makes a live network call)
-        let key = format!("{lat:.4},{lon:.4},{time_iso}");
-        let provenance = FrozenWeatherProvenance {
-            source: "blackbird-frozen-era5-isa".to_string(),
-            url: format!("frozen://era5/{lat:.4}/{lon:.4}/{time_iso}"),
-            fetched_utc: time_iso.to_string(),
-            sha256: sha256_hex(key.as_bytes()),
-        };
-        Ok(serde_json::json!({
-            "provenance": provenance,
-            "surface_temperature_k": 288.15 + (lat.abs() * -0.15),
-            "surface_pressure_pa": 101_325.0,
-            "reference_wind_10m_m_s": 6.5,
-            "roughness_z0_m": 0.03,
-        }))
+        // Check for a previously frozen weather file in `data/` first; otherwise import from Open-Meteo and freeze.
+        let data_dir = self.config.project_root.join("data");
+        if data_dir.exists() {
+            if let Ok(entries) = std::fs::read_dir(&data_dir) {
+                for entry in entries.flatten() {
+                    if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                        if let Ok(frozen) = blackbird_data::load_frozen_weather(&entry.path()) {
+                            if (frozen.latitude - lat).abs() < 0.05 && (frozen.longitude - lon).abs() < 0.05 {
+                                return serde_json::to_value(&frozen).map_err(|e| e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match blackbird_data::import_open_meteo(lat, lon) {
+            Ok(imported) => {
+                let _ = blackbird_data::freeze_weather_to_dir(&data_dir, &imported);
+                serde_json::to_value(&imported).map_err(|e| e.to_string())
+            }
+            Err(err) => {
+                // Offline CI fallback only when network is unavailable; provenance explicitly marks offline-isa
+                let key = format!("{lat:.4},{lon:.4},{time_iso}");
+                let provenance = FrozenWeatherProvenance {
+                    source: format!("offline-isa-fallback ({err})"),
+                    url: format!("offline://isa/{lat:.4}/{lon:.4}/{time_iso}"),
+                    fetched_utc: time_iso.to_string(),
+                    sha256: sha256_hex(key.as_bytes()),
+                };
+                Ok(serde_json::json!({
+                    "provenance": provenance,
+                    "surface_temperature_k": 288.15,
+                    "surface_pressure_pa": 101_325.0,
+                    "reference_wind_10m_m_s": 6.5,
+                }))
+            }
+        }
     }
 }
 

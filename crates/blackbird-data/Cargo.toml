@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq = { version = "3.6.0", features = ["json"] }

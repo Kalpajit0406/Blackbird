@@ -1,9 +1,23 @@
-//! Phase 1+ MCP server (`rmcp`) — thin adapter over `blackbird-core`, `blackbird-daemon`,
-//! and `blackbird-script`.
+//! MCP stdio server (`blackbird-mcp`) serving `run.*` and `script.*` tools.
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use blackbird_mcp::McpServer;
 
 fn main() {
-    eprintln!(
-        "blackbird-mcp: Phase 1.5 script.run / script.check handlers ready in blackbird_mcp lib; \
-         full rmcp stdio transport unlocks with Phase 1."
-    );
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let server = McpServer::new(root).expect("failed to initialize blackbird-mcp server");
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(resp) = server.handle_jsonrpc_line(&line) {
+            let _ = writeln!(stdout, "{resp}");
+            let _ = stdout.flush();
+        }
+    }
 }

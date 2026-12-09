@@ -78,6 +78,15 @@ enum Commands {
         #[arg(long, default_value_t = 55)]
         bytes_per_cell: u64,
     },
+    /// Import real weather from Open-Meteo and freeze to data/ with provenance
+    Weather {
+        #[arg(long)]
+        lat: f64,
+        #[arg(long)]
+        lon: f64,
+        #[arg(long, default_value = "data")]
+        out_dir: PathBuf,
+    },
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
 }
@@ -195,6 +204,18 @@ fn main() -> Result<()> {
             check_dims,
             bytes_per_cell,
         } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell),
+        Commands::Weather { lat, lon, out_dir } => {
+            let wx = blackbird_data::import_open_meteo(lat, lon)?;
+            let path = blackbird_data::freeze_weather_to_dir(&out_dir, &wx)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "frozen_path": path.display().to_string(),
+                    "weather": wx,
+                }))?
+            );
+            Ok(())
+        }
         Commands::Verify => cmd_verify(),
     }
 }
