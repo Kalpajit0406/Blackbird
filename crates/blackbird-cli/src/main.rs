@@ -10,7 +10,7 @@ use blackbird_cad::{
     load_and_validate_mesh,
 };
 use blackbird_core::scene::sha256_hex;
-use blackbird_core::{Airfoil, CaseScene, HardwareTier};
+use blackbird_core::{Airfoil, CaseScene, HardwareTier, Project};
 use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::verify::run_live_verification;
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
@@ -79,6 +79,11 @@ enum Commands {
     Scene {
         #[command(subcommand)]
         action: SceneCommands,
+    },
+    /// Project save/load (.blackbird.json)
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommands,
     },
     /// CAD validation operations
     Cad {
@@ -189,6 +194,23 @@ enum StructCommands {
 #[derive(Subcommand)]
 enum SceneCommands {
     Validate { case_file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommands {
+    /// Build a project from a scene file and write it
+    Save {
+        /// Output project file (.blackbird.json)
+        project_file: PathBuf,
+        /// Scene JSON to embed in the project
+        #[arg(long)]
+        scene: PathBuf,
+        /// Project name; defaults to the scene's case_name
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Validate a project file and print its summary
+    Load { project_file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -324,6 +346,17 @@ fn main() -> Result<()> {
         Commands::Scene {
             action: SceneCommands::Validate { case_file },
         } => cmd_scene_validate(&case_file),
+        Commands::Project {
+            action:
+                ProjectCommands::Save {
+                    project_file,
+                    scene,
+                    name,
+                },
+        } => cmd_project_save(&project_file, &scene, name.as_deref()),
+        Commands::Project {
+            action: ProjectCommands::Load { project_file },
+        } => cmd_project_load(&project_file),
         Commands::Cad {
             action:
                 CadCommands::Validate {
@@ -622,6 +655,25 @@ fn cmd_scene_validate(case_file: &Path) -> Result<()> {
     if let Some((code, message)) = first_blocker {
         anyhow::bail!("preflight blocker {code}: {message}");
     }
+    Ok(())
+}
+
+fn cmd_project_save(project_file: &Path, scene_file: &Path, name: Option<&str>) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading scene file {}", scene_file.display()))?;
+    let scene = CaseScene::from_json_str(&raw)?;
+    let project_name = name.unwrap_or(&scene.case_name).to_string();
+    let project = Project::new(&project_name, scene);
+    project.save(project_file)?;
+    let summary = project.summary(&[])?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn cmd_project_load(project_file: &Path) -> Result<()> {
+    let report = Project::load(project_file)?;
+    let summary = report.project.summary(&report.missing_runs)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
 

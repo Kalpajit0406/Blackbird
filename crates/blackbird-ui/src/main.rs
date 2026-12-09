@@ -8,11 +8,11 @@
 //! alpha 4 deg) as a display mesh only. The UI holds no solver
 //! logic: it never calls a solver and never makes a receipt.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use blackbird_core::{Airfoil, CaseScene, RunReceipt};
+use blackbird_core::{Airfoil, CaseScene, Project, RunReceipt, UiState};
 use blackbird_gpu::{probe_gpu, tier_banner};
 use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::poiseuille::PoiseuilleLiveStepper;
@@ -32,6 +32,47 @@ use blackbird_ui::run_file::{
 use blackbird_ui::viewport::{ViewportCallback, ViewportRenderResources};
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
+
+/// Project colormap string for a UI `ColorMap`.
+fn colormap_to_project_str(colormap: ColorMap) -> &'static str {
+    match colormap {
+        ColorMap::Viridis => "viridis",
+        ColorMap::Turbo => "turbo",
+        ColorMap::BlueWhiteRed => "blue_white_red",
+    }
+}
+
+/// UI `ColorMap` for a project colormap string; `None` keeps the current one.
+fn colormap_from_project_str(name: &str) -> Option<ColorMap> {
+    match name {
+        "viridis" => Some(ColorMap::Viridis),
+        "turbo" => Some(ColorMap::Turbo),
+        "blue_white_red" => Some(ColorMap::BlueWhiteRed),
+        _ => None,
+    }
+}
+
+/// Project live-mode string for a UI `LiveSimMode`.
+fn live_mode_to_project_str(mode: LiveSimMode) -> &'static str {
+    match mode {
+        LiveSimMode::Poiseuille => "poiseuille",
+        LiveSimMode::CylinderLbm => "cylinder",
+        LiveSimMode::UvlmWing => "uvlm",
+        LiveSimMode::NewmarkCantilever => "newmark",
+    }
+}
+
+/// UI `LiveSimMode` for a project live-mode string; `"none"` (and anything
+/// unknown) leaves the selector unchanged.
+fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
+    match name {
+        "poiseuille" => Some(LiveSimMode::Poiseuille),
+        "cylinder" => Some(LiveSimMode::CylinderLbm),
+        "uvlm" => Some(LiveSimMode::UvlmWing),
+        "newmark" => Some(LiveSimMode::NewmarkCantilever),
+        _ => None,
+    }
+}
 
 /// The built-in first-flight scene, shown when no run file is open.
 /// Display only: no solve is run for it.
@@ -56,6 +97,14 @@ fn first_flight_snapshot() -> (Arc<DisplaySnapshot>, CaseScene) {
         12,
     ));
     (snap, scene)
+}
+
+/// Which project dialog is open, if any. No file picker dependency:
+/// the user types the project path into a text field.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ProjectDialogMode {
+    Open,
+    Save,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -164,6 +213,10 @@ struct BlackbirdApp {
     screenshot_requested: bool,
     /// Text field for the run-file path (Open Run box).
     run_path_text: String,
+    /// Text field for the project-file path (Project dialog).
+    project_path_text: String,
+    /// Open project dialog, if any.
+    project_dialog: Option<ProjectDialogMode>,
     /// Live solver handle (Phase L0-L4).
     /// The chosen mode shown in the selector, and the mode the
     /// live solver actually runs. The selector writes the first.
@@ -255,6 +308,8 @@ impl BlackbirdApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            project_path_text: String::new(),
+            project_dialog: None,
             live_mode: LiveSimMode::UvlmWing,
             live_active_mode: None,
             live_handle: None,
@@ -305,6 +360,107 @@ impl BlackbirdApp {
             Err(e) => {
                 self.logs
                     .push(format!("Could not open run file {}: {e}", path.display()));
+            }
+        }
+    }
+
+    /// Current camera/view state as a project `UiState`.
+    fn current_ui_state(&self) -> UiState {
+        UiState {
+            camera_azimuth_deg: self.camera.azimuth_rad.to_degrees() as f64,
+            camera_elevation_deg: self.camera.elevation_rad.to_degrees() as f64,
+            camera_distance: self.camera.distance as f64,
+            colormap: colormap_to_project_str(self.colormap).to_string(),
+            clip_enabled: self.clip_enabled,
+            clip_plane: self.clip_z as f64,
+            live_mode: live_mode_to_project_str(self.live_mode).to_string(),
+        }
+    }
+
+    /// Applies a project's saved UI state to the current view.
+    fn apply_ui_state(&mut self, ui_state: &UiState) {
+        self.camera.azimuth_rad = (ui_state.camera_azimuth_deg as f32).to_radians();
+        self.camera.elevation_rad = (ui_state.camera_elevation_deg as f32).to_radians();
+        self.camera.distance = ui_state.camera_distance as f32;
+        if let Some(cm) = colormap_from_project_str(&ui_state.colormap) {
+            self.colormap = cm;
+        }
+        self.clip_enabled = ui_state.clip_enabled;
+        self.clip_z = ui_state.clip_plane as f32;
+        if let Some(mode) = live_mode_from_project_str(&ui_state.live_mode) {
+            self.live_mode = mode;
+        }
+    }
+
+    /// Opens a project file: validates it through the core library,
+    /// sets the scene and UI state from it, and logs the load report.
+    /// No solve is run.
+    fn open_project_file(&mut self, path: &Path) {
+        match Project::load(path) {
+            Ok(report) => {
+                let project = report.project;
+                let hash = project.scene_hash().unwrap_or_else(|_| "?".to_string());
+                self.stop_live_mode();
+                // A project takes over the scene panel, so any open
+                // run is closed; the project scene is what is shown.
+                self.run = None;
+                self.matched_scene = None;
+                let scene = project.scene.clone();
+                self.demo_scene = scene.clone();
+                // Rebuild the 3D view from the project scene's airfoil
+                // when one resolves; otherwise keep the last geometry.
+                if let Ok(foil) = resolve_airfoil(&scene, path.parent().unwrap_or(Path::new("."))) {
+                    self.snapshot_version += 1;
+                    let alpha = scene.operating_point.angle_of_attack_deg;
+                    let snap = Arc::new(build_display_snapshot(
+                        self.snapshot_version,
+                        &foil,
+                        &[],
+                        alpha,
+                        0.0,
+                        2.0,
+                        12,
+                    ));
+                    self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                    self.snapshot = snap;
+                    self.geometry_is_demo = false;
+                }
+                self.apply_ui_state(&project.ui_state);
+                self.logs.push(format!(
+                    "Opened project '{}' from {} (scene '{}', hash {hash}, {} run refs)",
+                    project.project_name,
+                    path.display(),
+                    project.scene.case_name,
+                    project.runs.len()
+                ));
+                for missing in &report.missing_runs {
+                    self.logs
+                        .push(format!("Project warning: run file missing: {missing}"));
+                }
+            }
+            Err(e) => {
+                self.logs
+                    .push(format!("Could not open project {}: {e}", path.display()));
+            }
+        }
+    }
+
+    /// Saves the current scene plus current UI state as a project file.
+    fn save_project_file(&mut self, path: &Path) {
+        let mut project = Project::new(&self.demo_scene.case_name, self.demo_scene.clone());
+        project.ui_state = self.current_ui_state();
+        match project.save(path) {
+            Ok(()) => {
+                let hash = project.scene_hash().unwrap_or_else(|_| "?".to_string());
+                self.logs.push(format!(
+                    "Saved project '{}' to {} (scene hash {hash})",
+                    project.project_name,
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                self.logs
+                    .push(format!("Could not save project {}: {e}", path.display()));
             }
         }
     }
@@ -646,6 +802,54 @@ impl eframe::App for BlackbirdApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let t0 = Instant::now();
         let ctx = ui.ctx().clone();
+
+        // Top menu bar: Project open/save via a path text field
+        // (no file-picker dependency).
+        egui::Panel::top("menu_bar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("Project", |ui| {
+                    if ui.button("Open Project...").clicked() {
+                        self.project_dialog = Some(ProjectDialogMode::Open);
+                        ui.close();
+                    }
+                    if ui.button("Save Project...").clicked() {
+                        self.project_dialog = Some(ProjectDialogMode::Save);
+                        ui.close();
+                    }
+                });
+            });
+        });
+
+        // Project path dialog: a small window with a text field.
+        let mut project_action: Option<(ProjectDialogMode, PathBuf)> = None;
+        if let Some(mode) = self.project_dialog {
+            let (title, button) = match mode {
+                ProjectDialogMode::Open => ("Open Project", "Open"),
+                ProjectDialogMode::Save => ("Save Project", "Save"),
+            };
+            egui::Window::new(title).show(ui, |ui| {
+                ui.label("Project file (.blackbird.json):");
+                ui.text_edit_singleline(&mut self.project_path_text);
+                ui.horizontal(|ui| {
+                    if ui.button(button).clicked() {
+                        let p = PathBuf::from(self.project_path_text.trim());
+                        if !p.as_os_str().is_empty() {
+                            project_action = Some((mode, p));
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.project_dialog = None;
+                    }
+                });
+            });
+        }
+        if let Some((mode, path)) = project_action {
+            self.project_dialog = None;
+            match mode {
+                ProjectDialogMode::Open => self.open_project_file(&path),
+                ProjectDialogMode::Save => self.save_project_file(&path),
+            }
+        }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
         if let Some(h) = &self.live_handle {
@@ -1236,6 +1440,8 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         frames_rendered: 0,
         screenshot_requested: false,
         run_path_text: String::new(),
+        project_path_text: String::new(),
+        project_dialog: None,
         live_mode: LiveSimMode::UvlmWing,
         live_active_mode: None,
         live_handle: None,
