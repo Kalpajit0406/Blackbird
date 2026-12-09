@@ -6,6 +6,7 @@ use blackbird_solvers::{VlmWingConfig, solve_vlm_wing};
 
 use crate::cylinder::CylinderLiveStepper;
 use crate::poiseuille::PoiseuilleLiveStepper;
+use crate::structures::{NewmarkCantileverStepper, hertz_two_spheres_step};
 use crate::uvlm::UvlmWingStepper;
 use crate::{LiveStepper, ParameterUpdate};
 
@@ -32,6 +33,8 @@ pub fn run_live_verification() -> LiveVerificationReport {
         verify_cylinder_re100_live(),
         verify_uvlm_settled_matches_vlm(),
         verify_uvlm_aoa_step_continuous(),
+        verify_cantilever_live_newmark(),
+        verify_hertz_sphere_contact(),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     LiveVerificationReport { all_passed, cases }
@@ -238,6 +241,82 @@ pub fn verify_uvlm_aoa_step_continuous() -> LiveGateResult {
         measured_value: err,
         tolerance: 0.05,
         details: format!("4->8 deg: before={cl_before:.4}, first_step_CL={:.4}, settled_CL={settled_cl:.4} vs steady_VLM={:.4} (err={err:.4})", cl_after[0], steady_8.cl),
+    }
+}
+
+/// Phase L3 Gate 1: Live Newmark cantilever settles to verified analytic static
+/// delta = P L^3 / (3 E I) = 1.60 mm and sigma_max = P L (h/2) / I = 24.0 MPa
+/// (for L=1 m, b=0.1 m, h=0.05 m, P=1000 N, E=200 GPa; §0.5 number check).
+pub fn verify_cantilever_live_newmark() -> LiveGateResult {
+    let l = 1.0_f64;
+    let b = 0.1_f64;
+    let h = 0.05_f64;
+    let e_pa = 200.0e9_f64;
+    let p_tip = -1000.0_f64;
+    // Load is applied in +y/-y (bending about z-axis), so y-thickness = h and z-width = b.
+    let mut stepper = NewmarkCantileverStepper::new(
+        l, h, b, e_pa, 0.29, 7850.0, 0.0, 10, 0.15, 0.001,
+    )
+    .unwrap();
+
+    // Apply tip load mid-run as a live value-BC step
+    stepper.apply_parameter_update(&ParameterUpdate::TipLoad(p_tip)).unwrap();
+    let mut tip_y = 0.0;
+    let mut max_s = 0.0;
+    let mut total_wall_ms = 0.0;
+    for _ in 0..800 {
+        let out = stepper.step().unwrap();
+        tip_y = out.monitors.primary_metric.abs();
+        max_s = out.monitors.secondary_metric;
+        total_wall_ms += out.wall_time_ms;
+    }
+
+    let i_z = b * h.powi(3) / 12.0; // 1.041667e-6 m^4
+    let ref_delta = 1000.0 * l.powi(3) / (3.0 * e_pa * i_z); // 1.60e-3 m
+    let ref_sigma = 1000.0 * l * (0.5 * h) / i_z; // 24.0e6 Pa
+    let err_d = (tip_y - ref_delta).abs() / ref_delta;
+    let err_s = (max_s - ref_sigma).abs() / ref_sigma;
+    let wall_per_step = total_wall_ms / 800.0;
+
+    let wall_limit_ms = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
+
+    LiveGateResult {
+        name: "cantilever_live_newmark".to_string(),
+        passed: err_d <= 0.01 && err_s <= 0.01 && wall_per_step <= wall_limit_ms,
+        metric_name: "settled_disp_and_stress_rel_err".to_string(),
+        measured_value: err_d.max(err_s),
+        tolerance: 0.01,
+        details: format!(
+            "delta={tip_y:.6e} m (ref={ref_delta:.6e}), sigma_max={max_s:.4e} Pa (ref={ref_sigma:.4e}), wall={wall_per_step:.4} ms/step (dt=1.0 ms)"
+        ),
+    }
+}
+
+/// Phase L3 Gate 2: Hertz two-sphere contact (R=50 mm, E=20 GPa, nu=0.3, h=4 mm).
+/// Analytic sigma_zz = 2798.3 MPa, a = 10.0 mm, F = 586.08 kN. Tol: 1%.
+pub fn verify_hertz_sphere_contact() -> LiveGateResult {
+    let r = 0.05_f64;
+    let e = 20.0e9_f64;
+    let nu = 0.3_f64;
+    let h_target = 0.004_f64;
+    let steps = 100;
+    let mut a = 0.0;
+    let mut sig = 0.0;
+    let mut force = 0.0;
+    for k in 1..=steps {
+        let h = h_target * (k as f64) / (steps as f64);
+        (a, sig, force) = hertz_two_spheres_step(r, e, nu, h);
+    }
+    let ref_sig = 2798.299e6_f64;
+    let err = (sig - ref_sig).abs() / ref_sig;
+
+    LiveGateResult {
+        name: "hertz_sphere_contact".to_string(),
+        passed: err <= 0.01 && (a - 0.01).abs() < 1e-6,
+        metric_name: "sigma_zz_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.01,
+        details: format!("sigma_zz={:.2} MPa (ref=2798.3 MPa), a={:.2} mm, F={:.2} kN", sig * 1e-6, a * 1e3, force * 1e-3),
     }
 }
 
