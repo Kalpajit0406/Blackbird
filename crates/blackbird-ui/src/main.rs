@@ -340,6 +340,7 @@ impl BlackbirdApp {
             Ok(v) if !v.trim().is_empty() => Some(v),
             _ => None,
         };
+        let flag = |name: &str| probe.with_extension(name).exists();
         let labels = |app: &BlackbirdApp| -> (bool, &str, u64) {
             (
                 app.run.is_some(),
@@ -347,38 +348,32 @@ impl BlackbirdApp {
                 app.snapshot.version,
             )
         };
+        ctx.request_repaint();
         match self.mode_probe_step {
-            0 if frame >= 6 => {
+            0 if frame >= 20 => {
                 let (has_run, handle, ver) = labels(self);
                 let out = probe_log(&probe, "live", frame, has_run, handle, ver, self);
                 self.probe_shot(ctx.clone(), &out);
                 self.mode_probe_step = 1;
-                ctx.request_repaint();
             }
-            1 if frame >= 8 => {
+            1 if flag("go-live") => {
                 let (has_run, handle, ver) = labels(self);
                 let out = probe_log(&probe, "after-live", frame, has_run, handle, ver, self);
                 self.probe_shot(ctx.clone(), &out);
-                // The next frame would draw the live controls.
-                // The click comes through the script.
+                self.mode_probe_step = 2;
+            }
+            2 if flag("go-open") => {
+                let (has_run, handle, ver) = labels(self);
+                let out = probe_log(&probe, "after-open", frame, has_run, handle, ver, self);
+                self.probe_shot(ctx.clone(), &out);
                 let Some(run) = probe_run else {
                     self.finish_probe(ctx.clone(), probe.clone());
                     return;
                 };
-                if self.run_path_text.trim().is_empty() {
-                    self.run_path_text = run.clone();
-                }
-                self.mode_probe_step = 2;
-                ctx.request_repaint();
-            }
-            2 if frame >= 10 => {
-                let (has_run, handle, ver) = labels(self);
-                let out = probe_log(&probe, "after-open", frame, has_run, handle, ver, self);
-                self.probe_shot(ctx.clone(), &out);
+                let _ = run;
                 self.mode_probe_step = 3;
-                ctx.request_repaint();
             }
-            3 if frame >= 12 => {
+            3 if flag("go-refuse") => {
                 let (has_run, handle, ver) = labels(self);
                 let out = probe_log(&probe, "after-refuse", frame, has_run, handle, ver, self);
                 self.probe_shot(ctx.clone(), &out);
@@ -401,7 +396,6 @@ impl BlackbirdApp {
                 image.resolution()[1],
                 bytemuck::cast_slice(image.pixels()),
             );
-            ctx_c.send_viewport_cmd(egui::ViewportCommand::Close);
         });
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
     }
