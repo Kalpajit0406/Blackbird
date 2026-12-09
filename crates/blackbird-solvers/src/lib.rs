@@ -4,6 +4,7 @@
 //! - Phase 0: Canonical verification suite (`verify`)
 //! - Phase 1–3: Trait stubs (`stubs`)
 
+pub mod demo;
 pub mod gust;
 pub mod lbm;
 pub mod neuralfoil;
@@ -16,6 +17,7 @@ pub mod unsteady;
 pub mod verify;
 pub mod vlm;
 
+pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
 pub use gust::{DrydenConfig, DrydenGustFilter};
 pub use lbm::{LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille_cpu};
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};

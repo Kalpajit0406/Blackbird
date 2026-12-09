@@ -1,0 +1,120 @@
+//! Shared CPU demo suite (`run_demo_suite`) for `blackbird demo` and `blackbird-ui`.
+//!
+//! Runs the 6 demo-eligible CPU solvers (`panel_2d`, `vlm`, `propwash`, `unsteady`,
+//! `rans`, `lbm_poiseuille_cpu`) on deterministic built-in scenes, streaming
+//! `ProgressEvent`s without touching `gpu_lbm_bench`.
+
+use std::path::Path;
+use std::time::Instant;
+
+use blackbird_core::{CaseScene, HeadlineCoefficients};
+use serde::{Deserialize, Serialize};
+
+use crate::scene_run::{ProgressEvent, SceneRunError, run_scene_with_events};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemoSolverOutcome {
+    pub solver: String,
+    pub case_name: String,
+    pub headline: HeadlineCoefficients,
+    pub wall_ms: f64,
+    pub results_hash: String,
+    pub passed: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemoSuiteResult {
+    pub solvers: Vec<DemoSolverOutcome>,
+    pub total_wall_ms: f64,
+    pub all_passed: bool,
+}
+
+pub fn run_demo_suite<F>(
+    project_root: &Path,
+    mut sink: F,
+) -> Result<DemoSuiteResult, SceneRunError>
+where
+    F: FnMut(ProgressEvent),
+{
+    let t_total = Instant::now();
+    let cases: [(&str, &str); 6] = [
+        (
+            r#"{"schema_version":"0.1.0","case_name":"demo_panel_2d","seed":0,"airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0}}"#,
+            "NACA 0012 at 4 deg, Re=1e6",
+        ),
+        (
+            r#"{"schema_version":"0.1.0","case_name":"demo_vlm","seed":0,"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0},"solver":{"kind":"vlm","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":24,"n_chord":4}}}"#,
+            "3D horseshoe VLM wing (AR=6, alpha=5 deg)",
+        ),
+        (
+            r#"{"schema_version":"0.1.0","case_name":"demo_propwash","seed":0,"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"propwash","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":12,"n_chord":2},"propeller":{"radius_m":0.45,"hub_radius_m":0.08,"num_blades":2,"rpm":4500.0,"pitch_deg_at_75pct":22.0,"chord_m":0.06,"freestream_m_s":25.0,"rho_kg_m3":1.225,"y_center_m":0.0}}}"#,
+            "BEMT actuator disk + VLM propwash",
+        ),
+        (
+            r#"{"schema_version":"0.1.0","case_name":"demo_unsteady","seed":0,"operating_point":{"angle_of_attack_deg":10.0,"reynolds_number":1000000.0},"solver":{"kind":"unsteady","unsteady":{"chord_m":1.0,"freestream_m_s":20.0,"mean_alpha_deg":10.0,"amp_alpha_deg":8.0,"reduced_freq_k":0.10,"static_stall_deg":14.0,"steps_per_cycle":72,"cycles":2,"enable_gust":false}}}"#,
+            "Unsteady Leishman-Beddoes dynamic stall (k=0.10)",
+        ),
+        (
+            r#"{"schema_version":"0.1.0","case_name":"demo_rans","seed":0,"operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"solver":{"kind":"rans","rans":{"model":"k_omega_sst","reynolds":1000000.0,"freestream_u":1.0,"iterations":80,"nx":24,"ny":16,"nz":4}}}"#,
+            "Cell-centred k-omega SST RANS (24x16x4 demo mesh)",
+        ),
+        (
+            r#"{"schema_version":"0.1.0","case_name":"demo_lbm_cpu","seed":0,"operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"lbm_poiseuille_cpu","lbm":{"nx":8,"ny":21,"nz":4,"steps":400,"omega":1.0,"body_fx":0.00001}}}"#,
+            "D3Q19 CPU Poiseuille channel (8x21x4, 400 steps)",
+        ),
+    ];
+
+    let mut solvers = Vec::with_capacity(cases.len());
+    for (raw, note) in cases {
+        let sc = CaseScene::from_json_str(raw)
+            .map_err(|e| SceneRunError::SceneHash(e.to_string()))?;
+        let t0 = Instant::now();
+        let out = run_scene_with_events(&sc, project_root, &mut sink)?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let h = out.receipt.headline_coefficients;
+        let passed = match out.receipt.solver.as_str() {
+            "panel_2d" => h.cl > 0.35 && h.cl < 0.55 && h.cd > 0.0,
+            "vlm" => h.cl > 0.2 && h.cd > 0.0,
+            "propwash" => h.cl > 0.2,
+            "unsteady" => h.cl > 1.2,
+            "rans" => h.cd >= 0.01 && h.cd <= 1.5,
+            "lbm_poiseuille_cpu" => h.cl > 0.0,
+            _ => false,
+        };
+        solvers.push(DemoSolverOutcome {
+            solver: out.receipt.solver,
+            case_name: sc.case_name,
+            headline: h,
+            wall_ms,
+            results_hash: out.receipt.results_hash,
+            passed,
+            note: note.to_string(),
+        });
+    }
+
+    let all_passed = solvers.iter().all(|s| s.passed);
+    Ok(DemoSuiteResult {
+        solvers,
+        total_wall_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        all_passed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_suite_runs_all_six_eligible_solvers_deterministically() {
+        let mut evs1 = Vec::new();
+        let r1 = run_demo_suite(Path::new("."), |ev| evs1.push(ev)).unwrap();
+        let r2 = run_demo_suite(Path::new("."), |_| {}).unwrap();
+        assert!(r1.all_passed, "demo failed: {:?}", r1.solvers);
+        assert_eq!(r1.solvers.len(), 6);
+        assert_eq!(evs1.len(), 24);
+        for (a, b) in r1.solvers.iter().zip(r2.solvers.iter()) {
+            assert_eq!(a.results_hash, b.results_hash);
+        }
+    }
+}

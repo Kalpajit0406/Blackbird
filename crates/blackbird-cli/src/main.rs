@@ -139,6 +139,12 @@ enum Commands {
         #[command(subcommand)]
         action: StructCommands,
     },
+    /// Run the 6 demo-eligible CPU solvers with tier detection and progress events
+    Demo {
+        /// Emit single-line JSON progress events on stderr
+        #[arg(long)]
+        progress: bool,
+    },
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
 }
@@ -427,6 +433,7 @@ fn main() -> Result<()> {
             StructCommands::Fracture { scene_file } => cmd_struct_fracture(&scene_file),
             StructCommands::Optimize { nx, ny, vol_frac } => cmd_struct_optimize(nx, ny, vol_frac),
         },
+        Commands::Demo { progress } => cmd_demo(progress),
         Commands::Verify => cmd_verify(),
     }
 }
@@ -763,6 +770,46 @@ fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
         "vram_governor": budget_check,
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_demo(progress: bool) -> Result<()> {
+    let report = probe_gpu()?;
+    let banner = tier_banner(&report);
+    eprintln!("{banner}");
+    let tier = match report.chosen_tier {
+        HardwareTier::DiscreteGpu => "discrete_gpu",
+        HardwareTier::IntegratedGpu => "integrated_gpu",
+        HardwareTier::CpuFallback => "cpu_fallback",
+        HardwareTier::SoftwareFallback => "software_fallback",
+    };
+    let gpu_note = match report.chosen_tier {
+        HardwareTier::CpuFallback | HardwareTier::SoftwareFallback => {
+            "GPU-dependent LBM bench skipped on CPU/software fallback tier"
+        }
+        _ => "GPU LBM bench available separately via `blackbird lbm-bench` (governor enforced)",
+    };
+    let suite = blackbird_solvers::run_demo_suite(Path::new("."), |ev| {
+        if progress {
+            if let Ok(line) = serde_json::to_string(&ev) {
+                eprintln!("{line}");
+            }
+        }
+    })?;
+    let out = serde_json::json!({
+        "tier": tier,
+        "adapter": report.name,
+        "banner": banner,
+        "governor_limit_mb": report.governor_limit_mb,
+        "gpu_note": gpu_note,
+        "all_passed": suite.all_passed,
+        "total_wall_ms": suite.total_wall_ms,
+        "solvers": suite.solvers,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    if !suite.all_passed {
+        anyhow::bail!("one or more demo solvers failed");
+    }
     Ok(())
 }
 
