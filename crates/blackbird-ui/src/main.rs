@@ -1,170 +1,162 @@
 //! Blackbird 3D Viewport binary (`blackbird-ui`).
+//!
+//! The UI shows a saved run. It opens a run file made by
+//! `blackbird run` (receipt plus results) and shows the receipt in
+//! the case tree and the saved pressure and streamline lines in the
+//! 2D views. With no run file it shows the first-flight scene
+//! (NACA 0012, alpha 4 deg) as a display mesh only. The UI holds no
+//! solver logic: it never calls a solver and never makes a receipt.
 
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Instant;
 
-use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, sha256_hex};
 use blackbird_core::{Airfoil, CaseScene, RunReceipt};
-use blackbird_solvers::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::mesh_field::{DisplaySnapshot, PickHit, build_display_snapshot, pick_mesh};
+use blackbird_ui::run_file::{SavedRun, case_tree_lines, load_run_file};
 use blackbird_ui::viewport::{ViewportCallback, ViewportRenderResources};
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
 
-struct SolveOutput {
-    scene_hash: String,
-    receipt: RunReceipt,
-    panel: Panel2dResult,
-    polar: Vec<[f64; 2]>,
-    snapshot: Arc<DisplaySnapshot>,
-    log_line: String,
+/// The built-in first-flight scene, shown when no run file is open.
+/// Display only: no solve is run for it.
+fn first_flight_scene() -> CaseScene {
+    serde_json::from_str(include_str!("../../../crates/blackbird-core/templates/first_flight_naca0012.json"))
+        .expect("first-flight template must parse")
+}
+
+/// Builds the display mesh for the first-flight scene from its saved
+/// geometry. The pressure colours come from a zero-alpha panel
+/// result stored in the scene file set; when that data is absent the
+/// mesh shows with no pressure colour. This path renders geometry
+/// only and writes no receipt.
+fn first_flight_snapshot() -> (Arc<DisplaySnapshot>, CaseScene) {
+    let scene = first_flight_scene();
+    let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+    // Empty pressure data: the snapshot builder falls back to Cp = 0.
+    let empty_panel = blackbird_solvers::Panel2dResult {
+        alpha_deg: scene.operating_point.angle_of_attack_deg,
+        cl: 0.0,
+        cd: 0.0,
+        cm_quarter_chord: 0.0,
+        cl_inviscid: 0.0,
+        x_tr_upper: 0.0,
+        x_tr_lower: 0.0,
+        attached_flow: true,
+        stall_warning: None,
+        m_cr: 0.0,
+        m_dd: 0.0,
+        cd_wave: 0.0,
+        separation_x: None,
+        kirchhoff_f: 0.0,
+        viscous_iterations: 0,
+        cp_surface: Vec::new(),
+    };
+    let snap = Arc::new(build_display_snapshot(
+        1,
+        &foil,
+        &empty_panel,
+        2.0,
+        12,
+    ));
+    (snap, scene)
 }
 
 struct BlackbirdApp {
-    airfoil_code: String,
-    alpha_deg: f32,
-    reynolds: f64,
-    mach: f64,
+    /// The open saved run, if any. Drives the case tree and views.
+    run: Option<SavedRun>,
+    /// The built-in first-flight scene, shown before any run opens.
+    demo_scene: CaseScene,
     camera: OrbitCamera,
     show_streamlines: bool,
     show_slice: bool,
     show_wireframe: bool,
+    show_contour: bool,
+    show_run_streamlines: bool,
     snapshot: Arc<DisplaySnapshot>,
-    last_panel: Option<Panel2dResult>,
-    polar_points: Vec<[f64; 2]>,
-    receipts: Vec<RunReceipt>,
     logs: Vec<String>,
     hover_hit: Option<PickHit>,
-    solving: bool,
-    rx: Option<mpsc::Receiver<SolveOutput>>,
-    snapshot_counter: u64,
     last_frame_ms: f32,
     render_scale: f32,
     screenshot_out: Option<PathBuf>,
     frames_rendered: u32,
     screenshot_requested: bool,
+    /// Text field for the run-file path (Open Run box).
+    run_path_text: String,
 }
 
 impl BlackbirdApp {
-    fn new(cc: &eframe::CreationContext<'_>, screenshot_out: Option<PathBuf>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        screenshot_out: Option<PathBuf>,
+        run_path: Option<PathBuf>,
+    ) -> Self {
         if let Some(render_state) = &cc.wgpu_render_state {
             let res = ViewportRenderResources::new(&render_state.device, render_state.target_format);
             render_state.renderer.write().callback_resources.insert(res);
         }
 
-        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
-        let panel = solve_airfoil_2d(&foil, 4.0, &Panel2dConfig::default()).expect("initial solve");
-        let snap = Arc::new(build_display_snapshot(1, &foil, &panel, 2.0, 12));
+        let (snap, demo_scene) = first_flight_snapshot();
         let mut app = Self {
-            airfoil_code: "0012".to_string(),
-            alpha_deg: 4.0,
-            reynolds: 1_000_000.0,
-            mach: 0.0,
+            run: None,
+            demo_scene,
             camera: OrbitCamera::default(),
             show_streamlines: true,
             show_slice: true,
             show_wireframe: false,
+            show_contour: true,
+            show_run_streamlines: true,
             snapshot: snap,
-            last_panel: Some(panel.clone()),
-            polar_points: vec![[4.0, panel.cl]],
-            receipts: Vec::new(),
-            logs: vec!["Initialized Blackbird 3D viewport (NACA 0012, alpha=4.0 deg)".to_string()],
+            logs: vec!["Opened Blackbird viewport. No run file open; showing the first-flight scene (display mesh only, no solve).".to_string()],
             hover_hit: None,
-            solving: false,
-            rx: None,
-            snapshot_counter: 1,
             last_frame_ms: 16.0,
             render_scale: 1.0,
             screenshot_out,
             frames_rendered: 0,
             screenshot_requested: false,
+            run_path_text: run_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         };
-        app.trigger_solve();
+
+        if let Some(path) = &run_path {
+            app.open_run_file(path);
+        }
         app
     }
 
-    fn trigger_solve(&mut self) {
-        if self.solving {
-            return;
-        }
-        self.solving = true;
-        self.snapshot_counter += 1;
-        let ver = self.snapshot_counter;
-        let code = self.airfoil_code.clone();
-        let alpha = self.alpha_deg as f64;
-        let re = self.reynolds;
-        let mach = self.mach;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let scene = CaseScene {
-                schema_version: "0.1.0".to_string(),
-                case_name: format!("ui_naca_{code}"),
-                seed: 0,
-                airfoil: Some(AirfoilSource::Naca4 { code: code.clone() }),
-                operating_point: blackbird_core::OperatingPoint {
-                    angle_of_attack_deg: alpha,
-                    reynolds_number: re,
-                    mach,
-                    n_crit: 9.0,
-                },
-                atmosphere: Default::default(),
-                solver: Default::default(),
-            };
-            let scene_hash = scene.canonical_hash().unwrap_or_default();
-            if let Ok(foil) = Airfoil::naca4(&code, 65) {
-                let cfg = Panel2dConfig {
-                    reynolds: re,
-                    mach,
-                    ..Default::default()
-                };
-                if let Ok(panel) = solve_airfoil_2d(&foil, alpha, &cfg) {
-                    let mut polar = Vec::new();
-                    for a in [-2, 0, 2, 4, 6, 8, 10] {
-                        if let Ok(p) = solve_airfoil_2d(&foil, a as f64, &cfg) {
-                            polar.push([a as f64, p.cl]);
-                        }
-                    }
-                    let snap = Arc::new(build_display_snapshot(ver, &foil, &panel, 2.0, 12));
-                    let results_hash = sha256_hex(
-                        serde_json::to_vec(&panel).unwrap_or_default().as_slice(),
-                    );
-                    let receipt = RunReceipt {
-                        run_id: format!("ui-{}", &scene_hash[..10]),
-                        scene_hash: scene_hash.clone(),
-                        solver: "panel_2d".to_string(),
-                        solver_version: env!("CARGO_PKG_VERSION").to_string(),
-                        seed: 0,
-                        host_gpu: "eframe-wgpu".to_string(),
-                        status: "completed".to_string(),
-                        results_hash,
-                        headline_coefficients: HeadlineCoefficients {
-                            cl: panel.cl,
-                            cd: panel.cd,
-                            cm: panel.cm_quarter_chord,
-                            attached_flow: panel.attached_flow,
-                        },
-                    };
-                    let log_line = format!(
-                        "Solved NACA {code} alpha={alpha:.1} Cl={:.4} Cd={:.5} hash={}",
-                        panel.cl,
-                        panel.cd,
-                        &scene_hash[..10]
-                    );
-                    let _ = tx.send(SolveOutput {
-                        scene_hash,
-                        receipt,
-                        panel,
-                        polar,
-                        snapshot: snap,
-                        log_line,
-                    });
-                }
+    /// Opens a saved run file. On success the case tree, receipt,
+    /// and 2D views switch to that run. On failure the current view
+    /// stays and the reason goes to the log. No solve is run.
+    fn open_run_file(&mut self, path: &std::path::Path) {
+        match load_run_file(path) {
+            Ok(run) => {
+                let rid = run.receipt.run_id.clone();
+                let cp = run.cp_surface.len();
+                let st = run.streamlines.len();
+                self.logs.push(format!(
+                    "Opened run {} from {} (solver {}, Cp points {}, streamline points {})",
+                    rid,
+                    path.display(),
+                    run.receipt.solver,
+                    cp,
+                    st
+                ));
+                self.run = Some(run);
             }
-        });
+            Err(e) => {
+                self.logs
+                    .push(format!("Could not open run file {}: {e}", path.display()));
+            }
+        }
+    }
+
+    /// The receipt shown in the case tree: the saved run's receipt,
+    /// or none before a run opens.
+    fn shown_receipt(&self) -> Option<&RunReceipt> {
+        self.run.as_ref().map(|r| &r.receipt)
     }
 }
 
@@ -173,47 +165,54 @@ impl eframe::App for BlackbirdApp {
         let t0 = Instant::now();
         let ctx = ui.ctx().clone();
 
-        // Poll worker solve result
-        if let Some(rx) = &self.rx {
-            if let Ok(out) = rx.try_recv() {
-                self.snapshot = out.snapshot;
-                self.last_panel = Some(out.panel);
-                self.polar_points = out.polar;
-                self.logs.push(format!("{} (scene {})", out.log_line, &out.scene_hash[..10]));
-                self.receipts.push(out.receipt);
-                self.solving = false;
-                self.rx = None;
-                ctx.request_repaint();
-            }
-        }
-
         egui::Panel::left("controls_panel").default_size(270.0).show(ui, |ui| {
             ui.heading("Blackbird Case");
-            ui.horizontal(|ui| {
-                ui.label("NACA 4-digit:");
-                ui.text_edit_singleline(&mut self.airfoil_code);
-            });
-            ui.add(egui::Slider::new(&mut self.alpha_deg, -4.0..=12.0).text("Alpha [deg]"));
-            ui.add(egui::Slider::new(&mut self.reynolds, 200_000.0..=6_000_000.0).logarithmic(true).text("Re"));
-            ui.add(egui::Slider::new(&mut self.mach, 0.0..=0.6).text("Mach"));
-            if ui.button(if self.solving { "Solving..." } else { "Run Case" }).clicked() {
-                self.trigger_solve();
+            ui.separator();
+            // Case tree: scene, solver, results. Units on every field.
+            ui.label("Scene");
+            let op = &self.demo_scene.operating_point;
+            ui.label(format!("  {} (solver {})", self.demo_scene.case_name, self.demo_scene.solver.name()));
+            ui.label(format!("  Alpha {:.2} deg | Re {:.2} | Mach {:.2} | n_crit {:.1}", op.angle_of_attack_deg, op.reynolds_number, op.mach, op.n_crit));
+            if let Some(run) = &self.run {
+                ui.label(format!("  Run file: {}", run.source));
+            } else {
+                ui.label("  Run file: none open");
             }
             ui.separator();
+            ui.label("Open a saved run");
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.run_path_text);
+                if ui.button("Open Run").clicked() {
+                    let p = PathBuf::from(self.run_path_text.trim());
+                    if !p.as_os_str().is_empty() {
+                        self.open_run_file(&p);
+                    }
+                }
+            });
+            ui.label("Saved by: blackbird run case.json > run.json");
+            ui.separator();
+            ui.label("Results (saved receipt)");
+            if let Some(r) = self.shown_receipt() {
+                let h = &r.headline_coefficients;
+                ui.label(format!("  Cl {:.4}", h.cl));
+                ui.label(format!("  Cd {:.5}", h.cd));
+                ui.label(format!("  Cm {:.4}", h.cm));
+                ui.label(format!("  Attached: {}", h.attached_flow));
+                ui.label(format!("  Status: {}", r.status));
+            } else {
+                ui.label("  No run open. Open a saved run to see its receipt.");
+            }
+            ui.separator();
+            ui.label("View");
             ui.checkbox(&mut self.show_streamlines, "Streamlines (RK2 quads)");
             ui.checkbox(&mut self.show_slice, "Mid-span velocity slice");
             ui.checkbox(&mut self.show_wireframe, "Wireframe");
+            ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
+            ui.checkbox(&mut self.show_run_streamlines, "Streamlines (saved run)");
             if ui.button("Frame Model (F)").clicked() {
                 self.camera.frame_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
             }
             ui.label(format!("Frame: {:.1} ms (scale {:.2}x)", self.last_frame_ms, self.render_scale));
-            if let Some(p) = &self.last_panel {
-                ui.separator();
-                ui.label(format!("Cl = {:.4}", p.cl));
-                ui.label(format!("Cd = {:.5}", p.cd));
-                ui.label(format!("Cm = {:.4}", p.cm_quarter_chord));
-                ui.label(format!("Attached = {}", p.attached_flow));
-            }
             if let Some(hit) = &self.hover_hit {
                 ui.separator();
                 ui.label(format!("Pick Cp = {:.3} | |V|/Vinf = {:.3}", hit.cp, hit.speed));
@@ -222,13 +221,47 @@ impl eframe::App for BlackbirdApp {
 
         egui::Panel::bottom("results_panel").default_size(180.0).show(ui, |ui| {
             ui.columns(2, |cols| {
-                cols[0].heading("Polar (Cl vs alpha)");
-                let pts: PlotPoints<'_> = self.polar_points.iter().map(|p| [p[0], p[1]]).collect();
-                Plot::new("polar_plot").height(135.0).show(&mut cols[0], |plot_ui| {
-                    plot_ui.line(Line::new("Cl", pts));
-                });
-                cols[1].heading("Receipts & Logs");
+                cols[0].heading("Saved run: Cp and streamlines");
+                if self.show_contour || self.show_run_streamlines {
+                    let mut drew = false;
+                    if self.show_contour {
+                        if let Some(run) = &self.run {
+                            if !run.cp_surface.is_empty() {
+                                let pts: PlotPoints<'_> =
+                                    run.cp_surface.iter().map(|p| [p.x, p.cp]).collect();
+                                Plot::new("cp_plot").height(135.0).show(&mut cols[0], |plot_ui| {
+                                    plot_ui.line(Line::new("Cp", pts));
+                                });
+                                drew = true;
+                            }
+                        }
+                    }
+                    if self.show_run_streamlines {
+                        if let Some(run) = &self.run {
+                            if !run.streamlines.is_empty() {
+                                let pts: PlotPoints<'_> =
+                                    run.streamlines.iter().map(|p| [p.x, p.y]).collect();
+                                Plot::new("stream_plot").height(135.0).show(&mut cols[0], |plot_ui| {
+                                    plot_ui.line(Line::new("streamline", pts));
+                                });
+                                drew = true;
+                            }
+                        }
+                    }
+                    if !drew {
+                        cols[0].label("No saved surface data in this run (panel runs only).");
+                    }
+                } else {
+                    cols[0].label("Contour and streamline views are off.");
+                }
+                cols[1].heading("Run receipt & Logs");
                 egui::ScrollArea::vertical().max_height(135.0).show(&mut cols[1], |ui| {
+                    if let Some(run) = &self.run {
+                        for line in case_tree_lines(run) {
+                            ui.label(line);
+                        }
+                        ui.separator();
+                    }
                     for line in self.logs.iter().rev().take(12) {
                         ui.label(line);
                     }
@@ -311,7 +344,7 @@ impl eframe::App for BlackbirdApp {
         self.frames_rendered += 1;
 
         if let Some(out_path) = self.screenshot_out.clone() {
-            if !self.screenshot_requested && !self.solving && self.frames_rendered >= 4 {
+            if !self.screenshot_requested && self.frames_rendered >= 4 {
                 self.screenshot_requested = true;
                 let ctx_c = ctx.clone();
                 let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
@@ -335,7 +368,7 @@ impl eframe::App for BlackbirdApp {
 /// Writes an uncompressed 8-bit RGBA PNG (zero external image-crate dependency).
 fn write_rgba_png(path: &PathBuf, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
     let mut out = Vec::with_capacity(rgba.len() + 256);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
 
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&(width as u32).to_be_bytes());
@@ -404,20 +437,43 @@ fn crc32(data: &[u8]) -> u32 {
 
 fn main() -> eframe::Result<()> {
     let mut screenshot_out = None;
+    let mut run_path = None;
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--screenshot-out") {
         if let Some(p) = args.get(pos + 1) {
             screenshot_out = Some(PathBuf::from(p));
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--run") {
+        if let Some(p) = args.get(pos + 1) {
+            run_path = Some(PathBuf::from(p));
+        }
+    }
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 760.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 650.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Project Blackbird — 3D Aerodynamics Viewport",
         options,
-        Box::new(move |cc| Ok(Box::new(BlackbirdApp::new(cc, screenshot_out)))),
+        Box::new(move |cc| Ok(Box::new(BlackbirdApp::new(cc, screenshot_out, run_path)))),
     )
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::*;
+
+    #[test]
+    fn png_writer_emits_real_png_signature() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("blackbird_png_sig_test.png");
+        let rgba = [255u8, 0, 0, 255];
+        write_rgba_png(&path, 1, 1, &rgba).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        assert_eq!(&bytes[12..16], b"IHDR");
+        let _ = std::fs::remove_file(&path);
+    }
 }
