@@ -606,7 +606,7 @@ mod tests {
         let foil_0012 = Airfoil::naca4("0012", 65).unwrap();
         let cfg = Panel2dConfig::default();
         let r0 = solve_airfoil_2d(&foil_0012, 0.0, &cfg).unwrap();
-        assert!((r0.m_cr - 0.73).abs() < 0.03, "NACA 0012 Mcr = {}", r0.m_cr);
+        assert!((r0.m_cr - 0.73).abs() < 0.02, "NACA 0012 Mcr = {}", r0.m_cr);
         assert!(r0.m_dd > r0.m_cr);
 
         let mut cl_max_0012 = 0.0_f64;
@@ -615,9 +615,19 @@ mod tests {
             cl_max_0012 = cl_max_0012.max(r.cl);
         }
         assert!(
-            (cl_max_0012 - 1.39).abs() / 1.39 < 0.06,
+            (cl_max_0012 - 1.39).abs() / 1.39 < 0.05,
             "NACA 0012 Cl_max = {cl_max_0012:.3}"
+        );
+        // XFOIL 6.96, AirfoilTools xf-naca2412-il-1000000, Re 1e6, Ncrit 9, Cl_max 1.582 at alpha 16.5 deg
+        let foil_2412 = Airfoil::naca4("2412", 65).unwrap();
+        let mut cl_max_2412 = 0.0_f64;
+        for a in 10..=18 {
+            let r = solve_airfoil_2d(&foil_2412, a as f64, &cfg).unwrap();
+            cl_max_2412 = cl_max_2412.max(r.cl);
+        }
+        assert!(
+            (cl_max_2412 - 1.582).abs() / 1.582 < 0.05,
+            "NACA 2412 Cl_max = {cl_max_2412:.3}"
         );
     }
 }
-
