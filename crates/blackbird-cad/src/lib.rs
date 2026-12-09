@@ -924,7 +924,12 @@ fn fill_small_holes(
         let mut cur = start;
         let mut ok = true;
         loop {
-            let outs = &next[&cur];
+            // A boundary point may have no outgoing boundary edge
+            // (branching boundary). That loop cannot be filled.
+            let Some(outs) = next.get(&cur) else {
+                ok = false;
+                break;
+            };
             if outs.len() != 1 {
                 ok = false;
                 break;
@@ -933,7 +938,7 @@ fn fill_small_holes(
             if nxt == start {
                 break;
             }
-            if loop_pts.len() > max_edges {
+            if loop_pts.contains(&nxt) || loop_pts.len() > max_edges {
                 ok = false;
                 break;
             }
