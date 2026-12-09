@@ -1,0 +1,28 @@
+{
+  "schema_version": "0.1.0",
+  "name": "Al 6061-T6",
+  "category": "isotropic_metal",
+  "source": "MMPDS-01 (2003) Table 3.6.2.0(b) & ASM Aerospace Specification Metals Inc. (6061-T6)",
+  "rho_kg_m3": 2700.0,
+  "elastic": {
+    "e_pa": 68900000000.0,
+    "nu": 0.33
+  },
+  "strength": {
+    "yield_pa": 276000000.0,
+    "ultimate_pa": 310000000.0
+  },
+  "thermal": {
+    "alpha_per_k": 2.36e-5,
+    "k_w_mk": 167.0,
+    "cp_j_kgk": 896.0
+  },
+  "sn_curve": [
+    { "cycles": 1e3, "stress_amplitude_pa": 245000000.0 },
+    { "cycles": 1e4, "stress_amplitude_pa": 200000000.0 },
+    { "cycles": 1e5, "stress_amplitude_pa": 150000000.0 },
+    { "cycles": 1e6, "stress_amplitude_pa": 115000000.0 },
+    { "cycles": 1e7, "stress_amplitude_pa": 96500000.0 },
+    { "cycles": 5e8, "stress_amplitude_pa": 96500000.0 }
+  ]
+}

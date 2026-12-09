@@ -1,0 +1,27 @@
+{
+  "schema_version": "0.1.0",
+  "name": "Steel 4340",
+  "category": "isotropic_metal",
+  "source": "MMPDS-01 (2003) Table 2.3.1.0(c) AISI 4340 Quenched & Tempered (150 ksi / 1034 MPa class)",
+  "rho_kg_m3": 7850.0,
+  "elastic": {
+    "e_pa": 200000000000.0,
+    "nu": 0.29
+  },
+  "strength": {
+    "yield_pa": 910000000.0,
+    "ultimate_pa": 1034000000.0
+  },
+  "thermal": {
+    "alpha_per_k": 1.23e-5,
+    "k_w_mk": 44.5,
+    "cp_j_kgk": 475.0
+  },
+  "sn_curve": [
+    { "cycles": 1e3, "stress_amplitude_pa": 820000000.0 },
+    { "cycles": 1e4, "stress_amplitude_pa": 680000000.0 },
+    { "cycles": 1e5, "stress_amplitude_pa": 560000000.0 },
+    { "cycles": 1e6, "stress_amplitude_pa": 480000000.0 },
+    { "cycles": 1e7, "stress_amplitude_pa": 450000000.0 }
+  ]
+}

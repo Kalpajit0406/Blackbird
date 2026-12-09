@@ -313,6 +313,7 @@ dependencies = [
  "blackbird-gpu",
  "blackbird-script",
  "blackbird-solvers",
+ "blackbird-structures",
  "clap",
  "serde",
  "serde_json",
@@ -407,6 +408,22 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "blackbird-structures"
+version = "0.1.0"
+dependencies = [
+ "blackbird-cad",
+ "blackbird-core",
+ "faer",
+ "glam 0.34.3",
+ "nalgebra",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tracing",
 ]

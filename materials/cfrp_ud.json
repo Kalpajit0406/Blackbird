@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1.0",
+  "name": "CFRP Unidirectional",
+  "category": "orthotropic_composite",
+  "source": "CMH-17-2G Vol 2 & Tsai-Pagano / AS4-3501-6 Carbon/Epoxy Unidirectional Lamina",
+  "rho_kg_m3": 1580.0,
+  "orthotropic_elastic": {
+    "e1_pa": 142000000000.0,
+    "e2_pa": 10300000000.0,
+    "g12_pa": 7200000000.0,
+    "nu12": 0.27
+  },
+  "orthotropic_strength": {
+    "xt_pa": 2280000000.0,
+    "xc_pa": 1440000000.0,
+    "yt_pa": 57000000.0,
+    "yc_pa": 228000000.0,
+    "s12_pa": 71000000.0
+  }
+}

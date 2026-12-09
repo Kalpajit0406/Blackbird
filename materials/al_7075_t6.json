@@ -1,0 +1,28 @@
+{
+  "schema_version": "0.1.0",
+  "name": "Al 7075-T6",
+  "category": "isotropic_metal",
+  "source": "MMPDS-01 (2003) Table 3.7.4.0(b) & ASM Aerospace Specification Metals Inc. (7075-T6 sheet/plate)",
+  "rho_kg_m3": 2810.0,
+  "elastic": {
+    "e_pa": 71700000000.0,
+    "nu": 0.33
+  },
+  "strength": {
+    "yield_pa": 503000000.0,
+    "ultimate_pa": 572000000.0
+  },
+  "thermal": {
+    "alpha_per_k": 2.36e-5,
+    "k_w_mk": 130.0,
+    "cp_j_kgk": 960.0
+  },
+  "sn_curve": [
+    { "cycles": 1e3, "stress_amplitude_pa": 430000000.0 },
+    { "cycles": 1e4, "stress_amplitude_pa": 340000000.0 },
+    { "cycles": 1e5, "stress_amplitude_pa": 240000000.0 },
+    { "cycles": 1e6, "stress_amplitude_pa": 180000000.0 },
+    { "cycles": 1e7, "stress_amplitude_pa": 160000000.0 },
+    { "cycles": 1e8, "stress_amplitude_pa": 155000000.0 }
+  ]
+}

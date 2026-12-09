@@ -75,3 +75,45 @@ blackbird/
 - **Method**: Cell-centred unstructured FVM (tetra/prism/hexa), second-order upwind, Spalart–Allmaras then Menter `k-ω SST`, SIMPLE coupling, implicit sparse solver (`faer` CPU first; GPU offload later). Mesh import from Gmsh (external CLI) / CGNS.
 - **Hardware Reality**: `~1–2 KB/cell` means `5 GB` fits `1–3M` cells (2D airfoils + small 3D wings/drones). NASA CRM medium (`10M` nodes) is cloud/multi-GPU only.
 - **Exit Criteria**: NACA 0012 `CD` within `5` drag counts of Ladson TM-4074 at `Re = 6e6`; flat-plate `Cf` within `3%` of Blasius; CRM coarse-grid within `20` counts of DPW-IV mean; all Phase 0/1/2 gates green.
+
+---
+
+## 4. Structures, Particles, Optimization & CAD Extensions (`blackbird-structures` + `blackbird-cad` C1/C6)
+
+Extends `AGENTS.md` §16 (`S1–S7` aero/CFD stays separate; `C2–C5` CAD intake/repair/parametric bodies already built). `blackbird-structures` depends on `blackbird-core` and `blackbird-cad` only (one-way coupling from aero via saved pressure/Cp files).
+
+### Structures Phase 0 — Foundations (`blackbird-structures`, `materials/`, `struct run`)
+- **Goal**: Material database (`materials/` JSONs with cited sources for Al 7075-T6, Al 6061-T6, Steel 4340, Steel 4130, Ti-6Al-4V, CFRP UD), structured hex/quad mesh generator + external Gmsh `.msh` import + validation, 3D truss/bar element, `faer` direct solve, `blackbird struct run`.
+- **Gate**: 10-bar truss displacements within `1%` of analytic/reference; reactions sum to applied load within `1e-6` relative.
+
+### Structures Phase 1 — Linear Static FEA
+- **Goal**: 3D Euler–Bernoulli beam (6 DOF/node), triangular shell (membrane + bending), 8-node hex & 4-node tet solids, constraints (fixed/pinned/symmetry/prescribed), loads (point/distributed/pressure/gravity/centrifugal/mapped aero pressure), stress/strain/FoS/load-path recovery, structures preflight (`blackbird struct validate`).
+- **Gates**: Cantilever beam (`1%`), simply supported beam (`1%`), plate with circular hole `Kt = 3.0` (`3%`), Lamé thick-walled cylinder hoop stress (`2%`), solid patch test (machine precision).
+
+### Structures Phase 2 — Modal, Thermal, Thermal Stress
+- **Goal**: Consistent mass matrices + `faer` dense generalized eigensolver (documented size cap), steady/transient thermal conduction with convection/radiation & heat flux, one-way thermal stress, `blackbird struct modal` & `blackbird struct thermal`.
+- **Gates**: Cantilever beam modes 1 (`2%`, ~81.5 Hz) & 2–3 (`3%`); free bar thermal expansion (`0.1%`); constrained bar thermal stress (`1%`); steady 1D conduction (`1%`).
+
+### Structures Phase 3 — Buckling, Fatigue, Fracture
+- **Goal**: Eigenvalue buckling (geometric stiffness), S-N + rainflow + Goodman/Soderberg/Gerber fatigue, displacement correlation / interaction integral `K_I`, `J`-integral, Paris-law post-processing, `blackbird struct buckling|fatigue|fracture`.
+- **Gates**: Euler pinned-pinned column `Pcr` (`2%`); simply supported plate buckling (`5%`); steel S-N fatigue within documented scatter band; centre-cracked plate `K_I` (`5%`).
+
+### Structures Phase 4 — Nonlinear & Composites
+- **Goal**: Updated Lagrangian Newton–Raphson geometric nonlinearity, bilinear von Mises plasticity & Neo-Hookean hyperelasticity, node-to-surface penalty contact (frictionless + Coulomb), CLT laminated shells + ply failure criteria (Tsai-Wu, Hashin, Puck, max stress/strain), limit-load estimate.
+- **Gates**: Large-deflection cantilever (`3%`); elastic-perfectly-plastic bar; Neo-Hookean tension (`3%`); `[0/90]s` CLT ply stresses (`2%`) & first-ply failure (`5%`).
+
+### Structures Phase 5 — Vibration & Dynamics
+- **Goal**: Harmonic response (Rayleigh damping), PSD random vibration (Dirlik), response spectrum (SRSS/CQC), Newmark-β transient, iterative CG + iterative eigensolver above Phase 2 dense cap; rotordynamics stretch.
+- **Gates**: SDOF harmonic resonance (`2%`) & transmissibility (`3%`); cantilever base excitation (`3%`); Miles equation RMS (`5%`); free damped decay (`3%`).
+
+### Structures Phase 6 — Explicit Dynamics & Particles
+- **Goal**: Central-difference explicit integration (Courant stable `Δt`, explicit mass scaling), drop test, element erosion/impact, DEM (granular flow, wall contact, wear), one-way DPM (Lagrangian tracking in aero field); SPH stretch.
+- **Gates**: Elastic sphere drop test vs Hertz (`5%`); Taylor impact rod (`5%`); DEM particle-wall benchmark; DPM analytic trajectory.
+
+### Structures Phase 7 — Optimization & VTK Export
+- **Goal**: SIMP topology optimization, sizing/shape optimization, `.vtu`/`.vtk` export for ParaView, `docs/STRUCTURES.md`.
+- **Gates**: MBB beam compliance reduction + volume constraint; simply supported beam sizing; valid VTK export.
+
+### CAD Extensions — `C1` (STEP Import) & `C6` (B-rep Editing)
+- **Goal**: External-process STEP AP203/AP214/AP242 import (`freecadcmd` / `gmsh` CLI, never linked GPL/LGPL) feeding `blackbird-cad::load_and_validate_mesh`, plus outside-process B-rep editing operations (`blackbird cad edit ...` via external FreeCAD/OCCT CLI scripts, keeping `AGENTS.md` §16 kernel-free boundary).
+- **Gates**: Round-trip STEP → validated watertight mesh and B-rep edit operation verified by `blackbird-cad` tests.

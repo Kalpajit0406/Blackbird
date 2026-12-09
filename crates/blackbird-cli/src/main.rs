@@ -16,6 +16,7 @@ use blackbird_solvers::{
     NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
     run_canonical_verification, run_scene_verification, solve_airfoil_2d,
 };
+use blackbird_structures::{StructScene, run_struct_scene, run_structures_verification};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
@@ -119,8 +120,19 @@ enum Commands {
         #[arg(long, default_value_t = 0.10)]
         k: f64,
     },
+    /// Structural FEA, modal, thermal, buckling, fatigue, fracture, and optimization
+    Struct {
+        #[command(subcommand)]
+        action: StructCommands,
+    },
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
+}
+
+#[derive(Subcommand)]
+enum StructCommands {
+    /// Run a structural FEA scene JSON file
+    Run { scene_file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -320,6 +332,9 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::Struct { action } => match action {
+            StructCommands::Run { scene_file } => cmd_struct_run(&scene_file),
+        },
         Commands::Verify => cmd_verify(),
     }
 }
@@ -601,6 +616,7 @@ fn cmd_verify() -> Result<()> {
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let canonical = run_canonical_verification();
     let scene_verification = run_scene_verification(&project_root);
+    let structures_verification = run_structures_verification(Some(&project_root.join("materials")));
 
     let naca_cases = [
         ("0012", "cases/naca0012_re1e6/xfoil_ref.json"),
@@ -682,13 +698,15 @@ fn cmd_verify() -> Result<()> {
     let gpu_ok = gpu_bench["passed"].as_bool().unwrap_or(false) || gpu_bench["skipped"].as_bool().unwrap_or(false);
 
     let phase_0_all_green = canonical.all_passed && all_airfoils_ok;
-    let all_green = phase_0_all_green && scene_verification.all_passed && gpu_ok;
+    let all_green =
+        phase_0_all_green && scene_verification.all_passed && structures_verification.all_passed && gpu_ok;
     let report = serde_json::json!({
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
         "canonical_verification": canonical,
         "airfoil_gates": airfoil_gates,
         "scene_verification": scene_verification,
+        "structures_verification": structures_verification,
         "gpu_lbm_bench": gpu_bench,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -700,10 +718,21 @@ fn cmd_verify() -> Result<()> {
             "airfoil"
         } else if !report["scene_verification"]["all_passed"].as_bool().unwrap_or(false) {
             "scene"
+        } else if !structures_verification.all_passed {
+            "structures"
         } else {
             "gpu_lbm_bench"
         };
         anyhow::bail!("one or more verification gates failed (group: {group})");
     }
+    Ok(())
+}
+
+fn cmd_struct_run(scene_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading structures scene {}", scene_file.display()))?;
+    let scene = StructScene::from_json_str(&raw)?;
+    let out = run_struct_scene(&scene, Some(Path::new("materials")))?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }

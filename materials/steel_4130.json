@@ -1,0 +1,27 @@
+{
+  "schema_version": "0.1.0",
+  "name": "Steel 4130",
+  "category": "isotropic_metal",
+  "source": "MMPDS-01 (2003) Table 2.3.1.0(a) AISI 4130 Normalized",
+  "rho_kg_m3": 7850.0,
+  "elastic": {
+    "e_pa": 205000000000.0,
+    "nu": 0.29
+  },
+  "strength": {
+    "yield_pa": 435000000.0,
+    "ultimate_pa": 670000000.0
+  },
+  "thermal": {
+    "alpha_per_k": 1.20e-5,
+    "k_w_mk": 42.7,
+    "cp_j_kgk": 477.0
+  },
+  "sn_curve": [
+    { "cycles": 1e3, "stress_amplitude_pa": 520000000.0 },
+    { "cycles": 1e4, "stress_amplitude_pa": 420000000.0 },
+    { "cycles": 1e5, "stress_amplitude_pa": 340000000.0 },
+    { "cycles": 1e6, "stress_amplitude_pa": 290000000.0 },
+    { "cycles": 1e7, "stress_amplitude_pa": 275000000.0 }
+  ]
+}

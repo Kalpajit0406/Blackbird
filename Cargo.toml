@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/blackbird-core",
     "crates/blackbird-cad",
+    "crates/blackbird-structures",
     "crates/blackbird-solvers",
     "crates/blackbird-gpu",
     "crates/blackbird-data",

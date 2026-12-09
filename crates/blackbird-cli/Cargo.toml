@@ -16,6 +16,7 @@ blackbird-data = { path = "../blackbird-data" }
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-script = { path = "../blackbird-script" }
 blackbird-solvers = { path = "../blackbird-solvers" }
+blackbird-structures = { path = "../blackbird-structures" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
