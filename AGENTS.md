@@ -1,0 +1,378 @@
+# AGENTS.md — Project Blackbird: Guide for Future Agents
+
+> Read this file first. Then read `Plan.md`, `README.md`, and the docs in
+> `docs/` that match your task. If this file and the code differ, the code
+> is correct. Update this file when you change a command, a crate boundary,
+> a limit, or a status label.
+
+## 1. What this project is
+
+Project Blackbird is an open-source (`MIT OR Apache-2.0`), headless-first
+aerodynamics and fluid-dynamics simulator in Rust. It is built for two users:
+human engineers and AI agents. JSON on stdout, files, and stdio is the main
+interface. The GUI is optional.
+
+- Root: `Cargo.toml` is one workspace. Resolver is `2`. Edition is `2021`.
+  Version is `0.1.0` for every crate.
+- Toolchain: Rust `1.98.1` stable, pinned in `rust-toolchain.toml`, with
+  `clippy` and `rustfmt` components.
+- Target host for measured results: Dell G15 5530, Windows MSVC
+  (`x86_64-pc-windows-msvc`), NVIDIA RTX 3050 Laptop 6 GB.
+  See `docs/HARDWARE_BASELINE.md`.
+- Style rules: `.editorconfig` — LF endings, final newline, 4 spaces in
+  `.rs` and `.ps1`, 2 spaces in docs/config. `.ps1` files use CRLF.
+
+## 2. Current state — read this before you trust the plan
+
+Two branches exist. `main` stops at the Rune scripting layer.
+The current branch, `phase1-realism`, is far ahead of it (Steps 0–9).
+`Plan.md` describes Phases 0–3 as a roadmap; several items it lists as
+future work already exist as code on this branch. Do not re-implement
+something because `Plan.md` calls it future work. Check the crate first.
+
+Honest status labels are a project rule. Every feature is one of:
+`design-only` / `draft` / `built` / `compiled` / `run-proven`.
+Nothing counts as done until its exit criteria in
+`docs/VALIDATION_GATES.md` are measured on the Dell host and the
+`blackbird verify` harness passes. Never mark a case "validated" yourself;
+only `blackbird verify` (or the equivalent test) can pass a gate.
+
+What exists today, by solver tier (see Section 6 for detail and limits):
+
+| Tier | Code location | State |
+|---|---|---|
+| 0 — 2D panel + IBL, NeuralFoil-style cross-check | `blackbird-solvers::panel_2d`, `::neuralfoil` | Built; attached flow only |
+| 1 — Horseshoe VLM, BEMT propwash, Dryden gust, unsteady/dynamic stall | `::vlm`, `::propulsion`, `::gust`, `::unsteady` | Built (Steps 4–6, 9) |
+| 2 — D3Q19 LBM: CPU Poiseuille solver + GPU MLUPS benchmark | `blackbird-solvers::lbm`, `blackbird-gpu::lbm` | Built as benchmark/proof; not a full external-flow solver |
+| 3 — Cell-centred RANS, Spalart–Allmaras and k-ω SST | `blackbird-solvers::rans` | Built on a structured demo mesh; not a Gmsh/CGNS solver yet |
+
+## 3. How to build, test, and run
+
+### Windows — always use the wrapper
+
+The Dell host has global MinGW `CC`/`CXX` variables. Plain `cargo` can
+then produce `LNK1143`. Always build through the wrapper, which loads
+the MSVC environment and clears `CC`, `CXX`,
+`CC_x86_64-pc-windows-msvc`, `CXX_x86_64-pc-windows-msvc`, `TARGET_CC`,
+`TARGET_CXX`, `HOST_CC`, `HOST_CXX`:
+
+```powershell
+.\scripts\cargo-msvc.ps1 test --workspace --locked
+.\scripts\cargo-msvc.ps1 clippy --workspace --all-targets -- -D warnings
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- verify
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- polar --airfoil 0012 --alpha-start 0 --alpha-end 8 --alpha-step 2
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- run scripts/examples/polar_sweep.rn
+.\scripts\cargo-msvc.ps1 run --release -p blackbird-ui --bin blackbird-ui   # optional GUI
+```
+
+### Linux
+
+```bash
+./scripts/build-linux.sh headless   # workspace minus blackbird-ui, release
+./scripts/build-linux.sh ui         # GUI only
+./scripts/build-linux.sh all        # everything
+./scripts/build-linux.sh verify     # test + clippy + blackbird verify
+```
+
+### CI
+
+`.github/workflows/ci.yml` runs on Ubuntu and Windows for branches
+`main`, `linux-ui`, `rune-scripting` only (note: not `phase1-realism`):
+build without UI → `cargo test --workspace --locked` →
+clippy with `-D warnings` → `blackbird verify` →
+`script check` + `run` on `scripts/examples/polar_sweep.rn`.
+Keep the workspace clippy-clean; warnings are errors in CI.
+
+### Smallest useful checks
+
+Change code, then run the narrowest check that covers it: the crate's
+tests, then `verify` for solver changes, then clippy for the workspace.
+Do not run the full suite for a docs-only change.
+
+## 4. Non-negotiable rules
+
+1. **Licence**: `MIT OR Apache-2.0` in every crate (`license.workspace = true`).
+2. **Oracle boundary**: GPL/LGPL tools — SU2, OpenFOAM, OpenLB, waLBerla,
+   XFOIL, AVL, Gmsh, FreeCAD — are external validators or separate CLI
+   processes only. Never link, vendor, or copy them. Their numbers may be
+   stored as reference data (see `cases/*/xfoil_ref.json`).
+3. **FluidX3D prohibition**: its licence is custom non-commercial. Never
+   copy its code. Reimplement methods only from open papers, e.g.
+   Lehmann (2022), *Computation* 10(6):92, for Esoteric-Pull / FP16 storage.
+4. **Do-not-take crates** (do not add as dependencies): `pravash`,
+   `oxiphysics`, `lbm-rs`, `bevy-sph`, `fvx`, `deep_causality_cfd`,
+   `nsbu-solver`, `occt-sys`, `opencascade-rs`, `fornjot`, `voxelize-rs`,
+   `hdf5`, `ocl`, `vulkano`, `rust-gpu`, `gpgpu`, `rust-cuda`/`cust`.
+5. **Naming**: crates are `blackbird-*`. Binaries are `blackbird` (CLI),
+   `blackbird-mcp` (MCP server), and `blackbird-ui` (GUI). There is no
+   `blackbird-d` binary in the workspace (see Section 10).
+6. **Local-first**: no GitHub repo creation, no push, no crates.io
+   publish without explicit user approval.
+7. **Fail loudly**: unknown units, non-watertight meshes, an unknown
+   future `schema_version`, or a VRAM budget over the hard limit must
+   error immediately with a structured diagnostic. Never guess silently.
+
+## 5. Workspace layout and dependencies
+
+Real dependency direction (from the `Cargo.toml` files — trust this over
+older diagrams when they differ):
+
+```text
+blackbird-core     ← everything (no internal deps)
+blackbird-cad      → core types only via serde/sha2 (standalone)
+blackbird-solvers  → core
+blackbird-gpu      → core
+blackbird-data     → core
+blackbird-daemon   → core, solvers            (library only, no binary)
+blackbird-script   → core, daemon, data, solvers
+blackbird-mcp      → core, daemon, script
+blackbird-cli      → core, cad, solvers, gpu, data, script
+blackbird-ui       → core, solvers            (GUI; excluded from headless/CI builds)
+```
+
+Design rule: **library-first, thin adapters**. All simulation logic lives
+in `core`, `cad`, `solvers`, and `gpu`. CLI, daemon, MCP, and UI call the
+same library API. Scripts sit above the solvers and below the adapters;
+a script orchestrates solves, it never runs inside a solver hot path.
+The UI holds no simulation logic of its own.
+
+Shared versions are pinned once in the root `[workspace.dependencies]`
+(anyhow, clap 4 derive, faer, glam, nalgebra, ndarray, rune `=0.14.2`,
+serde/serde_json, sha2, stl_io, thiserror, toml, tracing, wgpu 31).
+Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
+`rayon`, and the egui stack.
+
+### Crate map
+
+| Crate | Contents |
+|---|---|
+| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + ΔISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers) |
+| `blackbird-cad` | STL intake via `stl_io`; mandatory validation; writes `<name>.validation.json` beside the STL (`load_and_validate_stl` in `src/lib.rs`) |
+| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `stubs` (design-only traits) |
+| `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + `lbm_d3q19.wgsl`) |
+| `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
+| `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets) |
+| `blackbird-script` | Sandboxed Rune 0.14.2 layer: `host.rs` (state, budgets, path scoping), `module.rs` (the script API), `check_script` / `format_script` / `run_script` |
+| `blackbird-mcp` | Hand-written stdio JSON-RPC MCP server (`src/lib.rs` dispatcher + `src/main.rs` loop); tools in Section 7 |
+| `blackbird-cli` | The `blackbird` binary; all subcommands in Section 7 |
+| `blackbird-ui` | `eframe`/`egui-wgpu` viewport: `camera.rs` (orbit/pan/dolly, pick rays), `mesh_field.rs` (display snapshots, RK2 streamlines, picking), `viewport.rs` (wgpu render callback), `shaders.wgsl`; binary `blackbird-ui` |
+
+## 6. Solvers — what is real, and its limits
+
+Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
+
+- **2D panel (`panel_2d::solve_airfoil_2d`)** — clean-room Drela (1989)
+  linear-vorticity panel method coupled to an integral boundary layer
+  (Thwaites laminar + `e^N` transition at `Ncrit = 9` + turbulent closure
+  + Squire–Young wake drag). Mach correction and Kirchhoff post-stall
+  handling were added in Step 4. **Stall is out of scope**: results carry
+  an `attached_flow` flag; never present post-stall numbers as physics.
+- **NeuralFoil cross-check (`neuralfoil::NeuralFoilSurrogate`)** — runs on
+  every polar point and flags disagreement (`dCl > 0.12` or relative
+  `dCd > 35%` by default). Caution: despite the name and module docs, this
+  is a calibrated thin-airfoil/drag-bucket surrogate in pure Rust, not the
+  real NeuralFoil MLP weights. Label it as a second opinion only.
+- **Canonical verification (`verify::run_canonical_verification`)** —
+  Poiseuille (analytic parabola), flat-plate Blasius (`Cf` within 3%),
+  lid-driven cavity Re=100 vs Ghia (1982). Pure CPU reference solvers.
+- **VLM (`vlm::solve_vlm_wing`)** — 3D horseshoe vortex lattice with
+  mirror-image ground effect; induced drag must match lifting-line theory.
+- **Propulsion (`propulsion`)** — BEMT actuator disk (`solve_bemt_actuator_disk`)
+  and propwash superposition on the VLM wing (`solve_propwash_vlm`).
+- **Gust & unsteady (`gust`, `unsteady`)** — Dryden turbulence filter
+  (seeded, deterministic) and unsteady pitch with a Leishman–Beddoes
+  dynamic-stall model. CLI: `blackbird unsteady --k 0.10`.
+- **LBM CPU (`lbm::solve_lbm_poiseuille_cpu`)** — D3Q19 solver used for
+  the Poiseuille verification profile.
+- **LBM GPU (`blackbird-gpu::run_lbm_gpu_bench` → `lbm-bench`)** — WGSL
+  D3Q19 benchmark that reports measured MLUPS and enforces the governor.
+  It is a benchmark, not yet a validated external-flow LBM (no voxelized
+  geometry, Bouzidi walls, LES, or force integration yet).
+- **RANS (`rans::solve_rans_3d`)** — cell-centred FVM with Spalart–Allmaras
+  and Menter k-ω SST (default), `faer` pressure correction. The mesh is
+  built in code (`build_3d_separated_mesh`); there is no Gmsh/CGNS import
+  and no SIMPLE loop on a general unstructured mesh yet. Do not quote its
+  drag numbers against DPW data.
+- **`stubs.rs`** — three design-only traits (`VortexLatticeSolver`,
+  `LatticeBoltzmannSolver`, `FiniteVolumeRansSolver`) that return only a
+  tier name. Real code lives in the modules above; the traits are unused
+  scaffolding. Keep the "design-only" label honest if you touch them.
+
+## 7. Interfaces
+
+### CLI (`crates/blackbird-cli/src/main.rs`, binary `blackbird`)
+
+All output is pretty JSON on stdout; `tracing` logs go to stderr.
+Subcommands: `run <scene.json | script.rn> [--scene S] [--seed N]`,
+`polar --airfoil <4-digit code | UIUC .dat path> [--re 1e6] [--mach 0]
+[--ncrit 9] [--alpha-start -4] [--alpha-end 10] [--alpha-step 2]`,
+`scene validate <file>`, `cad validate <stl> --units <flag>` (required;
+units are never guessed), `script check|fmt <file.rn>`,
+`gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
+`weather --lat .. --lon .. [--out-dir data]`, `vlm`, `propwash`,
+`lbm-bench [--dim 128] [--steps 40]`, `unsteady`, and `verify`.
+
+`verify` is the gate harness: it runs the canonical suite, then compares
+NACA 0012 and 2412 polars against `cases/*/xfoil_ref.json`
+(`Cl` within 3%, `Cd` within 10%, full sweep < 5 s) and exits non-zero
+on any failure. `run` on a scene prints `{receipt, results}` with the
+panel result, NeuralFoil cross-check, and atmosphere state.
+
+### MCP server (`blackbird-mcp`, stdio JSON-RPC)
+
+Tools: `run.submit`, `run.status`, `run.results`, `run.cancel` (backed by
+`PersistentJobQueue`, state at `.blackbird/jobs.json` under the project
+root) and `script.check`, `script.run` (task-based, returns `task_id`
+immediately). Script and scene paths are project-scoped:
+`resolve_project_script_path` rejects absolute paths and `..` escapes.
+This is a hand-written dispatcher, not the `rmcp` crate, and there is no
+HTTP transport yet.
+
+### Scripting (`blackbird-script`, Rune `=0.14.2`)
+
+Entry point is `pub fn main()`. Exposed modules: `scene` (`load`, `get`,
+`set`, `validate`), `run` (`submit`, `status`, `results`, `cancel`),
+`sweep::polar`, `data::weather`, `log::info/warn`, `math`
+(`min/max/clamp/lerp/ln`). Blocked at admission check: `std::fs`,
+`std::process`, `std::net`, env vars, FFI, raw GPU/WGSL. Defaults in
+`ScriptConfig`: 10,000,000 instructions, 16 MiB memory, 5,000 ms wall
+clock, seed 0. Rune's own sandbox is unfinished, so safety comes from
+the admission check + budgets + path scoping together (see
+`docs/SCRIPTING.md`). Examples: `scripts/examples/polar_sweep.rn`,
+`refine_and_rerun.rn`, `custom_wind.rn`. Always run `script check`
+before `run` on a new script. Integration tests live in
+`crates/blackbird-script/tests/scripting_suite.rs`.
+
+## 8. Data contracts
+
+- **Scene** (`case.blackbird.json`, `blackbird-core::scene::CaseScene`):
+  `schema_version` is `"0.1.0"` (`CURRENT_SCHEMA_VERSION`). Version
+  `"0.0.1"` migrates up explicitly; any other or future version is
+  rejected. Fields: `case_name`, `seed` (default 0), `airfoil`
+  (`{"kind":"naca4","code":"0012"}` or `{"kind":"uiuc_dat","path":...}`),
+  `operating_point` (`angle_of_attack_deg`, `reynolds_number`, `mach`,
+  `n_crit` default 9), `atmosphere`. Worked examples:
+  `cases/naca0012_re1e6/`, `cases/naca2412_re1e6/` (each holds
+  `case.blackbird.json` + `xfoil_ref.json`).
+- **Hashing & receipts**: `canonical_hash()` is SHA-256 over the
+  serialized scene; `RunReceipt` (`run_id`, `scene_hash`, `solver_version`,
+  `seed`, `host_gpu`, `status`, `results_hash`, `headline_coefficients`)
+  is emitted per run; `JournalEntry` records mutations for
+  `journal.jsonl`. Determinism is a feature: same scene + seed ⇒ same hash.
+- **Atmosphere**: ISA (`T0 288.15 K`, `p0 101325 Pa`, `rho0 1.225`,
+  lapse `0.0065 K/m` to 11,000 m, isothermal to 20,000 m) plus
+  `temperature_offset_k` (ΔISA). `geometric_altitude_m`,
+  `pressure_altitude_m`, and `density_altitude_m` are always distinct
+  fields — never merge them.
+- **Airfoils**: `Airfoil::naca4(code, n_points)` (CLI uses 65) and
+  `Airfoil::from_uiuc_dat` (Selig and Lednicer formats), points in Selig
+  order. `CstAirfoil` is the Kulfan CST form (`N1 0.5`, `N2 1.0`).
+- **CAD**: every STL validation writes `*.validation.json` next to the
+  file and refuses invalid meshes for the solver. Those reports are
+  gitignored (`*.validation.json` in `.gitignore`).
+- **Weather**: import freezes data into `data/weather_<hash12>.json`
+  (two frozen samples are committed). Rule: **never call a live API
+  during a solve** — load the frozen file.
+
+## 9. Hardware limits (the governor)
+
+`blackbird-core::governor::VramBudget` is the single authority:
+
+- RTX 3050 6 GB: 5,233 MB usable, **5,000 MB hard ceiling**. Any lattice
+  over the ceiling is refused *before* allocation, with the shortfall
+  and a suggested fitting grid (e.g. 512³ at 55 B/cell is refused;
+  ~400–450³ fits). Test: `blackbird gpu-info --check-dims 512,512,512`.
+- Default storage-binding cap is 128 MiB per chunk; plans report chunking.
+- iGPU tier: pool `min(25% RAM, 4 GB)`, single-run cap `min(12.5% RAM,
+  pool)` (2,048 MB on a 16 GB machine). CPU/software tiers are bounded
+  similarly. `blackbird-gpu` ranks adapters discrete > integrated >
+  virtual > CPU > other, probes `SHADER_F16` at runtime, and can force
+  the lavapipe fallback adapter.
+- Planning figure: 224 GB/s if the card bus is 128-bit, 168 GB/s if
+  96-bit; re-base MLUPS ceilings down ~25% in the second case.
+- The daemon runs **one GPU job at a time** (`max_concurrent_gpu_jobs: 1`).
+
+## 10. Known doc/code gaps — do not propagate them
+
+These statements in `Plan.md`/`docs/` describe intent, not current code.
+Fix the doc when you implement the item; do not assume it exists:
+
+- `apalis` + SQLite queue, `axum` REST, `rmcp` crate, Streamable HTTP —
+  **not implemented**. Actual: in-house `PersistentJobQueue` over a JSON
+  file, and a hand-written stdio JSON-RPC MCP dispatcher.
+- `blackbird-d` daemon binary and `deploy/systemd/blackbird-d.service` —
+  the service unit exists but no such binary is built; `blackbird-daemon`
+  is a library crate with no `[[bin]]`.
+- Terrain connectors in `blackbird-data` — only weather (Open-Meteo,
+  METAR) exists; ERA5 is a credential check that fails clearly.
+- Phase exit criteria in `docs/VALIDATION_GATES.md` for Phases 1–3
+  (wing CL vs AVL, cylinder drag, Ladson/DPW drag counts, 30M-cell
+  timing) are targets. The matching `verify` gates cover Phase 0 only.
+
+## 11. Validation gates (summary)
+
+Full table: `docs/VALIDATION_GATES.md`. Phase 0 gates:
+
+- Poiseuille: L2 relative error < 1e-4 vs analytic profile.
+- Blasius flat plate: `Cf` within 3%.
+- Lid-driven cavity Re=100: RMS error < 0.02 vs Ghia (1982).
+- NACA 0012 / 2412 at Re=1e6, Ncrit=9, attached flow −5°..10°:
+  `Cl` within 3% of XFoil reference, `Cd` within 10% in the bucket,
+  polar in < 5 s on CPU. In `verify`, near-zero `Cl` points use an
+  absolute error < 0.03 instead of the relative test.
+- VRAM governor refusal demonstrated on an oversize lattice.
+- `cargo test --workspace --locked` and clippy `-D warnings` clean.
+
+## 12. Code conventions
+
+- Errors: `thiserror` enums per crate (`SceneError`, `CadError`,
+  `GovernorError`, `DaemonError`, `DataError`, `GpuError`, `ScriptError`,
+  `VlmError`, `Panel2dError`); `anyhow` with `Context` only in the CLI.
+- Serialize everything that crosses a boundary (`serde` derives +
+  `#[serde(default)]` for additive fields). JSON field naming is
+  snake_case; keep it.
+- Tests: inline `#[cfg(test)]` modules per file plus the scripting
+  integration suite. Every solver module carries a benchmark-style test
+  against theory or reference data (lift slope, lifting-line drag,
+  Ghia profile, actuator-disk momentum). Add the same kind of test with
+  any new solver.
+- No GUI or display dependency outside `blackbird-ui`; headless builds
+  must keep working (`--exclude blackbird-ui`).
+- Logs: `tracing` to stderr, results JSON to stdout. Never print results
+  to stderr or logs to stdout — agents parse stdout.
+- Keep changes inside the crate that owns the concept (Section 5). Do
+  not move simulation logic into CLI/MCP/UI adapters.
+
+## 13. File map
+
+```text
+Cargo.toml, rust-toolchain.toml   workspace + pinned toolchain
+Plan.md                           master plan / roadmap (see Section 10 gaps)
+README.md                         crate table + build commands
+AGENTS.md                         this file
+docs/ARCHITECTURE.md              design principles, DAG, scene contract
+docs/VALIDATION_GATES.md          pass criteria per phase
+docs/HARDWARE_BASELINE.md         Dell G15 / RTX 3050 measured baseline
+docs/SCRIPTING.md                 Rune layer: API, budgets, sandbox limits
+docs/screenshots/                 UI screenshots (Step 1; may be empty)
+crates/                           the 10 crates in Section 5
+cases/                            naca0012_re1e6, naca2412_re1e6 (scene + xfoil_ref)
+data/                             frozen weather JSON (hash-named)
+scripts/cargo-msvc.ps1            mandatory Windows cargo wrapper
+scripts/build-linux.sh            headless|ui|all|verify
+scripts/examples/*.rn             Rune driver examples
+deploy/systemd/blackbird-d.service  stale unit; no matching binary (Section 10)
+.github/workflows/ci.yml          CI gate list (Section 3)
+```
+
+## 14. First steps for a new task
+
+1. Read this file, then the `docs/` page for your area.
+2. Search the owning crate before writing code — the feature may exist
+   under a different name (Section 6).
+3. Build with the Windows wrapper (or `build-linux.sh` on Linux).
+4. Add or extend the module's inline test against theory/reference data.
+5. Run the narrow test, then `blackbird verify` for solver changes, then
+   clippy. Report measured numbers; attach the honest status label.
+6. If behaviour, commands, limits, or status changed, update this file
+   and the matching doc in the same change.

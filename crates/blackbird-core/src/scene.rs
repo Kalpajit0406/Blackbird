@@ -25,6 +25,225 @@ pub enum AirfoilSource {
     UiucDat { path: String },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct WingConfig {
+    pub span_m: f64,
+    pub root_chord_m: f64,
+    pub tip_chord_m: f64,
+    pub n_span: usize,
+    pub n_chord: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_height_m: Option<f64>,
+}
+
+impl Default for WingConfig {
+    fn default() -> Self {
+        Self {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            n_span: 24,
+            n_chord: 4,
+            ground_height_m: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PropellerParams {
+    pub radius_m: f64,
+    pub hub_radius_m: f64,
+    pub num_blades: usize,
+    pub rpm: f64,
+    pub pitch_deg_at_75pct: f64,
+    pub chord_m: f64,
+    pub freestream_m_s: f64,
+    pub rho_kg_m3: f64,
+    pub y_center_m: f64,
+}
+
+impl Default for PropellerParams {
+    fn default() -> Self {
+        Self {
+            radius_m: 0.45,
+            hub_radius_m: 0.08,
+            num_blades: 2,
+            rpm: 4_500.0,
+            pitch_deg_at_75pct: 22.0,
+            chord_m: 0.06,
+            freestream_m_s: 25.0,
+            rho_kg_m3: 1.225,
+            y_center_m: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct UnsteadyParams {
+    pub chord_m: f64,
+    pub freestream_m_s: f64,
+    pub mean_alpha_deg: f64,
+    pub amp_alpha_deg: f64,
+    pub reduced_freq_k: f64,
+    pub static_stall_deg: f64,
+    pub steps_per_cycle: usize,
+    pub cycles: usize,
+    pub enable_gust: bool,
+}
+
+impl Default for UnsteadyParams {
+    fn default() -> Self {
+        Self {
+            chord_m: 1.0,
+            freestream_m_s: 30.0,
+            mean_alpha_deg: 10.0,
+            amp_alpha_deg: 10.0,
+            reduced_freq_k: 0.10,
+            static_stall_deg: 13.5,
+            steps_per_cycle: 180,
+            cycles: 2,
+            enable_gust: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RansModelChoice {
+    SpalartAllmaras,
+    #[default]
+    KOmegaSst,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct RansParams {
+    #[serde(default)]
+    pub model: RansModelChoice,
+    pub reynolds: f64,
+    pub freestream_u: f64,
+    pub iterations: usize,
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+}
+
+impl Default for RansParams {
+    fn default() -> Self {
+        Self {
+            model: RansModelChoice::KOmegaSst,
+            reynolds: 3_000_000.0,
+            freestream_u: 1.0,
+            iterations: 60,
+            nx: 24,
+            ny: 12,
+            nz: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct LbmParams {
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub steps: u32,
+    pub omega: f32,
+    pub body_fx: f32,
+}
+
+impl Default for LbmParams {
+    fn default() -> Self {
+        // CPU Poiseuille defaults.
+        Self {
+            nx: 8,
+            ny: 21,
+            nz: 4,
+            steps: 1_500,
+            omega: 1.0,
+            body_fx: 1e-5,
+        }
+    }
+}
+
+impl LbmParams {
+    pub fn gpu_default() -> Self {
+        Self {
+            nx: 128,
+            ny: 128,
+            nz: 128,
+            steps: 40,
+            omega: 1.2,
+            body_fx: 0.0,
+        }
+    }
+}
+
+fn default_cpu_lbm() -> LbmParams {
+    LbmParams::default()
+}
+
+fn default_gpu_lbm() -> LbmParams {
+    LbmParams::gpu_default()
+}
+
+/// Solver selected by a scene. `panel_2d` is the default for old scenes
+/// and is not serialized, so old scene hashes do not change.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SolverChoice {
+    Panel2d,
+    Vlm {
+        #[serde(default)]
+        wing: WingConfig,
+    },
+    Propwash {
+        #[serde(default)]
+        wing: WingConfig,
+        #[serde(default)]
+        propeller: PropellerParams,
+    },
+    Unsteady {
+        #[serde(default)]
+        unsteady: UnsteadyParams,
+    },
+    Rans {
+        #[serde(default)]
+        rans: RansParams,
+    },
+    LbmPoiseuilleCpu {
+        #[serde(default = "default_cpu_lbm")]
+        lbm: LbmParams,
+    },
+    GpuLbmBench {
+        #[serde(default = "default_gpu_lbm")]
+        lbm: LbmParams,
+    },
+}
+
+impl Default for SolverChoice {
+    fn default() -> Self {
+        SolverChoice::Panel2d
+    }
+}
+
+impl SolverChoice {
+    pub fn is_panel_2d(&self) -> bool {
+        matches!(self, SolverChoice::Panel2d)
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            SolverChoice::Panel2d => "panel_2d",
+            SolverChoice::Vlm { .. } => "vlm",
+            SolverChoice::Propwash { .. } => "propwash",
+            SolverChoice::Unsteady { .. } => "unsteady",
+            SolverChoice::Rans { .. } => "rans",
+            SolverChoice::LbmPoiseuilleCpu { .. } => "lbm_poiseuille_cpu",
+            SolverChoice::GpuLbmBench { .. } => "gpu_lbm_bench",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OperatingPoint {
     pub angle_of_attack_deg: f64,
@@ -45,10 +264,13 @@ pub struct CaseScene {
     pub case_name: String,
     #[serde(default)]
     pub seed: u64,
-    pub airfoil: AirfoilSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airfoil: Option<AirfoilSource>,
     pub operating_point: OperatingPoint,
     #[serde(default)]
     pub atmosphere: AtmosphereCondition,
+    #[serde(default, skip_serializing_if = "SolverChoice::is_panel_2d")]
+    pub solver: SolverChoice,
 }
 
 impl CaseScene {
@@ -105,10 +327,16 @@ pub struct HeadlineCoefficients {
     pub attached_flow: bool,
 }
 
+fn default_solver_name() -> String {
+    "panel_2d".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunReceipt {
     pub run_id: String,
     pub scene_hash: String,
+    #[serde(default = "default_solver_name")]
+    pub solver: String,
     pub solver_version: String,
     pub seed: u64,
     pub host_gpu: String,
@@ -128,6 +356,42 @@ pub struct JournalEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_scene_defaults_to_panel_and_hash_is_stable() {
+        let old = r#"{"schema_version":"0.1.0","case_name":"naca0012","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#;
+        let s = CaseScene::from_json_str(old).unwrap();
+        assert_eq!(s.solver, SolverChoice::Panel2d);
+        assert!(s.airfoil.is_some());
+        // Serialized form must not gain a solver field.
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(!out.contains("\"solver\""), "default panel_2d must not serialize: {out}");
+        // Hash equals hashing the same struct built the old way.
+        let expected = sha256_hex(serde_json::to_vec(&s).unwrap().as_slice());
+        assert_eq!(s.canonical_hash().unwrap(), expected);
+    }
+
+    #[test]
+    fn vlm_scene_round_trips_without_airfoil() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"wing","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":0.8,"n_span":24,"n_chord":4}}}"#;
+        let s = CaseScene::from_json_str(raw).unwrap();
+        assert!(s.airfoil.is_none());
+        match &s.solver {
+            SolverChoice::Vlm { wing } => assert!((wing.tip_chord_m - 0.8).abs() < 1e-12),
+            other => panic!("expected vlm, got {other:?}"),
+        }
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(out.contains("\"solver\""));
+        let s2 = CaseScene::from_json_str(&out).unwrap();
+        assert_eq!(s.canonical_hash().unwrap(), s2.canonical_hash().unwrap());
+    }
+
+    #[test]
+    fn old_receipt_without_solver_field_parses() {
+        let raw = r#"{"run_id":"run-x","scene_hash":"abc","solver_version":"0.1.0","seed":0,"host_gpu":"cpu","status":"completed","results_hash":"def","headline_coefficients":{"cl":0.1,"cd":0.01,"cm":0.0,"attached_flow":true}}"#;
+        let r: RunReceipt = serde_json::from_str(raw).unwrap();
+        assert_eq!(r.solver, "panel_2d");
+    }
 
     #[test]
     fn scene_rejects_future_version_and_hashes_deterministically() {

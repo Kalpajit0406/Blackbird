@@ -12,4 +12,8 @@ pub mod scene;
 pub use airfoil::{Airfoil, CstAirfoil};
 pub use atmosphere::{AtmosphereCondition, AtmosphereState};
 pub use governor::{AllocationPlan, GovernorError, HardwareTier, VramBudget};
-pub use scene::{CaseScene, JournalEntry, OperatingPoint, RunReceipt, SceneError};
+pub use scene::{
+    CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, OperatingPoint, PropellerParams,
+    RansModelChoice, RansParams, RunReceipt, SceneError, SolverChoice, UnsteadyParams, WingConfig,
+};
+pub use scene::{AirfoilSource, sha256_hex};

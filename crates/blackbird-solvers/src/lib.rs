@@ -10,6 +10,7 @@ pub mod neuralfoil;
 pub mod panel_2d;
 pub mod propulsion;
 pub mod rans;
+pub mod scene_run;
 pub mod stubs;
 pub mod unsteady;
 pub mod verify;
@@ -19,5 +20,7 @@ pub use gust::{DrydenConfig, DrydenGustFilter};
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
 pub use propulsion::{BemtResult, PropellerConfig, PropwashWingResult, solve_bemt_actuator_disk, solve_propwash_vlm};
-pub use verify::{VerificationReport, run_canonical_verification};
+pub use scene_run::{
+    SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil, run_scene,
+};
 pub use vlm::{VlmError, VlmResult, VlmWingConfig, solve_vlm_wing};

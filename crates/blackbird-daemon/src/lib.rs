@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use blackbird_core::scene::{HeadlineCoefficients, sha256_hex};
-use blackbird_core::{Airfoil, CaseScene, RunReceipt, VramBudget};
-use blackbird_solvers::{NeuralFoilSurrogate, Panel2dConfig, solve_airfoil_2d};
+use blackbird_core::{CaseScene, RunReceipt};
+use blackbird_solvers::{build_receipt, gpu_lbm_params, run_scene};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

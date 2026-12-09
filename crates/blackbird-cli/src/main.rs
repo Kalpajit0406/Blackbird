@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use blackbird_cad::{CadUnits, load_and_validate_stl};
-use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, sha256_hex};
-use blackbird_core::{Airfoil, CaseScene, RunReceipt};
+use blackbird_core::scene::sha256_hex;
+use blackbird_core::{Airfoil, CaseScene};
 use blackbird_gpu::{probe_gpu, validate_lattice_budget};
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
@@ -15,7 +15,6 @@ use blackbird_solvers::{
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Parser)]
 #[command(name = "blackbird", version, about = "Blackbird headless physics simulator")]
@@ -191,13 +190,6 @@ fn load_airfoil_from_spec(spec: &str, base_dir: Option<&Path>) -> Result<Airfoil
     }
 }
 
-fn load_airfoil_from_source(src: &AirfoilSource, base_dir: Option<&Path>) -> Result<Airfoil> {
-    match src {
-        AirfoilSource::Naca4 { code } => Ok(Airfoil::naca4(code, 65)?),
-        AirfoilSource::UiucDat { path } => load_airfoil_from_spec(path, base_dir),
-    }
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -333,64 +325,48 @@ fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64) -> Resu
     if seed != 0 {
         scene.seed = seed;
     }
-    let scene_hash = scene.canonical_hash()?;
-    let atmo = scene.atmosphere.evaluate()?;
-    let foil = load_airfoil_from_source(&scene.airfoil, target_file.parent())?;
-
-    let cfg = Panel2dConfig {
-        reynolds: scene.operating_point.reynolds_number,
-        mach: scene.operating_point.mach,
-        n_crit: scene.operating_point.n_crit,
-        ..Default::default()
-    };
-    let panel = solve_airfoil_2d(&foil, scene.operating_point.angle_of_attack_deg, &cfg)?;
-    let nf = NeuralFoilSurrogate::default().predict_and_cross_check(
-        &foil,
-        scene.operating_point.angle_of_attack_deg,
-        cfg.reynolds,
-        cfg.mach,
-        panel.cl,
-        panel.cd,
-    );
-
-    let results_json = serde_json::json!({
-        "scene_hash": scene_hash,
-        "atmosphere": atmo,
-        "panel_2d": panel,
-        "neuralfoil": nf,
-    });
-    let mut hasher = Sha256::new();
-    hasher.update(serde_json::to_vec(&results_json)?);
-    let digest = hasher.finalize();
-    let mut results_hash = String::with_capacity(digest.len() * 2);
-    for b in digest.as_slice() {
-        use std::fmt::Write;
-        let _ = write!(results_hash, "{b:02x}");
+    let base_dir = target_file
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    // GPU LBM bench stays at the adapter level: solvers cannot depend on gpu.
+    if let Some(lbm) = blackbird_solvers::gpu_lbm_params(&scene) {
+        let bench = blackbird_gpu::run_lbm_gpu_bench(lbm.nx, lbm.ny, lbm.nz, lbm.steps)?;
+        let scene_hash = scene.canonical_hash()?;
+        let atmo = scene.atmosphere.evaluate()?;
+        let results_json = serde_json::json!({
+            "scene_hash": scene_hash,
+            "solver": scene.solver.name(),
+            "atmosphere": atmo,
+            "gpu_lbm_bench": bench,
+            "note": "benchmark only; not a validated body-flow LBM solve",
+        });
+        let receipt = blackbird_solvers::build_receipt(
+            &scene,
+            &scene_hash,
+            format!("run-{}", &scene_hash[..12]),
+            bench.adapter_name.clone(),
+            &results_json,
+            blackbird_core::HeadlineCoefficients {
+                cl: bench.mlups,
+                cd: 0.0,
+                cm: 0.0,
+                attached_flow: false,
+            },
+        );
+        let output = serde_json::json!({ "receipt": receipt, "results": results_json });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
     }
-
+    let out = blackbird_solvers::run_scene(&scene, &base_dir)?;
     let host_gpu = probe_gpu()
         .map(|g| g.name)
         .unwrap_or_else(|_| "CPU-only / no wgpu adapter".to_string());
-
-    let receipt = RunReceipt {
-        run_id: format!("run-{}", &scene_hash[..12]),
-        scene_hash,
-        solver_version: env!("CARGO_PKG_VERSION").to_string(),
-        seed: scene.seed,
-        host_gpu,
-        status: "completed".to_string(),
-        results_hash,
-        headline_coefficients: HeadlineCoefficients {
-            cl: panel.cl,
-            cd: panel.cd,
-            cm: panel.cm_quarter_chord,
-            attached_flow: panel.attached_flow,
-        },
-    };
-
+    let mut receipt = out.receipt;
+    receipt.host_gpu = host_gpu;
     let output = serde_json::json!({
         "receipt": receipt,
-        "results": results_json,
+        "results": out.results,
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
