@@ -11,5 +11,5 @@ pub mod scene;
 
 pub use airfoil::{Airfoil, CstAirfoil};
 pub use atmosphere::{AtmosphereCondition, AtmosphereState};
-pub use governor::{AllocationPlan, GovernorError, VramBudget};
+pub use governor::{AllocationPlan, GovernorError, HardwareTier, VramBudget};
 pub use scene::{CaseScene, JournalEntry, OperatingPoint, RunReceipt, SceneError};

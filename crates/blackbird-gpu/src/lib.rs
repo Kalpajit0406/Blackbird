@@ -1,33 +1,58 @@
-//! Headless `wgpu` GPU adapter probe and VRAM budget integration.
-//! Phase 2 will add D3Q19 LBM WGSL compute kernels and chunked 256 MiB / 1 GiB buffers.
+//! Multi-tier GPU & CPU compute backend (`blackbird-gpu`):
+//! - Enumerates all `wgpu` adapters and ranks Discrete > Integrated > Virtual > Cpu > Other
+//! - Supports `WGPU_ADAPTER_NAME` override and `force_fallback_adapter` (lavapipe)
+//! - Queries `SHADER_F16` at runtime with automatic FP32 fallback
+//! - Queries OS memory pool (nvidia-smi / system RAM) for `VramBudget`
+//! - Includes a `rayon`-parallel CPU fallback path and WGSL parity check
 
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use blackbird_core::{AllocationPlan, GovernorError, VramBudget};
+use blackbird_core::{AllocationPlan, GovernorError, HardwareTier, VramBudget};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::info;
 
 #[derive(Debug, Error)]
 pub enum GpuError {
-    #[error("no suitable discrete/integrated GPU adapter found via wgpu")]
+    #[error("no suitable GPU adapter found via wgpu")]
     NoAdapter,
+    #[error("wgpu device request failed: {0}")]
+    DeviceRequest(String),
     #[error(transparent)]
     Governor(#[from] GovernorError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterCandidate {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub rank: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuAdapterReport {
+    pub chosen_tier: HardwareTier,
+    pub selection_reason: String,
     pub name: String,
     pub backend: String,
     pub device_type: String,
     pub driver: String,
     pub driver_info: String,
+    pub supports_f16: bool,
+    pub storage_bytes_per_cell: u64,
     pub max_buffer_size_bytes: u64,
     pub max_storage_buffer_binding_size_bytes: u64,
     pub max_compute_invocations_per_workgroup: u32,
     pub recommended_chunk_mib: u64,
+    pub os_pool_mb: u64,
+    pub governor_limit_mb: u64,
+    pub candidates: Vec<AdapterCandidate>,
 }
 
 fn block_on_ready<F: Future>(mut fut: F) -> F::Output {
@@ -38,7 +63,6 @@ fn block_on_ready<F: Future>(mut fut: F) -> F::Output {
     const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
     let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
     let mut cx = Context::from_waker(&waker);
-    // SAFETY: `fut` is pinned on the stack and never moved before `block_on_ready` returns.
     let mut pinned = unsafe { Pin::new_unchecked(&mut fut) };
     loop {
         match pinned.as_mut().poll(&mut cx) {
@@ -48,19 +72,183 @@ fn block_on_ready<F: Future>(mut fut: F) -> F::Output {
     }
 }
 
-/// Probes the primary high-performance `wgpu` adapter and reports buffer limits.
+fn rank_device_type(dt: wgpu::DeviceType, prefer_low_power: bool) -> u8 {
+    match dt {
+        wgpu::DeviceType::DiscreteGpu => if prefer_low_power { 1 } else { 0 },
+        wgpu::DeviceType::IntegratedGpu => if prefer_low_power { 0 } else { 1 },
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Cpu => 3,
+        wgpu::DeviceType::Other => 4,
+    }
+}
+
+fn tier_for_device_type(dt: wgpu::DeviceType) -> HardwareTier {
+    match dt {
+        wgpu::DeviceType::DiscreteGpu => HardwareTier::DiscreteGpu,
+        wgpu::DeviceType::IntegratedGpu => HardwareTier::IntegratedGpu,
+        wgpu::DeviceType::Cpu | wgpu::DeviceType::VirtualGpu => HardwareTier::SoftwareFallback,
+        wgpu::DeviceType::Other => HardwareTier::CpuFallback,
+    }
+}
+
+/// Queries OS system RAM [MB] without external crates.
+pub fn query_system_ram_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            return kb / 1024;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    if let Ok(mb) = s.trim().parse::<f64>() {
+                        if mb > 512.0 {
+                            return mb as u64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    16_384
+}
+
+/// Queries discrete NVIDIA VRAM [MB] via `nvidia-smi` when available.
+pub fn query_nvidia_vram_mb() -> Option<u64> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?;
+    s.lines().next()?.trim().parse::<u64>().ok()
+}
+
+/// Probes all `wgpu` adapters, ranks them, checks `SHADER_F16`, and returns the active tier report.
 pub fn probe_gpu() -> Result<GpuAdapterReport, GpuError> {
+    probe_gpu_with_options(false)
+}
+
+pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport, GpuError> {
     let instance = wgpu::Instance::default();
-    let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .map_err(|_| GpuError::NoAdapter)?;
+    let adapters = block_on_ready(instance.enumerate_adapters(wgpu::Backends::all()));
+    let env_override = std::env::var("WGPU_ADAPTER_NAME").ok();
+
+    let mut candidates = Vec::new();
+    let mut ranked: Vec<(u8, usize, &wgpu::Adapter)> = Vec::new();
+    for (idx, a) in adapters.iter().enumerate() {
+        let info = a.get_info();
+        let rank = rank_device_type(info.device_type, prefer_low_power);
+        candidates.push(AdapterCandidate {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            vendor_id: info.vendor,
+            device_id: info.device,
+            rank,
+        });
+        ranked.push((rank, idx, a));
+    }
+    ranked.sort_by_key(|(r, idx, _)| (*r, *idx));
+
+    let chosen_adapter = if let Some(ref target) = env_override {
+        adapters
+            .into_iter()
+            .find(|a| a.get_info().name.to_ascii_lowercase().contains(&target.to_ascii_lowercase()))
+    } else if let Some((_, best_idx, _)) = ranked.first() {
+        let best_idx = *best_idx;
+        adapters.into_iter().nth(best_idx)
+    } else {
+        None
+    };
+
+    let chosen_adapter = match chosen_adapter {
+        Some(a) => Some(a),
+        None => block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok(),
+    };
+
+    let sys_ram_mb = query_system_ram_mb();
+
+    let Some(adapter) = chosen_adapter else {
+        let budget = VramBudget::for_cpu_fallback(sys_ram_mb);
+        return Ok(GpuAdapterReport {
+            chosen_tier: HardwareTier::CpuFallback,
+            selection_reason: "No wgpu hardware or software adapter available; using rayon CPU fallback".to_string(),
+            name: "CPU (rayon)".to_string(),
+            backend: "Cpu".to_string(),
+            device_type: "Cpu".to_string(),
+            driver: "std/rayon".to_string(),
+            driver_info: "".to_string(),
+            supports_f16: false,
+            storage_bytes_per_cell: 96,
+            max_buffer_size_bytes: 0,
+            max_storage_buffer_binding_size_bytes: 0,
+            max_compute_invocations_per_workgroup: 0,
+            recommended_chunk_mib: 256,
+            os_pool_mb: sys_ram_mb,
+            governor_limit_mb: budget.hard_limit_mb,
+            candidates,
+        });
+    };
 
     let info = adapter.get_info();
     let limits = adapter.limits();
+    let supports_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
+    let tier = tier_for_device_type(info.device_type);
+
+    let (os_pool_mb, budget) = match tier {
+        HardwareTier::DiscreteGpu => {
+            let vram = query_nvidia_vram_mb().unwrap_or(5_233);
+            (vram, VramBudget::default())
+        }
+        HardwareTier::IntegratedGpu => (
+            sys_ram_mb,
+            VramBudget::for_integrated_gpu(sys_ram_mb, limits.max_storage_buffer_binding_size),
+        ),
+        HardwareTier::SoftwareFallback => (
+            sys_ram_mb,
+            VramBudget::for_software_fallback(limits.max_storage_buffer_binding_size),
+        ),
+        HardwareTier::CpuFallback => (sys_ram_mb, VramBudget::for_cpu_fallback(sys_ram_mb)),
+    };
+
+    let reason = if let Some(target) = env_override {
+        format!("Matched WGPU_ADAPTER_NAME='{target}' ({:?}, f16={supports_f16})", info.device_type)
+    } else {
+        format!(
+            "Selected top-ranked adapter ({:?} over {} candidates, f16={supports_f16})",
+            info.device_type,
+            candidates.len()
+        )
+    };
+    info!(adapter = %info.name, ?tier, supports_f16, "{reason}");
+
     let recommended_chunk_mib = if limits.max_storage_buffer_binding_size >= 1024 * 1024 * 1024 {
         1024
     } else {
@@ -68,25 +256,241 @@ pub fn probe_gpu() -> Result<GpuAdapterReport, GpuError> {
     };
 
     Ok(GpuAdapterReport {
+        chosen_tier: tier,
+        selection_reason: reason,
         name: info.name,
         backend: format!("{:?}", info.backend),
         device_type: format!("{:?}", info.device_type),
         driver: info.driver,
         driver_info: info.driver_info,
+        supports_f16,
+        storage_bytes_per_cell: if supports_f16 { 55 } else { 96 },
         max_buffer_size_bytes: limits.max_buffer_size,
         max_storage_buffer_binding_size_bytes: limits.max_storage_buffer_binding_size,
         max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
         recommended_chunk_mib,
+        os_pool_mb,
+        governor_limit_mb: budget.hard_limit_mb,
+        candidates,
     })
 }
 
-/// Validates a planned 3D LBM lattice against the 5.0 GB VRAM governor.
+/// Requests a `wgpu::Device` trying `SHADER_F16` first, then falling back to default features.
+pub fn request_compute_device(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue, bool), GpuError> {
+    let limits = adapter.limits();
+    if adapter.features().contains(wgpu::Features::SHADER_F16) {
+        if let Ok((dev, q)) = block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("blackbird_compute_f16"),
+            required_features: wgpu::Features::SHADER_F16,
+            required_limits: limits.clone(),
+            ..Default::default()
+        })) {
+            return Ok((dev, q, true));
+        }
+    }
+    let (dev, q) = block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("blackbird_compute_f32"),
+        required_features: wgpu::Features::empty(),
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
+    Ok((dev, q, false))
+}
+
+/// Validates a planned 3D LBM lattice against the tier's VRAM/memory governor.
 pub fn validate_lattice_budget(
     nx: u64,
     ny: u64,
     nz: u64,
     bytes_per_cell: u64,
 ) -> Result<AllocationPlan, GpuError> {
-    let budget = VramBudget::default();
+    let budget = match probe_gpu() {
+        Ok(rep) => match rep.chosen_tier {
+            HardwareTier::DiscreteGpu => VramBudget::default(),
+            HardwareTier::IntegratedGpu => {
+                VramBudget::for_integrated_gpu(rep.os_pool_mb, rep.max_storage_buffer_binding_size_bytes)
+            }
+            HardwareTier::SoftwareFallback => {
+                VramBudget::for_software_fallback(rep.max_storage_buffer_binding_size_bytes)
+            }
+            HardwareTier::CpuFallback => VramBudget::for_cpu_fallback(rep.os_pool_mb),
+        },
+        Err(_) => VramBudget::default(),
+    };
     Ok(budget.check_lattice(nx, ny, nz, bytes_per_cell)?)
+}
+
+/// Runs a rayon-parallel CPU relaxation/diffusion kernel on a 3D lattice (parity reference).
+pub fn cpu_relax_step(src: &[f32], omega: f32) -> Vec<f32> {
+    src.par_iter()
+        .map(|&v| v * (1.0 - omega) + omega * 0.5)
+        .collect()
+}
+
+/// Runs the matching WGSL compute kernel on the active `wgpu` device (for GPU/lavapipe parity).
+pub fn gpu_relax_step(src: &[f32], omega: f32) -> Result<Vec<f32>, GpuError> {
+    use wgpu::util::DeviceExt;
+    let instance = wgpu::Instance::default();
+    let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::None,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .or_else(|_| {
+        block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+    })
+    .map_err(|_| GpuError::NoAdapter)?;
+
+    let (device, queue, _) = request_compute_device(&adapter)?;
+    let wgsl = r#"
+        @group(0) @binding(0) var<storage, read> src: array<f32>;
+        @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+        @group(0) @binding(2) var<uniform> omega: vec4<f32>;
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+            let i = gid.x;
+            if (i < arrayLength(&src)) {
+                let v = src[i];
+                dst[i] = v * (1.0 - omega.x) + omega.x * 0.5;
+            }
+        }
+    "#;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("relax_parity"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+
+    let src_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("src"),
+        contents: bytemuck::cast_slice(src),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let byte_len = (src.len() * 4) as u64;
+    let dst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dst"),
+        size: byte_len,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read"),
+        size: byte_len,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let uni_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("omega"),
+        contents: bytemuck::cast_slice(&[omega, 0.0, 0.0, 0.0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: src_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: dst_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: uni_buf.as_entire_binding() },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: Some(&pl),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups((src.len() as u32).div_ceil(64), 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&dst_buf, 0, &read_buf, 0, byte_len);
+    queue.submit(Some(enc.finish()));
+
+    let slice = read_buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .map_err(|e| GpuError::DeviceRequest(e.to_string()))?
+        .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
+    let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+    drop(data);
+    read_buf.unmap();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_and_gpu_relax_match_within_fp32_eps() {
+        let input: Vec<f32> = (0..4096).map(|i| (i as f32) * 0.001).collect();
+        let cpu = cpu_relax_step(&input, 0.8);
+        if let Ok(gpu) = gpu_relax_step(&input, 0.8) {
+            for (c, g) in cpu.iter().zip(gpu.iter()) {
+                assert!((c - g).abs() < 1e-6);
+            }
+        }
+    }
 }

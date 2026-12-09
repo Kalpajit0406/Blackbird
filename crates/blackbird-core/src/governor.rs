@@ -1,20 +1,33 @@
-//! VRAM Budget Governor for the Dell RTX 3050 6 GB Laptop GPU.
-//! Usable VRAM is 5,233 MB; hard solver budget is 5,000 MB.
+//! VRAM / Memory Budget Governor for all hardware tiers:
+//! - Discrete GPU (RTX 3050 6 GB): 5,233 MB usable, 5,000 MB hard limit
+//! - Integrated GPU (shared system RAM): pool = min(25% RAM, 4 GB), single-run cap ~2 GB on 16 GB
+//! - CPU Fallback & Software/Lavapipe: bounded host RAM + buffer chunking
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_USABLE_VRAM_MB: u64 = 5_233;
 pub const DEFAULT_HARD_LIMIT_MB: u64 = 5_000;
+pub const DEFAULT_BUFFER_BINDING_CAP_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareTier {
+    DiscreteGpu,
+    IntegratedGpu,
+    CpuFallback,
+    SoftwareFallback,
+}
 
 #[derive(Debug, Error, Serialize, Deserialize)]
 pub enum GovernorError {
     #[error(
-        "VRAM budget exceeded: requested {requested_mb:.1} MB > hard limit {limit_mb:.1} MB \
+        "VRAM/memory budget exceeded on {tier:?}: requested {requested_mb:.1} MB > limit {limit_mb:.1} MB \
          (shortfall {shortfall_mb:.1} MB). Max fitting cells: {max_fitting_cells} \
          (suggested uniform cubic grid: {suggested_cubic_dim}^3)"
     )]
     VramExceeded {
+        tier: HardwareTier,
         requested_mb: f64,
         limit_mb: f64,
         shortfall_mb: f64,
@@ -27,32 +40,76 @@ pub enum GovernorError {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VramBudget {
+    pub tier: HardwareTier,
     pub usable_vram_mb: u64,
     pub hard_limit_mb: u64,
+    pub max_storage_binding_bytes: u64,
+    pub allocated_bytes: u64,
 }
 
 impl Default for VramBudget {
     fn default() -> Self {
         Self {
+            tier: HardwareTier::DiscreteGpu,
             usable_vram_mb: DEFAULT_USABLE_VRAM_MB,
             hard_limit_mb: DEFAULT_HARD_LIMIT_MB,
+            max_storage_binding_bytes: DEFAULT_BUFFER_BINDING_CAP_BYTES,
+            allocated_bytes: 0,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AllocationPlan {
+    pub tier: HardwareTier,
     pub total_cells: u64,
     pub bytes_per_cell: u64,
     pub requested_bytes: u64,
     pub requested_mb: f64,
     pub hard_limit_mb: u64,
     pub headroom_mb: f64,
+    pub num_chunks: u64,
+    pub chunk_bytes: u64,
 }
 
 impl VramBudget {
+    /// Budget for an integrated GPU sharing system RAM (`min(25% RAM, 4096 MB)`,
+    /// with a single-run cap of `min(12.5% RAM, 4096 MB)` so 16 GB machines cap at 2,048 MB).
+    pub fn for_integrated_gpu(system_ram_mb: u64, max_storage_binding_bytes: u64) -> Self {
+        let pool_mb = (system_ram_mb / 4).min(4_096);
+        let single_run_mb = (system_ram_mb / 8).min(pool_mb).max(256);
+        Self {
+            tier: HardwareTier::IntegratedGpu,
+            usable_vram_mb: pool_mb,
+            hard_limit_mb: single_run_mb,
+            max_storage_binding_bytes: max_storage_binding_bytes.max(1024 * 1024),
+            allocated_bytes: 0,
+        }
+    }
+
+    pub fn for_software_fallback(max_storage_binding_bytes: u64) -> Self {
+        Self {
+            tier: HardwareTier::SoftwareFallback,
+            usable_vram_mb: 1_024,
+            hard_limit_mb: 512,
+            max_storage_binding_bytes: max_storage_binding_bytes.max(1024 * 1024),
+            allocated_bytes: 0,
+        }
+    }
+
+    pub fn for_cpu_fallback(system_ram_mb: u64) -> Self {
+        let cap = (system_ram_mb / 4).clamp(512, 4_096);
+        Self {
+            tier: HardwareTier::CpuFallback,
+            usable_vram_mb: cap,
+            hard_limit_mb: cap,
+            max_storage_binding_bytes: 1024 * 1024 * 1024,
+            allocated_bytes: 0,
+        }
+    }
+
     /// Checks whether a 3D lattice of `nx * ny * nz` cells at `bytes_per_cell` fits
-    /// within the hard VRAM ceiling. Refuses oversize cases with a clear diagnostic.
+    /// within the remaining budget, and computes storage-buffer chunking.
     pub fn check_lattice(
         &self,
         nx: u64,
@@ -68,14 +125,15 @@ impl VramBudget {
             .and_then(|v| v.checked_mul(nz))
             .unwrap_or(u64::MAX);
         let requested_bytes = total_cells.saturating_mul(bytes_per_cell);
-        let limit_bytes = self.hard_limit_mb * 1024 * 1024;
+        let limit_bytes = (self.hard_limit_mb * 1024 * 1024).saturating_sub(self.allocated_bytes);
         let requested_mb = requested_bytes as f64 / (1024.0 * 1024.0);
-        let limit_mb = self.hard_limit_mb as f64;
+        let limit_mb = limit_bytes as f64 / (1024.0 * 1024.0);
 
         if requested_bytes > limit_bytes {
             let max_fitting_cells = limit_bytes / bytes_per_cell;
             let suggested_cubic_dim = (max_fitting_cells as f64).cbrt().floor() as u64;
             return Err(GovernorError::VramExceeded {
+                tier: self.tier,
                 requested_mb,
                 limit_mb,
                 shortfall_mb: requested_mb - limit_mb,
@@ -84,14 +142,29 @@ impl VramBudget {
             });
         }
 
+        let binding_cap = self.max_storage_binding_bytes.max(1024 * 1024);
+        let num_chunks = requested_bytes.div_ceil(binding_cap).max(1);
+        let chunk_bytes = requested_bytes.div_ceil(num_chunks);
+
         Ok(AllocationPlan {
+            tier: self.tier,
             total_cells,
             bytes_per_cell,
             requested_bytes,
             requested_mb,
             hard_limit_mb: self.hard_limit_mb,
             headroom_mb: limit_mb - requested_mb,
+            num_chunks,
+            chunk_bytes,
         })
+    }
+
+    pub fn track_allocation(&mut self, bytes: u64) {
+        self.allocated_bytes = self.allocated_bytes.saturating_add(bytes);
+    }
+
+    pub fn release_allocation(&mut self, bytes: u64) {
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
     }
 }
 
@@ -102,7 +175,6 @@ mod tests {
     #[test]
     fn governor_refuses_512_cubed_fp16_lbm() {
         let gov = VramBudget::default();
-        // 512^3 = 134,217,728 cells at 55 B/cell (FP16 storage Esoteric-Pull)
         let err = gov.check_lattice(512, 512, 512, 55).unwrap_err();
         match err {
             GovernorError::VramExceeded {
@@ -121,5 +193,14 @@ mod tests {
         let plan = gov.check_lattice(400, 300, 250, 55).unwrap();
         assert_eq!(plan.total_cells, 30_000_000);
         assert!(plan.requested_mb < 5_000.0);
+        assert!(plan.num_chunks >= 1);
+    }
+
+    #[test]
+    fn governor_refuses_384_cubed_on_16gb_igpu() {
+        let gov = VramBudget::for_integrated_gpu(16_384, 128 * 1024 * 1024);
+        assert_eq!(gov.hard_limit_mb, 2_048);
+        let err = gov.check_lattice(384, 384, 384, 55).unwrap_err();
+        assert!(matches!(err, GovernorError::VramExceeded { tier: HardwareTier::IntegratedGpu, .. }));
     }
 }

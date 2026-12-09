@@ -295,8 +295,11 @@ name = "blackbird-gpu"
 version = "0.1.0"
 dependencies = [
  "blackbird-core",
+ "bytemuck",
+ "rayon",
  "serde",
  "thiserror 2.0.21",
+ "tracing",
  "wgpu 31.0.1",
 ]
 
