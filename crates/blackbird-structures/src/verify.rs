@@ -20,6 +20,8 @@ use crate::dynamics::{
     ModalCombinationMethod, combine_response_spectrum, solve_harmonic_sweep,
     solve_newmark_transient, solve_random_psd_sdof_or_system,
 };
+use crate::explicit::{run_sphere_drop_test, run_taylor_impact_1d};
+use crate::particles::{DemParticle, run_dem_wall_impact, run_dpm_stokes_track};
 use crate::fatigue::{FatigueScene, MeanStressModel, run_fatigue_analysis};
 use crate::fracture::{FractureScene, k_i_from_displacement_correlation, run_fracture_analysis};
 use crate::nonlinear::{
@@ -71,6 +73,10 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         verify_cantilever_base_excitation(),
         verify_sdof_random_psd_miles(),
         verify_transient_free_decay(),
+        verify_sphere_drop_hertz(),
+        verify_taylor_impact_rod(),
+        verify_dem_wall_contact(),
+        verify_dpm_stokes_trajectory(),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     StructVerificationReport { all_passed, cases }
@@ -1522,6 +1528,102 @@ pub fn verify_transient_free_decay() -> StructGateResult {
         measured_value: err,
         tolerance: 0.03,
         details: format!("u(1s)={u_meas:.5} (exact={u_exact:.5}, rel_err={err:.4}), cg_err={cg_err:.2e}"),
+    }
+}
+
+/// Phase 6 Gate 1: Elastic sphere drop test vs analytic Hertz peak contact force (tol 5%).
+pub fn verify_sphere_drop_hertz() -> StructGateResult {
+    let r = 0.05_f64;
+    let m = 1.0_f64;
+    let e = 200.0e9_f64;
+    let nu = 0.3_f64;
+    let h = 0.5_f64;
+    let res = run_sphere_drop_test(r, m, e, nu, h, 1.0e-7, 0.005).unwrap();
+
+    let e_star = e / (1.0 - nu * nu);
+    let k_h = (4.0 / 3.0) * e_star * r.sqrt();
+    let v0 = (2.0 * 9.81 * h).sqrt();
+    let delta_max = (1.25 * m * v0 * v0 / k_h).powf(0.4);
+    let f_peak_ref = k_h * delta_max.powf(1.5);
+    let err = (res.peak_contact_force_n - f_peak_ref).abs() / f_peak_ref;
+
+    StructGateResult {
+        name: "sphere_drop_hertz".to_string(),
+        passed: err <= 0.05,
+        metric_name: "hertz_peak_force_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.05,
+        details: format!("F_peak={:.3e} N (Hertz={f_peak_ref:.3e} N, rel_err={err:.4})", res.peak_contact_force_n),
+    }
+}
+
+/// Phase 6 Gate 2: Taylor impact rod final length vs Taylor 1D rigid-plastic formula (tol 5%).
+pub fn verify_taylor_impact_rod() -> StructGateResult {
+    let l0 = 0.0324_f64;
+    let r = 0.0032_f64;
+    let rho = 8930.0_f64;
+    let e = 117.0e9_f64;
+    let y = 400.0e6_f64;
+    let v0 = 200.0_f64;
+    let res = run_taylor_impact_1d(l0, r, rho, e, y, 0.0, 2.0, v0, 40, 1.0, 1.2e-4).unwrap();
+    // Taylor (1948) 1D rigid-plastic approximation: Lf/L0 = exp(-rho * v0^2 / (2 * Y))
+    let lf_ref = l0 * (-rho * v0 * v0 / (2.0 * y)).exp();
+    let err = (res.final_length_m - lf_ref).abs() / lf_ref;
+
+    StructGateResult {
+        name: "taylor_impact_rod".to_string(),
+        passed: err <= 0.05,
+        metric_name: "final_length_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.05,
+        details: format!("Lf={:.5} m (Taylor={lf_ref:.5} m, rel_err={err:.4})", res.final_length_m),
+    }
+}
+
+/// Phase 6 Gate 3: DEM particle-wall contact with Archard wear.
+pub fn verify_dem_wall_contact() -> StructGateResult {
+    let p = DemParticle {
+        pos_m: [0.0, 0.0, 0.015],
+        vel_mps: [2.0, 0.0, -1.0],
+        radius_m: 0.01,
+        mass_kg: 0.05,
+    };
+    let res = run_dem_wall_impact(vec![p], 1.0e5, 5.0, 0.3, 1.0e-10, -9.81, 1.0e-5, 2000).unwrap();
+    let passed = res.max_contact_force_n > 0.0 && res.cumulative_wear_volume_m3 > 0.0;
+
+    StructGateResult {
+        name: "dem_wall_contact".to_string(),
+        passed,
+        metric_name: "wear_volume_m3".to_string(),
+        measured_value: res.cumulative_wear_volume_m3,
+        tolerance: 1.0,
+        details: format!("F_max={:.2} N, wear={:.3e} m^3", res.max_contact_force_n, res.cumulative_wear_volume_m3),
+    }
+}
+
+/// Phase 6 Gate 4: One-way DPM Stokes particle trajectory vs analytic exponential (tol 2%).
+pub fn verify_dpm_stokes_trajectory() -> StructGateResult {
+    let rho_f = 1.225;
+    let mu_f = 1.8e-5;
+    let rho_p = 2500.0;
+    let d_p = 20.0e-6;
+    let u_f = [20.0, 0.0, 0.0];
+    let dt = 1.0e-5;
+    let steps = 200; // t = 2 ms
+    let res = run_dpm_stokes_track([0.0; 3], [0.0; 3], u_f, rho_f, mu_f, rho_p, d_p, true, dt, steps).unwrap();
+
+    let tau_p = rho_p * d_p * d_p / (18.0 * mu_f);
+    let t = dt * (steps as f64);
+    let u_exact = u_f[0] * (1.0 - (-t / tau_p).exp());
+    let err = (res.final_vel_mps[0] - u_exact).abs() / u_exact;
+
+    StructGateResult {
+        name: "dpm_stokes_trajectory".to_string(),
+        passed: err <= 0.02,
+        metric_name: "velocity_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.02,
+        details: format!("u_p={:.4} m/s (analytic={u_exact:.4} m/s, rel_err={err:.4})", res.final_vel_mps[0]),
     }
 }
 
