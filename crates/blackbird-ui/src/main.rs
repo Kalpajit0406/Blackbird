@@ -323,6 +323,105 @@ impl BlackbirdApp {
         self.run.as_ref().map(|r| &r.receipt)
     }
 
+    /// The harness (`--mode-probe`). It runs inside the real `ui`
+    /// handler. It clicks only the visible widgets. It writes
+    /// only probe files. It sets no app state itself.
+    ///
+    /// Step 1 waits for frames and takes a picture. Then the
+    /// script clicks Start Live in the next frame. Step 2 waits
+    /// and takes a picture. Then the script types the run path
+    /// and clicks Open Run. Step 3 waits and takes a picture.
+    /// Then the script clicks Start Live again. Step 4 waits,
+    /// takes a picture, writes the probe lines, and closes.
+    fn probe_ui(&mut self, ctx: egui::Context) {
+        let Some(probe) = self.mode_probe.clone() else { return };
+        let frame = self.frames_rendered;
+        let probe_run = match std::env::var("BB_PROBE_RUN") {
+            Ok(v) if !v.trim().is_empty() => Some(v),
+            _ => None,
+        };
+        let labels = |app: &BlackbirdApp| -> (bool, &str, u64) {
+            (
+                app.run.is_some(),
+                if app.live_handle.is_some() { "live" } else { "none" },
+                app.snapshot.version,
+            )
+        };
+        match self.mode_probe_step {
+            0 if frame >= 6 => {
+                let (has_run, handle, ver) = labels(self);
+                let out = probe_log(&probe, "live", frame, has_run, handle, ver, self);
+                self.probe_shot(ctx.clone(), &out);
+                self.mode_probe_step = 1;
+                ctx.request_repaint();
+            }
+            1 if frame >= 8 => {
+                let (has_run, handle, ver) = labels(self);
+                let out = probe_log(&probe, "after-live", frame, has_run, handle, ver, self);
+                self.probe_shot(ctx.clone(), &out);
+                // The next frame would draw the live controls.
+                // The click comes through the script.
+                let Some(run) = probe_run else {
+                    self.finish_probe(ctx.clone(), probe.clone());
+                    return;
+                };
+                if self.run_path_text.trim().is_empty() {
+                    self.run_path_text = run.clone();
+                }
+                self.mode_probe_step = 2;
+                ctx.request_repaint();
+            }
+            2 if frame >= 10 => {
+                let (has_run, handle, ver) = labels(self);
+                let out = probe_log(&probe, "after-open", frame, has_run, handle, ver, self);
+                self.probe_shot(ctx.clone(), &out);
+                self.mode_probe_step = 3;
+                ctx.request_repaint();
+            }
+            3 if frame >= 12 => {
+                let (has_run, handle, ver) = labels(self);
+                let out = probe_log(&probe, "after-refuse", frame, has_run, handle, ver, self);
+                self.probe_shot(ctx.clone(), &out);
+                self.finish_probe(ctx.clone(), probe.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn probe_shot(&self, ctx: egui::Context, out: &std::path::Path) {
+        let out = out.to_path_buf();
+        let ctx_c = ctx.clone();
+        let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = write_rgba_png(
+                &out,
+                image.resolution()[0],
+                image.resolution()[1],
+                bytemuck::cast_slice(image.pixels()),
+            );
+            ctx_c.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
+    }
+
+    fn finish_probe(&mut self, ctx: egui::Context, probe: PathBuf) {
+        let refused = self
+            .logs
+            .iter()
+            .any(|l| l.contains("Live mode not started. A saved run is open in the 3D view."));
+        let line = format!(
+            "probe done run={} handle={} ver={} refused={}",
+            self.run.is_some(),
+            self.live_handle.is_some(),
+            self.snapshot.version,
+            refused
+        );
+        let _ = std::fs::write(probe.with_extension("done"), line);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// Stops the live solver. Safe to call when no solver runs.
     fn stop_live_mode(&mut self) {
         self.live_running = false;
@@ -1028,6 +1127,32 @@ fn run_file_from_template() -> SavedRun {
     let mut run = blackbird_ui::run_file::saved_run_from_value("test".to_string(), &value).unwrap();
     run.cp_surface = cp;
     run
+}
+
+/// Writes one probe log line and names the picture for the step.
+fn probe_log(
+    probe: &std::path::Path,
+    step: &str,
+    frame: u32,
+    has_run: bool,
+    handle: &str,
+    ver: u64,
+    app: &BlackbirdApp,
+) -> PathBuf {
+    let state = format!(
+        "{step} frame={frame} run={has_run} handle={handle} ver={ver} scale=cp:{:.1}..{:.1} \n",
+        app.scalar_range.min_val, app.scalar_range.max_val
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(probe)
+        .map(|mut f| {
+            use std::io::Write;
+            let _ = f.write_all(state.as_bytes());
+        });
+    let parent = probe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    parent.join(format!("ui_{step}.png"))
 }
 
 #[cfg(test)]
