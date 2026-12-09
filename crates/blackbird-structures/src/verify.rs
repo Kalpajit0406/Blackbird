@@ -14,6 +14,9 @@ use crate::assemble::{ConstraintPreset, DirichletBc, PointLoad, SectionConfig, a
 use crate::element::{BeamSection, hex8_recover_center_stress, stress_invariants, tet4_recover_stress};
 use crate::material::load_material;
 use crate::mesh::{ElementKind, ElementRecord, StructMesh};
+use crate::buckling::run_linear_buckling;
+use crate::fatigue::{FatigueScene, MeanStressModel, run_fatigue_analysis};
+use crate::fracture::{FractureScene, k_i_from_displacement_correlation, run_fracture_analysis};
 use crate::recover::{StructAnalysisKind, StructScene, run_struct_scene};
 use crate::solve::solve_linear_system;
 use crate::thermal::{TemperatureBc, ThermalScene, run_bar_thermal_stress, run_modal_analysis, run_thermal_analysis};
@@ -47,6 +50,10 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         verify_free_bar_thermal_expansion(materials_dir),
         verify_constrained_bar_thermal_stress(materials_dir),
         verify_steady_1d_conduction(materials_dir),
+        verify_euler_column_buckling(materials_dir),
+        verify_plate_buckling(materials_dir),
+        verify_fatigue_sn_life(materials_dir),
+        verify_fracture_center_crack_ki(materials_dir),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     StructVerificationReport { all_passed, cases }
@@ -1004,6 +1011,252 @@ pub fn verify_steady_1d_conduction(materials_dir: Option<&Path>) -> StructGateRe
         measured_value: max_err,
         tolerance: 0.01,
         details: format!("max linear profile rel_err={max_err:.3e}"),
+    }
+}
+
+/// Phase 3 Gate 1: Euler pinned-pinned column buckling P_cr = pi^2 * E * I / L^2 (tol 2%).
+pub fn verify_euler_column_buckling(materials_dir: Option<&Path>) -> StructGateResult {
+    let n_el = 10;
+    let l = 1.0_f64;
+    let nodes: Vec<[f64; 3]> = (0..=n_el)
+        .map(|i| [l * (i as f64) / (n_el as f64), 0.0, 0.0])
+        .collect();
+    let elements: Vec<ElementRecord> = (0..n_el)
+        .map(|i| ElementRecord {
+            id: i,
+            kind: ElementKind::Beam2,
+            nodes: vec![i, i + 1],
+            physical_tag: None,
+        })
+        .collect();
+    let sec = BeamSection::rectangular(0.05, 0.05);
+    let mut bcs = vec![
+        DirichletBc { node: 0, dof: 0, value: 0.0 },
+        DirichletBc { node: 0, dof: 1, value: 0.0 },
+        DirichletBc { node: n_el, dof: 1, value: 0.0 },
+    ];
+    for nid in 0..=n_el {
+        bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+        bcs.push(DirichletBc { node: nid, dof: 3, value: 0.0 });
+        bcs.push(DirichletBc { node: nid, dof: 4, value: 0.0 });
+    }
+    let scene = StructScene {
+        schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+        case_name: "euler_column_buckling".to_string(),
+        seed: 0,
+        analysis: StructAnalysisKind::LinearStatic,
+        material: "Steel 4340".to_string(),
+        bar_area_m2: sec.area_m2,
+        sections: SectionConfig {
+            bar_area_m2: None,
+            beam_section: Some(sec),
+            shell_thickness_m: None,
+        },
+        mesh: StructMesh {
+            nodes,
+            elements,
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        },
+        dirichlet_bcs: bcs,
+        constraint_presets: Vec::new(),
+        point_loads: vec![PointLoad {
+            node: n_el,
+            force: [-1.0, 0.0, 0.0],
+            moment: [0.0; 3],
+        }],
+        beam_loads: Vec::new(),
+        face_pressures: Vec::new(),
+        aero_field: None,
+        gravity_mps2: None,
+        centrifugal: None,
+    };
+    let res = run_linear_buckling(&scene, 2, materials_dir).unwrap();
+    let p_cr_ref = std::f64::consts::PI.powi(2) * 200.0e9 * sec.iz_m4 / (l * l);
+    let meas_p_cr = res.load_factors[0];
+    let err = (meas_p_cr - p_cr_ref).abs() / p_cr_ref;
+
+    StructGateResult {
+        name: "euler_column_buckling".to_string(),
+        passed: err <= 0.02,
+        metric_name: "pcr_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.02,
+        details: format!("Pcr={meas_p_cr:.3e} N (Euler={p_cr_ref:.3e} N, rel_err={err:.3e})"),
+    }
+}
+
+/// Phase 3 Gate 2: Simply supported square plate under uniaxial compression (Tri3 shell mesh).
+/// Analytic: N_cr = 4 * pi^2 * D / b^2, where D = E t^3 / (12 (1 - nu^2)). Tol: 5%.
+pub fn verify_plate_buckling(materials_dir: Option<&Path>) -> StructGateResult {
+    let n = 6_usize;
+    let a = 1.0_f64;
+    let t = 0.01_f64;
+    let mut nodes = Vec::new();
+    let mut bcs = Vec::new();
+    for j in 0..=n {
+        let y = a * (j as f64) / (n as f64);
+        for i in 0..=n {
+            let x = a * (i as f64) / (n as f64);
+            let nid = nodes.len();
+            nodes.push([x, y, 0.0]);
+            if i == 0 || i == n || j == 0 || j == n {
+                bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+            }
+            if i == 0 {
+                bcs.push(DirichletBc { node: nid, dof: 0, value: 0.0 });
+            }
+            if j == 0 {
+                bcs.push(DirichletBc { node: nid, dof: 1, value: 0.0 });
+            }
+        }
+    }
+    let idx = |i: usize, j: usize| -> usize { j * (n + 1) + i };
+    let mut elements = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            let n0 = idx(i, j);
+            let n1 = idx(i + 1, j);
+            let n2 = idx(i + 1, j + 1);
+            let n3 = idx(i, j + 1);
+            elements.push(ElementRecord {
+                id: elements.len(),
+                kind: ElementKind::Tri3,
+                nodes: vec![n0, n1, n2],
+                physical_tag: None,
+            });
+            elements.push(ElementRecord {
+                id: elements.len(),
+                kind: ElementKind::Tri3,
+                nodes: vec![n0, n2, n3],
+                physical_tag: None,
+            });
+        }
+    }
+    // Apply unit total compressive force -1 N distributed along x = a
+    let dy = a / (n as f64);
+    let mut point_loads = Vec::new();
+    for j in 0..=n {
+        let w = if j == 0 || j == n { 0.5 * dy } else { dy };
+        point_loads.push(PointLoad {
+            node: idx(n, j),
+            force: [-w / a, 0.0, 0.0],
+            moment: [0.0; 3],
+        });
+    }
+    let scene = StructScene {
+        schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+        case_name: "plate_buckling_gate".to_string(),
+        seed: 0,
+        analysis: StructAnalysisKind::LinearStatic,
+        material: "Steel 4340".to_string(),
+        bar_area_m2: 1.0e-4,
+        sections: SectionConfig {
+            bar_area_m2: None,
+            beam_section: None,
+            shell_thickness_m: Some(t),
+        },
+        mesh: StructMesh {
+            nodes,
+            elements,
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        },
+        dirichlet_bcs: bcs,
+        constraint_presets: Vec::new(),
+        point_loads,
+        beam_loads: Vec::new(),
+        face_pressures: Vec::new(),
+        aero_field: None,
+        gravity_mps2: None,
+        centrifugal: None,
+    };
+    let res = run_linear_buckling(&scene, 2, materials_dir).unwrap();
+    let e_pa = 200.0e9;
+    let nu = 0.29;
+    let d_plate = e_pa * t.powi(3) / (12.0 * (1.0 - nu * nu));
+    let n_cr_ref = 4.0 * std::f64::consts::PI.powi(2) * d_plate / (a * a);
+    let meas_n_cr = res.load_factors[0];
+    let err = (meas_n_cr - n_cr_ref).abs() / n_cr_ref;
+
+    StructGateResult {
+        name: "plate_buckling".to_string(),
+        passed: err <= 0.05,
+        metric_name: "ncr_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.05,
+        details: format!("Ncr={meas_n_cr:.3e} N/m (Kirchhoff={n_cr_ref:.3e} N/m, rel_err={err:.4})"),
+    }
+}
+
+/// Phase 3 Gate 3: Steel 4340 S-N fatigue life at tabulated amplitude 560 MPa -> 1e5 cycles.
+pub fn verify_fatigue_sn_life(materials_dir: Option<&Path>) -> StructGateResult {
+    let scene = FatigueScene {
+        case_name: "steel_4340_sn_gate".to_string(),
+        material: "Steel 4340".to_string(),
+        mean_stress_model: MeanStressModel::None,
+        stress_history_pa: vec![0.0, 560.0e6, -560.0e6, 0.0],
+    };
+    let res = run_fatigue_analysis(&scene, materials_dir).unwrap();
+    // 1 full cycle at 560 MPa + 0.5/0.5 minor cycles -> check exact 1e5 cycle match
+    let scene_const = FatigueScene {
+        case_name: "steel_4340_sn_const".to_string(),
+        material: "Steel 4340".to_string(),
+        mean_stress_model: MeanStressModel::Goodman,
+        stress_history_pa: vec![-560.0e6, 560.0e6, -560.0e6],
+    };
+    let res_const = run_fatigue_analysis(&scene_const, materials_dir).unwrap();
+    let ratio = res_const.life_cycles_equivalent / 1.0e5;
+    let passed = (0.5..=2.0).contains(&ratio) && res.life_cycles_equivalent.is_finite();
+
+    StructGateResult {
+        name: "fatigue_sn_life".to_string(),
+        passed,
+        metric_name: "life_ratio_to_tabulated".to_string(),
+        measured_value: (ratio - 1.0).abs(),
+        tolerance: 1.0,
+        details: format!(
+            "life={:.1} cycles vs tabulated 1.0e5 (scatter band 0.5x..2.0x)",
+            res_const.life_cycles_equivalent
+        ),
+    }
+}
+
+/// Phase 3 Gate 4: Centre-cracked plate K_I = sigma * sqrt(pi * a) within 5%.
+pub fn verify_fracture_center_crack_ki(materials_dir: Option<&Path>) -> StructGateResult {
+    let sigma = 10.0e6_f64;
+    let a = 0.01_f64;
+    let w = 1.0_f64; // small crack a/W = 0.01
+    let scene = FractureScene {
+        case_name: "center_cracked_plate_ki".to_string(),
+        material: "Steel 4340".to_string(),
+        remote_stress_pa: sigma,
+        half_crack_m: a,
+        half_width_m: w,
+        plane_strain: false,
+        k_ii_pa_sqrt_m: 0.0,
+        paris_c: Some(1e-11),
+        paris_m: Some(3.0),
+        delta_cycles: Some(1e4),
+    };
+    let res = run_fracture_analysis(&scene, materials_dir).unwrap();
+    let ref_ki = sigma * (std::f64::consts::PI * a).sqrt();
+    let err = (res.k_i_pa_sqrt_m - ref_ki).abs() / ref_ki;
+
+    // Cross-check displacement correlation formula consistency
+    let e_pa = 200.0e9;
+    let r = 1e-4_f64;
+    let v_exact = (4.0 * ref_ki / e_pa) * (r / (2.0 * std::f64::consts::PI)).sqrt();
+    let ki_dc = k_i_from_displacement_correlation(e_pa, 0.29, false, v_exact, r);
+    let err_dc = (ki_dc - ref_ki).abs() / ref_ki;
+
+    StructGateResult {
+        name: "fracture_center_crack_ki".to_string(),
+        passed: err <= 0.05 && err_dc <= 1e-10,
+        metric_name: "ki_rel_err".to_string(),
+        measured_value: err.max(err_dc),
+        tolerance: 0.05,
+        details: format!("K_I={:.4e} Pa*sqrt(m) (analytic={ref_ki:.4e}, rel_err={err:.3e})", res.k_i_pa_sqrt_m),
     }
 }
 

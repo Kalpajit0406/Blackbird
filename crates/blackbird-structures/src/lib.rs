@@ -4,6 +4,7 @@
 //! aero via saved pressure/Cp files). Uses `faer` for linear/eigen solves.
 
 pub mod assemble;
+pub mod buckling;
 pub mod dynamics;
 pub mod element;
 pub mod explicit;

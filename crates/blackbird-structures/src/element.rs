@@ -344,61 +344,127 @@ pub fn tri3_shell_stiffness(
         }
     }
 
-    // Bending stiffness (DOFs uz=2, rx=3, ry=4 per node) using Mindlin constant-strain
-    // curvature + shear stabilization
+    // Bending stiffness (DOFs uz=2, rx=3, ry=4 per node) via Batoz (1980)
+    // Discrete Kirchhoff Triangle (DKT) built directly from 6-node quadratic
+    // shape functions and cubic-Hermite edge rotations (beta_x = w,x, beta_y = w,y;
+    // with right-hand-rule rotations rx = w,y = beta_y, ry = -w,x = -beta_x).
     let d_b_fac = e_pa * thickness_m.powi(3) / (12.0 * (1.0 - nu * nu));
     let d_b = [
         [d_b_fac, d_b_fac * nu, 0.0],
         [d_b_fac * nu, d_b_fac, 0.0],
         [0.0, 0.0, d_b_fac * 0.5 * (1.0 - nu)],
     ];
-    let mut bb = [[0.0_f64; 6]; 3];
-    // Curvatures: kx = dry/dx, ky = -drx/dy, kxy = dry/dy - drx/dx
-    for a in 0..3 {
-        // node local rot DOFs: [rx_a, ry_a]
-        bb[0][2 * a + 1] = b[a] / area2;
-        bb[1][2 * a] = -c[a] / area2;
-        bb[2][2 * a] = -b[a] / area2;
-        bb[2][2 * a + 1] = c[a] / area2;
+
+    // Map 9 corner DOFs q = [w0, rx0, ry0, w1, rx1, ry1, w2, rx2, ry2]
+    // to 6-node [bx0..bx5] and [by0..by5] (nodes 3=mid(0,1), 4=mid(1,2), 5=mid(2,0)).
+    let mut map_bx = [[0.0_f64; 9]; 6];
+    let mut map_by = [[0.0_f64; 9]; 6];
+    for c_node in 0..3 {
+        map_bx[c_node][c_node * 3 + 2] = -1.0; // bx = -ry
+        map_by[c_node][c_node * 3 + 1] = 1.0;  // by = +rx
     }
-    let rot_dofs = [3, 4, 9, 10, 15, 16];
-    for i in 0..6 {
-        for j in 0..6 {
-            let mut sum = 0.0;
-            for r in 0..3 {
-                for s in 0..3 {
-                    sum += bb[r][i] * d_b[r][s] * bb[s][j];
-                }
-            }
-            kl[rot_dofs[i]][rot_dofs[j]] += sum * area;
+    let edges = [(0_usize, 1_usize, 3_usize), (1, 2, 4), (2, 0, 5)];
+    for (ci, cj, mid) in edges {
+        let dx = x[cj] - x[ci];
+        let dy = y[cj] - y[ci];
+        let len = (dx * dx + dy * dy).sqrt();
+        let cs = dx / len;
+        let sn = dy / len;
+        // Edge tangent s = (cs, sn), normal n = (-sn, cs)
+        // bs(mid) = 1.5*(wj - wi)/L - 0.25*(bs_i + bs_j)
+        // bn(mid) = 0.5*(bn_i + bn_j)
+        // bx = cs*bs - sn*bn, by = sn*bs + cs*bn
+        let w_fac = 1.5 / len;
+        // w_i and w_j contributions to bs(mid)
+        map_bx[mid][ci * 3] -= cs * w_fac;
+        map_bx[mid][cj * 3] += cs * w_fac;
+        map_by[mid][ci * 3] -= sn * w_fac;
+        map_by[mid][cj * 3] += sn * w_fac;
+
+        // Corner rotation contributions from ci and cj
+        for cn in [ci, cj] {
+            // bs = cs*(-ry) + sn*(rx), bn = -sn*(-ry) + cs*(rx)
+            // bx = -0.25*cs*bs - 0.5*sn*bn
+            // by = -0.25*sn*bs + 0.5*cs*bn
+            let rx_col = cn * 3 + 1;
+            let ry_col = cn * 3 + 2;
+            map_bx[mid][rx_col] += -0.25 * cs * sn - 0.5 * sn * cs;
+            map_bx[mid][ry_col] += 0.25 * cs * cs - 0.5 * sn * sn;
+            map_by[mid][rx_col] += -0.25 * sn * sn + 0.5 * cs * cs;
+            map_by[mid][ry_col] += 0.25 * sn * cs + 0.5 * cs * sn;
         }
     }
-    // Transverse shear penalty coupling uz with rotations (1-point Mindlin)
-    let k_s = (5.0 / 6.0) * (e_pa / (2.0 * (1.0 + nu))) * thickness_m;
-    let w_dofs = [2, 8, 14];
-    for i in 0..3 {
-        let mut bx_i = [0.0_f64; 9];
-        let mut by_i = [0.0_f64; 9];
-        let _ = (i, &mut bx_i, &mut by_i);
-    }
-    // Build 2x9 shear strain matrix Bs over [w0,rx0,ry0, w1,rx1,ry1, w2,rx2,ry2]
-    let mut bs = [[0.0_f64; 9]; 2];
-    for a in 0..3 {
-        bs[0][3 * a] = b[a] / area2;
-        bs[0][3 * a + 2] = 1.0 / 3.0; // +ry
-        bs[1][3 * a] = c[a] / area2;
-        bs[1][3 * a + 1] = -1.0 / 3.0; // -rx
-    }
+
+    let gps = [(0.5, 0.5), (0.0, 0.5), (0.5, 0.0)];
     let bend_dofs = [2, 3, 4, 8, 9, 10, 14, 15, 16];
-    // Shear locking mitigation factor for thin Tri3 Mindlin elements
-    let shear_scale = (k_s * area) * (thickness_m * thickness_m / (thickness_m * thickness_m + area));
+    let mut kb = [[0.0_f64; 9]; 9];
+    let x12 = x[0] - x[1];
+    let x31 = x[2] - x[0];
+    let y12 = y[0] - y[1];
+    let y31 = y[2] - y[0];
+
+    for (xi, eta) in gps {
+        let l1 = 1.0 - xi - eta;
+        let l2 = xi;
+        let l3 = eta;
+        // dN/dxi and dN/deta for 6-node triangle [N1,N2,N3,N4,N5,N6]
+        let dn_dxi = [
+            -(4.0 * l1 - 1.0),
+            4.0 * l2 - 1.0,
+            0.0,
+            4.0 * (l1 - l2),
+            4.0 * l3,
+            -4.0 * l3,
+        ];
+        let dn_deta = [
+            -(4.0 * l1 - 1.0),
+            0.0,
+            4.0 * l3 - 1.0,
+            -4.0 * l2,
+            4.0 * l2,
+            4.0 * (l1 - l3),
+        ];
+        let mut dn_dx = [0.0_f64; 6];
+        let mut dn_dy = [0.0_f64; 6];
+        for m in 0..6 {
+            dn_dx[m] = (y31 * dn_dxi[m] + y12 * dn_deta[m]) / area2;
+            dn_dy[m] = (-x31 * dn_dxi[m] - x12 * dn_deta[m]) / area2;
+        }
+
+        let mut bb = [[0.0_f64; 9]; 3];
+        for i in 0..9 {
+            let mut dbx_dx = 0.0;
+            let mut dbx_dy = 0.0;
+            let mut dby_dx = 0.0;
+            let mut dby_dy = 0.0;
+            for m in 0..6 {
+                dbx_dx += dn_dx[m] * map_bx[m][i];
+                dbx_dy += dn_dy[m] * map_bx[m][i];
+                dby_dx += dn_dx[m] * map_by[m][i];
+                dby_dy += dn_dy[m] * map_by[m][i];
+            }
+            bb[0][i] = dbx_dx;
+            bb[1][i] = dby_dy;
+            bb[2][i] = dbx_dy + dby_dx;
+        }
+        let w = area / 3.0;
+        for i in 0..9 {
+            for j in 0..9 {
+                let mut sum = 0.0;
+                for r in 0..3 {
+                    for s in 0..3 {
+                        sum += bb[r][i] * d_b[r][s] * bb[s][j];
+                    }
+                }
+                kb[i][j] += sum * w;
+            }
+        }
+    }
     for i in 0..9 {
         for j in 0..9 {
-            let val = (bs[0][i] * bs[0][j] + bs[1][i] * bs[1][j]) * shear_scale;
-            kl[bend_dofs[i]][bend_dofs[j]] += val;
+            kl[bend_dofs[i]][bend_dofs[j]] += kb[i][j];
         }
     }
-    let _ = w_dofs;
 
     // Drilling DOF stabilization (rz: 5, 11, 17)
     let k_drill = 1e-4 * e_pa * thickness_m * area;

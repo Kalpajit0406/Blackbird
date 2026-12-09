@@ -18,6 +18,9 @@ use blackbird_solvers::{
 };
 use blackbird_structures::{
     StructScene, preflight_struct_scene, run_struct_scene, run_structures_verification,
+    buckling::run_linear_buckling,
+    fatigue::{FatigueScene, run_fatigue_analysis},
+    fracture::{FractureScene, run_fracture_analysis},
     thermal::{ThermalScene, run_modal_analysis, run_thermal_analysis},
 };
 use clap::{Parser, Subcommand};
@@ -146,6 +149,16 @@ enum StructCommands {
     },
     /// Run steady-state or transient thermal conduction on a thermal scene JSON
     Thermal { scene_file: PathBuf },
+    /// Run linear eigenvalue buckling analysis on a structural scene JSON
+    Buckling {
+        scene_file: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        modes: usize,
+    },
+    /// Run S-N + rainflow fatigue life analysis on a fatigue scene JSON
+    Fatigue { scene_file: PathBuf },
+    /// Run fracture mechanics (K_I, J-integral, Paris growth) on a fracture scene JSON
+    Fracture { scene_file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -350,6 +363,9 @@ fn main() -> Result<()> {
             StructCommands::Validate { scene_file } => cmd_struct_validate(&scene_file),
             StructCommands::Modal { scene_file, modes } => cmd_struct_modal(&scene_file, modes),
             StructCommands::Thermal { scene_file } => cmd_struct_thermal(&scene_file),
+            StructCommands::Buckling { scene_file, modes } => cmd_struct_buckling(&scene_file, modes),
+            StructCommands::Fatigue { scene_file } => cmd_struct_fatigue(&scene_file),
+            StructCommands::Fracture { scene_file } => cmd_struct_fracture(&scene_file),
         },
         Commands::Verify => cmd_verify(),
     }
@@ -791,6 +807,33 @@ fn cmd_struct_thermal(scene_file: &Path) -> Result<()> {
         .with_context(|| format!("reading thermal scene {}", scene_file.display()))?;
     let scene: ThermalScene = serde_json::from_str(&raw)?;
     let res = run_thermal_analysis(&scene, Some(Path::new("materials")))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+fn cmd_struct_buckling(scene_file: &Path, modes: usize) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading buckling scene {}", scene_file.display()))?;
+    let scene = StructScene::from_json_str(&raw)?;
+    let res = run_linear_buckling(&scene, modes, Some(Path::new("materials")))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+fn cmd_struct_fatigue(scene_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading fatigue scene {}", scene_file.display()))?;
+    let scene: FatigueScene = serde_json::from_str(&raw)?;
+    let res = run_fatigue_analysis(&scene, Some(Path::new("materials")))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+fn cmd_struct_fracture(scene_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading fracture scene {}", scene_file.display()))?;
+    let scene: FractureScene = serde_json::from_str(&raw)?;
+    let res = run_fracture_analysis(&scene, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }
