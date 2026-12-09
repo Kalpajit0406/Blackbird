@@ -309,6 +309,7 @@ name = "blackbird-daemon"
 version = "0.1.0"
 dependencies = [
  "blackbird-core",
+ "blackbird-gpu",
  "blackbird-solvers",
  "serde",
  "serde_json",

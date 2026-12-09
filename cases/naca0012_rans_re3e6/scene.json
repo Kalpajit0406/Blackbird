@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "naca0012_rans",
+  "operating_point": {
+    "angle_of_attack_deg": 0.0,
+    "reynolds_number": 3000000.0
+  },
+  "solver": {
+    "kind": "rans",
+    "rans": {
+      "model": "k_omega_sst",
+      "reynolds": 3000000.0,
+      "freestream_u": 1.0,
+      "iterations": 60,
+      "nx": 24,
+      "ny": 12,
+      "nz": 6
+    }
+  }
+}

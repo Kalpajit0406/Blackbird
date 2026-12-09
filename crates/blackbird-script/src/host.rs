@@ -5,8 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use blackbird_core::scene::{HeadlineCoefficients, sha256_hex};
-use blackbird_core::{Airfoil, CaseScene, JournalEntry, RunReceipt, VramBudget};
+use blackbird_core::{Airfoil, CaseScene, JournalEntry, RunReceipt};
 use blackbird_data::FrozenWeatherProvenance;
 use blackbird_solvers::{NeuralFoilSurrogate, Panel2dConfig, solve_airfoil_2d};
 use serde::{Deserialize, Serialize};
@@ -193,55 +192,23 @@ impl ScriptHostState {
         if self.config.seed != 0 {
             scene.seed = self.config.seed;
         }
-        // VRAM governor check (CPU Tier 0 uses negligible VRAM, verified via governor)
-        let _gov = VramBudget::default();
-        let scene_hash = scene.canonical_hash().map_err(|e| e.to_string())?;
-        let atmo = scene.atmosphere.evaluate().map_err(|e| e.to_string())?;
-        let foil = load_airfoil(&scene, &self.config.project_root)?;
-
-        let cfg = Panel2dConfig {
-            reynolds: scene.operating_point.reynolds_number,
-            mach: scene.operating_point.mach,
-            n_crit: scene.operating_point.n_crit,
-            ..Default::default()
-        };
-        let panel = solve_airfoil_2d(&foil, scene.operating_point.angle_of_attack_deg, &cfg)
+        // The shared dispatch handles every CPU solver. `sweep::polar` stays panel-only.
+        let mut out = blackbird_solvers::run_scene(&scene, &self.config.project_root)
             .map_err(|e| e.to_string())?;
-        let nf = NeuralFoilSurrogate::default().predict_and_cross_check(
-            &foil,
-            scene.operating_point.angle_of_attack_deg,
-            cfg.reynolds,
-            cfg.mach,
-            panel.cl,
-            panel.cd,
+        let mut results_json = out.results;
+        results_json["script_sha256"] = serde_json::Value::String(self.script_sha256.clone());
+        // Re-hash after adding script provenance so receipt matches stored results.
+        let results_hash = blackbird_core::scene::sha256_hex(
+            &serde_json::to_vec(&results_json).map_err(|e| e.to_string())?,
         );
-
-        let results_json = serde_json::json!({
-            "scene_hash": scene_hash,
-            "script_sha256": self.script_sha256,
-            "atmosphere": atmo,
-            "panel_2d": panel,
-            "neuralfoil": nf,
-        });
-        let results_hash = sha256_hex(&serde_json::to_vec(&results_json).map_err(|e| e.to_string())?);
+        out.receipt.results_hash = results_hash.clone();
+        let scene_hash = out.receipt.scene_hash.clone();
 
         self.run_counter += 1;
         let run_id = format!("run-{}-{}", &scene_hash[..10], self.run_counter);
-        let receipt = RunReceipt {
-            run_id: run_id.clone(),
-            scene_hash: scene_hash.clone(),
-            solver_version: env!("CARGO_PKG_VERSION").to_string(),
-            seed: scene.seed,
-            host_gpu: "daemon-cpu-queue".to_string(),
-            status: "completed".to_string(),
-            results_hash: results_hash.clone(),
-            headline_coefficients: HeadlineCoefficients {
-                cl: panel.cl,
-                cd: panel.cd,
-                cm: panel.cm_quarter_chord,
-                attached_flow: panel.attached_flow,
-            },
-        };
+        let mut receipt = out.receipt;
+        receipt.run_id = run_id.clone();
+        receipt.host_gpu = "daemon-cpu-queue".to_string();
 
         self.last_results_hash = Some(results_hash.clone());
         self.runs.insert(
@@ -394,15 +361,9 @@ impl ScriptHostState {
 }
 
 fn load_airfoil(scene: &CaseScene, project_root: &Path) -> Result<Airfoil, String> {
-    match &scene.airfoil {
-        blackbird_core::scene::AirfoilSource::Naca4 { code } => {
-            Airfoil::naca4(code, 65).map_err(|e| e.to_string())
-        }
-        blackbird_core::scene::AirfoilSource::UiucDat { path } => {
-            let full = project_root.join(path);
-            let raw = std::fs::read_to_string(&full)
-                .map_err(|e| format!("reading UIUC .dat '{}': {e}", full.display()))?;
-            Airfoil::from_uiuc_dat(&raw).map_err(|e| e.to_string())
-        }
-    }
+    let source = scene
+        .airfoil
+        .as_ref()
+        .ok_or_else(|| "panel sweep needs an airfoil, but the scene has none".to_string())?;
+    blackbird_solvers::load_airfoil(source, project_root).map_err(|e| e.to_string())
 }

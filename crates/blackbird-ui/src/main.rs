@@ -104,7 +104,7 @@ impl BlackbirdApp {
                 schema_version: "0.1.0".to_string(),
                 case_name: format!("ui_naca_{code}"),
                 seed: 0,
-                airfoil: AirfoilSource::Naca4 { code: code.clone() },
+                airfoil: Some(AirfoilSource::Naca4 { code: code.clone() }),
                 operating_point: blackbird_core::OperatingPoint {
                     angle_of_attack_deg: alpha,
                     reynolds_number: re,
@@ -112,6 +112,7 @@ impl BlackbirdApp {
                     n_crit: 9.0,
                 },
                 atmosphere: Default::default(),
+                solver: Default::default(),
             };
             let scene_hash = scene.canonical_hash().unwrap_or_default();
             if let Ok(foil) = Airfoil::naca4(&code, 65) {
@@ -134,6 +135,7 @@ impl BlackbirdApp {
                     let receipt = RunReceipt {
                         run_id: format!("ui-{}", &scene_hash[..10]),
                         scene_hash: scene_hash.clone(),
+                        solver: "panel_2d".to_string(),
                         solver_version: env!("CARGO_PKG_VERSION").to_string(),
                         seed: 0,
                         host_gpu: "eframe-wgpu".to_string(),
