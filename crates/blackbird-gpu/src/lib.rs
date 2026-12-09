@@ -5,6 +5,9 @@
 //! - Queries OS memory pool (nvidia-smi / system RAM) for `VramBudget`
 //! - Includes a `rayon`-parallel CPU fallback path and WGSL parity check
 
+pub mod lbm;
+pub use lbm::{LbmGpuBenchResult, run_lbm_gpu_bench};
+
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};

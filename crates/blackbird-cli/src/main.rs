@@ -105,6 +105,13 @@ enum Commands {
         #[arg(long, default_value_t = 25.0)]
         airspeed: f64,
     },
+    /// Run D3Q19 GPU LBM benchmark and report measured MLUPS
+    LbmBench {
+        #[arg(long, default_value_t = 128)]
+        dim: u32,
+        #[arg(long, default_value_t = 40)]
+        steps: u32,
+    },
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
 }
@@ -262,6 +269,11 @@ fn main() -> Result<()> {
                 &prop,
                 &blackbird_solvers::VlmWingConfig::default(),
             );
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Commands::LbmBench { dim, steps } => {
+            let res = blackbird_gpu::run_lbm_gpu_bench(dim, dim, dim, steps)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }

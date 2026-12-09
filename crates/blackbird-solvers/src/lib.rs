@@ -5,6 +5,7 @@
 //! - Phase 1–3: Trait stubs (`stubs`)
 
 pub mod gust;
+pub mod lbm;
 pub mod neuralfoil;
 pub mod panel_2d;
 pub mod propulsion;
