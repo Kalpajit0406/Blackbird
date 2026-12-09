@@ -11,3 +11,6 @@ sha2.workspace = true
 stl_io.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# Pure-Rust deflate inflate for 3MF (ZIP entries). Already in Cargo.lock
+# at 0.8.9 via transitive deps; pinned here so the version is explicit.
+miniz_oxide = "0.8.9"

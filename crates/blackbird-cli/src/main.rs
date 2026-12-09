@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use blackbird_cad::{CadUnits, load_and_validate_stl};
+use blackbird_cad::{CadUnits, load_and_validate_mesh};
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene};
 use blackbird_gpu::{probe_gpu, validate_lattice_budget};
@@ -128,7 +128,7 @@ enum SceneCommands {
 #[derive(Subcommand)]
 enum CadCommands {
     Validate {
-        stl_file: PathBuf,
+        mesh_file: PathBuf,
         #[arg(long)]
         units: String,
     },
@@ -220,8 +220,8 @@ fn main() -> Result<()> {
             action: SceneCommands::Validate { case_file },
         } => cmd_scene_validate(&case_file),
         Commands::Cad {
-            action: CadCommands::Validate { stl_file, units },
-        } => cmd_cad_validate(&stl_file, &units),
+            action: CadCommands::Validate { mesh_file, units },
+        } => cmd_cad_validate(&mesh_file, &units),
         Commands::GpuInfo {
             check_dims,
             bytes_per_cell,
@@ -473,10 +473,10 @@ fn cmd_scene_validate(case_file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_cad_validate(stl_file: &Path, units_flag: &str) -> Result<()> {
+fn cmd_cad_validate(mesh_file: &Path, units_flag: &str) -> Result<()> {
     let units = CadUnits::from_flag(units_flag)?;
-    let validated = load_and_validate_stl(stl_file, units)?;
-    let report_path = stl_file.with_extension("validation.json");
+    let validated = load_and_validate_mesh(mesh_file, units)?;
+    let report_path = mesh_file.with_extension("validation.json");
     let json = serde_json::to_string_pretty(&validated.report)?;
     std::fs::write(&report_path, &json)?;
     println!("{json}");

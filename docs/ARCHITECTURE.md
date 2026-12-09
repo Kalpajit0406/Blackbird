@@ -2,7 +2,7 @@
 
 ## 1. Design Principles
 
-- **Library-First, Thin Adapters**: All simulation logic, scene hashing, atmosphere, and validation live in `blackbird-core`, `blackbird-cad`, `blackbird-solvers`, and `blackbird-gpu`. The CLI (`blackbird`), daemon (`blackbird-d`), and MCP server (`blackbird-mcp`) are thin adapters over the same core API.
+- **Library-First, Thin Adapters**: All simulation logic, scene hashing, atmosphere, and validation live in `blackbird-core`, `blackbird-cad`, `blackbird-solvers`, and `blackbird-gpu`. The CLI (`blackbird`), the daemon library (`blackbird-daemon`, no binary), and the MCP server (`blackbird-mcp`) are thin adapters over the same core API.
 - **Headless by Construction**: Zero GUI dependencies in any crate. JSON over stdout/files/HTTP/stdio is the primary interface.
 - **Deterministic & Replayable**: Fixed default seed (`0`), canonical SHA-256 scene hashing, immutable run receipts, and append-only `.jsonl` journals.
 - **Fail Loudly**: Unspecified CAD units, non-watertight meshes, unknown future `schema_version`, or VRAM budgets exceeding `5,000 MB` fail immediately with structured diagnostics.
@@ -31,7 +31,7 @@ blackbird-data   ──▶ blackbird-core
 Every simulation input is a single versioned JSON document:
 - `schema_version`: SemVer string (currently `"0.1.0"`). Older known schemas migrate explicitly; unknown future schemas are rejected.
 - `scene_hash`: Canonical SHA-256 over serialized scene state.
-- `RunReceipt`: Written alongside every run (`run_id`, `scene_hash`, `solver_version`, `input_hashes`, `seed`, `timestamp_utc`, `host_gpu`, `status`, `results_hash`, `headline_coefficients`).
+- `RunReceipt`: Written alongside every run (`run_id`, `scene_hash`, `solver`, `solver_version`, `seed`, `host_gpu`, `status`, `results_hash`, `headline_coefficients`).
 - `JournalEntry`: Appended to `journal.jsonl` for every mutation (`actor`, `operation`, `parameters`, `resulting_scene_hash`).
 
 ## 4. Atmosphere Model (`blackbird-core::atmosphere`)
@@ -44,10 +44,10 @@ Every simulation input is a single versioned JSON document:
 
 | Tier | Crate / Module | Method | Hardware Target | Scope |
 |------|---------------|--------|-----------------|-------|
-| **0** | `blackbird-solvers::panel_2d` + `neuralfoil` | Drela (1989) linear-vorticity panel + IBL + NeuralFoil MIT MLP | CPU (`< 5 s` / polar) | 2D attached-flow airfoils; flags stall out-of-scope |
+| **0** | `blackbird-solvers::panel_2d` + `neuralfoil` | Drela (1989) linear-vorticity panel + IBL + NeuralFoil-style calibrated surrogate (second opinion only, not the real MLP) | CPU (`< 5 s` / polar) | 2D attached-flow airfoils; flags stall out-of-scope |
 | **1** | `blackbird-solvers::vlm` *(Ph 1)* | Horseshoe VLM + strip-theory drag + Prandtl–Glauert | CPU (`< 0.1 GB`) | Full aircraft polars, stability derivatives (`M <= 0.6`) |
 | **2** | `blackbird-solvers::lbm` + `blackbird-gpu` *(Ph 2)* | D3Q19 LBM, Esoteric-Pull, FP16 storage, Smagorinsky LES | RTX 3050 (`<= 5.0 GB`) | Separated/unsteady external 3D flow (`<= 90M` cells) |
-| **3** | `blackbird-solvers::fvm` *(Ph 3)* | Unstructured cell-centred FVM, SA / `k-ω SST`, SIMPLE | CPU `faer` / GPU | `1–3M` cells on 6 GB; CRM-medium on cloud GPU |
+| **3** | `blackbird-solvers::rans` | Cell-centred FVM, SA / k-omega SST, on a structured demo mesh built in code | CPU `faer` | Demo grids only; no Gmsh/CGNS mesh import yet |
 
 ## 6. Solver Selection in the Scene
 
@@ -56,8 +56,11 @@ Every simulation input is a single versioned JSON document:
 - Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`, `rans`,
   `lbm_poiseuille_cpu`, `gpu_lbm_bench`. Config structs are plain data
   in `blackbird-core`; solvers map them to their own config types.
-- `airfoil` is optional. Panel scenes fail clearly without it; VLM,
-  RANS, and LBM scenes do not need it.
+- `airfoil` is optional. Panel scenes without one stop at preflight
+  (`missing_airfoil`); VLM, RANS, and LBM scenes do not need it.
+- `run_scene` runs the preflight checker first. Blockers
+  (`missing_airfoil`, `bad_reynolds`, `bad_mach`, `bad_ncrit`,
+  `bad_alpha`) stop the run before any solve.
 - `RunReceipt.solver` names the solver (default `panel_2d` for old
   saved jobs).
 - One dispatch, `blackbird_solvers::run_scene`, serves CLI, daemon, and

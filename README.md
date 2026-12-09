@@ -10,8 +10,8 @@ An open-source (`MIT OR Apache-2.0`), headless-first, dedicated-GPU aerodynamics
 | `blackbird-cad` | STL intake, mandatory geometry validation (`*.validation.json`) |
 | `blackbird-solvers` | 2D Panel + IBL, NeuralFoil second opinion, canonical verification (VLM/LBM/RANS in `phase1-realism`) |
 | `blackbird-gpu` | `wgpu` adapter ranking (dGPU / iGPU / CPU / lavapipe) + chunked compute kernels |
-| `blackbird-data` | Frozen-provenance weather & terrain connectors |
-| `blackbird-daemon` | Persistent job queue, 1-GPU-job-at-a-time VRAM scheduler |
+| `blackbird-data` | Frozen-provenance weather import (Open-Meteo, METAR) |
+| `blackbird-daemon` | Persistent job queue (library, no binary; 1 GPU job at a time) |
 | `blackbird-mcp` | MCP server (`run.submit`, `script.run`, `script.check`) |
 | `blackbird-script` | Sandboxed Rune `0.14.2` driver scripting layer |
 | `blackbird-cli` | Headless CLI (`blackbird`) |

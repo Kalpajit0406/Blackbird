@@ -170,7 +170,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -293,6 +293,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 name = "blackbird-cad"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
  "sha2",
@@ -3066,7 +3067,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.42.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

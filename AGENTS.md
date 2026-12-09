@@ -24,11 +24,11 @@ interface. The GUI is optional.
 
 ## 2. Current state — read this before you trust the plan
 
-Two branches exist. `main` stops at the Rune scripting layer.
-The current branch, `phase1-realism`, is far ahead of it (Steps 0–9).
-`Plan.md` describes Phases 0–3 as a roadmap; several items it lists as
-future work already exist as code on this branch. Do not re-implement
-something because `Plan.md` calls it future work. Check the crate first.
+Check the current branch first (`git branch --show-current`). Branch
+names in older notes may be stale; the code on this branch is the truth.
+`Plan.md` describes Phases 0-3 as a roadmap; several items it lists as
+future work already exist as code. Do not re-implement something because
+`Plan.md` calls it future work. Check the crate first.
 
 Honest status labels are a project rule. Every feature is one of:
 `design-only` / `draft` / `built` / `compiled` / `run-proven`.
@@ -44,7 +44,8 @@ What exists today, by solver tier (see Section 6 for detail and limits):
 | 0 — 2D panel + IBL, NeuralFoil-style cross-check | `blackbird-solvers::panel_2d`, `::neuralfoil` | Built; attached flow only |
 | 1 — Horseshoe VLM, BEMT propwash, Dryden gust, unsteady/dynamic stall | `::vlm`, `::propulsion`, `::gust`, `::unsteady` | Built (Steps 4–6, 9) |
 | 2 — D3Q19 LBM: CPU Poiseuille solver + GPU MLUPS benchmark | `blackbird-solvers::lbm`, `blackbird-gpu::lbm` | Built as benchmark/proof; not a full external-flow solver |
-| 3 — Cell-centred RANS, Spalart–Allmaras and k-ω SST | `blackbird-solvers::rans` | Built on a structured demo mesh; not a Gmsh/CGNS solver yet |
+| 3 — Cell-centred RANS, Spalart-Allmaras and k-omega SST | `blackbird-solvers::rans` | Built on a structured demo mesh; not a Gmsh/CGNS solver yet |
+| Cross-cutting — scene dispatch + preflight | `blackbird-solvers::scene_run`, `blackbird-core::preflight` | Built: one run path for every CPU solver; blockers stop a bad scene before any solve |
 
 ## 3. How to build, test, and run
 
@@ -123,7 +124,7 @@ blackbird-cad      → core types only via serde/sha2 (standalone)
 blackbird-solvers  → core
 blackbird-gpu      → core
 blackbird-data     → core
-blackbird-daemon   → core, solvers            (library only, no binary)
+blackbird-daemon   → core, solvers, gpu       (library only, no binary)
 blackbird-script   → core, daemon, data, solvers
 blackbird-mcp      → core, daemon, script
 blackbird-cli      → core, cad, solvers, gpu, data, script
@@ -146,9 +147,9 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 
 | Crate | Contents |
 |---|---|
-| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + ΔISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary) |
-| `blackbird-cad` | STL intake via `stl_io`; mandatory validation; writes `<name>.validation.json` beside the STL (`load_and_validate_stl` in `src/lib.rs`) |
-| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `stubs` (design-only traits) |
+| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
+| `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`) |
+| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `scene_run` (one run path), `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + `lbm_d3q19.wgsl`) |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
 | `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets) |
@@ -175,6 +176,13 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
 - **Canonical verification (`verify::run_canonical_verification`)** —
   Poiseuille (analytic parabola), flat-plate Blasius (`Cf` within 3%),
   lid-driven cavity Re=100 vs Ghia (1982). Pure CPU reference solvers.
+- **One run path (`scene_run::run_scene`)** — every CPU solver runs
+  through here. It runs `blackbird_core::preflight` first; a blocker
+  stops the run with `SceneRunError::Preflight { code, message }`.
+  Headline rules: panel/VLM/propwash/unsteady take lift from their
+  solver; RANS is drag only (headline cl and cm stay 0,
+  `attached_flow=false`); CPU LBM headline cl carries the peak speed.
+  The GPU bench stays in the adapters and is a benchmark only.
 - **VLM (`vlm::solve_vlm_wing`)** — 3D horseshoe vortex lattice with
   mirror-image ground effect; induced drag must match lifting-line theory.
 - **Propulsion (`propulsion`)** — BEMT actuator disk (`solve_bemt_actuator_disk`)
@@ -206,19 +214,27 @@ All output is pretty JSON on stdout; `tracing` logs go to stderr.
 Subcommands: `run <scene.json | script.rn> [--scene S] [--seed N]`,
 `polar --airfoil <4-digit code | UIUC .dat path> [--re 1e6] [--mach 0]
 [--ncrit 9] [--alpha-start -4] [--alpha-end 10] [--alpha-step 2]`,
-`scene validate <file>`, `cad validate <stl> --units <flag>` (required;
+`scene validate <file>`, `cad validate <stl|ply|obj|3mf> --units <flag>` (required;
 units are never guessed), `script check|fmt <file.rn>`,
 `gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
 `weather --lat .. --lon .. [--out-dir data]`, `vlm`, `propwash`,
 `lbm-bench [--dim 128] [--steps 40]`, `unsteady`, and `verify`.
 
-`verify` is the gate harness: it runs the canonical suite, then compares
-NACA 0012 and 2412 polars against `cases/*/xfoil_ref.json`
-(`Cl` within 3%, `Cd` within 10%, full sweep < 5 s) and exits non-zero
-on any failure. `run` on a scene prints `{receipt, results}` with the
-panel result, NeuralFoil cross-check, and atmosphere state. `scene
-validate` runs the pre-flight checker (`blackbird-core::preflight`) and
-prints `valid` plus the report; it exits non-zero when blockers exist.
+`verify` is the gate harness. It runs three groups and prints one JSON
+report: the canonical suite (Poiseuille, Blasius, Ghia cavity); the
+NACA 0012/2412 XFoil gates (`Cl` within 3%, `Cd` within 10%, full sweep
+< 5 s); and 9 scene cases through `run_scene` (panel, VLM, propwash,
+unsteady, RANS, CPU LBM, plus contracts: `missing_airfoil`,
+`bad_reynolds`, repeat-hash). The report has `phase_0_all_green`
+(canonical + XFoil gates only, old meaning kept) and `all_green`
+(phase 0 + scene cases + GPU bench smoke check). GPU rule: no adapter
+gives `checked=false, skipped=true` and does not block `all_green`;
+an adapter with a failed bench does block it. Exit is non-zero when
+`all_green` is false, and the error names the failing group.
+`run` on a scene prints `{receipt, results}`. `scene validate` runs
+`blackbird_core::preflight`, prints `valid` and the report, and exits
+non-zero on the first blocker, naming its code (for example
+`missing_airfoil`, `bad_reynolds`).
 
 ### MCP server (`blackbird-mcp`, stdio JSON-RPC)
 
@@ -251,16 +267,30 @@ before `run` on a new script. Integration tests live in
   `schema_version` is `"0.1.0"` (`CURRENT_SCHEMA_VERSION`). Version
   `"0.0.1"` migrates up explicitly; any other or future version is
   rejected. Fields: `case_name`, `seed` (default 0), `airfoil`
-  (`{"kind":"naca4","code":"0012"}` or `{"kind":"uiuc_dat","path":...}`),
-  `operating_point` (`angle_of_attack_deg`, `reynolds_number`, `mach`,
-  `n_crit` default 9), `atmosphere`. Worked examples:
-  `cases/naca0012_re1e6/`, `cases/naca2412_re1e6/` (each holds
-  `case.blackbird.json` + `xfoil_ref.json`).
+  (optional; `{"kind":"naca4","code":"0012"}` or
+  `{"kind":"uiuc_dat","path":...}`), `operating_point`
+  (`angle_of_attack_deg`, `reynolds_number`, `mach`, `n_crit` default 9),
+  `atmosphere`, `solver` (optional; default `panel_2d` and not written
+  to JSON, so old scene hashes do not change; see Section 15).
+  Worked examples: `cases/naca0012_re1e6/`, `cases/naca2412_re1e6/`
+  (each holds `case.blackbird.json` + `xfoil_ref.json`),
+  `cases/wing_vlm_re1e6/scene.json`, `cases/naca0012_rans_re3e6/scene.json`.
+  Bundled first scene: `crates/blackbird-core/templates/first_flight_naca0012.json`.
+- **Preflight** (`blackbird_core::preflight`): blockers stop a run before
+  any solve. Codes: `missing_airfoil` (panel scene, no airfoil),
+  `bad_reynolds` (not positive or not finite), `bad_mach` (outside
+  [0, 1)), `bad_ncrit` (not positive), `bad_alpha` (not finite).
+  One warning: `alpha_outside_verified_band` (alpha outside -5..10 deg).
+  Every message names the fix. `run_scene` fails with the first blocker
+  as `SceneRunError::Preflight`.
 - **Hashing & receipts**: `canonical_hash()` is SHA-256 over the
-  serialized scene; `RunReceipt` (`run_id`, `scene_hash`, `solver_version`,
-  `seed`, `host_gpu`, `status`, `results_hash`, `headline_coefficients`)
-  is emitted per run; `JournalEntry` records mutations for
-  `journal.jsonl`. Determinism is a feature: same scene + seed ⇒ same hash.
+  serialized scene; `RunReceipt` (`run_id`, `scene_hash`, `solver`,
+  `solver_version`, `seed`, `host_gpu`, `status`, `results_hash`,
+  `headline_coefficients`) is emitted per run. `solver` defaults to
+  `panel_2d` for old receipts. `JournalEntry` records mutations for
+  `journal.jsonl`. Determinism is a feature: same scene + seed
+  gives the same hash. The first-flight scene is tested for this
+  (`first_flight_naca0012_template_runs_deterministically`).
 - **Atmosphere**: ISA (`T0 288.15 K`, `p0 101325 Pa`, `rho0 1.225`,
   lapse `0.0065 K/m` to 11,000 m, isothermal to 20,000 m) plus
   `temperature_offset_k` (ΔISA). `geometric_altitude_m`,
@@ -269,9 +299,16 @@ before `run` on a new script. Integration tests live in
 - **Airfoils**: `Airfoil::naca4(code, n_points)` (CLI uses 65) and
   `Airfoil::from_uiuc_dat` (Selig and Lednicer formats), points in Selig
   order. `CstAirfoil` is the Kulfan CST form (`N1 0.5`, `N2 1.0`).
-- **CAD**: every STL validation writes `*.validation.json` next to the
-  file and refuses invalid meshes for the solver. Those reports are
-  gitignored (`*.validation.json` in `.gitignore`).
+- **CAD**: mesh intake reads STL, PLY, OBJ, and 3MF (chosen by file
+  extension). Every format gets the same checks: finite coordinates,
+  degenerate triangles, watertight/manifold edges, positive volume
+  (inward normals are flipped with a warning), and centre of mass.
+  The 3MF reader merges all meshes as stored and does not apply
+  object transforms; the report says so. Triangle indices outside the
+  vertex range fail validation; they never panic. Every validation
+  writes `*.validation.json` next to the file and refuses invalid
+  meshes for the solver. Those reports are gitignored
+  (`*.validation.json` in `.gitignore`).
 - **Weather**: import freezes data into `data/weather_<hash12>.json`
   (two frozen samples are committed). Rule: **never call a live API
   during a solve** — load the frozen file.
@@ -307,9 +344,11 @@ Fix the doc when you implement the item; do not assume it exists:
   is a library crate with no `[[bin]]`.
 - Terrain connectors in `blackbird-data` — only weather (Open-Meteo,
   METAR) exists; ERA5 is a credential check that fails clearly.
-- Phase exit criteria in `docs/VALIDATION_GATES.md` for Phases 1–3
+- Phase exit criteria in `docs/VALIDATION_GATES.md` for Phases 1-3
   (wing CL vs AVL, cylinder drag, Ladson/DPW drag counts, 30M-cell
-  timing) are targets. The matching `verify` gates cover Phase 0 only.
+  timing) are targets, not measured gates. `verify` today measures
+  Phase 0 physics, the XFoil airfoil gates, and 9 scene cases; it does
+  not yet measure those Phase 1-3 targets.
 
 ## 11. Validation gates (summary)
 
@@ -330,7 +369,8 @@ Full table: `docs/VALIDATION_GATES.md`. Phase 0 gates:
   Poiseuille profile (3%). Plus contracts: a panel scene without an
   airfoil fails at preflight with `missing_airfoil`; a panel scene with
   Reynolds number 0.0 fails at preflight with `bad_reynolds`; a repeat
-  run hashes the same.
+  run hashes the same. The bundled first-flight scene is also run
+  twice in a unit test and must hash the same.
   `verify` reports `phase_0_all_green` (canonical + XFoil gates,
   unchanged shape for old consumers) and `all_green` (phase 0 plus
   scene cases plus the GPU bench smoke check). The GPU bench is
@@ -383,7 +423,9 @@ docs/HARDWARE_BASELINE.md         Dell G15 / RTX 3050 measured baseline
 docs/SCRIPTING.md                 Rune layer: API, budgets, sandbox limits
 docs/screenshots/                 UI screenshots (Step 1; may be empty)
 crates/                           the 10 crates in Section 5
-cases/                            naca0012_re1e6, naca2412_re1e6 (scene + xfoil_ref)
+cases/                            naca0012_re1e6, naca2412_re1e6 (scene + xfoil_ref),
+                                  wing_vlm_re1e6, naca0012_rans_re3e6 (scene.json)
+crates/blackbird-core/templates/  first_flight_naca0012.json (bundled first scene)
 data/                             frozen weather JSON (hash-named)
 scripts/cargo-msvc.ps1            mandatory Windows cargo wrapper
 scripts/build-linux.sh            headless|ui|all|verify
@@ -432,7 +474,44 @@ deploy/systemd/blackbird-d.service  stale unit; no matching binary (Section 10)
   `cases/naca0012_rans_re3e6/scene.json`. Status: built and tested by
   unit tests; not yet labelled run-proven beyond the local gates.
 - `blackbird verify` checks this path: one scene case per CPU solver
-  plus the two contracts above (`run_scene_verification` in
-  `verify.rs`). `phase_0_all_green` keeps its old meaning; exit is
-  non-zero when `all_green` is false and the message names the
-  failing group. The GPU bench line is a smoke check only.
+  plus three contracts (`missing_airfoil`, `bad_reynolds`, repeat
+  hash) in `run_scene_verification` (`verify.rs`). `phase_0_all_green`
+  keeps its old meaning; exit is non-zero when `all_green` is false
+  and the message names the failing group. The GPU bench line is a
+  smoke check only, and is skipped (not failed) when no adapter exists.
+## 16. Roadmap toward professional tools (not built yet)
+
+Goal: work like Ansys simulations and SolidWorks CAD, step by step.
+Each step needs its own measured gate before it counts as done.
+Licence rule for all steps: GPL/LGPL tools (SU2, OpenFOAM, Gmsh,
+FreeCAD, XFOIL, AVL) run only as separate programs or validators.
+Never link or copy them into this repo. The do-not-take crate list
+(Section 4) stays in force unless the user lifts it in writing.
+That list bans a Rust CAD kernel (`occt-sys`, `fornjot`), so CAD
+steps below use outside programs, not a linked kernel.
+
+### CAD side (toward SolidWorks level), in order
+
+| # | Step | Gate |
+|---|---|---|
+| C1 | STEP import by an outside converter program (FreeCAD or Gmsh run as a separate process). Output goes through the same STL validation and `*.validation.json` report. Needs a user decision first. | A STEP wing part converts, validates, and reports watertight. |
+| C2 | More mesh readers in-process: PLY, OBJ, 3MF. Same checks as STL. | Built: `load_and_validate_{ply,obj,3mf}` and `load_and_validate_mesh` (dispatch by extension) in `blackbird-cad`; unit-cube gate per format (PLY ascii + binary, OBJ quads/negative indices, 3MF stored + deflate) in `crates/blackbird-cad/src/lib.rs` tests. |
+| C3 | Mesh repair: close small holes, remove duplicate points, fix orientation. Each repair writes a report line. No silent fix. | A holed test mesh repairs and reports each change. |
+| C4 | Parametric bodies in code: wing, fuselage tube, nacelle built from numbers (span, chord, radius), exported as a validated mesh. | Generated wing validates with no hand editing. |
+| C5 | UI: case tree (scene, mesh, solver, results), units on every field, contour and streamline views tied to a saved receipt. No solver logic in the UI. | A run opens in the UI with its receipt shown. |
+
+### Simulation side (toward Ansys level), in order
+
+| # | Step | Gate |
+|---|---|---|
+| S1 | RANS mesh file import (CGNS or VTK from an outside mesher such as Gmsh), with boundary conditions named in the scene (inlet, outlet, wall). This is the largest single step. | A RANS case runs on an imported mesh, not a mesh built in code. |
+| S2 | Real force and moment report for RANS from the mesh surface (lift, drag, moment), replacing the drag-only headline. | Ladson NACA 0012 drag within 5 counts; reference data stored first. |
+| S3 | Grid study gate: same case on 3 mesh sizes; `verify` reports the change between sizes. | The gate prints all 3 sizes and their differences. |
+| S4 | GPU LBM on a real body: voxelise a validated mesh, curved-wall rule, force integration. Until then the GPU result stays a benchmark. | Cylinder drag within 5% at Re 25,000. |
+| S5 | Compressible and higher-Mach panel/VLM corrections, then a viscous-coupled VLM drag model. | Each step gated against stored reference data. |
+| S6 | Result files in standard form (VTK/CGNS) plus a residual history file, so other tools can open the results. | A result file opens in an outside viewer. |
+| S7 | Receipt note: which gates passed or were skipped, and the mesh size used. | Every receipt carries the note. |
+
+Nothing in this section is built. Do not mark any row done without
+its gate passing on the Dell host through `blackbird verify` or the
+matching test.
