@@ -98,6 +98,13 @@ enum Commands {
         #[arg(long)]
         ground_height: Option<f64>,
     },
+    /// Run propeller BEMT + actuator-disk propwash superposition on VLM wing
+    Propwash {
+        #[arg(long, default_value_t = 4500.0)]
+        rpm: f64,
+        #[arg(long, default_value_t = 25.0)]
+        airspeed: f64,
+    },
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
 }
@@ -242,6 +249,19 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             let res = blackbird_solvers::solve_vlm_wing(&cfg)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Commands::Propwash { rpm, airspeed } => {
+            let prop = blackbird_solvers::PropellerConfig {
+                rpm,
+                freestream_m_s: airspeed,
+                ..Default::default()
+            };
+            let res = blackbird_solvers::solve_propwash_vlm(
+                &prop,
+                &blackbird_solvers::VlmWingConfig::default(),
+            );
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
