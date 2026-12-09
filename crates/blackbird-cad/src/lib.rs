@@ -1482,7 +1482,7 @@ pub fn build_wing(params: &WingParams) -> Result<ValidatedMesh, CadError> {
         rings.push(ring);
     }
     let raw = loft(&rings, EndCap::Fan, EndCap::Fan);
-    Ok(validate_generated("wing", raw))
+    validate_generated("wing", params, raw)
 }
 
 /// Builds a closed fuselage tube and validates it. The nose is a
@@ -1527,7 +1527,7 @@ pub fn build_fuselage(params: &FuselageParams) -> Result<ValidatedMesh, CadError
         EndCap::Apex([nose_x - 0.3 * params.length_m / 6.0, 0.0, 0.0]),
         EndCap::Apex([tail_x + 0.2 * params.length_m / 6.0, 0.0, 0.0]),
     );
-    Ok(validate_generated("fuselage", raw))
+    validate_generated("fuselage", params, raw)
 }
 
 /// Builds a closed nacelle ring and validates it. The profile runs
@@ -1578,28 +1578,44 @@ pub fn build_nacelle(params: &NacelleParams) -> Result<ValidatedMesh, CadError> 
         raw.triangles.push([a, b, c]);
         raw.triangles.push([a, c, d]);
     }
-    Ok(validate_generated("nacelle", raw))
+    validate_generated("nacelle", params, raw)
 }
 
-fn generated_hash(kind: &str, params_json: &[u8]) -> String {
+/// Hashes the body kind plus the JSON form of its numbers. The same
+/// numbers give the same hash. Different numbers give a different
+/// hash (up to a SHA-256 collision).
+fn generated_hash<P: Serialize>(kind: &str, params: &P) -> Result<String, CadError> {
+    let params_json = serde_json::to_vec(params).map_err(|e| {
+        CadError::InvalidBody(format!("could not read {kind} parameters for the hash: {e}"))
+    })?;
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
     hasher.update(b"\n");
-    hasher.update(params_json);
+    hasher.update(&params_json);
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest.as_slice() {
         use std::fmt::Write;
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out)
 }
 
-fn validate_generated(kind: &str, raw: RawMesh) -> ValidatedMesh {
+fn validate_generated<P: Serialize>(
+    kind: &str,
+    params: &P,
+    raw: RawMesh,
+) -> Result<ValidatedMesh, CadError> {
     let path_string = format!("parametric://{kind}");
     let path = Path::new(&path_string);
-    let sha256 = generated_hash(kind, b"parametric");
-    validate_mesh(path, sha256, CadUnits::Meters, raw, RepairOptions::default())
+    let sha256 = generated_hash(kind, params)?;
+    Ok(validate_mesh(
+        path,
+        sha256,
+        CadUnits::Meters,
+        raw,
+        RepairOptions::default(),
+    ))
 }
 
 /// Writes a validated mesh as a binary STL file. The mesh must have
@@ -1810,6 +1826,33 @@ mod tests {
             nac.report.volume_m3,
             annulus
         );
+    }
+
+    #[test]
+    fn generated_hash_covers_parameter_values() {
+        let wing_a = build_wing(&WingParams::default()).unwrap();
+        let wing_a2 = build_wing(&WingParams::default()).unwrap();
+        let mut wing_params = WingParams::default();
+        wing_params.span_m = 12.0;
+        let wing_b = build_wing(&wing_params).unwrap();
+        assert_eq!(wing_a.report.sha256, wing_a2.report.sha256);
+        assert_ne!(wing_a.report.sha256, wing_b.report.sha256, "wing hash ignores span");
+
+        let fuse_a = build_fuselage(&FuselageParams::default()).unwrap();
+        let mut fuse_params = FuselageParams::default();
+        fuse_params.max_radius_m = 1.0;
+        let fuse_b = build_fuselage(&fuse_params).unwrap();
+        assert_ne!(fuse_a.report.sha256, fuse_b.report.sha256, "fuselage hash ignores radius");
+
+        let nac_a = build_nacelle(&NacelleParams::default()).unwrap();
+        let mut nac_params = NacelleParams::default();
+        nac_params.inner_radius_m = 0.3;
+        let nac_b = build_nacelle(&nac_params).unwrap();
+        assert_ne!(nac_a.report.sha256, nac_b.report.sha256, "nacelle hash ignores inner radius");
+
+        // Different kinds with default numbers also differ.
+        assert_ne!(wing_a.report.sha256, fuse_a.report.sha256);
+        assert_ne!(fuse_a.report.sha256, nac_a.report.sha256);
     }
 
     #[test]
