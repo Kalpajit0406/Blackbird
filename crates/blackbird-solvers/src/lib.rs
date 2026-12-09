@@ -9,8 +9,10 @@ pub mod neuralfoil;
 pub mod panel_2d;
 pub mod stubs;
 pub mod verify;
+pub mod vlm;
 
 pub use gust::{DrydenConfig, DrydenGustFilter};
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
 pub use verify::{VerificationReport, run_canonical_verification};
+pub use vlm::{VlmError, VlmResult, VlmWingConfig, solve_vlm_wing};

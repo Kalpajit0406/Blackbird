@@ -87,6 +87,17 @@ enum Commands {
         #[arg(long, default_value = "data")]
         out_dir: PathBuf,
     },
+    /// Run 3D horseshoe VLM wing analysis (with optional ground effect)
+    Vlm {
+        #[arg(long, default_value_t = 6.0)]
+        span: f64,
+        #[arg(long, default_value_t = 1.0)]
+        chord: f64,
+        #[arg(long, default_value_t = 5.0)]
+        alpha: f64,
+        #[arg(long)]
+        ground_height: Option<f64>,
+    },
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
 }
@@ -214,6 +225,24 @@ fn main() -> Result<()> {
                     "weather": wx,
                 }))?
             );
+            Ok(())
+        }
+        Commands::Vlm {
+            span,
+            chord,
+            alpha,
+            ground_height,
+        } => {
+            let cfg = blackbird_solvers::VlmWingConfig {
+                span_m: span,
+                root_chord_m: chord,
+                tip_chord_m: chord,
+                alpha_deg: alpha,
+                ground_height_m: ground_height,
+                ..Default::default()
+            };
+            let res = blackbird_solvers::solve_vlm_wing(&cfg)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
         Commands::Verify => cmd_verify(),

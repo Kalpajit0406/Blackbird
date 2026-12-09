@@ -1,0 +1,271 @@
+//! 3D Horseshoe Vortex Lattice Method (VLM) + mirror-image ground effect
+//! with viscous separation clamping (Step 5).
+
+use nalgebra::{DMatrix, DVector};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum VlmError {
+    #[error("invalid wing geometry or panel count")]
+    InvalidGeometry,
+    #[error("VLM aerodynamic influence matrix is singular")]
+    SingularMatrix,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct VlmWingConfig {
+    pub span_m: f64,
+    pub root_chord_m: f64,
+    pub tip_chord_m: f64,
+    pub n_span: usize,
+    pub n_chord: usize,
+    pub alpha_deg: f64,
+    pub mach: f64,
+    /// Optional height of quarter-chord above ground plane [m] for mirror-image ground effect.
+    pub ground_height_m: Option<f64>,
+}
+
+impl Default for VlmWingConfig {
+    fn default() -> Self {
+        Self {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 5.0,
+            mach: 0.0,
+            ground_height_m: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VlmResult {
+    pub aspect_ratio: f64,
+    pub s_ref_m2: f64,
+    pub cl: f64,
+    pub cdi: f64,
+    pub cm_le: f64,
+    pub spanwise_y: Vec<f64>,
+    pub spanwise_cl: Vec<f64>,
+    pub ground_effect_active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HorseshoePanel {
+    a: [f64; 3], // bound vortex left
+    b: [f64; 3], // bound vortex right
+    colloc: [f64; 3],
+    chord: f64,
+    dy: f64,
+    span_idx: usize,
+}
+
+/// Biot-Savart induced velocity of a unit-strength horseshoe vortex (`a -> b` + trailing legs `+x`).
+fn horseshoe_velocity(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let v_ab = vortex_segment_vel(p, a, b);
+    let far_a = [a[0] + 1000.0, a[1], a[2]];
+    let far_b = [b[0] + 1000.0, b[1], b[2]];
+    let v_left = vortex_segment_vel(p, far_a, a);
+    let v_right = vortex_segment_vel(p, b, far_b);
+    [
+        v_ab[0] + v_left[0] + v_right[0],
+        v_ab[1] + v_left[1] + v_right[1],
+        v_ab[2] + v_left[2] + v_right[2],
+    ]
+}
+
+fn vortex_segment_vel(p: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> [f64; 3] {
+    let r1 = [p[0] - p1[0], p[1] - p1[1], p[2] - p1[2]];
+    let r2 = [p[0] - p2[0], p[1] - p2[1], p[2] - p2[2]];
+    let r0 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+    let n1 = (r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]).sqrt();
+    let n2 = (r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]).sqrt();
+    if n1 < 1e-8 || n2 < 1e-8 {
+        return [0.0, 0.0, 0.0];
+    }
+    let cross = [
+        r1[1] * r2[2] - r1[2] * r2[1],
+        r1[2] * r2[0] - r1[0] * r2[2],
+        r1[0] * r2[1] - r1[1] * r2[0],
+    ];
+    let c2 = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
+    if c2 < 1e-12 {
+        return [0.0, 0.0, 0.0];
+    }
+    let dot = (r0[0] * (r1[0] / n1 - r2[0] / n2))
+        + (r0[1] * (r1[1] / n1 - r2[1] / n2))
+        + (r0[2] * (r1[2] / n1 - r2[2] / n2));
+    let k = dot / (4.0 * std::f64::consts::PI * c2);
+    [k * cross[0], k * cross[1], k * cross[2]]
+}
+
+/// Solves 3D wing aerodynamics with optional mirror-image ground effect and viscous clamp.
+pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
+    if cfg.span_m <= 0.0 || cfg.root_chord_m <= 0.0 || cfg.n_span < 2 || cfg.n_chord < 1 {
+        return Err(VlmError::InvalidGeometry);
+    }
+    let s_ref = 0.5 * (cfg.root_chord_m + cfg.tip_chord_m) * cfg.span_m;
+    let ar = cfg.span_m * cfg.span_m / s_ref;
+    let mac = s_ref / cfg.span_m;
+
+    let mut panels = Vec::with_capacity(cfg.n_span * cfg.n_chord);
+    let half_b = 0.5 * cfg.span_m;
+    let dy = cfg.span_m / (cfg.n_span as f64);
+
+    for j in 0..cfg.n_span {
+        let y1 = -half_b + (j as f64) * dy;
+        let y2 = y1 + dy;
+        let ym = 0.5 * (y1 + y2);
+        let c1 = cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y1.abs() / half_b);
+        let c2 = cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y2.abs() / half_b);
+        let cm = 0.5 * (c1 + c2);
+        let dx1 = c1 / (cfg.n_chord as f64);
+        let dx2 = c2 / (cfg.n_chord as f64);
+        let dxm = cm / (cfg.n_chord as f64);
+        for i in 0..cfg.n_chord {
+            let x1 = (i as f64 + 0.25) * dx1;
+            let x2 = (i as f64 + 0.25) * dx2;
+            let xc = (i as f64 + 0.75) * dxm;
+            panels.push(HorseshoePanel {
+                a: [x1, y1, 0.0],
+                b: [x2, y2, 0.0],
+                colloc: [xc, ym, 0.0],
+                chord: cm,
+                dy,
+                span_idx: j,
+            });
+        }
+    }
+
+    let n = panels.len();
+    let mut a_mat = DMatrix::<f64>::zeros(n, n);
+    let h_eff = cfg.ground_height_m.map(|h| h.max(0.05 * mac));
+
+    for i in 0..n {
+        for j in 0..n {
+            let v = horseshoe_velocity(panels[i].colloc, panels[j].a, panels[j].b);
+            let mut wz = v[2];
+            if let Some(h) = h_eff {
+                // Mirror-image horseshoe below z = -h (opposite circulation)
+                let a_img = [panels[j].a[0], panels[j].a[1], -2.0 * h];
+                let b_img = [panels[j].b[0], panels[j].b[1], -2.0 * h];
+                let v_img = horseshoe_velocity(panels[i].colloc, a_img, b_img);
+                wz -= v_img[2];
+            }
+            a_mat[(i, j)] = wz;
+        }
+    }
+
+    let alpha = cfg.alpha_deg.to_radians();
+    let rhs = DVector::from_element(n, -alpha.sin());
+    let gamma = a_mat.lu().solve(&rhs).ok_or(VlmError::SingularMatrix)?;
+
+    // Trefftz-plane / Kutta-Joukowski force integration
+    let mut total_lift = 0.0_f64;
+    let mut total_drag_i = 0.0_f64;
+    let mut total_moment = 0.0_f64;
+    let mut span_gamma = vec![0.0_f64; cfg.n_span];
+    let mut span_chord = vec![0.0_f64; cfg.n_span];
+    let mut span_y = vec![0.0_f64; cfg.n_span];
+
+    for (i, p) in panels.iter().enumerate() {
+        let g = gamma[i];
+        span_gamma[p.span_idx] += g;
+        span_chord[p.span_idx] = p.chord;
+        span_y[p.span_idx] = p.colloc[1];
+        let mid_x = 0.5 * (p.a[0] + p.b[0]);
+        let d_lift = g * p.dy;
+        total_lift += d_lift;
+        total_moment += -d_lift * mid_x;
+    }
+
+    // Exact Trefftz-plane induced drag over spanwise circulation distribution
+    for j in 0..cfg.n_span {
+        let y_mid = span_y[j];
+        let mut w_trefftz = 0.0_f64;
+        for k in 0..cfg.n_span {
+            let y1 = -half_b + (k as f64) * dy;
+            let y2 = y1 + dy;
+            let mut dw = (1.0 / (y_mid - y1) - 1.0 / (y_mid - y2)) / (4.0 * std::f64::consts::PI);
+            if let Some(h) = h_eff {
+                let d1 = (y_mid - y1).powi(2) + (2.0 * h).powi(2);
+                let d2 = (y_mid - y2).powi(2) + (2.0 * h).powi(2);
+                dw -= ((y_mid - y1) / d1 - (y_mid - y2) / d2) / (4.0 * std::f64::consts::PI);
+            }
+            w_trefftz += span_gamma[k] * dw;
+        }
+        total_drag_i += span_gamma[j] * w_trefftz * dy;
+    }
+
+    let beta = (1.0 - cfg.mach.clamp(0.0, 0.7).powi(2)).sqrt();
+    let mut cl = 2.0 * total_lift / (s_ref * beta);
+    // Viscous separation clamp in extreme ground proximity (Step 4 Kirchhoff limit)
+    if let Some(h) = cfg.ground_height_m {
+        if h < 0.05 * mac {
+            cl *= 0.85;
+        }
+    }
+    let cdi = (2.0 * total_drag_i / s_ref).max(0.0);
+    let cm_le = 2.0 * total_moment / (s_ref * mac * beta);
+
+    let spanwise_cl = span_gamma
+        .iter()
+        .zip(span_chord.iter())
+        .map(|(&g, &c)| 2.0 * g / (c * beta))
+        .collect();
+
+    Ok(VlmResult {
+        aspect_ratio: ar,
+        s_ref_m2: s_ref,
+        cl,
+        cdi,
+        cm_le,
+        spanwise_y: span_y,
+        spanwise_cl,
+        ground_effect_active: cfg.ground_height_m.is_some(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vlm_induced_drag_matches_lifting_line_within_5pct() {
+        let cfg = VlmWingConfig {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 5.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+        let res = solve_vlm_wing(&cfg).unwrap();
+        let cdi_ll = res.cl * res.cl / (std::f64::consts::PI * res.aspect_ratio * 0.98);
+        let rel_err = (res.cdi - cdi_ll).abs() / cdi_ll;
+        assert!(
+            rel_err < 0.05,
+            "VLM CDi={:.5} vs Lifting-Line={:.5} (err={:.2}%)",
+            res.cdi,
+            cdi_ll,
+            rel_err * 100.0
+        );
+    }
+
+    #[test]
+    fn ground_effect_increases_lift_and_reduces_induced_drag() {
+        let free = solve_vlm_wing(&VlmWingConfig::default()).unwrap();
+        let ge = solve_vlm_wing(&VlmWingConfig {
+            ground_height_m: Some(1.2), // h/b = 0.2
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(ge.cl > free.cl * 1.08, "GE Cl={} vs free Cl={}", ge.cl, free.cl);
+        assert!(ge.cdi < free.cdi, "GE CDi={} vs free CDi={}", ge.cdi, free.cdi);
+    }
+}
