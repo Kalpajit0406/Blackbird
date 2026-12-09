@@ -462,6 +462,7 @@ fn march_one_side(
     let mut theta = (0.075 * nu / due_ds0).sqrt();
     let mut integral_u5 = 0.0_f64;
     let mut h = 2.2_f64;
+    let mut prev_lambda = 0.0_f64;
     let mut turbulent = false;
     let mut n_amp = 0.0_f64;
     let mut x_tr = 1.0_f64;
@@ -496,9 +497,13 @@ fn march_one_side(
             let (re_crit, dnd_re) = falkner_skan_en_lookup(h.clamp(2.1, 4.0));
             let re_theta = ue[k] * theta / nu;
             if re_theta > re_crit {
-                n_amp += dnd_re * 0.22 * (ds / theta.max(1e-6));
+                // Thwaites chain rule: d(Re_theta)/d(s/theta) = 0.225 - 2*lambda
+                let d_re_d_st = (0.225 - 2.0 * lambda).max(0.05);
+                n_amp += dnd_re * d_re_d_st * (ds / theta.max(1e-6));
             }
-            if n_amp >= n_crit || (lambda <= -0.088 && re_theta > 180.0) {
+            let sustained_sep = lambda <= -0.089 && prev_lambda <= -0.075 && re_theta > 180.0;
+            prev_lambda = lambda;
+            if n_amp >= n_crit || sustained_sep {
                 turbulent = true;
                 x_tr = pts[indices[k]][0];
                 h = 1.45;
@@ -532,15 +537,18 @@ fn march_one_side(
 }
 
 /// Precomputed Falkner-Skan e^N stability table `(H, log10(Re_crit), dN/dRe_theta)`.
+/// Envelope slopes follow Drela & Giles (1987) *AIAA J.* 25(10):1347, where
+/// amplification rate increases super-linearly with adverse-gradient shape factor `H`.
 fn falkner_skan_en_lookup(h: f64) -> (f64, f64) {
-    const TABLE: [(f64, f64, f64); 7] = [
-        (2.10, 3.85, 0.0055),
-        (2.30, 3.25, 0.0075),
-        (2.59, 2.72, 0.0115), // Blasius
-        (2.85, 2.38, 0.0170),
-        (3.15, 2.10, 0.0250),
-        (3.50, 1.88, 0.0340),
-        (4.00, 1.65, 0.0480),
+    const TABLE: [(f64, f64, f64); 8] = [
+        (2.10, 3.85, 0.0020),
+        (2.30, 3.25, 0.0030),
+        (2.59, 2.72, 0.0045), // Blasius
+        (2.82, 2.40, 0.0110),
+        (2.92, 2.30, 0.0425),
+        (3.15, 2.10, 0.0435),
+        (3.50, 1.88, 0.0560),
+        (4.00, 1.65, 0.0900),
     ];
     if h <= TABLE[0].0 {
         return (10.0_f64.powf(TABLE[0].1), TABLE[0].2);
@@ -629,5 +637,36 @@ mod tests {
             (cl_max_2412 - 1.582).abs() / 1.582 < 0.05,
             "NACA 2412 Cl_max = {cl_max_2412:.3}"
         );
+    }
+
+    #[test]
+    fn step4_en_transition_locations_vs_xfoil() {
+        // AirfoilTools XFOIL 6.96 reference Top_Xtr (Re = 1e6, Ncrit = 9):
+        // - NACA 0012: xf-n0012-il-1000000
+        // - NACA 2412: xf-naca2412-il-1000000
+        let alphas = [0.0, 2.0, 4.0, 6.0, 8.0];
+        let ref_0012 = [0.6872, 0.4743, 0.2536, 0.0816, 0.0382];
+        let ref_2412 = [0.6618, 0.5228, 0.3698, 0.1762, 0.0541];
+        let cfg = Panel2dConfig::default();
+
+        let mut failures = Vec::new();
+        for (name, code, refs) in [
+            ("NACA 0012", "0012", ref_0012),
+            ("NACA 2412", "2412", ref_2412),
+        ] {
+            let foil = Airfoil::naca4(code, 65).unwrap();
+            for (&alpha, &x_ref) in alphas.iter().zip(refs.iter()) {
+                let res = solve_airfoil_2d(&foil, alpha, &cfg).unwrap();
+                let err = (res.x_tr_upper - x_ref).abs();
+                if err > 0.05 {
+                    failures.push(format!(
+                        "{name} alpha={alpha}: x_tr_upper={:.4} vs XFOIL {x_ref:.4} (err={:.4})",
+                        res.x_tr_upper,
+                        res.x_tr_upper - x_ref
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "transition mismatches:\n{}", failures.join("\n"));
     }
 }
