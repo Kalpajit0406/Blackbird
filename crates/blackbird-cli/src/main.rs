@@ -16,7 +16,9 @@ use blackbird_solvers::{
     NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
     run_canonical_verification, run_scene_verification, solve_airfoil_2d,
 };
-use blackbird_structures::{StructScene, run_struct_scene, run_structures_verification};
+use blackbird_structures::{
+    StructScene, preflight_struct_scene, run_struct_scene, run_structures_verification,
+};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
@@ -133,6 +135,8 @@ enum Commands {
 enum StructCommands {
     /// Run a structural FEA scene JSON file
     Run { scene_file: PathBuf },
+    /// Validate a structural FEA scene JSON file via preflight
+    Validate { scene_file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -334,6 +338,7 @@ fn main() -> Result<()> {
         }
         Commands::Struct { action } => match action {
             StructCommands::Run { scene_file } => cmd_struct_run(&scene_file),
+            StructCommands::Validate { scene_file } => cmd_struct_validate(&scene_file),
         },
         Commands::Verify => cmd_verify(),
     }
@@ -734,5 +739,29 @@ fn cmd_struct_run(scene_file: &Path) -> Result<()> {
     let scene = StructScene::from_json_str(&raw)?;
     let out = run_struct_scene(&scene, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_struct_validate(scene_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading structures scene {}", scene_file.display()))?;
+    let scene = StructScene::from_json_str(&raw)?;
+    let hash = scene.canonical_hash()?;
+    let report = preflight_struct_scene(&scene, Some(Path::new("materials")));
+    let first_blocker = report
+        .blockers
+        .first()
+        .map(|b| (b.code.clone(), b.message.clone()));
+    let out = serde_json::json!({
+        "valid": report.ok,
+        "schema_version": scene.schema_version,
+        "case_name": scene.case_name,
+        "scene_hash": hash,
+        "preflight": report,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    if let Some((code, message)) = first_blocker {
+        anyhow::bail!("structures preflight blocker {code}: {message}");
+    }
     Ok(())
 }
