@@ -9,6 +9,7 @@ pub mod lbm;
 pub mod neuralfoil;
 pub mod panel_2d;
 pub mod propulsion;
+pub mod rans;
 pub mod stubs;
 pub mod verify;
 pub mod vlm;
