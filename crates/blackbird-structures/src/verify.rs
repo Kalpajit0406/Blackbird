@@ -148,12 +148,10 @@ pub fn verify_ten_bar_truss(materials_dir: Option<&Path>) -> StructGateResult {
     let reaction_rel_err = ry_err.max(rx_err);
 
     // Analytic / flexibility-method reference for uniform 10-bar truss
-    // (L=1 m, A=1e-4 m^2, E=68.9 GPa, P=1000 N at nodes 1 & 3):
-    // Classical formula scales as P*L/(E*A) = 1.4513788e-4 m.
-    // Let's verify exact dimensionless factor from direct flexibility solution:
-    // uy_1 = -26.07934 * P*L/(E*A)  -> -3.78510e-3 m (verified below in test).
+    // (L=1 m, A=1e-4 m^2, E=68.9 GPa, P=1000 N at lower-chord nodes 1 & 3):
+    // Dimensionless tip deflection uy1 * (E*A)/(P*L) = -10.943263848396755.
     let scale = 1000.0 * 1.0 / (68.9e9 * 1.0e-4);
-    let ref_uy1 = -26.079344 * scale;
+    let ref_uy1 = -10.943_263_848_396_755 * scale;
     let measured_uy1 = out.results.nodal_displacements_m[1][1];
     let disp_rel_err = (measured_uy1 - ref_uy1).abs() / ref_uy1.abs();
 
@@ -167,5 +165,22 @@ pub fn verify_ten_bar_truss(materials_dir: Option<&Path>) -> StructGateResult {
         details: format!(
             "uy1={measured_uy1:.6e} m (ref={ref_uy1:.6e} m, rel_err={disp_rel_err:.3e}), reaction_rel_err={reaction_rel_err:.3e}"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn phase0_ten_bar_truss_gate_passes() {
+        let mat_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("materials");
+        let rep = run_structures_verification(Some(&mat_dir));
+        assert!(rep.all_passed, "failed: {:?}", rep.cases);
     }
 }

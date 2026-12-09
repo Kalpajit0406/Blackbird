@@ -85,7 +85,7 @@ impl StructMesh {
                 "CAD surface mesh is not valid_for_solver".to_string(),
             ));
         }
-        let nodes = cad.vertices.clone();
+        let nodes = cad.vertices_m.clone();
         let elements = cad
             .triangles
             .iter()

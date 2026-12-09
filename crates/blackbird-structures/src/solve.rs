@@ -78,13 +78,13 @@ pub fn solve_linear_system(sys: &AssembledSystem) -> Result<LinearSolveOutput, S
 
     // Reactions R = K * u - F
     let mut reactions = vec![0.0_f64; n];
-    for i in 0..n {
+    for (i, rx) in reactions.iter_mut().enumerate() {
         let mut ku = 0.0;
-        for j in 0..n {
-            ku += sys.k_global[i * n + j] * u[j];
+        for (j, &uj) in u.iter().enumerate() {
+            ku += sys.k_global[i * n + j] * uj;
         }
         let r = ku - sys.f_global[i];
-        reactions[i] = if is_constrained[i] { r } else { 0.0 };
+        *rx = if is_constrained[i] { r } else { 0.0 };
     }
 
     Ok(LinearSolveOutput {

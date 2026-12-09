@@ -12,6 +12,8 @@ pub enum ElementError {
     InvalidProperty(String),
 }
 
+pub type Bar2Stiffness = ([[f64; 6]; 6], f64, [f64; 3]);
+
 /// Computes the 6x6 global stiffness matrix for a 3D axial bar (`Bar2`)
 /// and returns `(ke, length, direction_cosines)`.
 pub fn bar2_stiffness_3d(
@@ -19,7 +21,7 @@ pub fn bar2_stiffness_3d(
     p1: [f64; 3],
     e_pa: f64,
     area_m2: f64,
-) -> Result<([[f64; 6]; 6], f64, [f64; 3]), ElementError> {
+) -> Result<Bar2Stiffness, ElementError> {
     if !area_m2.is_finite() || area_m2 <= 0.0 {
         return Err(ElementError::InvalidProperty(format!(
             "bar area_m2 must be positive, got {area_m2}"
