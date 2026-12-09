@@ -125,10 +125,12 @@ blackbird-solvers  → core
 blackbird-gpu      → core
 blackbird-data     → core
 blackbird-daemon   → core, solvers, gpu       (library only, no binary)
+blackbird-structures → core, cad
+blackbird-live     → core, gpu, solvers, structures
 blackbird-script   → core, daemon, data, solvers
 blackbird-mcp      → core, daemon, script
-blackbird-cli      → core, cad, solvers, gpu, data, script
-blackbird-ui       → core, solvers            (GUI; excluded from headless/CI builds)
+blackbird-cli      → core, cad, solvers, gpu, data, script, structures, live
+blackbird-ui       → core, solvers, gpu, live (GUI; excluded from headless/CI builds)
 ```
 
 Design rule: **library-first, thin adapters**. All simulation logic lives
@@ -442,7 +444,7 @@ docs/VALIDATION_GATES.md          pass criteria per phase
 docs/HARDWARE_BASELINE.md         Dell G15 / RTX 3050 measured baseline
 docs/SCRIPTING.md                 Rune layer: API, budgets, sandbox limits
 docs/screenshots/                 UI screenshots (Step 1; may be empty)
-crates/                           the 10 crates in Section 5
+crates/                           the 12 crates in Section 5
 cases/                            naca0012_re1e6, naca2412_re1e6 (scene + xfoil_ref),
                                   wing_vlm_re1e6, naca0012_rans_re3e6 (scene.json)
 crates/blackbird-core/templates/  first_flight_naca0012.json (bundled first scene)
@@ -533,7 +535,8 @@ steps below use outside programs, not a linked kernel.
 | S6 | Result files in standard form (VTK/CGNS) plus a residual history file, so other tools can open the results. | A result file opens in an outside viewer. |
 | S7 | Receipt note: which gates passed or were skipped, and the mesh size used. | Every receipt carries the note. |
 
-Nothing in this section is built. Do not mark any row done without
+Steps C1–C6 in this section are built (CAD intake, repair, parametric
+bodies, external STEP import/B-rep editing); S1–S7 remain open. Do not mark any row done without
 its gate passing on the Dell host through `blackbird verify` or the
 matching test.
 

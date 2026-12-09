@@ -65,10 +65,14 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
 
 ## Measured today: Live Real-Time (`blackbird-live`, 10 gates in `verify` -> `live_all_green`)
 - **Phase L0**: `poiseuille_live_steps` (L2 <= 3% at steps 1000/1500, mass conservation), `live_monitor_determinism` (`0.0` diff across 60 steps + mid-run BC).
-- **Phase L1**: `cylinder_re100_live` (GPU LBM `384x256x1` Re=100 Strouhal `St = 0.20 +- 0.015`, online shedding + Q-criterion/LIC/particles/streaklines).
+- **Phase L1**: `cylinder_re100_live` (GPU LBM `384x256x1` Re=100 Strouhal: code gate `0.155–0.175`, literature band `0.164–0.167`, Dell measured `0.1712`; online shedding + Q-criterion/LIC/particles/streaklines).
 - **Phase L2**: `uvlm_settled_matches_vlm` (settled `CL` within 5% of steady VLM), `uvlm_aoa_step_continuous` (4->8 deg step response continuous and settles within 5%).
 - **Phase L3**: `cantilever_live_newmark` (constant-`dt` single `faer` LU factorization, settled `delta = 1.60 mm` and `sigma_max = 24.0 MPa` within 1%, `<= 1.0 ms/step` release), `hertz_sphere_contact` (`sigma_zz = 2798.3 MPa` within 1%, `a = 10.0 mm`, `F = 586.08 kN`).
 - **Phase L5**: `paris_crack_growth_live` (incremental `da/dN` vs closed-form integration <= 1%), `miner_fatigue_live` (two-block Palmgren-Miner `D = 1.000` within `1e-6`), `pod_rom_convex_hull` (in-hull L2 `<= 1e-4`, out-of-hull flagged `"ROM — unverified"`).
+
+## Reference Provenance Note
+- Active `blackbird verify` attached-flow $C_l/C_d$ gates use `cases/naca0012_re1e6/xfoil_ref.json` and `cases/naca2412_re1e6/xfoil_ref.json` (`Re=1e6, Ncrit=9`).
+- AirfoilTools XFOIL 6.96 polars (`xf-n0012-il-1000000`, `xf-naca2412-il-1000000`) provide the `Top_Xtr` transition and $C_{l,\max}$ reference tables in `panel_2d.rs` and `blackbird report`.
 
 ## Measured today: Tier detection (Phase 1 Step 3, in `verify` -> `tier_all_green`)
 - `blackbird tier` prints the one-line banner to stderr (`Tier: <tier> - <adapter> (<budget> MB budget, FP16 <yes|no>) - <note>`) and JSON to stdout.
