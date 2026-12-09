@@ -320,6 +320,20 @@ Full table: `docs/VALIDATION_GATES.md`. Phase 0 gates:
   `Cl` within 3% of XFoil reference, `Cd` within 10% in the bucket,
   polar in < 5 s on CPU. In `verify`, near-zero `Cl` points use an
   absolute error < 0.03 instead of the relative test.
+- Scene dispatch (one case per CPU solver through `run_scene`): panel
+  `Cl` band (NACA 0012 at 4 deg), VLM induced drag vs lifting line
+  (5%), propwash BEMT slipstream vs actuator disk (5%), unsteady peak
+  `Cl` vs published 1.95 (12%), RANS separation present with drag in
+  0.01..=1.5 and headline `cl=cm=0`, `attached_flow=false`, CPU LBM
+  Poiseuille profile (3%). Plus contracts: a panel scene without an
+  airfoil fails with `MissingAirfoil`; a repeat run hashes the same.
+  `verify` reports `phase_0_all_green` (canonical + XFoil gates,
+  unchanged shape for old consumers) and `all_green` (phase 0 plus
+  scene cases plus the GPU bench smoke check). The GPU bench is
+  adapter-level only (`blackbird-solvers` cannot depend on
+  `blackbird-gpu`); `verify` runs a tiny 32^3 bench as a smoke check
+  ("ran and reported MLUPS" only, never a validated flow solve, and a
+  failure is reported, not hidden).
 - VRAM governor refusal demonstrated on an oversize lattice.
 - `cargo test --workspace --locked` and clippy `-D warnings` clean.
 
@@ -403,3 +417,8 @@ deploy/systemd/blackbird-d.service  stale unit; no matching binary (Section 10)
 - Example scenes: `cases/wing_vlm_re1e6/scene.json`,
   `cases/naca0012_rans_re3e6/scene.json`. Status: built and tested by
   unit tests; not yet labelled run-proven beyond the local gates.
+- `blackbird verify` checks this path: one scene case per CPU solver
+  plus the two contracts above (`run_scene_verification` in
+  `verify.rs`). `phase_0_all_green` keeps its old meaning; exit is
+  non-zero when `all_green` is false and the message names the
+  failing group. The GPU bench line is a smoke check only.

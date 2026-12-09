@@ -38,19 +38,20 @@ pub fn run_canonical_verification() -> VerificationReport {
 
 /// Scene-path note: the GPU bench is not checked here. `blackbird-solvers`
 /// cannot depend on `blackbird-gpu`; the CLI reports the bench separately.
-
+///
 /// Runs one scene-path check per CPU solver through `run_scene`, plus two
 /// contract checks. Tolerances come from theory or each solver's unit test.
 pub fn run_scene_verification(project_root: &Path) -> VerificationReport {
-    let mut cases = Vec::new();
-    cases.push(check_panel(project_root));
-    cases.push(check_vlm(project_root, 0.05));
-    cases.push(check_propwash(project_root));
-    cases.push(check_unsteady(project_root));
-    cases.push(check_rans(project_root));
-    cases.push(check_lbm_cpu(project_root));
-    cases.push(check_missing_airfoil(project_root));
-    cases.push(check_repeat_hash(project_root));
+    let cases = vec![
+        check_panel(project_root),
+        check_vlm(project_root, 0.05),
+        check_propwash(project_root),
+        check_unsteady(project_root),
+        check_rans(project_root),
+        check_lbm_cpu(project_root),
+        check_missing_airfoil(project_root),
+        check_repeat_hash(project_root),
+    ];
     let all_passed = cases.iter().all(|c| c.passed);
     VerificationReport { all_passed, cases }
 }
@@ -432,7 +433,7 @@ mod tests {
 
     #[test]
     fn scene_suite_passes_and_has_one_case_per_solver() {
-        let rep = run_scene_verification(root());
+        let rep = run_scene_verification(&root());
         for c in &rep.cases {
             assert!(c.passed, "{} failed: {} = {} ({})", c.name, c.metric_name, c.measured_value, c.details);
         }
@@ -445,7 +446,7 @@ mod tests {
 
     #[test]
     fn scene_gate_can_say_no() {
-        let c = check_vlm(root(), 1e-9);
+        let c = check_vlm(&root(), 1e-9);
         assert!(!c.passed, "impossible tolerance must fail, got measured={}", c.measured_value);
     }
 
