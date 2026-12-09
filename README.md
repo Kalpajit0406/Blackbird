@@ -36,3 +36,13 @@ An open-source (`MIT OR Apache-2.0`), headless-first, dedicated-GPU aerodynamics
 ## Screenshots
 
 Viewport screenshots are stored under `docs/screenshots/` (populated in Step 1).
+
+## Scenes and solvers
+
+One scene format selects the solver. `blackbird run <scene.json>` runs
+the selected solver (`panel_2d` by default; also `vlm`, `propwash`,
+`unsteady`, `rans`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`). Old scenes
+keep working and keep their hash. Examples:
+`cases/wing_vlm_re1e6/scene.json` (VLM) and
+`cases/naca0012_rans_re3e6/scene.json` (RANS). The GPU LBM variant is a
+benchmark, not a validated body-flow solve.

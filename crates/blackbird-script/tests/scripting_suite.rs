@@ -137,3 +137,26 @@ fn all_three_examples_run_and_format() {
         assert!(!out.journal_entries.is_empty(), "{rel} wrote no journal entries");
     }
 }
+
+#[test]
+fn script_can_choose_vlm_solver_and_submit() {
+    let src = r#"
+        pub fn main() {
+            let sc = scene::load("cases/wing_vlm_re1e6/scene.json");
+            let id = run::submit(sc);
+            let res = run::results(id);
+            #{
+                solver: res.receipt.solver,
+                cl: res.receipt.headline_coefficients.cl,
+            }
+        }
+    "#;
+    check_script(src).expect("admission check should pass");
+    let cfg = ScriptConfig {
+        wall_clock_timeout_ms: 30_000,
+        ..default_cfg()
+    };
+    let out = run_script(src, None, &cfg).expect("vlm script should run");
+    assert_eq!(out.return_value["solver"], "vlm");
+    assert!(out.return_value["cl"].as_f64().unwrap() > 0.1);
+}

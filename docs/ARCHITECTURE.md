@@ -48,3 +48,23 @@ Every simulation input is a single versioned JSON document:
 | **1** | `blackbird-solvers::vlm` *(Ph 1)* | Horseshoe VLM + strip-theory drag + Prandtl–Glauert | CPU (`< 0.1 GB`) | Full aircraft polars, stability derivatives (`M <= 0.6`) |
 | **2** | `blackbird-solvers::lbm` + `blackbird-gpu` *(Ph 2)* | D3Q19 LBM, Esoteric-Pull, FP16 storage, Smagorinsky LES | RTX 3050 (`<= 5.0 GB`) | Separated/unsteady external 3D flow (`<= 90M` cells) |
 | **3** | `blackbird-solvers::fvm` *(Ph 3)* | Unstructured cell-centred FVM, SA / `k-ω SST`, SIMPLE | CPU `faer` / GPU | `1–3M` cells on 6 GB; CRM-medium on cloud GPU |
+
+## 6. Solver Selection in the Scene
+
+- `CaseScene.solver` selects the solver; default `panel_2d`. Old scenes
+  parse unchanged and keep their hash (default is not serialized).
+- Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`, `rans`,
+  `lbm_poiseuille_cpu`, `gpu_lbm_bench`. Config structs are plain data
+  in `blackbird-core`; solvers map them to their own config types.
+- `airfoil` is optional. Panel scenes fail clearly without it; VLM,
+  RANS, and LBM scenes do not need it.
+- `RunReceipt.solver` names the solver (default `panel_2d` for old
+  saved jobs).
+- One dispatch, `blackbird_solvers::run_scene`, serves CLI, daemon, and
+  script host for all CPU solvers. `gpu_lbm_bench` stays in the adapters
+  because `blackbird-solvers` cannot depend on `blackbird-gpu`; it is a
+  benchmark, not a validated body-flow solver.
+- Headline coefficients: VLM = CL, induced CD, leading-edge CM. RANS =
+  drag only, so headline CL/CM are zero and `attached_flow` is false;
+  see the results JSON for the drag split. Residual: real for RANS,
+  `0.0` (not tracked) elsewhere.

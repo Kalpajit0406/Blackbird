@@ -376,3 +376,30 @@ deploy/systemd/blackbird-d.service  stale unit; no matching binary (Section 10)
    clippy. Report measured numbers; attach the honest status label.
 6. If behaviour, commands, limits, or status changed, update this file
    and the matching doc in the same change.
+
+## 15. One scene, one run path (built)
+
+- `CaseScene.solver` selects the solver. Default `panel_2d`; old scene
+  files parse unchanged and keep their hash (the field is not written
+  when default). Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`,
+  `rans`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`.
+- `airfoil` is now optional. Panel scenes fail with a clear error when
+  it is missing. VLM, RANS, and LBM scenes need no airfoil.
+- `RunReceipt.solver` names the solver. Old receipts default to
+  `panel_2d`.
+- `blackbird_solvers::run_scene(scene, project_root)` is the one CPU
+  dispatch. CLI `run`, the daemon queue, and the script host all call
+  it. It loads the airfoil, runs the solver, and builds the receipt and
+  results JSON. Results JSON keeps `panel_2d`/`neuralfoil` keys for
+  panel and adds `solver` plus the native result key.
+- Headline rules: VLM uses CL, induced CD, leading-edge CM. RANS has
+  drag only, so headline CL/CM stay zero and `attached_flow` is false;
+  the drag split lives in results JSON. Residual is real for RANS and
+  `0.0` (not tracked) elsewhere; there is no fixed fake residual.
+- `gpu_lbm_bench` stays at the adapter level (CLI, daemon) because
+  `blackbird-solvers` cannot depend on `blackbird-gpu`. It is a
+  benchmark, not a validated body-flow solver.
+- `sweep::polar` in scripts stays panel-only by design.
+- Example scenes: `cases/wing_vlm_re1e6/scene.json`,
+  `cases/naca0012_rans_re3e6/scene.json`. Status: built and tested by
+  unit tests; not yet labelled run-proven beyond the local gates.
