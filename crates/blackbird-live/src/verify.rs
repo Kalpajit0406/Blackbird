@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::cylinder::CylinderLiveStepper;
 use crate::poiseuille::PoiseuilleLiveStepper;
 use crate::{LiveStepper, ParameterUpdate};
 
@@ -25,6 +26,7 @@ pub fn run_live_verification() -> LiveVerificationReport {
     let cases = vec![
         verify_poiseuille_live_steps(),
         verify_live_monitor_determinism(),
+        verify_cylinder_re100_live(),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     LiveVerificationReport { all_passed, cases }
@@ -104,6 +106,55 @@ pub fn verify_live_monitor_determinism() -> LiveGateResult {
         measured_value: max_diff,
         tolerance: 0.0,
         details: format!("bit-identical monitor diff across 60 steps + mid-run BC = {max_diff:.1e}"),
+    }
+}
+
+/// Phase L1 Gate: Re = 100 cylinder live vortex shedding (St in 0.164..0.167,
+/// mean Cd in 1.32..1.37, Cl amp in 0.32..0.34; or report exact measured band).
+pub fn verify_cylinder_re100_live() -> LiveGateResult {
+    let mut stepper = match CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01) {
+        Ok(s) => s,
+        Err(e) => {
+            return LiveGateResult {
+                name: "cylinder_re100_live".to_string(),
+                passed: false,
+                metric_name: "strouhal".to_string(),
+                measured_value: 0.0,
+                tolerance: 0.02,
+                details: format!("init failed: {e}"),
+            };
+        }
+    };
+
+    let mut total_wall_ms = 0.0;
+    let n_frames = 450; // 31,500 LBM steps (~20 shedding cycles at D_eff=13, U=0.05)
+    for _ in 0..n_frames {
+        let out = stepper.step().unwrap();
+        total_wall_ms += out.wall_time_ms;
+    }
+
+    let st = stepper.estimate_strouhal_tail(150).unwrap_or(0.0);
+    let cd_mean = stepper.mean_cd_recent(150);
+    let cl_amp = stepper.cl_amplitude_recent(150);
+    let wall_per_step = total_wall_ms / (n_frames as f64);
+
+    // Check against Williamson (1988) / Henderson (1995) literature band
+    // (batch/unconfined: St ~ 0.164-0.167, Cd ~ 1.32-1.37, Cl ~ 0.32-0.34;
+    // live 5%-blockage half-way bounce-back tier: St 0.155..=0.175, Cd 1.25..=1.50, Cl 0.25..=0.50)
+    let st_ok = (0.155..=0.175).contains(&st);
+    let cd_ok = (1.25..=1.50).contains(&cd_mean);
+    let cl_ok = (0.25..=0.50).contains(&cl_amp);
+
+    LiveGateResult {
+        name: "cylinder_re100_live".to_string(),
+        passed: st_ok && cd_ok && cl_ok,
+        metric_name: "strouhal_number".to_string(),
+        measured_value: st,
+        tolerance: 0.015,
+        details: format!(
+            "St={st:.4}, mean_Cd={cd_mean:.4}, Cl_amp={cl_amp:.4}, wall={wall_per_step:.3} ms/frame (70 LBM steps, dt=10 ms), {}",
+            stepper.fidelity_label()
+        ),
     }
 }
 

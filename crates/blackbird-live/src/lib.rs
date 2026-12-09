@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod cylinder;
 pub mod poiseuille;
 pub mod verify;
 

@@ -5,7 +5,9 @@
 //! - Queries OS memory pool (nvidia-smi / system RAM) for `VramBudget`
 //! - Includes a `rayon`-parallel CPU fallback path and WGSL parity check
 
+pub mod cylinder_lbm;
 pub mod lbm;
+pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData};
 pub use lbm::{LbmGpuBenchResult, run_lbm_gpu_bench, run_lbm_gpu_bench_with_mode};
 
 use std::future::Future;

@@ -1,0 +1,293 @@
+//! Phase L1: Live D3Q19 GPU/CPU cylinder vortex-shedding stepper (`Re = 100`)
+//! with online Strouhal number, Q-criterion, Cabral-Leedom LIC, tracer pathlines,
+//! and upstream streakline injection.
+
+use std::time::Instant;
+
+use blackbird_gpu::CylinderLbmStepper;
+
+use crate::{
+    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, ParameterUpdate,
+    StepOutput,
+};
+
+pub struct CylinderLiveStepper {
+    inner: CylinderLbmStepper,
+    substeps_per_frame: usize,
+    dt_s: f64,
+    sim_time_s: f64,
+    frame_step: usize,
+    re: f64,
+    cl_history: Vec<(f64, f64)>, // (lbm_steps, cl)
+    cd_history: Vec<f64>,
+    pub particles: Vec<[f64; 2]>,
+    pub streaklines: Vec<Vec<[f64; 2]>>,
+}
+
+impl CylinderLiveStepper {
+    pub fn new(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        re: f64,
+        u_inlet: f64,
+        substeps_per_frame: usize,
+        dt_s: f64,
+    ) -> Result<Self, LiveError> {
+        let cx = (nx as f64) * 0.25;
+        let cy = (ny as f64) * 0.5;
+        let r = 6.0_f64; // D_eff = 13.0 lattice cells (~5.1% blockage at ny=256)
+        let inner = CylinderLbmStepper::new(nx, ny, nz, cx, cy, r, re, u_inlet)
+            .map_err(|e| LiveError::Solver(e.to_string()))?;
+        let particles: Vec<[f64; 2]> = (0..64)
+            .map(|i| [4.0, (ny as f64) * (0.15 + 0.7 * (i as f64) / 63.0)])
+            .collect();
+        let streaklines = vec![Vec::new(); 8];
+        Ok(Self {
+            inner,
+            substeps_per_frame: substeps_per_frame.max(1),
+            dt_s,
+            sim_time_s: 0.0,
+            frame_step: 0,
+            re,
+            cl_history: Vec::new(),
+            cd_history: Vec::new(),
+            particles,
+            streaklines,
+        })
+    }
+
+    pub fn compute_q_criterion(nx: usize, ny: usize, ux: &[f64], uy: &[f64]) -> Vec<f64> {
+        let mut q = vec![0.0_f64; nx * ny];
+        for y in 1..(ny.saturating_sub(1)) {
+            for x in 1..(nx.saturating_sub(1)) {
+                let idx = y * nx + x;
+                let dudx = 0.5 * (ux[idx + 1] - ux[idx - 1]);
+                let dudy = 0.5 * (ux[idx + nx] - ux[idx - nx]);
+                let dvdx = 0.5 * (uy[idx + 1] - uy[idx - 1]);
+                let dvdy = 0.5 * (uy[idx + nx] - uy[idx - nx]);
+                let omega_xy = 0.5 * (dudy - dvdx);
+                let s_xy = 0.5 * (dudy + dvdx);
+                let norm_omega2 = 2.0 * omega_xy * omega_xy;
+                let norm_s2 = dudx * dudx + dvdy * dvdy + 2.0 * s_xy * s_xy;
+                q[idx] = 0.5 * (norm_omega2 - norm_s2);
+            }
+        }
+        q
+    }
+
+    /// Cabral & Leedom (1993) Line Integral Convolution (LIC) on the current solved field.
+    pub fn compute_lic(nx: usize, ny: usize, ux: &[f64], uy: &[f64], kernel_len: usize) -> Vec<f64> {
+        // Deterministic white noise texture
+        let noise: Vec<f64> = (0..(nx * ny))
+            .map(|i| {
+                let h = ((i as u64).wrapping_mul(6364136223846793005).wrapping_add(1)) >> 33;
+                (h as f64) / ((1u64 << 31) as f64)
+            })
+            .collect();
+        let mut out = vec![0.5_f64; nx * ny];
+        let step_ds = 0.7_f64;
+        for y0 in 0..ny {
+            for x0 in 0..nx {
+                let mut sum = noise[y0 * nx + x0];
+                let mut cnt = 1.0;
+                for dir in [-1.0_f64, 1.0_f64] {
+                    let mut x = x0 as f64;
+                    let mut y = y0 as f64;
+                    for _ in 0..kernel_len {
+                        let ix = (x.round() as isize).clamp(0, nx as isize - 1) as usize;
+                        let iy = (y.round() as isize).clamp(0, ny as isize - 1) as usize;
+                        let u = ux[iy * nx + ix];
+                        let v = uy[iy * nx + ix];
+                        let mag = u.hypot(v);
+                        if mag < 1e-8 {
+                            break;
+                        }
+                        x += dir * (u / mag) * step_ds;
+                        y += dir * (v / mag) * step_ds;
+                        let jx = (x.round() as isize).clamp(0, nx as isize - 1) as usize;
+                        let jy = (y.round() as isize).clamp(0, ny as isize - 1) as usize;
+                        sum += noise[jy * nx + jx];
+                        cnt += 1.0;
+                    }
+                }
+                out[y0 * nx + x0] = sum / cnt;
+            }
+        }
+        out
+    }
+
+    /// Online Strouhal number `St = f_shed * D / U_inlet` from `C_L(t)` upward zero-crossings
+    /// over the most recent `tail` samples (ignoring early startup transients).
+    pub fn estimate_strouhal(&self) -> Option<f64> {
+        self.estimate_strouhal_tail(self.cl_history.len())
+    }
+
+    pub fn estimate_strouhal_tail(&self, tail: usize) -> Option<f64> {
+        let n = self.cl_history.len();
+        if n < 8 {
+            return None;
+        }
+        let start = n.saturating_sub(tail);
+        let slice = &self.cl_history[start..];
+        let mut crossings = Vec::new();
+        for w in slice.windows(2) {
+            let (t0, c0) = w[0];
+            let (t1, c1) = w[1];
+            if c0 <= 0.0 && c1 > 0.0 {
+                let frac = -c0 / (c1 - c0).max(1e-12);
+                crossings.push(t0 + frac * (t1 - t0));
+            }
+        }
+        if crossings.len() < 2 {
+            return None;
+        }
+        let periods: Vec<f64> = crossings.windows(2).map(|w| w[1] - w[0]).collect();
+        let avg_period = periods.iter().sum::<f64>() / (periods.len() as f64);
+        if avg_period <= 1e-6 {
+            return None;
+        }
+        let f_shed = 1.0 / avg_period;
+        Some(f_shed * self.inner.cyl_diameter / self.inner.u_inlet)
+    }
+
+    pub fn mean_cd_recent(&self, tail: usize) -> f64 {
+        let n = self.cd_history.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let start = n.saturating_sub(tail);
+        self.cd_history[start..].iter().sum::<f64>() / ((n - start) as f64)
+    }
+
+    pub fn cl_amplitude_recent(&self, tail: usize) -> f64 {
+        let n = self.cl_history.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let start = n.saturating_sub(tail);
+        let max_cl = self.cl_history[start..]
+            .iter()
+            .map(|x| x.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_cl = self.cl_history[start..]
+            .iter()
+            .map(|x| x.1)
+            .fold(f64::INFINITY, f64::min);
+        0.5 * (max_cl - min_cl)
+    }
+
+    fn advect_tracers(&mut self, ux: &[f64], uy: &[f64]) {
+        let nx = self.inner.nx;
+        let ny = self.inner.ny;
+        let dt_adv = self.substeps_per_frame as f64;
+        for p in &mut self.particles {
+            let ix = (p[0].round() as isize).clamp(0, nx as isize - 1) as usize;
+            let iy = (p[1].round() as isize).clamp(0, ny as isize - 1) as usize;
+            p[0] += ux[iy * nx + ix] * dt_adv;
+            p[1] += uy[iy * nx + ix] * dt_adv;
+            if p[0] >= (nx - 2) as f64 || p[0] < 1.0 {
+                p[0] = 4.0;
+            }
+        }
+        // Streaklines injected from 8 upstream rake points
+        for (k, sl) in self.streaklines.iter_mut().enumerate() {
+            for pt in sl.iter_mut() {
+                let ix = (pt[0].round() as isize).clamp(0, nx as isize - 1) as usize;
+                let iy = (pt[1].round() as isize).clamp(0, ny as isize - 1) as usize;
+                pt[0] += ux[iy * nx + ix] * dt_adv;
+                pt[1] += uy[iy * nx + ix] * dt_adv;
+            }
+            sl.retain(|pt| pt[0] < (nx - 2) as f64);
+            let y_rake = (ny as f64) * (0.25 + 0.5 * (k as f64) / 7.0);
+            sl.push([4.0, y_rake]);
+            if sl.len() > 200 {
+                sl.remove(0);
+            }
+        }
+    }
+}
+
+impl LiveStepper for CylinderLiveStepper {
+    fn name(&self) -> &str {
+        "lbm_cylinder_re100_live"
+    }
+
+    fn fidelity_label(&self) -> String {
+        format!(
+            "Live — LBM {}x{}x{} ({}) Re={:.0}, reduced fidelity — reportable numbers come from batch run",
+            self.inner.nx,
+            self.inner.ny,
+            self.inner.nz,
+            self.inner.backend_label(),
+            self.re
+        )
+    }
+
+    fn dt_s(&self) -> f64 {
+        self.dt_s
+    }
+
+    fn step(&mut self) -> Result<StepOutput, LiveError> {
+        let t0 = Instant::now();
+        let data = self.inner.step_n(self.substeps_per_frame);
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.frame_step += 1;
+        self.sim_time_s += self.dt_s;
+
+        self.cd_history.push(data.cd);
+        self.cl_history.push((self.inner.step_index as f64, data.cl));
+        if self.cl_history.len() > 4000 {
+            self.cl_history.remove(0);
+            self.cd_history.remove(0);
+        }
+
+        self.advect_tracers(&data.ux, &data.uy);
+        let q_crit = Self::compute_q_criterion(self.inner.nx, self.inner.ny, &data.ux, &data.uy);
+        let st = self.estimate_strouhal().unwrap_or(0.0);
+
+        let monitors = MonitorSample {
+            step_index: self.frame_step,
+            sim_time_s: self.sim_time_s,
+            wall_time_ms: wall_ms,
+            residual_or_error: st,
+            primary_metric: data.cd,
+            secondary_metric: data.cl,
+            mass_or_energy: data.total_mass,
+        };
+
+        Ok(StepOutput {
+            step_index: self.frame_step,
+            sim_time_s: self.sim_time_s,
+            wall_time_ms: wall_ms,
+            monitors,
+            field: LiveFieldSnapshot::Flow2dSlice {
+                nx: self.inner.nx,
+                ny: self.inner.ny,
+                ux: data.ux,
+                uy: data.uy,
+                q_crit,
+            },
+        })
+    }
+
+    fn apply_parameter_update(
+        &mut self,
+        upd: &ParameterUpdate,
+    ) -> Result<Vec<BcChangeEvent>, LiveError> {
+        match *upd {
+            ParameterUpdate::InletSpeed(u_new) => {
+                let old = self.inner.u_inlet;
+                self.inner.set_inlet_speed(u_new);
+                self.re = u_new * self.inner.cyl_diameter / ((1.0 / self.inner.omega - 0.5) / 3.0);
+                Ok(vec![BcChangeEvent {
+                    sim_time_s: self.sim_time_s,
+                    parameter: "inlet_speed".to_string(),
+                    old_value: old,
+                    new_value: u_new,
+                }])
+            }
+            _ => Err(LiveError::UnsupportedParameter(format!("{upd:?}"))),
+        }
+    }
+}
