@@ -7,7 +7,7 @@ An open-source (`MIT OR Apache-2.0`), headless-first, dedicated-GPU aerodynamics
 | Crate | Purpose |
 |---|---|
 | `blackbird-core` | Scene JSON (`0.1.0`), SHA-256 receipts, ISA + ΔISA atmosphere, NACA/UIUC/CST airfoils, VRAM governor |
-| `blackbird-cad` | STL intake, mandatory geometry validation (`*.validation.json`) |
+| `blackbird-cad` | STL/PLY/OBJ/3MF intake, mandatory geometry validation (`*.validation.json`) |
 | `blackbird-solvers` | 2D Panel + IBL, NeuralFoil second opinion, canonical verification (VLM/LBM/RANS in `phase1-realism`) |
 | `blackbird-gpu` | `wgpu` adapter ranking (dGPU / iGPU / CPU / lavapipe) + chunked compute kernels |
 | `blackbird-data` | Frozen-provenance weather import (Open-Meteo, METAR) |

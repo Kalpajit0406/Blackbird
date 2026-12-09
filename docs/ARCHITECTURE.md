@@ -11,7 +11,7 @@
 
 ```text
 blackbird-cli ──┬──▶ blackbird-core (scene, ISA, CST, governor, receipts)
-                ├──▶ blackbird-cad  (STL intake, validation JSON)
+                ├──▶ blackbird-cad  (STL/PLY/OBJ/3MF intake, validation JSON)
                 ├──▶ blackbird-solvers (2D Panel+IBL, NeuralFoil, VLM/LBM/FVM)
                 └──▶ blackbird-gpu  (wgpu adapter probe, VRAM checks, WGSL)
 

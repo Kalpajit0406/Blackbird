@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use blackbird_cad::{CadUnits, load_and_validate_mesh};
+use blackbird_cad::{CadUnits, RepairOptions, load_and_repair_mesh, load_and_validate_mesh};
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene};
 use blackbird_gpu::{probe_gpu, validate_lattice_budget};
@@ -131,6 +131,12 @@ enum CadCommands {
         mesh_file: PathBuf,
         #[arg(long)]
         units: String,
+        /// Apply small mesh repairs; each one is listed in the report
+        #[arg(long)]
+        repair: bool,
+        /// Repair with a wider hole limit (32 boundary edges)
+        #[arg(long)]
+        repair_all: bool,
     },
 }
 
@@ -220,8 +226,14 @@ fn main() -> Result<()> {
             action: SceneCommands::Validate { case_file },
         } => cmd_scene_validate(&case_file),
         Commands::Cad {
-            action: CadCommands::Validate { mesh_file, units },
-        } => cmd_cad_validate(&mesh_file, &units),
+            action:
+                CadCommands::Validate {
+                    mesh_file,
+                    units,
+                    repair,
+                    repair_all,
+                },
+        } => cmd_cad_validate(&mesh_file, &units, repair, repair_all),
         Commands::GpuInfo {
             check_dims,
             bytes_per_cell,
@@ -473,9 +485,24 @@ fn cmd_scene_validate(case_file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_cad_validate(mesh_file: &Path, units_flag: &str) -> Result<()> {
+fn cmd_cad_validate(
+    mesh_file: &Path,
+    units_flag: &str,
+    repair: bool,
+    repair_all: bool,
+) -> Result<()> {
     let units = CadUnits::from_flag(units_flag)?;
-    let validated = load_and_validate_mesh(mesh_file, units)?;
+    let validated = if repair_all {
+        let options = RepairOptions {
+            max_hole_edges: 32,
+            ..RepairOptions::small_fixes()
+        };
+        load_and_repair_mesh(mesh_file, units, options)?
+    } else if repair {
+        load_and_repair_mesh(mesh_file, units, RepairOptions::small_fixes())?
+    } else {
+        load_and_validate_mesh(mesh_file, units)?
+    };
     let report_path = mesh_file.with_extension("validation.json");
     let json = serde_json::to_string_pretty(&validated.report)?;
     std::fs::write(&report_path, &json)?;
