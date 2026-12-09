@@ -225,6 +225,11 @@ impl BlackbirdApp {
     /// the last geometry stays and the panel says so in plain
     /// words. No solve is run here.
     fn apply_run(&mut self, run: SavedRun) {
+        // A fresh open resets the geometry flag first. The snapshot
+        // only switches to run geometry when a case matches by hash
+        // and its airfoil loads; otherwise the last geometry stays
+        // and the panel says it is not part of this run.
+        self.geometry_is_demo = true;
         let matched = find_scene_by_hash(&run.receipt.scene_hash, self.scene_path.as_deref());
         let (scene_opt, geometry_note) = match &matched {
             Some(m) => {
@@ -286,6 +291,12 @@ impl BlackbirdApp {
     fn spawn_live_mode(&mut self, mode: LiveSimMode, start_running: bool) {
         if let Some(old) = self.live_handle.take() {
             let _ = old.send(LiveCommand::Shutdown);
+        }
+        // The saved run stays open; its snapshot stays in the 3D
+        // view. Live frames do not overwrite it while it is open.
+        if self.run.is_some() {
+            self.live_latest_frame = None;
+            self.logs.push("Live mode stopped. The saved run stays in the 3D view.".to_string());
         }
         self.live_mode = mode;
         self.live_monitors.clear();
@@ -357,15 +368,20 @@ impl eframe::App for BlackbirdApp {
                 }
             }
             if let Some(f) = h.poll_latest_frame() {
-                self.snapshot_version += 1;
-                let (snap, range) = build_live_snapshot(self.snapshot_version, &f, self.colormap);
-                if self.live_frame_needs_camera {
-                    self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
-                    self.live_frame_needs_camera = false;
+                // A live frame must not overwrite the 3D view of an
+                // opened saved run. Drain and drop it while a run is
+                // open; the saved-run path keeps its snapshot.
+                if self.run.is_none() {
+                    self.snapshot_version += 1;
+                    let (snap, range) = build_live_snapshot(self.snapshot_version, &f, self.colormap);
+                    if self.live_frame_needs_camera {
+                        self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                        self.live_frame_needs_camera = false;
+                    }
+                    self.snapshot = Arc::new(snap);
+                    self.scalar_range = range;
+                    self.live_latest_frame = Some(f);
                 }
-                self.snapshot = Arc::new(snap);
-                self.scalar_range = range;
-                self.live_latest_frame = Some(f);
             }
             if self.live_running {
                 ctx.request_repaint();
