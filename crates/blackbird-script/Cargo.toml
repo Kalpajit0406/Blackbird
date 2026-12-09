@@ -1,0 +1,17 @@
+[package]
+name = "blackbird-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+blackbird-daemon = { path = "../blackbird-daemon" }
+blackbird-data = { path = "../blackbird-data" }
+blackbird-solvers = { path = "../blackbird-solvers" }
+rune.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

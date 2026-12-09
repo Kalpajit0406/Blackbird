@@ -1,0 +1,28 @@
+pub fn main() {
+    let sc = scene::load("cases/naca0012_re1e6/case.blackbird.json");
+    let first = sweep::polar(sc, 0.0, 10.0, 2.0);
+    let target_cl_max = 1.15;
+    let rel_miss = (target_cl_max - first.cl_max) / target_cl_max;
+    log::info(`Run 1 cl_max=${first.cl_max}, rel_miss=${rel_miss}`);
+
+    if rel_miss > 0.03 {
+        log::warn("Cl_max missed target by > 3%; refining Reynolds/grid operating point and re-running");
+        let new_hash = scene::set("/operating_point/reynolds_number", 2000000.0);
+        let refined = scene::load("cases/naca0012_re1e6/case.blackbird.json");
+        // Apply updated Reynolds into the local scene object for the second sweep
+        refined.operating_point.reynolds_number = 2000000.0;
+        let second = sweep::polar(refined, 0.0, 10.0, 2.0);
+        log::info(`Run 2 (refined, scene=${new_hash}) cl_max=${second.cl_max}`);
+        return #{
+            first_hash: first.results_hash,
+            second_hash: second.results_hash,
+            first_cl_max: first.cl_max,
+            second_cl_max: second.cl_max,
+        };
+    }
+
+    #{
+        first_hash: first.results_hash,
+        first_cl_max: first.cl_max,
+    }
+}

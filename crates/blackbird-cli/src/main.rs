@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use blackbird_cad::{CadUnits, load_and_validate_stl};
-use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients};
+use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, sha256_hex};
 use blackbird_core::{Airfoil, CaseScene, RunReceipt};
 use blackbird_gpu::{probe_gpu, validate_lattice_budget};
+use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
     NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
     run_canonical_verification, solve_airfoil_2d,
@@ -25,10 +26,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run a single scene JSON file and emit results + receipt JSON
+    /// Run a scene JSON file or a Rune (.rn) driver script
     Run {
-        /// Path to case.blackbird.json
+        /// Path to case.blackbird.json or script.rn
         case_file: PathBuf,
+        /// Optional initial scene JSON when running a .rn script
+        #[arg(long)]
+        scene: Option<PathBuf>,
+        /// Deterministic seed override (default 0)
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
+    /// Rune scripting utilities (admission check, formatter)
+    Script {
+        #[command(subcommand)]
+        action: ScriptCommands,
     },
     /// Run an angle-of-attack polar sweep for an airfoil
     Polar {
@@ -84,6 +96,18 @@ enum CadCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum ScriptCommands {
+    /// Parse and validate a Rune script without executing it
+    Check { script_file: PathBuf },
+    /// Format a Rune script using Rune's built-in formatter
+    Fmt {
+        script_file: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+}
+
 #[derive(Serialize)]
 struct PolarPoint {
     panel_2d: Panel2dResult,
@@ -95,6 +119,7 @@ struct PolarOutput {
     airfoil: String,
     reynolds: f64,
     mach: f64,
+    results_hash: String,
     elapsed_ms: u128,
     points: Vec<PolarPoint>,
 }
@@ -142,7 +167,15 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { case_file } => cmd_run(&case_file),
+        Commands::Run {
+            case_file,
+            scene,
+            seed,
+        } => cmd_run(&case_file, scene.as_deref(), seed),
+        Commands::Script { action } => match action {
+            ScriptCommands::Check { script_file } => cmd_script_check(&script_file),
+            ScriptCommands::Fmt { script_file, check } => cmd_script_fmt(&script_file, check),
+        },
         Commands::Polar {
             airfoil,
             re,
@@ -166,13 +199,39 @@ fn main() -> Result<()> {
     }
 }
 
-fn cmd_run(case_file: &Path) -> Result<()> {
-    let raw = std::fs::read_to_string(case_file)
-        .with_context(|| format!("reading scene {}", case_file.display()))?;
-    let scene = CaseScene::from_json_str(&raw)?;
+fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64) -> Result<()> {
+    if target_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rn"))
+    {
+        let source = std::fs::read_to_string(target_file)
+            .with_context(|| format!("reading Rune script {}", target_file.display()))?;
+        let initial_scene = if let Some(sp) = scene_override {
+            let raw = std::fs::read_to_string(sp)
+                .with_context(|| format!("reading scene {}", sp.display()))?;
+            Some(CaseScene::from_json_str(&raw)?)
+        } else {
+            None
+        };
+        let cfg = ScriptConfig {
+            seed,
+            ..Default::default()
+        };
+        let outcome = run_script(&source, initial_scene, &cfg)?;
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+        return Ok(());
+    }
+
+    let raw = std::fs::read_to_string(target_file)
+        .with_context(|| format!("reading scene {}", target_file.display()))?;
+    let mut scene = CaseScene::from_json_str(&raw)?;
+    if seed != 0 {
+        scene.seed = seed;
+    }
     let scene_hash = scene.canonical_hash()?;
     let atmo = scene.atmosphere.evaluate()?;
-    let foil = load_airfoil_from_source(&scene.airfoil, case_file.parent())?;
+    let foil = load_airfoil_from_source(&scene.airfoil, target_file.parent())?;
 
     let cfg = Panel2dConfig {
         reynolds: scene.operating_point.reynolds_number,
@@ -263,14 +322,51 @@ fn cmd_polar(
         });
         alpha += step;
     }
+    let canonical_polar = serde_json::json!({
+        "airfoil": foil.name,
+        "reynolds": re,
+        "mach": mach,
+        "points": points,
+    });
+    let results_hash = sha256_hex(&serde_json::to_vec(&canonical_polar)?);
     let out = PolarOutput {
         airfoil: foil.name,
         reynolds: re,
         mach,
+        results_hash,
         elapsed_ms: t0.elapsed().as_millis(),
         points,
     };
     println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_script_check(script_file: &Path) -> Result<()> {
+    let source = std::fs::read_to_string(script_file)
+        .with_context(|| format!("reading Rune script {}", script_file.display()))?;
+    let report = check_script(&source)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn cmd_script_fmt(script_file: &Path, check_only: bool) -> Result<()> {
+    let source = std::fs::read_to_string(script_file)
+        .with_context(|| format!("reading Rune script {}", script_file.display()))?;
+    let formatted = format_script(&source)?;
+    if check_only {
+        if formatted != source {
+            anyhow::bail!("{} is not formatted", script_file.display());
+        }
+    } else {
+        std::fs::write(script_file, formatted)?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "formatted": true,
+            "file": script_file.display().to_string(),
+        }))?
+    );
     Ok(())
 }
 

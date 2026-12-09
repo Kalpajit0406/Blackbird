@@ -16,9 +16,15 @@ blackbird-cli ──┬──▶ blackbird-core (scene, ISA, CST, governor, rece
                 └──▶ blackbird-gpu  (wgpu adapter probe, VRAM checks, WGSL)
 
 blackbird-daemon ──▶ blackbird-core, blackbird-solvers, blackbird-gpu
-blackbird-mcp    ──▶ blackbird-core, blackbird-daemon
+blackbird-script ──▶ blackbird-core, blackbird-solvers, blackbird-daemon, blackbird-data
+blackbird-mcp    ──▶ blackbird-core, blackbird-daemon, blackbird-script
+blackbird-cli    ──▶ blackbird-script
 blackbird-data   ──▶ blackbird-core
 ```
+
+### Scripting Layer Position (Phase 1.5)
+- `blackbird-script` (Rune `0.14.2`) sits **above** `blackbird-core` / `blackbird-solvers` / `blackbird-daemon` and **below** `blackbird-cli` / `blackbird-mcp` / future Desktop UI.
+- Scripts are **never** in the solver hot path: they orchestrate scenes, sweeps, and custom profile expressions, while native Rust/WGSL performs all numerical solves.
 
 ## 3. Scene & Provenance Contract (`case.blackbird.json`)
 

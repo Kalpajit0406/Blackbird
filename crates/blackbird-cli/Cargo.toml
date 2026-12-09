@@ -13,6 +13,7 @@ anyhow.workspace = true
 blackbird-cad = { path = "../blackbird-cad" }
 blackbird-core = { path = "../blackbird-core" }
 blackbird-gpu = { path = "../blackbird-gpu" }
+blackbird-script = { path = "../blackbird-script" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 clap.workspace = true
 serde.workspace = true

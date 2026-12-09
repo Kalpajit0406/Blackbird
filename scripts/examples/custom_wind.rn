@@ -1,0 +1,24 @@
+fn log_law_wind(z_m, u_star, z0_m) {
+    let kappa = 0.41;
+    let z_safe = math::max(z_m, z0_m * 1.1);
+    (u_star / kappa) * math::ln(z_safe / z0_m)
+}
+
+pub fn main() {
+    let wx = data::weather(22.5726, 88.3639, "2026-12-09T09:00:00Z");
+    let z0 = 0.05;
+    let u_star = wx.reference_wind_10m_m_s * 0.41 / math::ln(10.0 / z0);
+    let u_100m = log_law_wind(100.0, u_star, z0);
+    log::info(`Frozen weather source=${wx.provenance.source}, U(100m)=${u_100m} m/s`);
+
+    let sc = scene::load("cases/naca2412_re1e6/case.blackbird.json");
+    let re_scaled = math::clamp(1000000.0 * (u_100m / 10.0), 500000.0, 3000000.0);
+    scene::set("/operating_point/reynolds_number", re_scaled);
+    sc.operating_point.reynolds_number = re_scaled;
+
+    let run_id = run::submit(sc);
+    let status = run::status(run_id);
+    let res = run::results(run_id);
+    log::info(`Run ${run_id} status=${status}, Cl=${res.receipt.headline_coefficients.cl}`);
+    res.receipt
+}

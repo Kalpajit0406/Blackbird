@@ -1,0 +1,29 @@
+name: Blackbird CI
+
+on:
+  push:
+    branches: [main, linux-ui, rune-scripting]
+  pull_request:
+    branches: [main, linux-ui, rune-scripting]
+
+jobs:
+  test-and-verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Phase 0 verification gates
+        run: cargo run --release --bin blackbird -- verify
+      - name: Check and run Rune polar sweep example
+        run: |
+          cargo run --release --bin blackbird -- script check scripts/examples/polar_sweep.rn
+          cargo run --release --bin blackbird -- run scripts/examples/polar_sweep.rn

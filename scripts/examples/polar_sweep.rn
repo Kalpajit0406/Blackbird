@@ -1,0 +1,15 @@
+pub fn main() {
+    let sc = scene::load("cases/naca0012_re1e6/case.blackbird.json");
+    let valid = scene::validate();
+    log::info(`Scene valid: ${valid.valid}, hash=${valid.scene_hash}`);
+
+    let polar = sweep::polar(sc, 5.0, 15.0, 1.0);
+    log::info(`Polar sweep complete: cl_max=${polar.cl_max} at alpha=${polar.alpha_at_cl_max}`);
+
+    for pt in polar.points {
+        let p = pt.panel_2d;
+        log::info(`alpha=${p.alpha_deg} deg | Cl=${p.cl} | Cd=${p.cd}`);
+    }
+
+    polar.results_hash
+}

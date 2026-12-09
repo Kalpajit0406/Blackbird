@@ -28,6 +28,7 @@ blackbird/
   Plan.md                       # this master plan
   scripts/
     cargo-msvc.ps1              # clears MinGW CC/CXX env vars before cargo
+    examples/                   # Rune driver examples (polar_sweep.rn, refine_and_rerun.rn, custom_wind.rn)
   crates/
     blackbird-core/             # scene JSON, SHA-256, journal, ISA, CST, VRAM governor
     blackbird-solvers/          # Ph0: 2D Panel+IBL & NeuralFoil; Ph1: VLM; Ph2: LBM; Ph3: FVM
@@ -36,6 +37,7 @@ blackbird/
     blackbird-data/             # Open-Meteo, METAR/TAF, ERA5, terrain (frozen into scene)
     blackbird-daemon/           # apalis SQLite job queue, GPU-aware scheduler, REST (axum)
     blackbird-mcp/              # rmcp MCP server (binary: blackbird-mcp)
+    blackbird-script/           # Phase 1.5 sandboxed Rune 0.14.2 scripting layer
     blackbird-cli/              # clap headless CLI (binary: blackbird)
   cases/                        # stored validation cases + reference oracle artefacts
   docs/                         # ARCHITECTURE.md, VALIDATION_GATES.md, HARDWARE_BASELINE.md
