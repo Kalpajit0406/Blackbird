@@ -145,6 +145,8 @@ enum Commands {
         #[arg(long)]
         progress: bool,
     },
+    /// Emit a single Phase 1 closing JSON report covering tier, 2D realism, progress events, demo, and verify
+    Report,
     /// Run all Phase 0 canonical and airfoil verification gates
     Verify,
 }
@@ -434,6 +436,7 @@ fn main() -> Result<()> {
             StructCommands::Optimize { nx, ny, vol_frac } => cmd_struct_optimize(nx, ny, vol_frac),
         },
         Commands::Demo { progress } => cmd_demo(progress),
+        Commands::Report => cmd_report(),
         Commands::Verify => cmd_verify(),
     }
 }
@@ -927,6 +930,121 @@ fn tier_verification() -> serde_json::Value {
 }
 
 fn cmd_verify() -> Result<()> {
+    let (report, all_green, fail_group) = build_verify_report()?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !all_green {
+        anyhow::bail!("verification failed in group: {fail_group}");
+    }
+    Ok(())
+}
+
+fn cmd_report() -> Result<()> {
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (verify_report, verify_green, _) = build_verify_report()?;
+
+    // 2D realism benchmarks: Mcr, Cl_max (0012 & 2412), eN transition (10 points), Dryden gust
+    let foil_0012 = Airfoil::naca4("0012", 65)?;
+    let foil_2412 = Airfoil::naca4("2412", 65)?;
+    let cfg = Panel2dConfig::default();
+    let r0_0012 = solve_airfoil_2d(&foil_0012, 0.0, &cfg)?;
+    let mcr_0012 = r0_0012.m_cr;
+    let mcr_passed = (mcr_0012 - 0.73).abs() < 0.02;
+
+    let mut cl_max_0012 = 0.0_f64;
+    let mut cl_max_2412 = 0.0_f64;
+    for a in 10..=18 {
+        cl_max_0012 = cl_max_0012.max(solve_airfoil_2d(&foil_0012, a as f64, &cfg)?.cl);
+        cl_max_2412 = cl_max_2412.max(solve_airfoil_2d(&foil_2412, a as f64, &cfg)?.cl);
+    }
+    let cl_max_0012_passed = (cl_max_0012 - 1.39).abs() / 1.39 < 0.05;
+    let cl_max_2412_passed = (cl_max_2412 - 1.582).abs() / 1.582 < 0.05;
+
+    let alphas = [0.0, 2.0, 4.0, 6.0, 8.0];
+    let ref_0012 = [0.6872, 0.4743, 0.2536, 0.0816, 0.0382];
+    let ref_2412 = [0.6618, 0.5228, 0.3698, 0.1762, 0.0541];
+    let mut transition_points = Vec::new();
+    let mut transition_all_passed = true;
+    for (name, foil, refs) in [
+        ("NACA 0012", &foil_0012, ref_0012),
+        ("NACA 2412", &foil_2412, ref_2412),
+    ] {
+        for (&alpha, &x_ref) in alphas.iter().zip(refs.iter()) {
+            let r = solve_airfoil_2d(foil, alpha, &cfg)?;
+            let abs_err = (r.x_tr_upper - x_ref).abs();
+            let passed = abs_err <= 0.05;
+            if !passed {
+                transition_all_passed = false;
+            }
+            transition_points.push(serde_json::json!({
+                "airfoil": name,
+                "alpha_deg": alpha,
+                "computed_x_tr": r.x_tr_upper,
+                "xfoil_ref": x_ref,
+                "abs_err": abs_err,
+                "gate": 0.05,
+                "passed": passed,
+            }));
+        }
+    }
+
+    let gust_cfg = blackbird_solvers::DrydenConfig::default();
+    let mut gust_a = blackbird_solvers::DrydenGustFilter::new(gust_cfg, 0.01);
+    let mut gust_b = blackbird_solvers::DrydenGustFilter::new(gust_cfg, 0.01);
+    let mut gust_match = true;
+    for _ in 0..128 {
+        let sa = gust_a.step();
+        let sb = gust_b.step();
+        if (sa - sb).abs() > 1e-12 {
+            gust_match = false;
+        }
+    }
+
+    // Progress-event contract check
+    let first_sc = blackbird_core::CaseScene::first_flight_naca0012_scene()?;
+    let plain = blackbird_solvers::run_scene(&first_sc, &project_root)?;
+    let mut ev_count = 0usize;
+    let with_ev = blackbird_solvers::run_scene_with_events(&first_sc, &project_root, |_| ev_count += 1)?;
+    let progress_passed = plain.receipt.scene_hash == with_ev.receipt.scene_hash
+        && plain.receipt.results_hash == with_ev.receipt.results_hash
+        && ev_count == 4;
+
+    // Demo suite
+    let demo_suite = blackbird_solvers::run_demo_suite(&project_root, |_| {})?;
+
+    let realism_ok = mcr_passed
+        && cl_max_0012_passed
+        && cl_max_2412_passed
+        && transition_all_passed
+        && gust_match;
+    let report_all_green = verify_green && realism_ok && progress_passed && demo_suite.all_passed;
+
+    let out = serde_json::json!({
+        "report_all_green": report_all_green,
+        "tier_detection": verify_report["tier_verification"],
+        "realism_2d": {
+            "all_passed": realism_ok,
+            "naca0012_mcr": { "measured": mcr_0012, "ref": 0.73, "tol": 0.02, "passed": mcr_passed },
+            "naca0012_cl_max": { "measured": cl_max_0012, "ref": 1.39, "rel_tol": 0.05, "passed": cl_max_0012_passed },
+            "naca2412_cl_max": { "measured": cl_max_2412, "ref": 1.582, "rel_tol": 0.05, "passed": cl_max_2412_passed },
+            "transition_top_xtr": { "all_passed": transition_all_passed, "points": transition_points },
+            "dryden_gust_deterministic": gust_match,
+        },
+        "progress_events": {
+            "hash_preserved": plain.receipt.results_hash == with_ev.receipt.results_hash,
+            "event_count": ev_count,
+            "passed": progress_passed,
+        },
+        "demo_run": demo_suite,
+        "verify_summary": verify_report,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    if !report_all_green {
+        anyhow::bail!("phase 1 report failed one or more gates");
+    }
+    Ok(())
+}
+
+fn build_verify_report() -> Result<(serde_json::Value, bool, &'static str)> {
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let canonical = run_canonical_verification();
     let scene_verification = run_scene_verification(&project_root);
@@ -1035,27 +1153,24 @@ fn cmd_verify() -> Result<()> {
         "tier_verification": tier_verification,
         "gpu_lbm_bench": gpu_bench,
     });
-    println!("{}", serde_json::to_string_pretty(&report)?);
-
-    if !all_green {
-        let group = if !canonical.all_passed {
-            "canonical"
-        } else if !all_airfoils_ok {
-            "airfoil"
-        } else if !report["scene_verification"]["all_passed"].as_bool().unwrap_or(false) {
-            "scene"
-        } else if !structures_verification.all_passed {
-            "structures"
-        } else if !live_all_green {
-            "live"
-        } else if !tier_all_green {
-            "tier"
-        } else {
-            "gpu_lbm_bench"
-        };
-        anyhow::bail!("one or more verification gates failed (group: {group})");
-    }
-    Ok(())
+    let group = if !canonical.all_passed {
+        "canonical"
+    } else if !all_airfoils_ok {
+        "airfoil"
+    } else if !report["scene_verification"]["all_passed"].as_bool().unwrap_or(false) {
+        "scene"
+    } else if !structures_verification.all_passed {
+        "structures"
+    } else if !live_all_green {
+        "live"
+    } else if !tier_all_green {
+        "tier"
+    } else if !gpu_ok {
+        "gpu_lbm_bench"
+    } else {
+        "none"
+    };
+    Ok((report, all_green, group))
 }
 
 fn cmd_struct_run(scene_file: &Path) -> Result<()> {

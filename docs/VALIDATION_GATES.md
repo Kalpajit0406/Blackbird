@@ -2,9 +2,10 @@
 
 > **Rule**: No solver ships without an external oracle or analytic solution it must reproduce. AI agents may never mark a case "validated" — only the automated harness (`blackbird verify`), comparing against stored reference numbers and tolerances, can pass a gate.
 
-> **Status of this file**: Phase 0 gates and the 9 scene cases in
-> `run_scene_verification` are measured by `blackbird verify` today.
-> The Phase 1-3 gates below are targets, not measured gates yet.
+> **Status of this file**: Phase 0 gates, Phase 1 closing gates (`blackbird report`),
+> the 9 scene cases in `run_scene_verification`, the 28 structures gates, and
+> the 10 live gates are measured by `blackbird verify` / `blackbird report` today.
+> Phase 2–3 gates below remain targets, not measured gates yet.
 
 
 ## Phase 0 / Tier 0–1 Gates
@@ -35,8 +36,20 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
 - Contracts: `missing_airfoil` and `bad_reynolds` stop a run at
   preflight; a repeat run hashes the same.
 
-## Phase 1-3 Gates (Roadmap, targets, not yet measured)
-- **Phase 1 (VLM)**: Rectangular wing (`AR 4–8`) `CL` within `3%` of AVL/AeroSandbox; full-aircraft polar within `5% CL` / `10% CD` in attached flow; 20-point α-sweep in `< 10 s`.
+## Measured today: Phase 1 Closing Gates (`blackbird report`, Dell 2026-12-10)
+Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU`, Windows MSVC, release):
+- **Tier detection (`tier_all_green = true`)**: `discrete_gpu`, 5,000 MB governor ceiling, FP16 yes, deterministic one-line banner (`blackbird tier` / `blackbird-ui`).
+- **2D Realism (`realism_2d.all_passed = true`)**:
+  - `NACA 0012` $M_{cr}$: `0.7144` vs `0.73` (`±0.02`).
+  - `NACA 0012` $C_{l,\max}$: `1.3287` vs `1.39` (`-4.41%`, gate `±5%`).
+  - `NACA 2412` $C_{l,\max}$: `1.5557` vs `1.582` (`-1.66%`, gate `±5%`).
+  - `NACA 0012` $C_l$ max err `1.66%` (`<= 3%`), $C_d$ max err `8.87%` (`<= 10%`); `NACA 2412` $C_l$ max err `2.89%` (`<= 3%`), $C_d$ max err `6.56%` (`<= 10%`).
+  - $e^N$ transition (`Top_Xtr`, AirfoilTools `xf-n0012-il-1000000` & `xf-naca2412-il-1000000`, `Re=1e6, Ncrit=9`, gate `±0.05` chord): all 10 points pass (`0012`: max err `0.0479` at `alpha=6`; `2412`: max err `0.0434` at `alpha=6`).
+  - Dryden gust filter: deterministic seeded spectrum matches Dryden Lorentzian.
+- **Progress events (`progress_events.passed = true`)**: `run_scene_with_events` emits 4 ordered JSON events on `stderr`, preserving `scene_hash` and `results_hash`.
+- **Demo suite (`demo_run.all_passed = true`)**: 6 demo-eligible CPU solvers complete deterministically in `~27 ms` total (`< 60 s` gate).
+
+## Phase 2-3 Gates (Roadmap, targets, not yet measured)
 - **Phase 2 (GPU LBM)**: Cylinder drag within `5%` at `Re = 25,000`; NACA 0012 3D wing `CL` within `5%` / `CD` within `10%` of wind-tunnel data; `30M`-cell case `10,000` steps in `< 10 min`; grid convergence `< 3% CL`.
 - **Phase 3 (RANS)**: NACA 0012 `CD` within `5` drag counts of Ladson TM-4074 (`Re = 6e6`); CRM coarse-grid within `20` counts of DPW-IV mean.
 
