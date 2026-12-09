@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
+blackbird-live = { path = "../blackbird-live" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }

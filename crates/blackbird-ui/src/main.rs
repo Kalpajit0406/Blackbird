@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use blackbird_core::{Airfoil, CaseScene, RunReceipt};
+use blackbird_live::poiseuille::PoiseuilleLiveStepper;
+use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, ParameterUpdate};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::mesh_field::{DisplaySnapshot, PickHit, build_display_snapshot, pick_mesh};
 use blackbird_ui::run_file::{
@@ -76,6 +78,13 @@ struct BlackbirdApp {
     screenshot_requested: bool,
     /// Text field for the run-file path (Open Run box).
     run_path_text: String,
+    /// Live solver handle (Phase L0+).
+    live_handle: Option<LiveHandle>,
+    live_running: bool,
+    live_speed: f64,
+    live_body_fx: f64,
+    live_latest_frame: Option<LiveFrame>,
+    live_monitors: Vec<MonitorSample>,
 }
 
 impl BlackbirdApp {
@@ -115,6 +124,12 @@ impl BlackbirdApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            live_handle: None,
+            live_running: false,
+            live_speed: 1.0,
+            live_body_fx: 1e-5,
+            live_latest_frame: None,
+            live_monitors: Vec::new(),
         };
 
         if let Some(path) = &run_path {
@@ -221,8 +236,82 @@ impl eframe::App for BlackbirdApp {
         let t0 = Instant::now();
         let ctx = ui.ctx().clone();
 
+        // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
+        if let Some(h) = &self.live_handle {
+            let new_mons = h.poll_monitors();
+            if !new_mons.is_empty() {
+                self.live_monitors.extend(new_mons);
+                if self.live_monitors.len() > 600 {
+                    let drop_n = self.live_monitors.len() - 600;
+                    self.live_monitors.drain(0..drop_n);
+                }
+            }
+            if let Some(f) = h.poll_latest_frame() {
+                self.live_latest_frame = Some(f);
+            }
+            if self.live_running {
+                ctx.request_repaint();
+            }
+        }
+
         egui::Panel::left("controls_panel").default_size(270.0).show(ui, |ui| {
-            ui.heading("Blackbird Case");
+            ui.heading("Blackbird Live & Case");
+            ui.separator();
+            ui.label("Live Simulation Controls");
+            ui.horizontal(|ui| {
+                if self.live_handle.is_none() && ui.button("Start Live Poiseuille").clicked() {
+                    let stepper = PoiseuilleLiveStepper::new(8, 21, 4, 1.0, self.live_body_fx, 0.001);
+                    self.live_handle = Some(LiveHandle::spawn(stepper, true));
+                    self.live_running = true;
+                    ctx.request_repaint();
+                }
+                if let Some(h) = &self.live_handle {
+                    if ui.button(if self.live_running { "Pause" } else { "Run" }).clicked() {
+                        self.live_running = !self.live_running;
+                        let _ = h.send(if self.live_running { LiveCommand::Run } else { LiveCommand::Pause });
+                        ctx.request_repaint();
+                    }
+                    if ui.button("Step").clicked() {
+                        self.live_running = false;
+                        let _ = h.send(LiveCommand::StepOnce);
+                        ctx.request_repaint();
+                    }
+                }
+            });
+            if let Some(h) = &self.live_handle {
+                let mut spd = self.live_speed;
+                if ui.add(egui::Slider::new(&mut spd, 0.1..=4.0).text("Speed x")).changed() {
+                    self.live_speed = spd;
+                    let _ = h.send(LiveCommand::SetSpeed(spd));
+                }
+                let mut fx = self.live_body_fx;
+                if ui.add(egui::Slider::new(&mut fx, 1e-6..=5e-5).logarithmic(true).text("body_fx")).changed() {
+                    self.live_body_fx = fx;
+                    let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::BodyForceX(fx)));
+                }
+                if let Some(f) = &self.live_latest_frame {
+                    ui.colored_label(egui::Color32::LIGHT_GREEN, &f.fidelity_label);
+                    ui.label(format!(
+                        "Step {} | sim_t = {:.4} s | step_wall = {:.2} ms",
+                        f.step_index, f.sim_time_s, f.wall_time_ms
+                    ));
+                    if !f.bc_log.is_empty() {
+                        ui.label(format!("BC changes: {}", f.bc_log.len()));
+                    }
+                }
+                if !self.live_monitors.is_empty() {
+                    let pts: PlotPoints = self
+                        .live_monitors
+                        .iter()
+                        .map(|m| [m.sim_time_s, m.primary_metric])
+                        .collect();
+                    Plot::new("live_monitor_plot")
+                        .height(110.0)
+                        .show(ui, |plot_ui| {
+                            plot_ui.line(Line::new("u_max", pts));
+                        });
+                }
+            }
             ui.separator();
             // Case tree: scene, solver, results. Units on every field.
             ui.label("Scene");

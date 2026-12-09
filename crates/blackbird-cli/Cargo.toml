@@ -14,6 +14,7 @@ blackbird-cad = { path = "../blackbird-cad" }
 blackbird-core = { path = "../blackbird-core" }
 blackbird-data = { path = "../blackbird-data" }
 blackbird-gpu = { path = "../blackbird-gpu" }
+blackbird-live = { path = "../blackbird-live" }
 blackbird-script = { path = "../blackbird-script" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 blackbird-structures = { path = "../blackbird-structures" }

@@ -311,6 +311,7 @@ dependencies = [
  "blackbird-core",
  "blackbird-data",
  "blackbird-gpu",
+ "blackbird-live",
  "blackbird-script",
  "blackbird-solvers",
  "blackbird-structures",
@@ -368,6 +369,23 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wgpu 31.0.1",
+]
+
+[[package]]
+name = "blackbird-live"
+version = "0.1.0"
+dependencies = [
+ "blackbird-cad",
+ "blackbird-core",
+ "blackbird-gpu",
+ "blackbird-solvers",
+ "blackbird-structures",
+ "faer",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -433,6 +451,7 @@ name = "blackbird-ui"
 version = "0.1.0"
 dependencies = [
  "blackbird-core",
+ "blackbird-live",
  "blackbird-solvers",
  "bytemuck",
  "eframe",

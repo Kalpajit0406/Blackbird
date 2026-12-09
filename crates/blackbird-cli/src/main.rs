@@ -12,6 +12,7 @@ use blackbird_cad::{
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene};
 use blackbird_gpu::{probe_gpu, validate_lattice_budget};
+use blackbird_live::verify::run_live_verification;
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
     NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
@@ -757,6 +758,7 @@ fn cmd_verify() -> Result<()> {
     let canonical = run_canonical_verification();
     let scene_verification = run_scene_verification(&project_root);
     let structures_verification = run_structures_verification(Some(&project_root.join("materials")));
+    let live_verification = run_live_verification();
 
     let naca_cases = [
         ("0012", "cases/naca0012_re1e6/xfoil_ref.json"),
@@ -838,15 +840,21 @@ fn cmd_verify() -> Result<()> {
     let gpu_ok = gpu_bench["passed"].as_bool().unwrap_or(false) || gpu_bench["skipped"].as_bool().unwrap_or(false);
 
     let phase_0_all_green = canonical.all_passed && all_airfoils_ok;
-    let all_green =
-        phase_0_all_green && scene_verification.all_passed && structures_verification.all_passed && gpu_ok;
+    let live_all_green = live_verification.all_passed;
+    let all_green = phase_0_all_green
+        && scene_verification.all_passed
+        && structures_verification.all_passed
+        && live_all_green
+        && gpu_ok;
     let report = serde_json::json!({
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
+        "live_all_green": live_all_green,
         "canonical_verification": canonical,
         "airfoil_gates": airfoil_gates,
         "scene_verification": scene_verification,
         "structures_verification": structures_verification,
+        "live_verification": live_verification,
         "gpu_lbm_bench": gpu_bench,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -860,6 +868,8 @@ fn cmd_verify() -> Result<()> {
             "scene"
         } else if !structures_verification.all_passed {
             "structures"
+        } else if !live_all_green {
+            "live"
         } else {
             "gpu_lbm_bench"
         };
