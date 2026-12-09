@@ -16,6 +16,7 @@ use crate::material::load_material;
 use crate::mesh::{ElementKind, ElementRecord, StructMesh};
 use crate::recover::{StructAnalysisKind, StructScene, run_struct_scene};
 use crate::solve::solve_linear_system;
+use crate::thermal::{TemperatureBc, ThermalScene, run_bar_thermal_stress, run_modal_analysis, run_thermal_analysis};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructGateResult {
@@ -42,6 +43,10 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         verify_plate_with_hole(materials_dir),
         verify_lame_cylinder(materials_dir),
         verify_solid_patch_test(materials_dir),
+        verify_cantilever_modal_modes(materials_dir),
+        verify_free_bar_thermal_expansion(materials_dir),
+        verify_constrained_bar_thermal_stress(materials_dir),
+        verify_steady_1d_conduction(materials_dir),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     StructVerificationReport { all_passed, cases }
@@ -735,6 +740,270 @@ pub fn verify_solid_patch_test(materials_dir: Option<&Path>) -> StructGateResult
         measured_value: max_err,
         tolerance: 1e-10,
         details: format!("Hex8 + Tet4 constant-strain patch max_rel_err={max_err:.3e}"),
+    }
+}
+
+/// Phase 2 Gate 1: Cantilever beam natural frequencies (modes 1, 2, 3).
+/// Steel 4340 (E=200 GPa, rho=7850 kg/m^3), L=1 m, 0.1x0.1 m square section.
+/// Analytic f1 = 1.8751^2 / (2*pi) * sqrt(EI/(rho*A*L^4)) ~= 81.5 Hz (tol 2%),
+/// f2 (4.6941^2) & f3 (7.8548^2) within 3%.
+pub fn verify_cantilever_modal_modes(materials_dir: Option<&Path>) -> StructGateResult {
+    let n_el = 16;
+    let l = 1.0_f64;
+    let nodes: Vec<[f64; 3]> = (0..=n_el)
+        .map(|i| [l * (i as f64) / (n_el as f64), 0.0, 0.0])
+        .collect();
+    let elements: Vec<ElementRecord> = (0..n_el)
+        .map(|i| ElementRecord {
+            id: i,
+            kind: ElementKind::Beam2,
+            nodes: vec![i, i + 1],
+            physical_tag: None,
+        })
+        .collect();
+    let sec = BeamSection::rectangular(0.1, 0.1);
+    // Pure transverse bending in XY: restrain ux, uz, rx, ry on all nodes + fixed root node 0
+    let mut bcs = vec![
+        DirichletBc { node: 0, dof: 1, value: 0.0 },
+        DirichletBc { node: 0, dof: 5, value: 0.0 },
+    ];
+    for nid in 0..=n_el {
+        bcs.push(DirichletBc { node: nid, dof: 0, value: 0.0 });
+        bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+        bcs.push(DirichletBc { node: nid, dof: 3, value: 0.0 });
+        bcs.push(DirichletBc { node: nid, dof: 4, value: 0.0 });
+    }
+    let scene = StructScene {
+        schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+        case_name: "cantilever_modal_gate".to_string(),
+        seed: 0,
+        analysis: StructAnalysisKind::LinearStatic,
+        material: "Steel 4340".to_string(),
+        bar_area_m2: sec.area_m2,
+        sections: SectionConfig {
+            bar_area_m2: None,
+            beam_section: Some(sec),
+            shell_thickness_m: None,
+        },
+        mesh: StructMesh {
+            nodes,
+            elements,
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        },
+        dirichlet_bcs: bcs,
+        constraint_presets: Vec::new(),
+        point_loads: Vec::new(),
+        beam_loads: Vec::new(),
+        face_pressures: Vec::new(),
+        aero_field: None,
+        gravity_mps2: None,
+        centrifugal: None,
+    };
+
+    let res = match run_modal_analysis(&scene, 4, materials_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            return StructGateResult {
+                name: "cantilever_modal_1_2_3".to_string(),
+                passed: false,
+                metric_name: "max_freq_rel_err".to_string(),
+                measured_value: f64::INFINITY,
+                tolerance: 0.03,
+                details: format!("modal solve failed: {e}"),
+            };
+        }
+    };
+
+    let c = (200.0e9 * sec.iz_m4 / (7850.0 * sec.area_m2 * l.powi(4))).sqrt()
+        / (2.0 * std::f64::consts::PI);
+    let ref_f = [1.875_104_07_f64.powi(2) * c, 4.694_091_13_f64.powi(2) * c, 7.854_757_44_f64.powi(2) * c];
+    let e1 = (res.frequencies_hz[0] - ref_f[0]).abs() / ref_f[0];
+    let e2 = (res.frequencies_hz[1] - ref_f[1]).abs() / ref_f[1];
+    let e3 = (res.frequencies_hz[2] - ref_f[2]).abs() / ref_f[2];
+    let max_err = e1.max(e2).max(e3);
+
+    StructGateResult {
+        name: "cantilever_modal_1_2_3".to_string(),
+        passed: e1 <= 0.02 && e2 <= 0.03 && e3 <= 0.03,
+        metric_name: "max_freq_rel_err".to_string(),
+        measured_value: max_err,
+        tolerance: 0.03,
+        details: format!(
+            "f=[{:.2}, {:.2}, {:.2}] Hz vs analytic [{:.2}, {:.2}, {:.2}] Hz",
+            res.frequencies_hz[0], res.frequencies_hz[1], res.frequencies_hz[2],
+            ref_f[0], ref_f[1], ref_f[2]
+        ),
+    }
+}
+
+/// Phase 2 Gate 2: Free bar thermal expansion delta_L = alpha * L * delta_T (tol 0.1%).
+pub fn verify_free_bar_thermal_expansion(materials_dir: Option<&Path>) -> StructGateResult {
+    let l = 2.0_f64;
+    let dt = 100.0_f64;
+    let scene = StructScene {
+        schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+        case_name: "free_bar_thermal_expansion".to_string(),
+        seed: 0,
+        analysis: StructAnalysisKind::TrussLinearStatic,
+        material: "Steel 4340".to_string(),
+        bar_area_m2: 1.0e-4,
+        sections: SectionConfig::default(),
+        mesh: StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [l, 0.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Bar2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        },
+        dirichlet_bcs: vec![
+            DirichletBc { node: 0, dof: 0, value: 0.0 },
+            DirichletBc { node: 0, dof: 1, value: 0.0 },
+            DirichletBc { node: 0, dof: 2, value: 0.0 },
+            DirichletBc { node: 1, dof: 1, value: 0.0 },
+            DirichletBc { node: 1, dof: 2, value: 0.0 },
+        ],
+        constraint_presets: Vec::new(),
+        point_loads: Vec::new(),
+        beam_loads: Vec::new(),
+        face_pressures: Vec::new(),
+        aero_field: None,
+        gravity_mps2: None,
+        centrifugal: None,
+    };
+    let out = run_bar_thermal_stress(&scene, dt, materials_dir).unwrap();
+    let alpha = 1.23e-5; // Steel 4340
+    let ref_dl = alpha * l * dt;
+    let meas_dl = out.nodal_displacements_m[1][0];
+    let err = (meas_dl - ref_dl).abs() / ref_dl;
+
+    StructGateResult {
+        name: "free_bar_thermal_expansion".to_string(),
+        passed: err <= 0.001,
+        metric_name: "delta_L_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.001,
+        details: format!("dL={meas_dl:.6e} m (ref={ref_dl:.6e} m, mech_stress={:.2e} Pa)", out.max_abs_axial_stress_pa),
+    }
+}
+
+/// Phase 2 Gate 3: Fully constrained bar under delta_T: sigma = E * alpha * delta_T (tol 1%).
+pub fn verify_constrained_bar_thermal_stress(materials_dir: Option<&Path>) -> StructGateResult {
+    let l = 1.0_f64;
+    let dt = 80.0_f64;
+    let scene = StructScene {
+        schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+        case_name: "constrained_bar_thermal_stress".to_string(),
+        seed: 0,
+        analysis: StructAnalysisKind::TrussLinearStatic,
+        material: "Steel 4340".to_string(),
+        bar_area_m2: 1.0e-4,
+        sections: SectionConfig::default(),
+        mesh: StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [0.5 * l, 0.0, 0.0], [l, 0.0, 0.0]],
+            elements: vec![
+                ElementRecord {
+                    id: 0,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![0, 1],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 1,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![1, 2],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        },
+        dirichlet_bcs: vec![
+            DirichletBc { node: 0, dof: 0, value: 0.0 },
+            DirichletBc { node: 0, dof: 1, value: 0.0 },
+            DirichletBc { node: 0, dof: 2, value: 0.0 },
+            DirichletBc { node: 1, dof: 1, value: 0.0 },
+            DirichletBc { node: 1, dof: 2, value: 0.0 },
+            DirichletBc { node: 2, dof: 0, value: 0.0 },
+            DirichletBc { node: 2, dof: 1, value: 0.0 },
+            DirichletBc { node: 2, dof: 2, value: 0.0 },
+        ],
+        constraint_presets: Vec::new(),
+        point_loads: Vec::new(),
+        beam_loads: Vec::new(),
+        face_pressures: Vec::new(),
+        aero_field: None,
+        gravity_mps2: None,
+        centrifugal: None,
+    };
+    let out = run_bar_thermal_stress(&scene, dt, materials_dir).unwrap();
+    let ref_sigma = 200.0e9 * 1.23e-5 * dt;
+    let meas_sigma = out.max_abs_axial_stress_pa;
+    let err = (meas_sigma - ref_sigma).abs() / ref_sigma;
+
+    StructGateResult {
+        name: "constrained_bar_thermal_stress".to_string(),
+        passed: err <= 0.01,
+        metric_name: "stress_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.01,
+        details: format!("sigma={meas_sigma:.4e} Pa (ref={ref_sigma:.4e} Pa)"),
+    }
+}
+
+/// Phase 2 Gate 4: Steady 1D conduction with fixed end temperatures (linear profile within 1%).
+pub fn verify_steady_1d_conduction(materials_dir: Option<&Path>) -> StructGateResult {
+    let n = 10_usize;
+    let nodes: Vec<[f64; 3]> = (0..=n).map(|i| [(i as f64) / (n as f64), 0.0, 0.0]).collect();
+    let elements: Vec<ElementRecord> = (0..n)
+        .map(|i| ElementRecord {
+            id: i,
+            kind: ElementKind::Bar2,
+            nodes: vec![i, i + 1],
+            physical_tag: None,
+        })
+        .collect();
+    let t0 = 300.0_f64;
+    let t1 = 400.0_f64;
+    let scene = ThermalScene {
+        case_name: "steady_1d_conduction".to_string(),
+        material: "Steel 4340".to_string(),
+        area_m2: 1.0e-4,
+        mesh: StructMesh {
+            nodes,
+            elements,
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        },
+        fixed_temperatures: vec![
+            TemperatureBc { node: 0, temperature_k: t0 },
+            TemperatureBc { node: n, temperature_k: t1 },
+        ],
+        nodal_heat_w: Vec::new(),
+        convection_bcs: Vec::new(),
+        radiation_bcs: Vec::new(),
+        initial_temperature_k: 300.0,
+        transient_dt_s: None,
+        transient_steps: 0,
+    };
+    let res = run_thermal_analysis(&scene, materials_dir).unwrap();
+    let mut max_err = 0.0_f64;
+    for (i, &temp) in res.nodal_temperatures_k.iter().enumerate() {
+        let exact = t0 + (t1 - t0) * (i as f64) / (n as f64);
+        max_err = max_err.max((temp - exact).abs() / exact);
+    }
+
+    StructGateResult {
+        name: "steady_1d_conduction".to_string(),
+        passed: max_err <= 0.01,
+        metric_name: "max_temp_rel_err".to_string(),
+        measured_value: max_err,
+        tolerance: 0.01,
+        details: format!("max linear profile rel_err={max_err:.3e}"),
     }
 }
 

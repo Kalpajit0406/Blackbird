@@ -18,6 +18,7 @@ use blackbird_solvers::{
 };
 use blackbird_structures::{
     StructScene, preflight_struct_scene, run_struct_scene, run_structures_verification,
+    thermal::{ThermalScene, run_modal_analysis, run_thermal_analysis},
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -137,6 +138,14 @@ enum StructCommands {
     Run { scene_file: PathBuf },
     /// Validate a structural FEA scene JSON file via preflight
     Validate { scene_file: PathBuf },
+    /// Run modal natural-frequency analysis on a structural scene JSON
+    Modal {
+        scene_file: PathBuf,
+        #[arg(long, default_value_t = 6)]
+        modes: usize,
+    },
+    /// Run steady-state or transient thermal conduction on a thermal scene JSON
+    Thermal { scene_file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -339,6 +348,8 @@ fn main() -> Result<()> {
         Commands::Struct { action } => match action {
             StructCommands::Run { scene_file } => cmd_struct_run(&scene_file),
             StructCommands::Validate { scene_file } => cmd_struct_validate(&scene_file),
+            StructCommands::Modal { scene_file, modes } => cmd_struct_modal(&scene_file, modes),
+            StructCommands::Thermal { scene_file } => cmd_struct_thermal(&scene_file),
         },
         Commands::Verify => cmd_verify(),
     }
@@ -763,5 +774,23 @@ fn cmd_struct_validate(scene_file: &Path) -> Result<()> {
     if let Some((code, message)) = first_blocker {
         anyhow::bail!("structures preflight blocker {code}: {message}");
     }
+    Ok(())
+}
+
+fn cmd_struct_modal(scene_file: &Path, modes: usize) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading modal scene {}", scene_file.display()))?;
+    let scene = StructScene::from_json_str(&raw)?;
+    let res = run_modal_analysis(&scene, modes, Some(Path::new("materials")))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+fn cmd_struct_thermal(scene_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading thermal scene {}", scene_file.display()))?;
+    let scene: ThermalScene = serde_json::from_str(&raw)?;
+    let res = run_thermal_analysis(&scene, Some(Path::new("materials")))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }

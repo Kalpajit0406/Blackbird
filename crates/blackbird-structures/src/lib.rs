@@ -16,6 +16,7 @@ pub mod particles;
 pub mod preflight;
 pub mod recover;
 pub mod solve;
+pub mod thermal;
 pub mod verify;
 
 pub use material::{MaterialError, MaterialRecord, load_material};

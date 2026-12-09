@@ -788,3 +788,175 @@ fn inv3(m: [[f64; 3]; 3], det: f64) -> [[f64; 3]; 3] {
         ],
     ]
 }
+
+// ============================================================================
+// Phase 2: Consistent Mass & Thermal Element Matrices
+// ============================================================================
+
+/// Consistent 6x6 mass matrix for a 3D `Bar2` element.
+pub fn bar2_mass_3d(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    rho_kg_m3: f64,
+    area_m2: f64,
+) -> Result<[[f64; 6]; 6], ElementError> {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let dz = p1[2] - p0[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !len.is_finite() || len <= 1e-12 {
+        return Err(ElementError::DegenerateGeometry("zero-length bar".into()));
+    }
+    let m_fac = rho_kg_m3 * area_m2 * len / 6.0;
+    let mut me = [[0.0_f64; 6]; 6];
+    for d in 0..3 {
+        me[d][d] = 2.0 * m_fac;
+        me[d + 3][d + 3] = 2.0 * m_fac;
+        me[d][d + 3] = m_fac;
+        me[d + 3][d] = m_fac;
+    }
+    Ok(me)
+}
+
+/// Consistent 12x12 mass matrix for a 3D Euler-Bernoulli `Beam2` element.
+pub fn beam2_mass_3d(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    rho_kg_m3: f64,
+    sec: BeamSection,
+) -> Result<[[f64; 12]; 12], ElementError> {
+    let (l, r) = beam_local_frame(p0, p1)?;
+    let total_m = rho_kg_m3 * sec.area_m2 * l;
+    let mut ml = [[0.0_f64; 12]; 12];
+
+    // Axial (0, 6)
+    let ma = total_m / 6.0;
+    ml[0][0] = 2.0 * ma;
+    ml[0][6] = ma;
+    ml[6][0] = ma;
+    ml[6][6] = 2.0 * ma;
+
+    // Torsion (3, 9): polar inertia I_p = Iy + Iz
+    let mt = rho_kg_m3 * (sec.iy_m4 + sec.iz_m4) * l / 6.0;
+    ml[3][3] = 2.0 * mt;
+    ml[3][9] = mt;
+    ml[9][3] = mt;
+    ml[9][9] = 2.0 * mt;
+
+    // Bending in x-y (uy: 1, 7; rz: 5, 11)
+    let mb = total_m / 420.0;
+    let l2 = l * l;
+    for (i, j, v) in [
+        (1, 1, 156.0 * mb),
+        (1, 5, 22.0 * l * mb),
+        (1, 7, 54.0 * mb),
+        (1, 11, -13.0 * l * mb),
+        (5, 5, 4.0 * l2 * mb),
+        (5, 7, 13.0 * l * mb),
+        (5, 11, -3.0 * l2 * mb),
+        (7, 7, 156.0 * mb),
+        (7, 11, -22.0 * l * mb),
+        (11, 11, 4.0 * l2 * mb),
+    ] {
+        ml[i][j] = v;
+        ml[j][i] = v;
+    }
+
+    // Bending in x-z (uz: 2, 8; ry: 4, 10) — negative sign on (2,4) due to right-hand rule
+    for (i, j, v) in [
+        (2, 2, 156.0 * mb),
+        (2, 4, -22.0 * l * mb),
+        (2, 8, 54.0 * mb),
+        (2, 10, 13.0 * l * mb),
+        (4, 4, 4.0 * l2 * mb),
+        (4, 8, -13.0 * l * mb),
+        (4, 10, -3.0 * l2 * mb),
+        (8, 8, 156.0 * mb),
+        (8, 10, 22.0 * l * mb),
+        (10, 10, 4.0 * l2 * mb),
+    ] {
+        ml[i][j] = v;
+        ml[j][i] = v;
+    }
+
+    let mut t = [[0.0_f64; 12]; 12];
+    for blk in 0..4 {
+        let off = blk * 3;
+        for i in 0..3 {
+            for j in 0..3 {
+                t[off + i][off + j] = r[i][j];
+            }
+        }
+    }
+    let mut tmp = [[0.0_f64; 12]; 12];
+    for i in 0..12 {
+        for j in 0..12 {
+            let mut s = 0.0;
+            for k in 0..12 {
+                s += ml[i][k] * t[k][j];
+            }
+            tmp[i][j] = s;
+        }
+    }
+    let mut me = [[0.0_f64; 12]; 12];
+    for i in 0..12 {
+        for j in 0..12 {
+            let mut s = 0.0;
+            for k in 0..12 {
+                s += t[k][i] * tmp[k][j];
+            }
+            me[i][j] = s;
+        }
+    }
+    Ok(me)
+}
+
+/// Consistent 12x12 mass matrix for a `Tet4` solid element.
+pub fn tet4_mass_3d(pts: [[f64; 3]; 4], rho_kg_m3: f64) -> Result<[[f64; 12]; 12], ElementError> {
+    let j = [
+        [pts[1][0] - pts[0][0], pts[2][0] - pts[0][0], pts[3][0] - pts[0][0]],
+        [pts[1][1] - pts[0][1], pts[2][1] - pts[0][1], pts[3][1] - pts[0][1]],
+        [pts[1][2] - pts[0][2], pts[2][2] - pts[0][2], pts[3][2] - pts[0][2]],
+    ];
+    let vol = det3(j) / 6.0;
+    if !vol.is_finite() || vol <= 1e-15 {
+        return Err(ElementError::DegenerateGeometry("degenerate Tet4".into()));
+    }
+    let m_fac = rho_kg_m3 * vol / 20.0;
+    let mut me = [[0.0_f64; 12]; 12];
+    for a in 0..4 {
+        for b in 0..4 {
+            let w = if a == b { 2.0 * m_fac } else { m_fac };
+            for d in 0..3 {
+                me[a * 3 + d][b * 3 + d] = w;
+            }
+        }
+    }
+    Ok(me)
+}
+
+pub type Thermal1dMatrices = ([[f64; 2]; 2], [[f64; 2]; 2], f64);
+
+/// 1D thermal conductivity & capacitance matrices (2x2) for a `Bar2` / `Beam2` segment.
+pub fn bar2_thermal_2x2(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    k_w_mk: f64,
+    rho_kg_m3: f64,
+    cp_j_kgk: f64,
+    area_m2: f64,
+) -> Result<Thermal1dMatrices, ElementError> {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let dz = p1[2] - p0[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !len.is_finite() || len <= 1e-12 {
+        return Err(ElementError::DegenerateGeometry("zero-length thermal bar".into()));
+    }
+    let kc = k_w_mk * area_m2 / len;
+    let kt = [[kc, -kc], [-kc, kc]];
+    let cc = rho_kg_m3 * cp_j_kgk * area_m2 * len / 6.0;
+    let ct = [[2.0 * cc, cc], [cc, 2.0 * cc]];
+    Ok((kt, ct, len))
+}
+
