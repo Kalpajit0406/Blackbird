@@ -13,10 +13,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use blackbird_core::{Airfoil, CaseScene, RunReceipt};
+use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::poiseuille::PoiseuilleLiveStepper;
+use blackbird_live::structures::NewmarkCantileverStepper;
+use blackbird_live::uvlm::UvlmWingStepper;
 use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, ParameterUpdate};
 use blackbird_ui::camera::OrbitCamera;
-use blackbird_ui::mesh_field::{DisplaySnapshot, PickHit, build_display_snapshot, pick_mesh};
+use blackbird_ui::mesh_field::{
+    ColorMap, DisplaySnapshot, PickHit, ScalarRange, build_display_snapshot, build_live_snapshot,
+    pick_mesh,
+};
 use blackbird_ui::run_file::{
     SavedRun, case_tree_lines, find_scene_by_hash, load_run_file, resolve_airfoil,
     scene_lines,
@@ -50,6 +56,25 @@ fn first_flight_snapshot() -> (Arc<DisplaySnapshot>, CaseScene) {
     (snap, scene)
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LiveSimMode {
+    Poiseuille,
+    CylinderLbm,
+    UvlmWing,
+    NewmarkCantilever,
+}
+
+impl LiveSimMode {
+    fn label(self) -> &'static str {
+        match self {
+            LiveSimMode::Poiseuille => "Poiseuille Channel (CPU LBM)",
+            LiveSimMode::CylinderLbm => "Cylinder Re=100 (GPU LBM)",
+            LiveSimMode::UvlmWing => "3D Wing Wake (UVLM)",
+            LiveSimMode::NewmarkCantilever => "Cantilever Beam (Newmark)",
+        }
+    }
+}
+
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
     run: Option<SavedRun>,
@@ -67,6 +92,12 @@ struct BlackbirdApp {
     show_streamlines: bool,
     show_slice: bool,
     show_wireframe: bool,
+    show_grid: bool,
+    flat_shading: bool,
+    clip_enabled: bool,
+    clip_z: f32,
+    colormap: ColorMap,
+    scalar_range: ScalarRange,
     show_contour: bool,
     snapshot: Arc<DisplaySnapshot>,
     logs: Vec<String>,
@@ -78,11 +109,17 @@ struct BlackbirdApp {
     screenshot_requested: bool,
     /// Text field for the run-file path (Open Run box).
     run_path_text: String,
-    /// Live solver handle (Phase L0+).
+    /// Live solver handle (Phase L0-L4).
+    live_mode: LiveSimMode,
     live_handle: Option<LiveHandle>,
     live_running: bool,
     live_speed: f64,
     live_body_fx: f64,
+    live_inlet_u: f64,
+    live_aoa_deg: f64,
+    live_gust_amp: f64,
+    live_tip_load_n: f64,
+    live_frame_needs_camera: bool,
     live_latest_frame: Option<LiveFrame>,
     live_monitors: Vec<MonitorSample>,
 }
@@ -111,6 +148,16 @@ impl BlackbirdApp {
             show_streamlines: true,
             show_slice: true,
             show_wireframe: false,
+            show_grid: true,
+            flat_shading: false,
+            clip_enabled: false,
+            clip_z: 0.0,
+            colormap: ColorMap::Viridis,
+            scalar_range: ScalarRange {
+                label: "Cp".to_string(),
+                min_val: -1.5,
+                max_val: 1.0,
+            },
             show_contour: true,
             snapshot: snap,
             logs: vec!["Opened Blackbird viewport. No run file open; showing the first-flight scene (display mesh only, no solve).".to_string()],
@@ -124,10 +171,16 @@ impl BlackbirdApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            live_mode: LiveSimMode::UvlmWing,
             live_handle: None,
             live_running: false,
             live_speed: 1.0,
             live_body_fx: 1e-5,
+            live_inlet_u: 0.05,
+            live_aoa_deg: 4.0,
+            live_gust_amp: 0.0,
+            live_tip_load_n: -1000.0,
+            live_frame_needs_camera: false,
             live_latest_frame: None,
             live_monitors: Vec::new(),
         };
@@ -229,6 +282,63 @@ impl BlackbirdApp {
     fn shown_receipt(&self) -> Option<&RunReceipt> {
         self.run.as_ref().map(|r| &r.receipt)
     }
+
+    fn spawn_live_mode(&mut self, mode: LiveSimMode, start_running: bool) {
+        if let Some(old) = self.live_handle.take() {
+            let _ = old.send(LiveCommand::Shutdown);
+        }
+        self.live_mode = mode;
+        self.live_monitors.clear();
+        self.live_latest_frame = None;
+        self.live_frame_needs_camera = true;
+        self.live_running = start_running;
+        match mode {
+            LiveSimMode::Poiseuille => {
+                let stepper = PoiseuilleLiveStepper::new(8, 21, 4, 1.0, self.live_body_fx, 0.001);
+                self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
+            }
+            LiveSimMode::CylinderLbm => {
+                match CylinderLiveStepper::new(256, 128, 1, 100.0, self.live_inlet_u, 40, 0.01) {
+                    Ok(stepper) => {
+                        self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
+                    }
+                    Err(e) => {
+                        self.logs.push(format!("Failed to start live Cylinder LBM: {e}"));
+                        self.live_running = false;
+                    }
+                }
+            }
+            LiveSimMode::UvlmWing => {
+                let stepper = UvlmWingStepper::new(6.0, 1.0, 10, 4, self.live_aoa_deg, 20.0, 0.02);
+                self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
+            }
+            LiveSimMode::NewmarkCantilever => {
+                match NewmarkCantileverStepper::new(
+                    1.0,
+                    0.05,
+                    0.1,
+                    200.0e9,
+                    0.29,
+                    7850.0,
+                    self.live_tip_load_n,
+                    10,
+                    0.15,
+                    0.001,
+                ) {
+                    Ok(stepper) => {
+                        self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
+                    }
+                    Err(e) => {
+                        self.logs.push(format!("Failed to start live Cantilever: {e}"));
+                        self.live_running = false;
+                    }
+                }
+            }
+        }
+        if let Some(h) = &self.live_handle {
+            let _ = h.send(LiveCommand::SetSpeed(self.live_speed));
+        }
+    }
 }
 
 impl eframe::App for BlackbirdApp {
@@ -247,6 +357,14 @@ impl eframe::App for BlackbirdApp {
                 }
             }
             if let Some(f) = h.poll_latest_frame() {
+                self.snapshot_version += 1;
+                let (snap, range) = build_live_snapshot(self.snapshot_version, &f, self.colormap);
+                if self.live_frame_needs_camera {
+                    self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                    self.live_frame_needs_camera = false;
+                }
+                self.snapshot = Arc::new(snap);
+                self.scalar_range = range;
                 self.live_latest_frame = Some(f);
             }
             if self.live_running {
@@ -254,15 +372,30 @@ impl eframe::App for BlackbirdApp {
             }
         }
 
-        egui::Panel::left("controls_panel").default_size(270.0).show(ui, |ui| {
+        egui::Panel::left("controls_panel").default_size(285.0).show(ui, |ui| {
             ui.heading("Blackbird Live & Case");
             ui.separator();
-            ui.label("Live Simulation Controls");
+            ui.label("Live Simulation Mode (restarts from t=0 on change):");
+            let prev_mode = self.live_mode;
+            egui::ComboBox::from_id_salt("live_mode_combo")
+                .selected_text(self.live_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        LiveSimMode::UvlmWing,
+                        LiveSimMode::CylinderLbm,
+                        LiveSimMode::NewmarkCantilever,
+                        LiveSimMode::Poiseuille,
+                    ] {
+                        ui.selectable_value(&mut self.live_mode, mode, mode.label());
+                    }
+                });
+            if self.live_mode != prev_mode && self.live_handle.is_some() {
+                self.spawn_live_mode(self.live_mode, true);
+                ctx.request_repaint();
+            }
             ui.horizontal(|ui| {
-                if self.live_handle.is_none() && ui.button("Start Live Poiseuille").clicked() {
-                    let stepper = PoiseuilleLiveStepper::new(8, 21, 4, 1.0, self.live_body_fx, 0.001);
-                    self.live_handle = Some(LiveHandle::spawn(stepper, true));
-                    self.live_running = true;
+                if self.live_handle.is_none() && ui.button("Start Live").clicked() {
+                    self.spawn_live_mode(self.live_mode, true);
                     ctx.request_repaint();
                 }
                 if let Some(h) = &self.live_handle {
@@ -276,6 +409,10 @@ impl eframe::App for BlackbirdApp {
                         let _ = h.send(LiveCommand::StepOnce);
                         ctx.request_repaint();
                     }
+                    if ui.button("Reset (t=0)").clicked() {
+                        self.spawn_live_mode(self.live_mode, self.live_running);
+                        ctx.request_repaint();
+                    }
                 }
             });
             if let Some(h) = &self.live_handle {
@@ -284,16 +421,53 @@ impl eframe::App for BlackbirdApp {
                     self.live_speed = spd;
                     let _ = h.send(LiveCommand::SetSpeed(spd));
                 }
-                let mut fx = self.live_body_fx;
-                if ui.add(egui::Slider::new(&mut fx, 1e-6..=5e-5).logarithmic(true).text("body_fx")).changed() {
-                    self.live_body_fx = fx;
-                    let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::BodyForceX(fx)));
+                match self.live_mode {
+                    LiveSimMode::Poiseuille => {
+                        let mut fx = self.live_body_fx;
+                        if ui.add(egui::Slider::new(&mut fx, 1e-6..=5e-5).logarithmic(true).text("body_fx")).changed() {
+                            self.live_body_fx = fx;
+                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::BodyForceX(fx)));
+                        }
+                    }
+                    LiveSimMode::CylinderLbm => {
+                        let mut u = self.live_inlet_u;
+                        if ui.add(egui::Slider::new(&mut u, 0.02..=0.09).text("inlet_u (lbm)")).changed() {
+                            self.live_inlet_u = u;
+                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::InletSpeed(u)));
+                        }
+                    }
+                    LiveSimMode::UvlmWing => {
+                        let mut aoa = self.live_aoa_deg;
+                        if ui.add(egui::Slider::new(&mut aoa, -6.0..=14.0).text("AoA (deg)")).changed() {
+                            self.live_aoa_deg = aoa;
+                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
+                        }
+                        let mut gust = self.live_gust_amp;
+                        if ui.add(egui::Slider::new(&mut gust, 0.0..=3.0).text("Gust (m/s)")).changed() {
+                            self.live_gust_amp = gust;
+                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::GustAmplitude(gust)));
+                        }
+                    }
+                    LiveSimMode::NewmarkCantilever => {
+                        let mut p = self.live_tip_load_n;
+                        if ui.add(egui::Slider::new(&mut p, -3000.0..=3000.0).text("Tip Load (N)")).changed() {
+                            self.live_tip_load_n = p;
+                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::TipLoad(p)));
+                        }
+                    }
                 }
                 if let Some(f) = &self.live_latest_frame {
                     ui.colored_label(egui::Color32::LIGHT_GREEN, &f.fidelity_label);
+                    let dt_ms = match self.live_mode {
+                        LiveSimMode::Poiseuille | LiveSimMode::NewmarkCantilever => 1.0,
+                        LiveSimMode::CylinderLbm => 10.0,
+                        LiveSimMode::UvlmWing => 20.0,
+                    };
+                    let rt_ratio = dt_ms / f.wall_time_ms.max(1e-4);
+                    let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-motion" };
                     ui.label(format!(
-                        "Step {} | sim_t = {:.4} s | step_wall = {:.2} ms",
-                        f.step_index, f.sim_time_s, f.wall_time_ms
+                        "Step {} | sim_t = {:.3} s | wall = {:.2} ms ({:.2}x {rt_tag})",
+                        f.step_index, f.sim_time_s, f.wall_time_ms, rt_ratio
                     ));
                     if !f.bc_log.is_empty() {
                         ui.label(format!("BC changes: {}", f.bc_log.len()));
@@ -306,9 +480,9 @@ impl eframe::App for BlackbirdApp {
                         .map(|m| [m.sim_time_s, m.primary_metric])
                         .collect();
                     Plot::new("live_monitor_plot")
-                        .height(110.0)
+                        .height(105.0)
                         .show(ui, |plot_ui| {
-                            plot_ui.line(Line::new("u_max", pts));
+                            plot_ui.line(Line::new("primary", pts));
                         });
                 }
             }
@@ -358,9 +532,26 @@ impl eframe::App for BlackbirdApp {
             }
             ui.separator();
             ui.label("View");
-            ui.checkbox(&mut self.show_streamlines, "Display streamlines (RK2 quads)");
-            ui.checkbox(&mut self.show_slice, "Display mid-span slice");
+            ui.checkbox(&mut self.show_grid, "Ground grid & axes");
+            ui.checkbox(&mut self.show_streamlines, "Streamlines / Wake / Vectors");
+            ui.checkbox(&mut self.show_slice, "Mid-span slice");
             ui.checkbox(&mut self.show_wireframe, "Wireframe");
+            ui.checkbox(&mut self.flat_shading, "Flat shading");
+            ui.checkbox(&mut self.clip_enabled, "Section clip (z > z_clip)");
+            if self.clip_enabled {
+                ui.add(egui::Slider::new(&mut self.clip_z, -2.5..=2.5).text("z_clip (m)"));
+            }
+            egui::ComboBox::from_id_salt("colormap_combo")
+                .selected_text(self.colormap.name())
+                .show_ui(ui, |ui| {
+                    for cm in [ColorMap::Viridis, ColorMap::Turbo, ColorMap::BlueWhiteRed] {
+                        ui.selectable_value(&mut self.colormap, cm, cm.name());
+                    }
+                });
+            ui.label(format!(
+                "Scale [{}]: {:.3} .. {:.3}",
+                self.scalar_range.label, self.scalar_range.min_val, self.scalar_range.max_val
+            ));
             ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
             if ui.button("Frame Model (F)").clicked() {
                 self.camera.frame_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
@@ -461,6 +652,9 @@ impl eframe::App for BlackbirdApp {
                     show_streamlines: self.show_streamlines,
                     show_slice: self.show_slice,
                     show_wireframe: self.show_wireframe,
+                    show_grid: self.show_grid,
+                    flat_shading: self.flat_shading,
+                    clip_z: self.clip_enabled.then_some(self.clip_z),
                     viewport_px: vp_px,
                 },
             );

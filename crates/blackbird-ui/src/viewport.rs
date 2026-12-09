@@ -1,4 +1,5 @@
-//! `egui_wgpu::Callback` 3D viewport renderer sharing `eframe`'s single wgpu device/queue/surface.
+//! `egui_wgpu::Callback` 3D viewport renderer sharing `eframe`'s single wgpu device/queue/surface,
+//! using an offscreen 4x MSAA + `Depth24Plus` render target resolved to a 1x blit texture.
 
 use std::sync::Arc;
 
@@ -15,22 +16,37 @@ use crate::mesh_field::{DisplaySnapshot, MeshVertex, RibbonVertex};
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     eye_pos: [f32; 4],
-    flags: [f32; 4],
+    flags: [f32; 4], // x = ribbon_half_width, y = flat_shading, z = clip_enabled, w = clip_z
+}
+
+struct OffscreenTargets {
+    width: u32,
+    height: u32,
+    msaa_color_view: wgpu::TextureView,
+    resolved_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
 }
 
 pub struct ViewportRenderResources {
+    target_format: wgpu::TextureFormat,
     mesh_pipeline: wgpu::RenderPipeline,
     ribbon_pipeline: wgpu::RenderPipeline,
     slice_pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bgl: wgpu::BindGroupLayout,
+    blit_samp: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
-    depth_tex: Option<(u32, u32, wgpu::TextureView)>,
+    offscreen: Option<OffscreenTargets>,
     uploaded_version: u64,
     mesh_vbuf: Option<wgpu::Buffer>,
     mesh_ibuf: Option<wgpu::Buffer>,
     mesh_icount: u32,
     wire_vbuf: Option<wgpu::Buffer>,
     wire_vcount: u32,
+    grid_vbuf: Option<wgpu::Buffer>,
+    grid_vcount: u32,
     stream_vbuf: Option<wgpu::Buffer>,
     stream_vcount: u32,
     slice_vbuf: Option<wgpu::Buffer>,
@@ -59,6 +75,35 @@ impl ViewportRenderResources {
             }],
         });
 
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blackbird_ui_blit_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let blit_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("blackbird_ui_blit_samp"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("blackbird_ui_uniforms"),
             contents: bytemuck::bytes_of(&Uniforms {
@@ -84,6 +129,12 @@ impl ViewportRenderResources {
             immediate_size: 0,
         });
 
+        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blackbird_ui_blit_pl"),
+            bind_group_layouts: &[Some(&bgl), Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+
         let mesh_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<MeshVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -105,6 +156,28 @@ impl ViewportRenderResources {
             ],
         };
 
+        let msaa_state = wgpu::MultisampleState {
+            count: 4,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+
+        let depth_rw = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24Plus,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+
+        let depth_ro = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24Plus,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blackbird_mesh_pipeline"),
             layout: Some(&pipeline_layout),
@@ -125,8 +198,8 @@ impl ViewportRenderResources {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            depth_stencil: depth_rw,
+            multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
@@ -151,8 +224,8 @@ impl ViewportRenderResources {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            depth_stencil: depth_ro.clone(),
+            multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
@@ -177,6 +250,32 @@ impl ViewportRenderResources {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_ro,
+            multisample: msaa_state,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blackbird_blit_pipeline"),
+            layout: Some(&blit_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_blit"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_blit"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
@@ -184,18 +283,24 @@ impl ViewportRenderResources {
         });
 
         Self {
+            target_format,
             mesh_pipeline,
             ribbon_pipeline,
             slice_pipeline,
+            blit_pipeline,
+            blit_bgl,
+            blit_samp,
             uniform_buf,
             uniform_bg,
-            depth_tex: None,
+            offscreen: None,
             uploaded_version: 0,
             mesh_vbuf: None,
             mesh_ibuf: None,
             mesh_icount: 0,
             wire_vbuf: None,
             wire_vcount: 0,
+            grid_vbuf: None,
+            grid_vcount: 0,
             stream_vbuf: None,
             stream_vcount: 0,
             slice_vbuf: None,
@@ -204,24 +309,74 @@ impl ViewportRenderResources {
         }
     }
 
-    fn ensure_depth(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+    fn ensure_offscreen(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+        let w = w.max(1);
+        let h = h.max(1);
         let needs = self
-            .depth_tex
+            .offscreen
             .as_ref()
-            .is_none_or(|(dw, dh, _)| *dw != w || *dh != h);
+            .is_none_or(|o| o.width != w || o.height != h);
         if needs {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("blackbird_ui_depth"),
-                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            let size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blackbird_ui_msaa_color"),
+                size,
+                mip_level_count: 1,
+                sample_count: 4,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let resolved_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blackbird_ui_resolved_color"),
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blackbird_ui_msaa_depth"),
+                size,
+                mip_level_count: 1,
+                sample_count: 4,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth24Plus,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.depth_tex = Some((w, h, view));
+            let msaa_color_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let resolved_view = resolved_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blackbird_ui_blit_bg"),
+                layout: &self.blit_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&resolved_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.blit_samp),
+                    },
+                ],
+            });
+            self.offscreen = Some(OffscreenTargets {
+                width: w,
+                height: h,
+                msaa_color_view,
+                resolved_view,
+                depth_view,
+                blit_bg,
+            });
         }
     }
 
@@ -247,6 +402,13 @@ impl ViewportRenderResources {
             usage: wgpu::BufferUsages::VERTEX,
         }));
         self.wire_vcount = snap.wire_vertices.len() as u32;
+
+        self.grid_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grid_vbuf"),
+            contents: bytemuck::cast_slice(&snap.grid_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        }));
+        self.grid_vcount = snap.grid_vertices.len() as u32;
 
         self.stream_vbuf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("stream_vbuf"),
@@ -278,6 +440,9 @@ pub struct ViewportCallback {
     pub show_streamlines: bool,
     pub show_slice: bool,
     pub show_wireframe: bool,
+    pub show_grid: bool,
+    pub flat_shading: bool,
+    pub clip_z: Option<f32>,
     pub viewport_px: [u32; 2],
 }
 
@@ -287,13 +452,13 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
+        egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(res) = callback_resources.get_mut::<ViewportRenderResources>() else {
             return Vec::new();
         };
-        res.ensure_depth(device, self.viewport_px[0], self.viewport_px[1]);
+        res.ensure_offscreen(device, self.viewport_px[0], self.viewport_px[1]);
         res.upload_snapshot_if_needed(device, &self.snapshot);
 
         let vp = self.camera.view_proj(self.aspect);
@@ -301,9 +466,97 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             eye_pos: [eye.x, eye.y, eye.z, 1.0],
-            flags: [0.006, 0.0, 0.0, 0.0],
+            flags: [
+                0.005,
+                if self.flat_shading { 1.0 } else { 0.0 },
+                if self.clip_z.is_some() { 1.0 } else { 0.0 },
+                self.clip_z.unwrap_or(0.0),
+            ],
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        if let Some(off) = &res.offscreen {
+            let mut pass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blackbird_msaa_3d_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &off.msaa_color_view,
+                    depth_slice: None,
+                    resolve_target: Some(&off.resolved_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.06,
+                            g: 0.075,
+                            b: 0.10,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &off.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_bind_group(0, &res.uniform_bg, &[]);
+
+            if self.show_grid {
+                if let Some(vb) = &res.grid_vbuf {
+                    if res.grid_vcount > 0 {
+                        pass.set_pipeline(&res.ribbon_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.draw(0..res.grid_vcount, 0..1);
+                    }
+                }
+            }
+
+            if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
+                if res.mesh_icount > 0 {
+                    pass.set_pipeline(&res.mesh_pipeline);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..res.mesh_icount, 0, 0..1);
+                }
+            }
+
+            if self.show_wireframe {
+                if let Some(vb) = &res.wire_vbuf {
+                    if res.wire_vcount > 0 {
+                        pass.set_pipeline(&res.ribbon_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.draw(0..res.wire_vcount, 0..1);
+                    }
+                }
+            }
+
+            if self.show_streamlines {
+                if let Some(vb) = &res.stream_vbuf {
+                    if res.stream_vcount > 0 {
+                        pass.set_pipeline(&res.ribbon_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.draw(0..res.stream_vcount, 0..1);
+                    }
+                }
+            }
+
+            if self.show_slice {
+                if let (Some(vb), Some(ib)) = (&res.slice_vbuf, &res.slice_ibuf) {
+                    if res.slice_icount > 0 {
+                        pass.set_pipeline(&res.slice_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..res.slice_icount, 0, 0..1);
+                    }
+                }
+            }
+        }
         Vec::new()
     }
 
@@ -316,47 +569,12 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         let Some(res) = callback_resources.get::<ViewportRenderResources>() else {
             return;
         };
-
+        let Some(off) = &res.offscreen else {
+            return;
+        };
+        render_pass.set_pipeline(&res.blit_pipeline);
         render_pass.set_bind_group(0, &res.uniform_bg, &[]);
-
-        if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
-            if res.mesh_icount > 0 {
-                render_pass.set_pipeline(&res.mesh_pipeline);
-                render_pass.set_vertex_buffer(0, vb.slice(..));
-                render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..res.mesh_icount, 0, 0..1);
-            }
-        }
-
-        if self.show_wireframe {
-            if let Some(vb) = &res.wire_vbuf {
-                if res.wire_vcount > 0 {
-                    render_pass.set_pipeline(&res.ribbon_pipeline);
-                    render_pass.set_vertex_buffer(0, vb.slice(..));
-                    render_pass.draw(0..res.wire_vcount, 0..1);
-                }
-            }
-        }
-
-        if self.show_streamlines {
-            if let Some(vb) = &res.stream_vbuf {
-                if res.stream_vcount > 0 {
-                    render_pass.set_pipeline(&res.ribbon_pipeline);
-                    render_pass.set_vertex_buffer(0, vb.slice(..));
-                    render_pass.draw(0..res.stream_vcount, 0..1);
-                }
-            }
-        }
-
-        if self.show_slice {
-            if let (Some(vb), Some(ib)) = (&res.slice_vbuf, &res.slice_ibuf) {
-                if res.slice_icount > 0 {
-                    render_pass.set_pipeline(&res.slice_pipeline);
-                    render_pass.set_vertex_buffer(0, vb.slice(..));
-                    render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    render_pass.draw_indexed(0..res.slice_icount, 0, 0..1);
-                }
-            }
-        }
+        render_pass.set_bind_group(1, &off.blit_bg, &[]);
+        render_pass.draw(0..3, 0..1);
     }
 }
