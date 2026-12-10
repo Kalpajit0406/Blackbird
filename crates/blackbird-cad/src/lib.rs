@@ -39,7 +39,8 @@ pub use step_brep::{
 };
 pub use vehicles::{
     AirplaneParams, DroneParams, RotorParams, VehiclePart, build_airplane, build_drone,
-    build_rotor_blades, mass_by_material,
+    build_rotor_blades, mass_by_material, vehicle_report, write_parts_stl_and_reload,
+    write_vehicle_glb, write_vehicle_output, PartMassRow, VehicleReport, BboxRow,
 };
 
 #[derive(Debug, Error)]
@@ -1708,6 +1709,12 @@ pub fn build_and_write_body(
     Ok(built)
 }
 
+
+/// Signed volume of a validated mesh (test helper for transform
+/// checks). Positive means outward winding is preserved.
+pub(crate) fn signed_volume_for_test(mesh: &ValidatedMesh) -> f64 {
+    compute_signed_volume_and_com(&mesh.vertices_m, &mesh.triangles).0
+}
 
 fn compute_signed_volume_and_com(vertices: &[[f64; 3]], triangles: &[[usize; 3]]) -> (f64, [f64; 3]) {
     let mut vol6 = 0.0_f64;
