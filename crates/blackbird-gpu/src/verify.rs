@@ -111,9 +111,10 @@ mod tests {
             !banner.contains('\n') && !banner.contains('\r'),
             "banner should be one line: {banner:?}"
         );
+        let tier = value["tier"].as_str().expect("tier should be a string");
         assert!(
-            banner.contains("cpu_fallback"),
-            "banner should name cpu_fallback tier: {banner:?}"
+            banner.contains(tier),
+            "banner should name the probed tier {tier:?}: {banner:?}"
         );
         let sanitized_adapter: String = report
             .name
