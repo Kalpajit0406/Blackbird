@@ -6,6 +6,7 @@
 //! - Includes a `rayon`-parallel CPU fallback path and WGSL parity check
 
 pub mod cylinder_lbm;
+pub mod external_lbm;
 pub mod lbm;
 pub mod verify;
 pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData};
