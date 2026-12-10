@@ -12,6 +12,9 @@ use blackbird_cad::mates::{
 };
 use blackbird_cad::sketch::{Sketch2d, SketchConstraint, SketchPoint};
 use blackbird_cluster::{partition_lbm_slabs, probe_multi_gpu_inventory};
+use crate::lbm_panel::{
+    run_checkpoint_gate, run_slab_and_export, run_truth_panel, run_voxel_and_surface,
+};
 use blackbird_emag::{eddy_current_skin_depth_and_loss, solve_magnetostatics_2d};
 use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
 use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
@@ -26,6 +29,7 @@ pub enum WorkbenchTab {
     Multiphysics,
     ParametricOpt,
     ClusterMultiGpu,
+    LbmJobs,
 }
 
 pub type TriangleMeshData = (Vec<[f64; 3]>, Vec<[usize; 3]>);
@@ -67,6 +71,12 @@ pub struct WorkbenchState {
     pub cluster_nx: usize,
     pub cluster_report: String,
     pub export_status: String,
+    // LBM Jobs 7-10 panel inputs
+    pub lbm_job_report: String,
+    pub lbm_job7_report: String,
+    pub lbm_job8_report: String,
+    pub lbm_job9_report: String,
+    pub lbm_job10_report: String,
     /// Queued 3D mesh + optional per-vertex scalar + label to push into the 3D wgpu viewport.
     pub pending_snapshot: Option<PendingViewportSnapshot>,
 }
@@ -103,6 +113,11 @@ impl Default for WorkbenchState {
             cluster_nx: 256,
             cluster_report: String::new(),
             export_status: String::new(),
+            lbm_job_report: String::new(),
+            lbm_job7_report: String::new(),
+            lbm_job8_report: String::new(),
+            lbm_job9_report: String::new(),
+            lbm_job10_report: String::new(),
             pending_snapshot: None,
         }
     }
@@ -399,6 +414,35 @@ impl WorkbenchState {
             slabs.first().map(|s| s.x_end).unwrap_or(0),
         );
     }
+
+    /// Job 7: GPU voxelizer + marching-cubes surface into the 3D view.
+    pub fn run_lbm_job7(&mut self) {
+        let (report, mesh) = run_voxel_and_surface();
+        self.lbm_job7_report = report;
+        self.lbm_job_report = self.lbm_job7_report.clone();
+        self.pending_snapshot = mesh;
+    }
+
+    /// Job 8: checkpoint/restart hash gate (report only, no mesh).
+    pub fn run_lbm_job8(&mut self) {
+        let (report, _mesh) = run_checkpoint_gate();
+        self.lbm_job8_report = report;
+        self.lbm_job_report = self.lbm_job8_report.clone();
+    }
+
+    /// Job 9: slab halo report + VTK export (report only, no mesh).
+    pub fn run_lbm_job9(&mut self) {
+        let (report, _mesh) = run_slab_and_export();
+        self.lbm_job9_report = report;
+        self.lbm_job_report = self.lbm_job9_report.clone();
+    }
+
+    /// Job 10: truth sweep rows (report only, no mesh).
+    pub fn run_lbm_job10(&mut self) {
+        let (report, _mesh) = run_truth_panel();
+        self.lbm_job10_report = report;
+        self.lbm_job_report = self.lbm_job10_report.clone();
+    }
 }
 
 /// Renders the Phase P8 Workbench Studio window.
@@ -413,6 +457,7 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                 ui.selectable_value(&mut state.tab, WorkbenchTab::Multiphysics, "Multiphysics");
                 ui.selectable_value(&mut state.tab, WorkbenchTab::ParametricOpt, "DOE & NSGA-II");
                 ui.selectable_value(&mut state.tab, WorkbenchTab::ClusterMultiGpu, "Cluster / Multi-GPU");
+                ui.selectable_value(&mut state.tab, WorkbenchTab::LbmJobs, "LBM Jobs 7-10");
             });
             ui.separator();
 
@@ -584,6 +629,39 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         ui.monospace(&state.cluster_report);
                     }
                 }
+                WorkbenchTab::LbmJobs => {
+                    ui.label("Job 7: GPU voxelizer vs CPU + marching-cubes surface (shown in 3D view).");
+                    if ui.button("Run Job 7: Voxelize + Surface").clicked() {
+                        state.run_lbm_job7();
+                    }
+                    if !state.lbm_job7_report.is_empty() {
+                        ui.monospace(&state.lbm_job7_report);
+                    }
+                    ui.separator();
+                    ui.label("Job 8: checkpoint save + restart. Hash gate must match exactly.");
+                    if ui.button("Run Job 8: Checkpoint Gate").clicked() {
+                        state.run_lbm_job8();
+                    }
+                    if !state.lbm_job8_report.is_empty() {
+                        ui.monospace(&state.lbm_job8_report);
+                    }
+                    ui.separator();
+                    ui.label("Job 9: slab halo run vs serial + VTK field export to job9_field.vtk.");
+                    if ui.button("Run Job 9: Slab + Export").clicked() {
+                        state.run_lbm_job9();
+                    }
+                    if !state.lbm_job9_report.is_empty() {
+                        ui.monospace(&state.lbm_job9_report);
+                    }
+                    ui.separator();
+                    ui.label("Job 10: truth sweep. Final label for all 39 parity rows.");
+                    if ui.button("Run Job 10: Truth Sweep").clicked() {
+                        state.run_lbm_job10();
+                    }
+                    if !state.lbm_job10_report.is_empty() {
+                        ui.monospace(&state.lbm_job10_report);
+                    }
+                }
             }
         });
 }
@@ -620,5 +698,20 @@ mod tests {
         st.run_cluster_probe();
         assert!(st.cluster_report.contains("LBM slab decomposition"));
         assert!(st.pending_snapshot.take().is_some());
+
+        st.run_lbm_job7();
+        assert!(st.lbm_job7_report.contains("flag mismatches: 0"));
+        assert!(st.pending_snapshot.take().is_some());
+
+        st.run_lbm_job8();
+        assert!(st.lbm_job8_report.contains("hash equal: true"));
+        assert!(st.lbm_job8_report.contains("differing stored values: 0"));
+
+        st.run_lbm_job9();
+        assert!(st.lbm_job9_report.contains("max diff vs serial:"));
+        assert!(st.lbm_job9_report.contains("VTK round-trip max err:"));
+
+        st.run_lbm_job10();
+        assert!(st.lbm_job10_report.contains("row 39:"));
     }
 }
