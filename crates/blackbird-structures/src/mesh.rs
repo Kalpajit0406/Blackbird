@@ -518,6 +518,28 @@ pub fn gmsh_version() -> Result<String, MeshError> {
     Ok(String::from_utf8_lossy(&output.stderr).trim().to_string())
 }
 
+/// Rejects physical-group names that would break the generated `.geo`.
+///
+/// Names are interpolated into a double-quoted Gmsh string literal
+/// (`Physical Volume("<name>") = {1};`), so a `"` or a backslash would
+/// escape out of the literal and a control character (newline, carriage
+/// return, tab, ...) would split the line. An empty name is useless.
+/// Gmsh would fail loudly on the broken file, never silently corrupt —
+/// this check only fails earlier, with the name and the reason.
+fn validate_geo_group_name(name: &str) -> Result<(), MeshError> {
+    if name.is_empty() {
+        return Err(MeshError::InvalidMesh(
+            "physical group name must not be empty".to_string(),
+        ));
+    }
+    if let Some(bad) = name.chars().find(|c| *c == '"' || *c == '\\' || c.is_control()) {
+        return Err(MeshError::InvalidMesh(format!(
+            "physical group name {name:?} contains character {bad:?}, which cannot appear in a .geo string literal"
+        )));
+    }
+    Ok(())
+}
+
 /// Generates the `.geo` text for a unit box from the scene mesh spec.
 pub fn generate_box_geo(spec: &MeshSpec) -> Result<String, MeshError> {
     use blackbird_core::scene::MeshSizeField;
@@ -545,6 +567,7 @@ pub fn generate_box_geo(spec: &MeshSpec) -> Result<String, MeshError> {
                 group.name, group.dimension
             )));
         }
+        validate_geo_group_name(&group.name)?;
     }
 
     let mut geo = String::new();
@@ -721,6 +744,58 @@ $EndElements
         };
         let err = generate_box_geo(&spec).unwrap_err();
         assert!(err.to_string().contains("wall"));
+    }
+
+    #[test]
+    fn box_geo_rejects_group_name_with_quote() {
+        let spec = MeshSpec {
+            size_field: MeshSizeField::Uniform {
+                h_max: 0.5,
+                h_min: None,
+            },
+            physical_groups: vec![MeshPhysicalGroup {
+                name: "so\"lid".to_string(),
+                dimension: 3,
+            }],
+        };
+        let err = generate_box_geo(&spec).unwrap_err();
+        // The name is Debug-formatted in the message, so the quote is
+        // escaped there; assert on the stable wording instead.
+        assert!(err.to_string().contains("cannot appear in a .geo string literal"));
+        assert!(err.to_string().contains("so"));
+    }
+
+    #[test]
+    fn box_geo_rejects_group_name_with_newline_and_backslash() {
+        for bad in ["so\nlid", "so\rlid", "so\\lid"] {
+            let spec = MeshSpec {
+                size_field: MeshSizeField::Uniform {
+                    h_max: 0.5,
+                    h_min: None,
+                },
+                physical_groups: vec![MeshPhysicalGroup {
+                    name: bad.to_string(),
+                    dimension: 3,
+                }],
+            };
+            assert!(generate_box_geo(&spec).is_err(), "name {bad:?}");
+        }
+    }
+
+    #[test]
+    fn box_geo_rejects_empty_group_name() {
+        let spec = MeshSpec {
+            size_field: MeshSizeField::Uniform {
+                h_max: 0.5,
+                h_min: None,
+            },
+            physical_groups: vec![MeshPhysicalGroup {
+                name: String::new(),
+                dimension: 3,
+            }],
+        };
+        let err = generate_box_geo(&spec).unwrap_err();
+        assert!(err.to_string().contains("must not be empty"));
     }
 
     #[test]
