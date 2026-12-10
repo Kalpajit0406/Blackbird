@@ -38,8 +38,8 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
   preflight; a repeat run hashes the same.
 
 ## Measured today: Reference-numbers library (in `verify` -> `reference_library`)
-- `cases/reference/manifest.json` indexes every validation number Blackbird checks against (2 XFoil polars + the AVL lifting-line fallback), each entry carrying `source` + `source_version` + `retrieved` + provenance `notes`.
-- The gate checks every listed file exists and parses as JSON; XFoil tables parse via `load_xfoil_ref` and are non-empty; the lifting-line entry carries finite `cl_helmbold` + `cdi_lifting_line_at_cl_helmbold`.
+- `cases/reference/manifest.json` indexes every validation number Blackbird checks against (2 XFoil polars + the AVL lifting-line fallback + the Budziak AVL-output entry), each entry carrying `source` + `source_version` + `retrieved` + provenance `notes`.
+- The gate checks every listed file exists and parses as JSON; XFoil tables parse via `load_xfoil_ref` and are non-empty; the lifting-line entry carries finite `cl_helmbold` + `cdi_lifting_line_at_cl_helmbold`; the Budziak AVL-output entry carries finite `aspect_ratio` + `alpha_deg` + `cl` + `cdi_ff` + `oswald_e` and passes the Trefftz identity `CL^2/(pi*A*e)` against `cdi_ff` within 1%.
 - Missing `source` or `source_version == "unknown"` is not a failure but is reported per entry as `provenance_complete: false`.
 - Known discrepancy recorded in the manifest, not hidden: the NACA 2412 repo table disagrees with the AirfoilTools `xf-naca2412-il-1000000` polar at some alphas (alpha 6 Cd 0.008 repo vs 0.00945 AirfoilTools; alpha 4 Cl 0.682 repo vs 0.7153 AirfoilTools). The gates pass against the repo tables today; the values are not "fixed" in this slice — that is a separate decision for the user.
 

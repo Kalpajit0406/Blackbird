@@ -45,6 +45,8 @@ pub enum ReferenceKind {
     XfoilPolar,
     /// A lifting-line reference file.
     LiftingLine,
+    /// Published AVL output numbers for one wing case (alpha, CL, CDi, e).
+    AvlOutput,
 }
 
 fn default_unknown() -> String {
@@ -165,6 +167,51 @@ pub fn validate_reference_library(project_root: &Path) -> Result<ReferenceLibrar
                             }
                         }
                     }
+                    ReferenceKind::AvlOutput => {
+                        // Published AVL output numbers: every field finite, and the
+                        // Trefftz identity CL^2 / (pi * A * e) must reproduce the
+                        // recorded CDi,ff within 1% — a tampered CL, CDi or e fails
+                        // here even when each value on its own looks plausible.
+                        let finite = |field: &str| {
+                            value
+                                .get(field)
+                                .and_then(|v| v.as_f64())
+                                .map(|v| v.is_finite())
+                                .unwrap_or(false)
+                        };
+                        let mut bad: Option<&str> = None;
+                        for field in ["aspect_ratio", "alpha_deg", "cl", "cdi_ff", "oswald_e"] {
+                            if !finite(field) {
+                                bad = Some(field);
+                                break;
+                            }
+                        }
+                        if let Some(field) = bad {
+                            error = Some(format!(
+                                "entry {}: missing or non-finite field {} in {}",
+                                entry.id,
+                                field,
+                                path.display()
+                            ));
+                        } else {
+                            let aspect = value["aspect_ratio"].as_f64().expect("finite checked");
+                            let cl = value["cl"].as_f64().expect("finite checked");
+                            let cdi_ff = value["cdi_ff"].as_f64().expect("finite checked");
+                            let e = value["oswald_e"].as_f64().expect("finite checked");
+                            let computed = cl * cl / (std::f64::consts::PI * aspect * e);
+                            let rel = (computed - cdi_ff).abs() / cdi_ff.abs();
+                            if !(cdi_ff > 0.0 && e > 0.0 && rel <= 0.01) {
+                                error = Some(format!(
+                                    "entry {}: Trefftz inconsistency in {}: CL^2/(pi*A*e) = {:.6} vs recorded cdi_ff {:.6} (rel {:.4})",
+                                    entry.id,
+                                    path.display(),
+                                    computed,
+                                    cdi_ff,
+                                    rel
+                                ));
+                            }
+                        }
+                    }
                 },
                 Err(e) => {
                     error = Some(format!(
@@ -240,10 +287,10 @@ mod tests {
     }
 
     #[test]
-    fn manifest_loads_three_entries() {
+    fn manifest_loads_four_entries() {
         let manifest =
             load_reference_manifest(&repo_root()).expect("failed to load reference manifest");
-        assert_eq!(manifest.entries.len(), 3);
+        assert_eq!(manifest.entries.len(), 4);
 
         assert_eq!(manifest.entries[0].id, "xfoil-naca0012-re1e6");
         assert_eq!(manifest.entries[0].kind, ReferenceKind::XfoilPolar);
@@ -262,6 +309,13 @@ mod tests {
         assert_eq!(manifest.entries[2].id, "avl-rect-wing-lifting-line");
         assert_eq!(manifest.entries[2].kind, ReferenceKind::LiftingLine);
         assert_eq!(manifest.entries[2].path, "cases/avl_rect_wing/avl_ref.json");
+
+        assert_eq!(manifest.entries[3].id, "avl-budziak-rect-wing-a10");
+        assert_eq!(manifest.entries[3].kind, ReferenceKind::AvlOutput);
+        assert_eq!(
+            manifest.entries[3].path,
+            "cases/avl_rect_wing/budziak_rect_wing_a10.json"
+        );
     }
 
     #[test]
@@ -295,9 +349,26 @@ mod tests {
     fn validate_library_on_real_repo() {
         let report =
             validate_reference_library(&repo_root()).expect("expected reference library report");
-        assert_eq!(report.entries_checked, 3);
-        assert_eq!(report.entries_ok, 3);
+        assert_eq!(report.entries_checked, 4);
+        assert_eq!(report.entries_ok, 4);
         assert!(report.all_ok);
+
+        let entry_budziak = report
+            .entries
+            .iter()
+            .find(|entry| entry.id == "avl-budziak-rect-wing-a10")
+            .expect("expected Budziak report entry");
+        assert!(entry_budziak.ok);
+        assert!(entry_budziak.provenance_complete);
+
+        let manifest =
+            load_reference_manifest(&repo_root()).expect("failed to load reference manifest");
+        let manifest_budziak = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "avl-budziak-rect-wing-a10")
+            .expect("expected Budziak manifest entry");
+        assert!(manifest_budziak.source.contains("Table 3.1"));
 
         let entry_2412 = report
             .entries
@@ -306,8 +377,6 @@ mod tests {
             .expect("expected NACA 2412 report entry");
         assert!(entry_2412.provenance_complete);
 
-        let manifest =
-            load_reference_manifest(&repo_root()).expect("failed to load reference manifest");
         let manifest_2412 = manifest
             .entries
             .iter()
@@ -357,6 +426,63 @@ mod tests {
             .expect("expected an error for the tampered entry");
         assert!(error.contains("tampered-entry"));
         assert!(error.contains("cases/does_not_exist.json"));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn avl_output_tampered_cdi_fails_trefftz_consistency() {
+        // Same numbers as the real Budziak entry, but cdi_ff bumped from
+        // 0.00747 to 0.00900: every field is finite, so only the Trefftz
+        // identity CL^2/(pi*A*e) can catch it.
+        let temp_root = std::env::temp_dir().join(format!(
+            "blackbird-tampered-avl-output-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let case_dir = temp_root.join("cases/avl_rect_wing");
+        let manifest_dir = temp_root.join("cases/reference");
+        std::fs::create_dir_all(&case_dir).expect("failed to create temp case dir");
+        std::fs::create_dir_all(&manifest_dir).expect("failed to create temp manifest dir");
+
+        let case = serde_json::json!({
+            "aspect_ratio": 10.0,
+            "alpha_deg": 5.63,
+            "cl": 0.47463,
+            "cdi_ff": 0.00900,
+            "oswald_e": 0.9594
+        });
+        std::fs::write(
+            case_dir.join("budziak_rect_wing_a10.json"),
+            serde_json::to_string_pretty(&case).expect("failed to serialize case"),
+        )
+        .expect("failed to write temp case");
+
+        let manifest = serde_json::json!({
+            "entries": [
+                {
+                    "id": "avl-budziak-rect-wing-a10",
+                    "kind": "avl_output",
+                    "path": "cases/avl_rect_wing/budziak_rect_wing_a10.json"
+                }
+            ]
+        });
+        std::fs::write(
+            manifest_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).expect("failed to serialize manifest"),
+        )
+        .expect("failed to write temp manifest");
+
+        let report = validate_reference_library(&temp_root).expect("expected a validation report");
+        assert_eq!(report.entries_checked, 1);
+        assert_eq!(report.entries_ok, 0);
+        assert!(!report.all_ok);
+        let error = report.entries[0]
+            .error
+            .as_deref()
+            .expect("expected an error for the tampered entry");
+        assert!(error.contains("avl-budziak-rect-wing-a10"));
+        assert!(error.contains("Trefftz inconsistency"));
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
