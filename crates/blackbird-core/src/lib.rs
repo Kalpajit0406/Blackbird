@@ -4,6 +4,7 @@
 //! - Versioned scene JSON, canonical SHA-256 hashing, run receipts, and .jsonl journal
 //! - VRAM budget governor for the RTX 3050 6 GB (5,233 MB usable / 5,000 MB hard ceiling)
 
+pub mod aircraft;
 pub mod airfoil;
 pub mod atmosphere;
 pub mod governor;
@@ -13,6 +14,11 @@ pub mod project;
 pub mod reference_data;
 pub mod scene;
 pub mod verify_groups;
+
+pub use aircraft::{
+    AircraftAssembly, AircraftComponent, AircraftError, ComponentKind, ComponentParams,
+    EngineKind, JetNumbers, NacelleNumbers, PropellerNumbers,
+};
 
 pub use airfoil::{Airfoil, CstAirfoil};
 pub use atmosphere::{AtmosphereCondition, AtmosphereState};

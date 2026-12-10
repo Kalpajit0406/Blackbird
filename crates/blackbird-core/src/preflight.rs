@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::scene::{AirfoilSource, CaseScene};
+use crate::aircraft::ComponentKind;
+use crate::scene::{AirfoilSource, CaseScene, SolverChoice};
 
 /// A single pre-flight issue, with a machine-readable code and a message naming the fix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,31 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
             code: "missing_airfoil".to_string(),
             message: "panel_2d needs an airfoil: add airfoil {\"kind\": \"naca4\", \"code\": \"0012\"} to the scene".to_string(),
         });
+    }
+
+    // A vlm/propwash scene that carries an aircraft assembly takes its
+    // wing from the assembly; without a wing component there is nothing
+    // to solve.
+    if matches!(
+        scene.solver,
+        SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. }
+    ) {
+        if let Some(aircraft) = &scene.aircraft {
+            if !aircraft
+                .components
+                .iter()
+                .any(|c| c.kind == ComponentKind::Wing)
+            {
+                blockers.push(PreflightIssue {
+                    code: "missing_assembly_wing".to_string(),
+                    message: format!(
+                        "{} with aircraft '{}' needs a wing component: add a component {{\"name\": \"main_wing\", \"kind\": \"wing\", \"params\": {{\"kind\": \"wing\", ...}}}} to aircraft.components",
+                        scene.solver.name(),
+                        aircraft.name
+                    ),
+                });
+            }
+        }
     }
 
     let op = &scene.operating_point;
@@ -148,6 +174,27 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.blockers.len(), 1);
         assert_eq!(report.blockers[0].code, "missing_airfoil");
+    }
+
+    #[test]
+    fn vlm_scene_with_wingless_aircraft_is_blocker() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"now wing","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"now wing","components":[{"name":"fuselage","kind":"fuselage","params":{"kind":"fuselage","length_m":6.0,"max_radius_m":0.8,"axial_stations":13,"radial_points":24}}]}}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(!report.ok);
+        assert!(
+            report.blockers.iter().any(|b| b.code == "missing_assembly_wing"),
+            "blockers: {:?}",
+            report.blockers
+        );
+    }
+
+    #[test]
+    fn vlm_scene_with_winged_aircraft_is_ok() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"winged","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"winged","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]}}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(report.ok, "blockers: {:?}", report.blockers);
     }
 
     #[test]

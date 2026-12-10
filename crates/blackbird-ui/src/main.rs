@@ -467,6 +467,11 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
     }
 }
 
+/// Fresh-app test-group selection: all groups except Live (slow —
+/// minutes in release). Shared by the app default and by project
+/// load when a project stores an empty `test_groups` list.
+const DEFAULT_TEST_SELECTED: [bool; 8] = [true, true, true, true, false, true, true, true];
+
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
     run: Option<SavedRun>,
@@ -688,7 +693,7 @@ impl BlackbirdApp {
             tests_dialog: false,
             tests_tab: TestsTab::What,
             // All groups selected except Live (slow — minutes in release).
-            test_selected: [true, true, true, true, false, true, true, true],
+            test_selected: DEFAULT_TEST_SELECTED,
             stop_on_first_failure: false,
             tests_running: false,
             tests_rx: None,
@@ -1174,12 +1179,12 @@ impl BlackbirdApp {
             .collect()
     }
 
-    /// Applies a project's stored test-group selection: empty means all
-    /// groups selected; otherwise only the named groups are selected.
-    /// Unknown names are ignored.
+    /// Applies a project's stored test-group selection: empty means
+    /// the fresh-app default (all except Live); otherwise only the
+    /// named groups are selected. Unknown names are ignored.
     fn apply_test_groups(&mut self, test_groups: &[String]) {
         if test_groups.is_empty() {
-            self.test_selected = [true; 8];
+            self.test_selected = DEFAULT_TEST_SELECTED;
             return;
         }
         for (idx, group) in VerifyGroup::all().iter().enumerate() {
@@ -1966,7 +1971,7 @@ impl eframe::App for BlackbirdApp {
                 let h = &r.headline_coefficients;
                 // The verify airfoil gates: Cl within 3%, Cd within 10%.
                 // Near zero lift (|ref Cl| <= 0.15) the verify gate uses
-                // absolute Cl error < 0.03 instead of the relative test,
+                // absolute Cl error <= 0.03 instead of the relative test,
                 // and the gate label says so rather than claiming 3%.
                 let (ref_cl, ref_cd, source) = match self.run_xfoil_ref {
                     Some((cl, cd, s)) => (Some(cl), Some(cd), Some(s)),
@@ -1980,8 +1985,8 @@ impl eframe::App for BlackbirdApp {
                         cl_value.gate = Some("Cl within 3%");
                         cl_value.passed = rel_err(h.cl, ref_cl).map(|e| e <= 0.03);
                     } else {
-                        cl_value.gate = Some("Cl abs err < 0.03");
-                        cl_value.passed = Some((h.cl - ref_cl).abs() < 0.03);
+                        cl_value.gate = Some("Cl abs err <= 0.03");
+                        cl_value.passed = Some((h.cl - ref_cl).abs() <= 0.03);
                     }
                 }
                 let mut cd_value = MeasuredValue::new("Cd", h.cd);

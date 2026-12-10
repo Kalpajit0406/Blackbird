@@ -1,12 +1,13 @@
 //! MCP server (`blackbird-mcp`) serving stdio JSON-RPC for:
 //! - `run.submit`, `run.status`, `run.results`, `run.cancel` (via `PersistentJobQueue`)
 //! - `script.run`, `script.check` (via `blackbird-script`, path-scoped)
+//! - `aircraft.build`, `aircraft.list` (via `blackbird-cad`, path-scoped)
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use blackbird_core::CaseScene;
+use blackbird_core::{AircraftAssembly, CaseScene};
 use blackbird_daemon::{DaemonConfig, PersistentJobQueue};
 use blackbird_script::{AdmissionReport, ScriptConfig, ScriptOutcome, check_script, run_script};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,60 @@ fn load_source(project_root: &Path, input: &ScriptSourceInput) -> Result<String,
                 .map_err(|e| format!("failed to read '{}': {e}", full.display()))
         }
     }
+}
+
+/// Loads an aircraft assembly from a project-relative file: either a
+/// standalone assembly JSON or a scene JSON carrying an `aircraft`
+/// field (recognised by having both `case_name` and `aircraft`).
+/// Returns the parsed assembly plus its JSON value for the cad build.
+/// The assembly is structurally validated before it is returned.
+pub fn load_project_assembly(project_root: &Path, rel: &str) -> Result<(AircraftAssembly, Value), String> {
+    let full = resolve_project_script_path(project_root, rel)?;
+    let raw = std::fs::read_to_string(&full)
+        .map_err(|e| format!("failed to read '{}': {e}", full.display()))?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let assembly_value = match value.get("aircraft") {
+        Some(aircraft) if value.get("case_name").is_some() => aircraft.clone(),
+        _ => value,
+    };
+    let assembly: AircraftAssembly =
+        serde_json::from_value(assembly_value.clone()).map_err(|e| e.to_string())?;
+    assembly.validate().map_err(|e| e.to_string())?;
+    Ok((assembly, assembly_value))
+}
+
+/// Builds every component of a project-relative assembly file into
+/// validated STL meshes under a project-relative output directory.
+/// Returns the cad build report. No mass is included: materials
+/// resolution lives in the CLI layer, not in MCP (see F10 spec §5).
+pub fn mcp_aircraft_build(
+    project_root: &Path,
+    assembly_rel: &str,
+    out_rel: &str,
+) -> Result<Value, String> {
+    let (_assembly, assembly_value) = load_project_assembly(project_root, assembly_rel)?;
+    let out_dir = resolve_project_script_path(project_root, out_rel)?;
+    let report = blackbird_cad::build_aircraft(&assembly_value, &out_dir)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&report).map_err(|e| e.to_string())
+}
+
+/// Lists the components of a project-relative assembly file by name.
+pub fn mcp_aircraft_list(project_root: &Path, assembly_rel: &str) -> Result<Value, String> {
+    let (assembly, _value) = load_project_assembly(project_root, assembly_rel)?;
+    let components: Vec<Value> = assembly
+        .components
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "kind": c.kind,
+                "material": c.material,
+                "params": c.params,
+            })
+        })
+        .collect();
+    Ok(json!(components))
 }
 
 pub fn mcp_script_check(
@@ -129,7 +184,9 @@ impl McpServer {
                     { "name": "run.results", "description": "Fetch completed run receipt & results by task_id" },
                     { "name": "run.cancel", "description": "Cancel a queued/running job by task_id" },
                     { "name": "script.check", "description": "Admission-check a Rune script without executing it" },
-                    { "name": "script.run", "description": "Submit a Rune script as an async task" }
+                    { "name": "script.run", "description": "Submit a Rune script as an async task" },
+                    { "name": "aircraft.build", "description": "Build every component of a project-relative aircraft assembly JSON into validated STL meshes (returns the build report; no mass — materials resolution is CLI-only)" },
+                    { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" }
                 ]
             })),
             "tools/call" => self.call_tool(&params),
@@ -186,6 +243,17 @@ impl McpServer {
                 });
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&sub).unwrap() }] }))
             }
+            "aircraft.build" => {
+                let assembly_path = args.get("assembly_path").and_then(|s| s.as_str()).ok_or("missing 'assembly_path'")?;
+                let out_dir = args.get("out_dir").and_then(|s| s.as_str()).ok_or("missing 'out_dir'")?;
+                let rep = mcp_aircraft_build(&self.project_root, assembly_path, out_dir)?;
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rep).unwrap() }] }))
+            }
+            "aircraft.list" => {
+                let assembly_path = args.get("assembly_path").and_then(|s| s.as_str()).ok_or("missing 'assembly_path'")?;
+                let list = mcp_aircraft_list(&self.project_root, assembly_path)?;
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&list).unwrap() }] }))
+            }
             other => Err(format!("unknown tool '{other}'")),
         }
     }
@@ -224,6 +292,69 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(completed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_list_includes_aircraft_tools() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_test_tools");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let list = srv.handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"aircraft.build"), "tools: {names:?}");
+        assert!(names.contains(&"aircraft.list"), "tools: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aircraft_list_dispatches_on_trainer_file() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_test_aircraft");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Copy the committed trainer assembly into the project dir.
+        let trainer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("cases")
+            .join("aircraft_trainer")
+            .join("aircraft.json");
+        std::fs::copy(&trainer, dir.join("aircraft.json")).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+
+        let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"aircraft.list","arguments":{"assembly_path":"aircraft.json"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&req).unwrap();
+        assert!(resp.get("error").is_none(), "response: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let list: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "main_wing",
+                "fuselage",
+                "nacelle_left",
+                "nacelle_right",
+                "engine_left",
+                "engine_right"
+            ],
+            "components: {names:?}"
+        );
+
+        // Absolute paths and `..` escapes are rejected, like script paths.
+        let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aircraft.list","arguments":{"assembly_path":"../outside.json"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&bad).unwrap();
+        assert!(resp.get("error").is_some(), "escape must fail: {resp}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

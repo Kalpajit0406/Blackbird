@@ -1,0 +1,627 @@
+use crate::{
+    build_fuselage, build_nacelle, build_wing, loft, validate_generated, write_stl, CadError,
+    EndCap, FuselageParams, NacelleParams, ValidatedMesh, WingParams,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::f64::consts::PI;
+use std::path::Path;
+
+/// One built component in the report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AircraftComponentReport {
+    /// Component name as given in the assembly.
+    pub name: String,
+    /// Component kind: "wing", "fuselage", "nacelle", or "engine".
+    pub kind: String,
+    /// Material label recorded in the assembly, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// File name written into out_dir, e.g. "main_wing.stl".
+    pub mesh_file: String,
+    /// File name written into out_dir, e.g. "main_wing.validation.json".
+    pub validation_file: String,
+    /// Volume from the validation report, in cubic metres.
+    pub volume_m3: f64,
+    /// "body" for wing/fuselage/nacelle, "housing" for a jet engine,
+    /// "housing+actuator-disk" for a propeller engine.
+    pub representation: String,
+    /// Present only for propeller engines: the thin actuator-disk mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actuator_disk: Option<ActuatorDiskReport>,
+}
+
+/// Report for the actuator-disk mesh of a propeller engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActuatorDiskReport {
+    /// File name written into out_dir, e.g. "engine_left.disk.stl".
+    pub mesh_file: String,
+    /// File name written into out_dir, e.g. "engine_left.disk.validation.json".
+    pub validation_file: String,
+    /// Volume from the validation report, in cubic metres.
+    pub volume_m3: f64,
+    /// Always "actuator-disk".
+    pub representation: String,
+}
+
+/// Report for a whole aircraft assembly build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AircraftBuildReport {
+    /// Assembly name as given in the assembly JSON.
+    pub assembly: String,
+    /// One report per built component, in assembly order.
+    pub components: Vec<AircraftComponentReport>,
+}
+
+/// Component as parsed from the assembly JSON.
+#[derive(Debug, Deserialize)]
+struct ComponentInput {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    material: Option<String>,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+/// Propeller parameters needed to build the actuator disk.
+#[derive(Debug, Deserialize)]
+struct PropellerDiskParams {
+    radius_m: f64,
+}
+
+/// Engine parameters as parsed from a component's params.
+#[derive(Debug, Deserialize)]
+struct EngineParams {
+    engine_kind: String,
+    housing: NacelleParams,
+    position: [f64; 3],
+    #[serde(default)]
+    propeller: Option<PropellerDiskParams>,
+    #[serde(default)]
+    jet: Option<serde_json::Value>,
+}
+
+/// Actuator-disk parameters recorded for the validation hash.
+#[derive(Debug, Serialize)]
+struct ActuatorDiskParams {
+    radius_m: f64,
+    thickness_m: f64,
+    center_m: [f64; 3],
+}
+
+/// Write a mesh and its validation report beside it.
+fn write_mesh_and_validation(mesh: &ValidatedMesh, mesh_path: &Path) -> Result<(), CadError> {
+    write_stl(mesh_path, mesh)?;
+    let validation_path = mesh_path.with_extension("validation.json");
+    let json = serde_json::to_string_pretty(&mesh.report).map_err(|e| {
+        CadError::InvalidBody(format!(
+            "could not serialize validation report for '{}': {}",
+            validation_path.display(),
+            e
+        ))
+    })?;
+    std::fs::write(&validation_path, json).map_err(|source| CadError::Io {
+        path: validation_path.display().to_string(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Build the flat actuator-disk mesh for a propeller engine.
+fn build_actuator_disk(radius_m: f64, position: [f64; 3]) -> Result<ValidatedMesh, CadError> {
+    let thickness_m = 0.02;
+    let half_thickness_m = thickness_m / 2.0;
+    let ring_points = 24usize;
+    let mut rings = Vec::with_capacity(2);
+    for x in [
+        position[0] - half_thickness_m,
+        position[0] + half_thickness_m,
+    ] {
+        let mut ring = Vec::with_capacity(ring_points);
+        for i in 0..ring_points {
+            let theta = 2.0 * PI * i as f64 / ring_points as f64;
+            ring.push([
+                x,
+                position[1] + radius_m * theta.cos(),
+                position[2] + radius_m * theta.sin(),
+            ]);
+        }
+        rings.push(ring);
+    }
+    let disk_params = ActuatorDiskParams {
+        radius_m,
+        thickness_m,
+        center_m: position,
+    };
+    let raw = loft(&rings, EndCap::Fan, EndCap::Fan);
+    validate_generated("actuator-disk", &disk_params, raw)
+}
+
+/// Build every component of an aircraft assembly into `out_dir`.
+pub fn build_aircraft(
+    assembly: &serde_json::Value,
+    out_dir: &Path,
+) -> Result<AircraftBuildReport, CadError> {
+    std::fs::create_dir_all(out_dir).map_err(|source| CadError::Io {
+        path: out_dir.display().to_string(),
+        source,
+    })?;
+
+    let assembly_name = match assembly.get("name").and_then(serde_json::Value::as_str) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => {
+            return Err(CadError::InvalidBody(
+                "assembly 'name' must be a non-empty string".to_string(),
+            ));
+        }
+    };
+    let component_values = match assembly
+        .get("components")
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(components) => components,
+        _ => {
+            return Err(CadError::InvalidBody(
+                "assembly 'components' must be an array".to_string(),
+            ));
+        }
+    };
+    if component_values.is_empty() {
+        return Err(CadError::InvalidBody(format!(
+            "aircraft assembly '{}' has no components",
+            assembly_name
+        )));
+    }
+
+    let mut seen = HashSet::new();
+    let mut inputs = Vec::with_capacity(component_values.len());
+    for (index, component_value) in component_values.iter().enumerate() {
+        let fallback_name = component_value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let component: ComponentInput =
+            serde_json::from_value(component_value.clone()).map_err(|e| {
+                if fallback_name.is_empty() {
+                    CadError::InvalidBody(format!(
+                        "component at index {}: invalid component: {}",
+                        index, e
+                    ))
+                } else {
+                    CadError::InvalidBody(format!(
+                        "component '{}': invalid component: {}",
+                        fallback_name, e
+                    ))
+                }
+            })?;
+        if component.name.is_empty() {
+            return Err(CadError::InvalidBody(
+                "component name must be a non-empty string".to_string(),
+            ));
+        }
+        if component.name.contains('/') || component.name.contains('\\') {
+            return Err(CadError::InvalidBody(format!(
+                "component '{}': name must not contain '/' or '\\'",
+                component.name
+            )));
+        }
+        if !seen.insert(component.name.clone()) {
+            return Err(CadError::InvalidBody(format!(
+                "duplicate component name '{}' in aircraft assembly '{}'",
+                component.name, assembly_name
+            )));
+        }
+        inputs.push(component);
+    }
+
+    let mut reports = Vec::with_capacity(inputs.len());
+    for component in inputs {
+        let built: ValidatedMesh;
+        let representation: String;
+        let mut disk_mesh: Option<ValidatedMesh> = None;
+
+        match component.kind.as_str() {
+            "wing" => {
+                let params: WingParams =
+                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                        CadError::InvalidBody(format!(
+                            "component '{}': bad wing parameters: {}",
+                            component.name, e
+                        ))
+                    })?;
+                built = build_wing(&params).map_err(|e| {
+                    CadError::InvalidBody(format!("component '{}': {}", component.name, e))
+                })?;
+                representation = "body".to_string();
+            }
+            "fuselage" => {
+                let params: FuselageParams =
+                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                        CadError::InvalidBody(format!(
+                            "component '{}': bad fuselage parameters: {}",
+                            component.name, e
+                        ))
+                    })?;
+                built = build_fuselage(&params).map_err(|e| {
+                    CadError::InvalidBody(format!("component '{}': {}", component.name, e))
+                })?;
+                representation = "body".to_string();
+            }
+            "nacelle" => {
+                let params: NacelleParams =
+                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                        CadError::InvalidBody(format!(
+                            "component '{}': bad nacelle parameters: {}",
+                            component.name, e
+                        ))
+                    })?;
+                built = build_nacelle(&params).map_err(|e| {
+                    CadError::InvalidBody(format!("component '{}': {}", component.name, e))
+                })?;
+                representation = "body".to_string();
+            }
+            "engine" => {
+                let params: EngineParams =
+                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                        CadError::InvalidBody(format!(
+                            "component '{}': bad engine parameters: {}",
+                            component.name, e
+                        ))
+                    })?;
+                let engine_kind = params.engine_kind;
+                let housing = params.housing;
+                let position = params.position;
+                let propeller = params.propeller;
+                let _ = params.jet;
+                built = build_nacelle(&housing).map_err(|e| {
+                    CadError::InvalidBody(format!("component '{}': {}", component.name, e))
+                })?;
+                match engine_kind.as_str() {
+                    "propeller" => {
+                        let propeller = propeller.ok_or_else(|| {
+                            CadError::InvalidBody(format!(
+                                "component '{}': propeller engine requires a 'propeller' block",
+                                component.name
+                            ))
+                        })?;
+                        disk_mesh = Some(
+                            build_actuator_disk(propeller.radius_m, position).map_err(|e| {
+                                CadError::InvalidBody(format!(
+                                    "component '{}': {}",
+                                    component.name, e
+                                ))
+                            })?,
+                        );
+                        representation = "housing+actuator-disk".to_string();
+                    }
+                    "jet" => {
+                        representation = "housing".to_string();
+                    }
+                    other => {
+                        return Err(CadError::InvalidBody(format!(
+                            "component '{}': unknown engine_kind '{}'; use propeller or jet",
+                            component.name, other
+                        )));
+                    }
+                }
+            }
+            other => {
+                return Err(CadError::InvalidBody(format!(
+                    "component '{}': unknown kind '{}'; use wing, fuselage, nacelle, or engine",
+                    component.name, other
+                )));
+            }
+        }
+
+        let mesh_file = format!("{}.stl", component.name);
+        let validation_file = format!("{}.validation.json", component.name);
+        write_mesh_and_validation(&built, &out_dir.join(&mesh_file))?;
+
+        let actuator_disk = match disk_mesh {
+            Some(disk) => {
+                let disk_mesh_file = format!("{}.disk.stl", component.name);
+                let disk_validation_file = format!("{}.disk.validation.json", component.name);
+                write_mesh_and_validation(&disk, &out_dir.join(&disk_mesh_file))?;
+                Some(ActuatorDiskReport {
+                    mesh_file: disk_mesh_file,
+                    validation_file: disk_validation_file,
+                    volume_m3: disk.report.volume_m3,
+                    representation: "actuator-disk".to_string(),
+                })
+            }
+            None => None,
+        };
+
+        reports.push(AircraftComponentReport {
+            name: component.name,
+            kind: component.kind,
+            material: component.material,
+            mesh_file,
+            validation_file,
+            volume_m3: built.report.volume_m3,
+            representation,
+            actuator_disk,
+        });
+    }
+
+    let report = AircraftBuildReport {
+        assembly: assembly_name,
+        components: reports,
+    };
+    let report_path = out_dir.join("aircraft.build.json");
+    let json = serde_json::to_string_pretty(&report).map_err(|e| {
+        CadError::InvalidBody(format!(
+            "could not serialize aircraft build report: {}",
+            e
+        ))
+    })?;
+    std::fs::write(&report_path, json).map_err(|source| CadError::Io {
+        path: report_path.display().to_string(),
+        source,
+    })?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("blackbird_cad_aircraft_{}", name));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn wing_params() -> serde_json::Value {
+        json!({
+            "span_m": 10.0,
+            "root_chord_m": 1.5,
+            "tip_chord_m": 1.0,
+            "thickness_ratio": 0.12,
+            "span_stations": 9,
+            "chord_points": 24
+        })
+    }
+
+    fn housing_params() -> serde_json::Value {
+        json!({
+            "length_m": 2.0,
+            "outer_radius_m": 0.6,
+            "inner_radius_m": 0.45,
+            "axial_stations": 6,
+            "radial_points": 24
+        })
+    }
+
+    #[test]
+    fn build_trainer_aircraft_writes_watertight_meshes() {
+        let dir = temp_dir("trainer");
+        let assembly = json!({
+            "name": "trainer",
+            "components": [
+                {
+                    "name": "main_wing",
+                    "kind": "wing",
+                    "material": "Al 7075-T6",
+                    "params": wing_params()
+                },
+                {
+                    "name": "fuselage",
+                    "kind": "fuselage",
+                    "material": "Al 6061-T6",
+                    "params": {
+                        "length_m": 6.0,
+                        "max_radius_m": 0.8,
+                        "axial_stations": 13,
+                        "radial_points": 24
+                    }
+                },
+                {
+                    "name": "nacelle_left",
+                    "kind": "nacelle",
+                    "params": housing_params()
+                },
+                {
+                    "name": "engine_left",
+                    "kind": "engine",
+                    "material": "Ti-6Al-4V",
+                    "params": {
+                        "engine_kind": "propeller",
+                        "housing": housing_params(),
+                        "position": [0.5, -2.5, 0.0],
+                        "propeller": { "radius_m": 0.45 }
+                    }
+                },
+                {
+                    "name": "engine_right",
+                    "kind": "engine",
+                    "params": {
+                        "engine_kind": "jet",
+                        "housing": housing_params(),
+                        "position": [0.5, 2.5, 0.0],
+                        "jet": { "thrust": 5000.0, "exhaust": 300.0 }
+                    }
+                }
+            ]
+        });
+
+        let report = build_aircraft(&assembly, &dir).unwrap();
+        assert_eq!(report.assembly, "trainer");
+        assert_eq!(report.components.len(), 5);
+
+        for component in &report.components {
+            assert!(
+                dir.join(&component.mesh_file).exists(),
+                "missing mesh {}",
+                component.mesh_file
+            );
+            assert!(
+                dir.join(&component.validation_file).exists(),
+                "missing validation {}",
+                component.validation_file
+            );
+            let validation_text =
+                std::fs::read_to_string(dir.join(&component.validation_file)).unwrap();
+            let validation: serde_json::Value =
+                serde_json::from_str(&validation_text).unwrap();
+            assert_eq!(validation["watertight"].as_bool(), Some(true));
+            assert_eq!(validation["valid_for_solver"].as_bool(), Some(true));
+            assert!(validation["volume_m3"].as_f64().unwrap_or(0.0) > 0.0);
+            assert!(component.volume_m3 > 0.0);
+        }
+
+        let propeller_engine = report
+            .components
+            .iter()
+            .find(|component| component.name == "engine_left")
+            .unwrap();
+        assert_eq!(propeller_engine.representation, "housing+actuator-disk");
+        let disk = propeller_engine.actuator_disk.as_ref().unwrap();
+        assert_eq!(disk.representation, "actuator-disk");
+        assert!(disk.volume_m3 > 0.0);
+        assert!(dir.join(&disk.mesh_file).exists());
+        let disk_validation_text =
+            std::fs::read_to_string(dir.join(&disk.validation_file)).unwrap();
+        let disk_validation: serde_json::Value =
+            serde_json::from_str(&disk_validation_text).unwrap();
+        assert_eq!(
+            disk_validation["normals_auto_flipped"].as_bool(),
+            Some(false)
+        );
+
+        let jet_engine = report
+            .components
+            .iter()
+            .find(|component| component.name == "engine_right")
+            .unwrap();
+        assert!(jet_engine.actuator_disk.is_none());
+        assert_eq!(jet_engine.representation, "housing");
+
+        let build_path = dir.join("aircraft.build.json");
+        assert!(build_path.exists());
+        let build_text = std::fs::read_to_string(build_path).unwrap();
+        let build_value: serde_json::Value = serde_json::from_str(&build_text).unwrap();
+        assert_eq!(build_value["assembly"].as_str(), Some("trainer"));
+    }
+
+    #[test]
+    fn build_aircraft_rejects_duplicate_names() {
+        let dir = temp_dir("duplicate");
+        let assembly = json!({
+            "name": "trainer",
+            "components": [
+                { "name": "wing", "kind": "wing", "params": wing_params() },
+                { "name": "wing", "kind": "wing", "params": wing_params() }
+            ]
+        });
+        let err = build_aircraft(&assembly, &dir).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("wing"), "error was: {}", message);
+        assert!(message.contains("duplicate"), "error was: {}", message);
+    }
+
+    #[test]
+    fn build_aircraft_rejects_unknown_kind() {
+        let dir = temp_dir("unknown_kind");
+        let assembly = json!({
+            "name": "trainer",
+            "components": [
+                { "name": "main_rotor", "kind": "rotor", "params": {} }
+            ]
+        });
+        let err = build_aircraft(&assembly, &dir).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("rotor"), "error was: {}", message);
+        assert!(
+            message.contains("unknown kind"),
+            "error was: {}",
+            message
+        );
+    }
+
+    #[test]
+    fn build_aircraft_rejects_empty_components() {
+        let dir = temp_dir("empty");
+        let assembly = json!({
+            "name": "trainer",
+            "components": []
+        });
+        let err = build_aircraft(&assembly, &dir).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("no components"),
+            "error was: {}",
+            message
+        );
+    }
+
+    #[test]
+    fn build_aircraft_rejects_bad_engine() {
+        let dir = temp_dir("bad_engine_propeller");
+        let assembly = json!({
+            "name": "trainer",
+            "components": [
+                {
+                    "name": "engine_left",
+                    "kind": "engine",
+                    "params": {
+                        "engine_kind": "propeller",
+                        "housing": housing_params(),
+                        "position": [0.5, -2.5, 0.0]
+                    }
+                }
+            ]
+        });
+        let err = build_aircraft(&assembly, &dir).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("engine_left"),
+            "error was: {}",
+            message
+        );
+
+        let dir = temp_dir("bad_engine_rocket");
+        let assembly = json!({
+            "name": "trainer",
+            "components": [
+                {
+                    "name": "bad_engine",
+                    "kind": "engine",
+                    "params": {
+                        "engine_kind": "rocket",
+                        "housing": housing_params(),
+                        "position": [0.5, 2.5, 0.0]
+                    }
+                }
+            ]
+        });
+        let err = build_aircraft(&assembly, &dir).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("rocket"), "error was: {}", message);
+    }
+
+    #[test]
+    fn build_aircraft_rejects_impossible_wing_numbers() {
+        let dir = temp_dir("impossible_wing");
+        let mut params = wing_params();
+        params["span_m"] = json!(-1.0);
+        let assembly = json!({
+            "name": "trainer",
+            "components": [
+                { "name": "main_wing", "kind": "wing", "params": params }
+            ]
+        });
+        let err = build_aircraft(&assembly, &dir).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("main_wing"),
+            "error was: {}",
+            message
+        );
+        assert!(matches!(err, CadError::InvalidBody(_)));
+    }
+}

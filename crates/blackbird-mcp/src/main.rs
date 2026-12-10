@@ -1,4 +1,4 @@
-//! MCP stdio server (`blackbird-mcp`) serving `run.*` and `script.*` tools.
+//! MCP stdio server (`blackbird-mcp`) serving `run.*`, `script.*`, and `aircraft.*` tools.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;

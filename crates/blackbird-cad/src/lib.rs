@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::info;
 
+pub mod assembly;
 pub mod step_brep;
+pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
 pub use step_brep::{
     BrepEditOp, StepConverter, build_brep_edit_script, edit_brep_external, import_step_external,
     validate_step_header,

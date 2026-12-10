@@ -128,7 +128,7 @@ blackbird-daemon   → core, solvers, gpu       (library only, no binary)
 blackbird-structures → core, cad
 blackbird-live     → core, gpu, solvers, structures
 blackbird-script   → core, daemon, data, solvers
-blackbird-mcp      → core, daemon, script
+blackbird-mcp      → core, cad, daemon, script
 blackbird-cli      → core, cad, solvers, gpu, data, script, structures, live
 blackbird-ui       → core, solvers, gpu, live, structures (GUI; excluded from headless/CI builds)
 ```
@@ -151,7 +151,7 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 |---|---|
 | `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
 | `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`) |
-| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `scene_run` (one run path), `stubs` (design-only traits) |
+| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + `lbm_d3q19.wgsl`) |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
 | `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets) |
@@ -217,7 +217,8 @@ Subcommands: `run <scene.json | script.rn> [--scene S] [--seed N]`,
 `polar --airfoil <4-digit code | UIUC .dat path> [--re 1e6] [--mach 0]
 [--ncrit 9] [--alpha-start -4] [--alpha-end 10] [--alpha-step 2]`,
 `scene validate <file>`, `cad validate <stl|ply|obj|3mf> --units <flag>` (required;
-units are never guessed), `script check|fmt <file.rn>`,
+units are never guessed), `aircraft build <assembly.json|scene.json> <out_dir> [--materials-dir <dir>]`,
+`aircraft list <assembly.json|scene.json>`, `aircraft test <scene.json>`, `script check|fmt <file.rn>`,
 `gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
 `tier` (detect the hardware tier, print the one-line banner to stderr and JSON to stdout),
 `weather --lat .. --lon .. [--out-dir data]`, `vlm`, `propwash`,
@@ -244,7 +245,8 @@ non-zero on the first blocker, naming its code (for example
 Tools: `run.submit`, `run.status`, `run.results`, `run.cancel` (backed by
 `PersistentJobQueue`, state at `.blackbird/jobs.json` under the project
 root) and `script.check`, `script.run` (task-based, returns `task_id`
-immediately). Script and scene paths are project-scoped:
+immediately) and `aircraft.build`, `aircraft.list` (build report carries
+no mass; materials resolution is CLI-only). Script and scene paths are project-scoped:
 `resolve_project_script_path` rejects absolute paths and `..` escapes.
 This is a hand-written dispatcher, not the `rmcp` crate, and there is no
 HTTP transport yet.
@@ -274,7 +276,10 @@ before `run` on a new script. Integration tests live in
   `{"kind":"uiuc_dat","path":...}`), `operating_point`
   (`angle_of_attack_deg`, `reynolds_number`, `mach`, `n_crit` default 9),
   `atmosphere`, `solver` (optional; default `panel_2d` and not written
-  to JSON, so old scene hashes do not change; see Section 15).
+  to JSON, so old scene hashes do not change; see Section 15),
+  `aircraft` (optional; a named parametric assembly — see the F10
+  paragraph under CAD below — not written when absent, so old scene
+  hashes do not change).
   Worked examples: `cases/naca0012_re1e6/`, `cases/naca2412_re1e6/`
   (each holds `case.blackbird.json` + `xfoil_ref.json`),
   `cases/wing_vlm_re1e6/scene.json`, `cases/naca0012_rans_re3e6/scene.json`.
@@ -320,6 +325,30 @@ before `run` on a new script. Integration tests live in
   [--params <json>]` writes the STL and `<name>.validation.json`.
   Impossible numbers fail with `CadError::InvalidBody`; nothing is
   guessed.
+- **Aircraft assembly (F10)**: `AircraftAssembly` in `blackbird-core`
+  (`aircraft.rs`) is a named assembly of parametric components
+  (wing / fuselage / nacelle / engine), each with an optional
+  materials-DB name; core validation is structural only (non-empty
+  unique names, params variant matches kind, engine carries the
+  matching numbers block). `build_aircraft` in `blackbird-cad`
+  (`assembly.rs`) builds each component with the C4 builders into
+  `<name>.stl` + `<name>.validation.json` plus `aircraft.build.json`;
+  an engine is its nacelle housing, and a propeller engine
+  additionally gets a thin actuator-disk mesh (flat cylinder, 0.02 m
+  thick, labelled `"actuator-disk"`) as the display representation —
+  never a real blade mesh. A jet engine is housing only; its thrust
+  is recorded data, there is no jet propwash solver. The scene
+  carries the assembly as an optional `aircraft` field (old scenes
+  parse unchanged and keep their hash); when present, `run_scene`
+  takes the VLM wing (and propeller engine, for propwash) from the
+  assembly, with the freestream derived as `V = Re * nu / MAC`.
+  CLI: `aircraft build <assembly.json|scene.json> <out_dir>`
+  (adds per-component mass from the materials DB),
+  `aircraft list`, `aircraft test`. MCP: `aircraft.build` /
+  `aircraft.list` (project-scoped paths; the build report carries no
+  mass — materials resolution is CLI-only). Reference aircraft:
+  `cases/aircraft_trainer/` (trainer: 10 m wing, 6 m fuselage, two
+  nacelles, two propeller engines).
 - **Mesh repair (opt-in, C3)**: `cad validate --repair` applies small
   fixes in memory only (`blackbird_cad::load_and_repair_mesh` with
   `RepairOptions`): merge exactly-equal duplicate points, drop

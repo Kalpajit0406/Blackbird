@@ -393,6 +393,7 @@ dependencies = [
 name = "blackbird-mcp"
 version = "0.1.0"
 dependencies = [
+ "blackbird-cad",
  "blackbird-core",
  "blackbird-daemon",
  "blackbird-script",

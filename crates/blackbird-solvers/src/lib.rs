@@ -4,6 +4,7 @@
 //! - Phase 0: Canonical verification suite (`verify`)
 //! - Phase 1–3: Trait stubs (`stubs`)
 
+pub mod aircraft;
 pub mod demo;
 pub mod gust;
 pub mod lbm;
@@ -17,6 +18,10 @@ pub mod unsteady;
 pub mod verify;
 pub mod vlm;
 
+pub use aircraft::{
+    AircraftSolverError, aircraft_to_propeller_config, aircraft_to_vlm_config,
+    assembly_freestream_m_s, assembly_mean_chord_m,
+};
 pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
 pub use gust::{DrydenConfig, DrydenGustFilter};
 pub use lbm::{LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille_cpu};

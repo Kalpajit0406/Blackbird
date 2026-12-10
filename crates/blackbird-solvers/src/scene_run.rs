@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::aircraft::{
+    aircraft_to_propeller_config, aircraft_to_vlm_config, assembly_freestream_m_s,
+    assembly_mean_chord_m,
+};
 use crate::neuralfoil::NeuralFoilSurrogate;
 use crate::panel_2d::{Panel2dConfig, solve_airfoil_2d};
 use crate::propulsion::{PropellerConfig, solve_propwash_vlm};
@@ -37,6 +41,8 @@ pub enum SceneRunError {
     ReadDat { path: String, source: std::io::Error },
     #[error("airfoil load failed: {0}")]
     Airfoil(String),
+    #[error("aircraft assembly error: {0}")]
+    Aircraft(String),
     #[error("panel_2d solve failed: {0}")]
     Panel(String),
     #[error("vlm solve failed: {0}")]
@@ -231,7 +237,19 @@ where
             (r, headline, 0.0)
         }
         SolverChoice::Vlm { wing } => {
-            let cfg = to_vlm_config(wing, scene);
+            // Precedence: an aircraft assembly wins over the inline
+            // wing config; the inline config is the fallback when
+            // there is no aircraft. (Preflight already blocks a
+            // vlm scene whose aircraft has no wing.)
+            let cfg = match &scene.aircraft {
+                Some(assembly) => aircraft_to_vlm_config(
+                    assembly,
+                    scene.operating_point.angle_of_attack_deg,
+                    scene.operating_point.mach,
+                )
+                .map_err(|e| SceneRunError::Aircraft(e.to_string()))?,
+                None => to_vlm_config(wing, scene),
+            };
             let res = solve_vlm_wing(&cfg).map_err(|e| SceneRunError::Vlm(e.to_string()))?;
             let headline = HeadlineCoefficients {
                 cl: res.cl,
@@ -245,8 +263,40 @@ where
             (r, headline, 0.0)
         }
         SolverChoice::Propwash { wing, propeller } => {
-            let wing_cfg = to_vlm_config(wing, scene);
-            let prop_cfg = to_propeller_config(propeller);
+            // Precedence: an aircraft assembly wins over the inline
+            // configs. The assembly freestream is derived from the
+            // scene Reynolds number, the atmosphere viscosity, and
+            // the wing mean chord (V = Re * nu / MAC); density comes
+            // from the atmosphere.
+            let (wing_cfg, prop_cfg) = match &scene.aircraft {
+                Some(assembly) => {
+                    let wing_cfg = aircraft_to_vlm_config(
+                        assembly,
+                        scene.operating_point.angle_of_attack_deg,
+                        scene.operating_point.mach,
+                    )
+                    .map_err(|e| SceneRunError::Aircraft(e.to_string()))?;
+                    let mac = assembly_mean_chord_m(assembly).ok_or_else(|| {
+                        SceneRunError::Aircraft(format!(
+                            "assembly '{}' has no wing: propwash needs a wing",
+                            assembly.name
+                        ))
+                    })?;
+                    let freestream = assembly_freestream_m_s(
+                        scene.operating_point.reynolds_number,
+                        atmo.kinematic_viscosity_m2_s,
+                        mac,
+                    );
+                    let prop_cfg = aircraft_to_propeller_config(
+                        assembly,
+                        freestream,
+                        atmo.density_kg_m3,
+                    )
+                    .map_err(|e| SceneRunError::Aircraft(e.to_string()))?;
+                    (wing_cfg, prop_cfg)
+                }
+                None => (to_vlm_config(wing, scene), to_propeller_config(propeller)),
+            };
             let res = solve_propwash_vlm(&prop_cfg, &wing_cfg);
             let headline = HeadlineCoefficients {
                 cl: res.propwash_cl,
@@ -460,6 +510,75 @@ mod tests {
         // Repeat run gives the same result hash.
         let out2 = run_scene(&scene, &root()).unwrap();
         assert_eq!(out.receipt.results_hash, out2.receipt.results_hash);
+    }
+
+    #[test]
+    fn dispatch_trainer_aircraft_vlm_matches_inline_wing() {
+        // The trainer scene carries the assembly; the inline scene
+        // below carries the same wing numbers directly. Same solver,
+        // same inputs: CL must match within 1e-9.
+        let raw = std::fs::read_to_string(root().join("cases/aircraft_trainer/scene.json"))
+            .unwrap();
+        let scene = CaseScene::from_json_str(&raw).unwrap();
+        assert_eq!(scene.aircraft.as_ref().unwrap().name, "trainer");
+        let out = run_scene(&scene, &root()).unwrap();
+        assert_eq!(out.receipt.solver, "vlm");
+
+        let inline = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"wing","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0},"solver":{"kind":"vlm","wing":{"span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"n_span":9,"n_chord":4}}}"#,
+        )
+        .unwrap();
+        let out_inline = run_scene(&inline, &root()).unwrap();
+        let cl_a = out.results["vlm"]["cl"].as_f64().unwrap();
+        let cl_b = out_inline.results["vlm"]["cl"].as_f64().unwrap();
+        assert!((cl_a - cl_b).abs() < 1e-9, "cl {cl_a} vs {cl_b}");
+    }
+
+    #[test]
+    fn dispatch_trainer_aircraft_propwash_runs() {
+        let raw = std::fs::read_to_string(root().join("cases/aircraft_trainer/scene_prop.json"))
+            .unwrap();
+        let scene = CaseScene::from_json_str(&raw).unwrap();
+        let out = run_scene(&scene, &root()).unwrap();
+        assert_eq!(out.receipt.solver, "propwash");
+        assert!(out.results["propwash"]["bemt"]["thrust_n"].as_f64().unwrap() > 0.0);
+        assert!(
+            out.results["propwash"]["propwash_cl"].as_f64().unwrap()
+                > out.results["propwash"]["clean_cl"].as_f64().unwrap()
+        );
+    }
+
+    #[test]
+    fn dispatch_jet_aircraft_propwash_errors_clearly() {
+        let raw = std::fs::read_to_string(root().join("cases/aircraft_trainer/scene_prop.json"))
+            .unwrap();
+        let mut scene = CaseScene::from_json_str(&raw).unwrap();
+        // Swap the first engine to a jet: propwash must refuse it.
+        let assembly = scene.aircraft.as_mut().unwrap();
+        for c in &mut assembly.components {
+            if c.name == "engine_left" {
+                if let blackbird_core::ComponentParams::Engine {
+                    engine_kind,
+                    propeller,
+                    jet,
+                    ..
+                } = &mut c.params
+                {
+                    *engine_kind = blackbird_core::EngineKind::Jet;
+                    *propeller = None;
+                    *jet = Some(blackbird_core::JetNumbers {
+                        thrust_n: 5000.0,
+                        exhaust_velocity_m_s: 300.0,
+                    });
+                }
+            }
+        }
+        let err = run_scene(&scene, &root()).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("propwash needs a propeller engine"),
+            "error was: {message}"
+        );
     }
 
     #[test]

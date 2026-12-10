@@ -6,22 +6,25 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use blackbird_cad::{
     BrepEditOp, CadUnits, FuselageParams, NacelleParams, RepairOptions, StepConverter, WingParams,
-    build_and_write_body, edit_brep_external, import_step_external, load_and_repair_mesh,
-    load_and_validate_mesh,
+    build_aircraft, build_and_write_body, edit_brep_external, import_step_external,
+    load_and_repair_mesh, load_and_validate_mesh,
 };
 use blackbird_core::scene::sha256_hex;
-use blackbird_core::{Airfoil, CaseScene, HardwareTier, Preferences, Project, VerifyGroup};
+use blackbird_core::{
+    AircraftAssembly, Airfoil, CaseScene, HardwareTier, Preferences, Project, VerifyGroup,
+};
 use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::verify::run_live_verification;
 use blackbird_live::{LiveFieldSnapshot, LiveStepper};
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
-    run_airfoil_gates, run_canonical_verification, run_scene_verification, solve_airfoil_2d,
-    NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
+    run_airfoil_gates, run_canonical_verification, run_scene, run_scene_verification,
+    solve_airfoil_2d, NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
 };
 use blackbird_structures::{
-    StructScene, preflight_struct_scene, run_struct_scene, run_structures_verification,
+    StructScene, load_material, preflight_struct_scene, run_struct_scene,
+    run_structures_verification,
     buckling::run_linear_buckling,
     fatigue::{FatigueScene, run_fatigue_analysis},
     fracture::{FractureScene, run_fracture_analysis},
@@ -101,6 +104,12 @@ enum Commands {
     Cad {
         #[command(subcommand)]
         action: CadCommands,
+    },
+    /// Aircraft component model: build, list, and test a named
+    /// parametric assembly (F10)
+    Aircraft {
+        #[command(subcommand)]
+        action: AircraftCommands,
     },
     /// Probe GPU adapter limits and test the 5.0 GB VRAM governor
     GpuInfo {
@@ -327,6 +336,33 @@ enum CadCommands {
 }
 
 #[derive(Subcommand)]
+enum AircraftCommands {
+    /// Build every component of an assembly into validated STL meshes
+    /// plus aircraft.build.json, resolving each component's material
+    /// to a mass (a missing material fails, naming the component)
+    Build {
+        /// Standalone assembly JSON or a scene JSON with an `aircraft` field
+        input: PathBuf,
+        /// Output directory for the STL meshes and aircraft.build.json
+        out_dir: PathBuf,
+        /// Materials directory; defaults to "materials" relative to the current directory
+        #[arg(long)]
+        materials_dir: Option<PathBuf>,
+    },
+    /// List the components of an assembly by name, with kind, material, and params
+    List {
+        /// Standalone assembly JSON or a scene JSON with an `aircraft` field
+        input: PathBuf,
+    },
+    /// Run a scene JSON (with an embedded aircraft) through run_scene
+    /// and print the receipt + headlines
+    Test {
+        /// Scene JSON file (must carry an `aircraft` field for assembly-derived runs)
+        scene_file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum ScriptCommands {
     /// Parse and validate a Rune script without executing it
     Check { script_file: PathBuf },
@@ -448,6 +484,15 @@ fn main() -> Result<()> {
                     tool_step,
                 },
         } => cmd_cad_edit(&in_step, &out_step, &op, value, tool_step.as_deref()),
+        Commands::Aircraft { action } => match action {
+            AircraftCommands::Build {
+                input,
+                out_dir,
+                materials_dir,
+            } => cmd_aircraft_build(&input, &out_dir, materials_dir.as_deref()),
+            AircraftCommands::List { input } => cmd_aircraft_list(&input),
+            AircraftCommands::Test { scene_file } => cmd_aircraft_test(&scene_file),
+        },
         Commands::GpuInfo {
             check_dims,
             bytes_per_cell,
@@ -937,6 +982,111 @@ fn cmd_cad_edit(
     Ok(())
 }
 
+/// Loads an aircraft assembly from a standalone assembly JSON file
+/// or from a scene JSON file carrying an `aircraft` field (a scene
+/// file is recognised by having both `case_name` and `aircraft`).
+/// The assembly is structurally validated before it is returned.
+fn load_assembly_file(path: &Path) -> Result<AircraftAssembly> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading assembly file {}", path.display()))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    let assembly_value = match value.get("aircraft") {
+        Some(aircraft) if value.get("case_name").is_some() => aircraft.clone(),
+        _ => value,
+    };
+    let assembly: AircraftAssembly = serde_json::from_value(assembly_value)
+        .with_context(|| format!("parsing aircraft assembly in {}", path.display()))?;
+    assembly
+        .validate()
+        .with_context(|| format!("invalid aircraft assembly in {}", path.display()))?;
+    Ok(assembly)
+}
+
+fn cmd_aircraft_build(
+    input: &Path,
+    out_dir: &Path,
+    materials_dir: Option<&Path>,
+) -> Result<()> {
+    let assembly = load_assembly_file(input)?;
+    let assembly_json = serde_json::to_value(&assembly)?;
+    let report = build_aircraft(&assembly_json, out_dir)?;
+
+    // Resolve each component's material to a mass. A missing material
+    // fails loudly, naming the component and the name — never guessed.
+    // Mass uses the body/housing volume only: the actuator disk of a
+    // propeller engine is a display representation, not a solid part.
+    let mut out = serde_json::to_value(&report)?;
+    let mut total_mass_kg = 0.0_f64;
+    let mut all_masses_known = true;
+    for (component, component_report) in assembly
+        .components
+        .iter()
+        .zip(out["components"].as_array_mut().expect("components array").iter_mut())
+    {
+        match &component.material {
+            Some(name) => {
+                let record = load_material(name, materials_dir).with_context(|| {
+                    format!(
+                        "component '{}': material '{}' not found",
+                        component.name, name
+                    )
+                })?;
+                let mass_kg = record.rho_kg_m3 * component_report["volume_m3"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+                total_mass_kg += mass_kg;
+                component_report["mass_kg"] = serde_json::json!(mass_kg);
+                component_report["material_density_kg_m3"] =
+                    serde_json::json!(record.rho_kg_m3);
+            }
+            None => {
+                all_masses_known = false;
+                component_report["mass_kg"] = serde_json::Value::Null;
+            }
+        }
+    }
+    out["total_mass_kg"] = serde_json::json!(total_mass_kg);
+    out["all_masses_known"] = serde_json::json!(all_masses_known);
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_aircraft_list(input: &Path) -> Result<()> {
+    let assembly = load_assembly_file(input)?;
+    let components: Vec<serde_json::Value> = assembly
+        .components
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "kind": c.kind,
+                "material": c.material,
+                "params": c.params,
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&components)?);
+    Ok(())
+}
+
+fn cmd_aircraft_test(scene_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading scene {}", scene_file.display()))?;
+    let scene = CaseScene::from_json_str(&raw)?;
+    let base_dir = scene_file
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let out = run_scene(&scene, &base_dir)?;
+    let output = serde_json::json!({
+        "receipt": out.receipt,
+        "results": out.results,
+    });
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
 fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
     let adapter = probe_gpu()?;
     let budget_check = if let Some(dims_str) = check_dims {
@@ -1140,15 +1290,18 @@ fn cmd_report() -> Result<()> {
         && plain.receipt.results_hash == with_ev.receipt.results_hash
         && ev_count == 4;
 
-    // Demo suite
-    let demo_suite = blackbird_solvers::run_demo_suite(&project_root, |_| {})?;
+    // Demo suite: reuse the run already inside the verify report
+    // (build_verify_report runs all groups including demo); running
+    // it again here would execute the 6 solvers twice.
+    let demo_suite = verify_report["demo_run"].clone();
+    let demo_all_passed = demo_suite["all_passed"].as_bool().unwrap_or(false);
 
     let realism_ok = mcr_passed
         && cl_max_0012_passed
         && cl_max_2412_passed
         && transition_all_passed
         && gust_match;
-    let report_all_green = verify_green && realism_ok && progress_passed && demo_suite.all_passed;
+    let report_all_green = verify_green && realism_ok && progress_passed && demo_all_passed;
 
     let out = serde_json::json!({
         "report_all_green": report_all_green,

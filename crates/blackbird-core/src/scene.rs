@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::aircraft::AircraftAssembly;
 use crate::atmosphere::AtmosphereCondition;
 
 pub const CURRENT_SCHEMA_VERSION: &str = "0.1.0";
@@ -302,6 +303,13 @@ pub struct CaseScene {
     pub atmosphere: AtmosphereCondition,
     #[serde(default, skip_serializing_if = "SolverChoice::is_panel_2d")]
     pub solver: SolverChoice,
+    /// Named parametric aircraft assembly (F10). Optional and not
+    /// written when absent, so old scenes parse unchanged and keep
+    /// their hash. When present and the solver is vlm/propwash, the
+    /// assembly wing (and propeller engine) win over the inline
+    /// solver config; see `blackbird-solvers::aircraft`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aircraft: Option<AircraftAssembly>,
 }
 
 impl CaseScene {
@@ -410,6 +418,30 @@ mod tests {
         // Hash equals hashing the same struct built the old way.
         let expected = sha256_hex(serde_json::to_vec(&s).unwrap().as_slice());
         assert_eq!(s.canonical_hash().unwrap(), expected);
+    }
+
+    #[test]
+    fn first_flight_hash_unchanged_by_aircraft_field() {
+        // The optional `aircraft` field must not change old hashes:
+        // this is the hash of the bundled first-flight template measured
+        // on main before the field existed (F10).
+        let s = CaseScene::first_flight_naca0012_scene().unwrap();
+        assert!(s.aircraft.is_none());
+        assert!(!serde_json::to_string(&s).unwrap().contains("\"aircraft\""));
+        assert_eq!(
+            s.canonical_hash().unwrap(),
+            "b991714ad7ea561a9ae3b39279afb8a2fa3fd99c4b66b493c336460da1576c88"
+        );
+    }
+
+    #[test]
+    fn scene_with_trainer_aircraft_parses() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"trainer","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"trainer","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]}}"#;
+        let s = CaseScene::from_json_str(raw).unwrap();
+        let aircraft = s.aircraft.as_ref().expect("aircraft present");
+        assert_eq!(aircraft.name, "trainer");
+        assert_eq!(aircraft.components.len(), 1);
+        assert!(serde_json::to_string(&s).unwrap().contains("\"aircraft\""));
     }
 
     #[test]

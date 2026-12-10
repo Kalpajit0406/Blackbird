@@ -1,0 +1,119 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "aircraft_trainer",
+  "operating_point": {
+    "angle_of_attack_deg": 5.0,
+    "reynolds_number": 1000000.0,
+    "mach": 0.0
+  },
+  "solver": {
+    "kind": "propwash"
+  },
+  "aircraft": {
+    "components": [
+      {
+        "kind": "wing",
+        "material": "Al 7075-T6",
+        "name": "main_wing",
+        "params": {
+          "chord_points": 24,
+          "kind": "wing",
+          "root_chord_m": 1.5,
+          "span_m": 10.0,
+          "span_stations": 9,
+          "thickness_ratio": 0.12,
+          "tip_chord_m": 1.0
+        }
+      },
+      {
+        "kind": "fuselage",
+        "material": "Al 6061-T6",
+        "name": "fuselage",
+        "params": {
+          "axial_stations": 13,
+          "kind": "fuselage",
+          "length_m": 6.0,
+          "max_radius_m": 0.8,
+          "radial_points": 24
+        }
+      },
+      {
+        "kind": "nacelle",
+        "name": "nacelle_left",
+        "params": {
+          "axial_stations": 6,
+          "inner_radius_m": 0.45,
+          "kind": "nacelle",
+          "length_m": 2.0,
+          "outer_radius_m": 0.6,
+          "radial_points": 24
+        }
+      },
+      {
+        "kind": "nacelle",
+        "name": "nacelle_right",
+        "params": {
+          "axial_stations": 6,
+          "inner_radius_m": 0.45,
+          "kind": "nacelle",
+          "length_m": 2.0,
+          "outer_radius_m": 0.6,
+          "radial_points": 24
+        }
+      },
+      {
+        "kind": "engine",
+        "material": "Ti-6Al-4V",
+        "name": "engine_left",
+        "params": {
+          "engine_kind": "propeller",
+          "housing": {
+            "axial_stations": 6,
+            "inner_radius_m": 0.45,
+            "length_m": 2.0,
+            "outer_radius_m": 0.6,
+            "radial_points": 24
+          },
+          "kind": "engine",
+          "position": [
+            0.5,
+            -2.5,
+            0.0
+          ],
+          "propeller": {
+            "num_blades": 2,
+            "radius_m": 0.45,
+            "rpm": 4500.0
+          }
+        }
+      },
+      {
+        "kind": "engine",
+        "material": "Ti-6Al-4V",
+        "name": "engine_right",
+        "params": {
+          "engine_kind": "propeller",
+          "housing": {
+            "axial_stations": 6,
+            "inner_radius_m": 0.45,
+            "length_m": 2.0,
+            "outer_radius_m": 0.6,
+            "radial_points": 24
+          },
+          "kind": "engine",
+          "position": [
+            0.5,
+            2.5,
+            0.0
+          ],
+          "propeller": {
+            "num_blades": 2,
+            "radius_m": 0.45,
+            "rpm": 4500.0
+          }
+        }
+      }
+    ],
+    "name": "trainer"
+  }
+}
