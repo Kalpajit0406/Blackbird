@@ -267,6 +267,8 @@ impl LiveStepper for CylinderLiveStepper {
                 ux: data.ux,
                 uy: data.uy,
                 q_crit,
+                particles: self.particles.clone(),
+                streaklines: self.streaklines.clone(),
             },
         })
     }
@@ -288,6 +290,44 @@ impl LiveStepper for CylinderLiveStepper {
                 }])
             }
             _ => Err(LiveError::UnsupportedParameter(format!("{upd:?}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LiveFieldSnapshot;
+
+    #[test]
+    fn cylinder_snapshot_carries_advected_tracers() {
+        // Same grid the live verify gate uses (verify.rs
+        // `verify_cylinder_re100_live`): 384x256x1, Re=100, u=0.05,
+        // 70 substeps, dt=0.01.
+        let mut stepper =
+            CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01).unwrap();
+        let out1 = stepper.step().unwrap();
+        let out2 = stepper.step().unwrap();
+        let particles1 = match &out1.field {
+            LiveFieldSnapshot::Flow2dSlice { particles, .. } => particles.clone(),
+            _ => panic!("expected Flow2dSlice"),
+        };
+        let (particles2, streaklines2) = match &out2.field {
+            LiveFieldSnapshot::Flow2dSlice {
+                particles,
+                streaklines,
+                ..
+            } => (particles.clone(), streaklines.clone()),
+            _ => panic!("expected Flow2dSlice"),
+        };
+        // Motion is real: particles advect with the solved field.
+        assert_ne!(particles1, particles2);
+        // The snapshot carries the stepper's own tracer state.
+        assert_eq!(particles2, stepper.particles);
+        assert_eq!(streaklines2, stepper.streaklines);
+        // Streakline cap enforced by the stepper (<= 200 pts each).
+        for line in &streaklines2 {
+            assert!(line.len() <= 200);
         }
     }
 }

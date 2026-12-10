@@ -65,6 +65,13 @@ pub enum LiveFieldSnapshot {
         ux: Vec<f64>,
         uy: Vec<f64>,
         q_crit: Vec<f64>,
+        /// Tracer particles advected by the solved field, lattice-index
+        /// coords [0..nx) x [0..ny). Present only for the cylinder stepper.
+        #[serde(default)]
+        particles: Vec<[f64; 2]>,
+        /// Streaklines injected from 8 upstream rake points, same coords.
+        #[serde(default)]
+        streaklines: Vec<Vec<[f64; 2]>>,
     },
     WingCp {
         vertices: Vec<[f64; 3]>,

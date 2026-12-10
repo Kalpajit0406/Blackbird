@@ -221,7 +221,7 @@ units are never guessed), `script check|fmt <file.rn>`,
 `gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
 `tier` (detect the hardware tier, print the one-line banner to stderr and JSON to stdout),
 `weather --lat .. --lon .. [--out-dir data]`, `vlm`, `propwash`,
-`lbm-bench [--dim 128] [--steps 40]`, `unsteady`, and `verify`.
+`lbm-bench [--dim 128] [--steps 40]`, `unsteady`, `live cylinder [--frames 3]`, and `verify`.
 
 `verify` is the gate harness. It runs three groups and prints one JSON
 report: the canonical suite (Poiseuille, Blasius, Ghia cavity); the
@@ -544,7 +544,7 @@ matching test.
 
 `crates/blackbird-live` provides the `LiveStepper` trait (`step()`, `apply_parameter_update()`), bounded `sync_channel` solver-to-UI transport, `LiveHandle`, and 10 verification gates (`live_all_green` in `blackbird verify`):
 - **L0**: `PoiseuilleLiveStepper` + `LiveHandle` (`Run/Pause/Step/Speed`) + deterministic mid-run BC log.
-- **L1**: `CylinderLiveStepper` (`blackbird-gpu::cylinder_lbm` WGSL + CPU Rayon fallback, `384x256x1` Re=100 vortex shedding, Strouhal, Q-criterion, LIC, particles, streaklines).
+- **L1**: `CylinderLiveStepper` (`blackbird-gpu::cylinder_lbm` WGSL + CPU Rayon fallback, `384x256x1` Re=100 vortex shedding, Strouhal, Q-criterion, LIC, particles, streaklines). The advected particles and streaklines are surfaced in the main viewport (`build_live_snapshot`, `Flow2dSlice` arm, under the streamlines toggle) and headlessly via `blackbird live cylinder`.
 - **L2**: `UvlmWingStepper` (precomputed `faer` bound-AIC LU, trailing-edge wake ring shedding & convection, live AoA & gust BCs).
 - **L3**: `NewmarkCantileverStepper` (constant-`dt` single `faer` LU factorization, live tip load BC) + `hertz_two_spheres_step`.
 - **L4**: `blackbird-ui` live mode selector (`Poiseuille`, `Cylinder GPU LBM`, `UVLM Wing`, `Newmark Cantilever`), value-BC sliders, restart-labelled mode/geometry switch, offscreen 4x MSAA + `Depth24Plus` Z-buffer, lit normal shading, `Viridis`/`Turbo`/`Blue-White-Red` colormaps, section clip plane, ground grid & axes triad, and permanent fidelity + real-time ratio banner.

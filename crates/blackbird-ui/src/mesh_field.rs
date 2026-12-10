@@ -532,6 +532,8 @@ pub fn build_live_snapshot(
             ux,
             uy,
             q_crit: _,
+            particles,
+            streaklines,
         } => {
             let nx = (*nx).max(2);
             let ny = (*ny).max(2);
@@ -575,6 +577,39 @@ pub fn build_live_snapshot(
                         let p1 = Vec3::new(x + vx * scale, y + vy * scale, 0.008);
                         push_segment(&mut stream_vertices, p0, p1, [1.0, 1.0, 1.0, 0.85]);
                     }
+                }
+            }
+            let to_display = |pt: [f64; 2]| -> Vec3 {
+                let px = pt[0].clamp(0.0, (nx - 1) as f64);
+                let py = pt[1].clamp(0.0, (ny - 1) as f64);
+                let x = (px as f32 / (nx - 1) as f32) * aspect;
+                let y = py as f32 / (ny - 1) as f32 - 0.5;
+                Vec3::new(x, y, 0.008)
+            };
+            for &p in particles {
+                let c = to_display(p);
+                push_ribbon_segment(
+                    &mut stream_vertices,
+                    Vec3::new(c.x - 0.008, c.y, 0.008),
+                    Vec3::new(c.x + 0.008, c.y, 0.008),
+                    [1.0, 1.0, 1.0, 0.9],
+                );
+                push_ribbon_segment(
+                    &mut stream_vertices,
+                    Vec3::new(c.x, c.y - 0.008, 0.008),
+                    Vec3::new(c.x, c.y + 0.008, 0.008),
+                    [1.0, 1.0, 1.0, 0.9],
+                );
+            }
+            for line in streaklines {
+                if line.len() < 2 {
+                    continue;
+                }
+                let n_pts = line.len().min(200);
+                for w in line[..n_pts].windows(2) {
+                    let p0 = to_display(w[0]);
+                    let p1 = to_display(w[1]);
+                    push_segment(&mut stream_vertices, p0, p1, [0.35, 0.85, 1.0, 0.7]);
                 }
             }
             let mut mesh_indices = Vec::with_capacity((nx - 1) * (ny - 1) * 6);
@@ -879,5 +914,53 @@ mod tests {
         assert!(!snap.mesh_vertices.is_empty());
         assert!(!snap.grid_vertices.is_empty());
         assert!((range.max_val - 24.0).abs() < 1e-3);
+    }
+
+    fn flow_slice_frame(particles: Vec<[f64; 2]>, streaklines: Vec<Vec<[f64; 2]>>) -> LiveFrame {
+        LiveFrame {
+            step_index: 1,
+            sim_time_s: 0.01,
+            wall_time_ms: 0.5,
+            fidelity_label: "test".to_string(),
+            bc_log: Vec::new(),
+            field: LiveFieldSnapshot::Flow2dSlice {
+                nx: 12,
+                ny: 8,
+                ux: vec![0.05; 12 * 8],
+                uy: vec![0.01; 12 * 8],
+                q_crit: vec![0.0; 12 * 8],
+                particles,
+                streaklines,
+            },
+        }
+    }
+
+    #[test]
+    fn live_flow_slice_renders_particles_and_streaklines() {
+        let frame = flow_slice_frame(
+            vec![[3.0, 4.0], [6.0, 2.0]],
+            vec![vec![[2.0, 4.0], [3.0, 4.0], [4.0, 4.0]]],
+        );
+        let (snap, _) = build_live_snapshot(1, &frame, ColorMap::Viridis);
+        assert!(!snap.stream_vertices.is_empty());
+        let bare = flow_slice_frame(Vec::new(), Vec::new());
+        let (bare_snap, _) = build_live_snapshot(1, &bare, ColorMap::Viridis);
+        assert!(
+            snap.stream_vertices.len() > bare_snap.stream_vertices.len(),
+            "tracers must add segments: {} vs bare {}",
+            snap.stream_vertices.len(),
+            bare_snap.stream_vertices.len()
+        );
+    }
+
+    #[test]
+    fn live_flow_slice_particles_move_between_frames() {
+        let a = flow_slice_frame(vec![[3.0, 4.0]], Vec::new());
+        let b = flow_slice_frame(vec![[5.0, 4.0]], Vec::new());
+        let (snap_a, _) = build_live_snapshot(1, &a, ColorMap::Viridis);
+        let (snap_b, _) = build_live_snapshot(1, &b, ColorMap::Viridis);
+        let pos_a: Vec<[f32; 3]> = snap_a.stream_vertices.iter().map(|v| v.pos).collect();
+        let pos_b: Vec<[f32; 3]> = snap_b.stream_vertices.iter().map(|v| v.pos).collect();
+        assert_ne!(pos_a, pos_b, "moved particles must move the rendered markers");
     }
 }

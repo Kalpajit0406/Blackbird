@@ -12,7 +12,9 @@ use blackbird_cad::{
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene, HardwareTier, Preferences, Project, VerifyGroup};
 use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
+use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::verify::run_live_verification;
+use blackbird_live::{LiveFieldSnapshot, LiveStepper};
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
     run_airfoil_gates, run_canonical_verification, run_scene_verification, solve_airfoil_2d,
@@ -170,6 +172,21 @@ enum Commands {
         /// List the verify groups and exit without running anything
         #[arg(long)]
         list_groups: bool,
+    },
+    /// Step a live solver headlessly and print one JSON frame per step
+    Live {
+        #[command(subcommand)]
+        action: LiveCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum LiveCommands {
+    /// Step the live Re=100 cylinder LBM stepper and print tracer frames
+    Cylinder {
+        /// Number of frames to step (clamped to 1..=10)
+        #[arg(long, default_value_t = 3)]
+        frames: usize,
     },
 }
 
@@ -514,7 +531,44 @@ fn main() -> Result<()> {
         Commands::Demo { progress } => cmd_demo(progress),
         Commands::Report => cmd_report(),
         Commands::Verify { group, list_groups } => cmd_verify(group.as_deref(), list_groups),
+        Commands::Live { action } => match action {
+            LiveCommands::Cylinder { frames } => cmd_live_cylinder(frames),
+        },
     }
+}
+
+fn cmd_live_cylinder(frames: usize) -> Result<()> {
+    // Same grid the live verify gate uses (blackbird-live `verify_cylinder_re100_live`):
+    // 384x256x1, Re=100, u=0.05, 70 substeps, dt=0.01. CPU Rayon fallback
+    // when no GPU adapter is present.
+    let mut stepper = CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .context("creating live cylinder stepper")?;
+    let frames = frames.clamp(1, 10);
+    for _ in 0..frames {
+        let out = stepper
+            .step()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("stepping live cylinder")?;
+        let (particles, streaklines) = match &out.field {
+            LiveFieldSnapshot::Flow2dSlice {
+                particles,
+                streaklines,
+                ..
+            } => (particles, streaklines),
+            _ => anyhow::bail!("live cylinder step did not return a Flow2dSlice"),
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "step_index": out.step_index,
+                "sim_time_s": out.sim_time_s,
+                "particles": particles,
+                "streaklines": streaklines,
+            }))?
+        );
+    }
+    Ok(())
 }
 
 fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64, progress: bool) -> Result<()> {
