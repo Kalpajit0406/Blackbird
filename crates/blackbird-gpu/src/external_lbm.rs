@@ -46,6 +46,12 @@ pub struct ExternalLbmResult {
     pub cd: f64,
     pub cl: f64,
     pub cs: f64,
+    /// Lattice torque about the grid centre (Job 4, r x F momentum exchange).
+    #[serde(default)]
+    pub torque_lbm: [f64; 3],
+    /// Lattice force totals (Job 4; cd/cl/cs are these over q_dyn).
+    #[serde(default)]
+    pub force_lbm: [f64; 3],
     pub solid_cells: usize,
     pub elapsed_ms: f64,
     pub mlups: f64,
@@ -226,6 +232,7 @@ pub fn solve_external_lbm_3d(
     let mut fy_total = 0.0_f64;
     let mut fz_total = 0.0_f64;
 
+    let mut last_step_forces: Vec<[f32; 3]> = Vec::new();
     for s in 0..steps {
         let (f_in, _f_out) = if s % 2 == 0 { (&f_a, &mut f_b) } else { (&f_b, &mut f_a) };
         let step_forces: Vec<[f32; 3]> = (0..n_cells)
@@ -382,7 +389,8 @@ pub fn solve_external_lbm_3d(
         });
 
         if s + 1 == steps {
-            for f in &step_forces {
+            last_step_forces = step_forces;
+            for f in &last_step_forces {
                 fx_total += f[0] as f64;
                 fy_total += f[1] as f64;
                 fz_total += f[2] as f64;
@@ -393,6 +401,15 @@ pub fn solve_external_lbm_3d(
     let q_dyn = 0.5 * u_inlet * u_inlet * ref_area_cells.max(1.0);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mlups = (n_cells as f64 * steps as f64) / (elapsed_ms * 1000.0);
+    // Job 4 torque about the grid centre from the final-step force field.
+    // step_forces are per-cell (fx, fy, fz) in the same layout as the GPU
+    // force buffer (vec4 with speed in w); rebuild that layout here.
+    let center = [(nx as f64 - 1.0) * 0.5, (ny as f64 - 1.0) * 0.5, (nz as f64 - 1.0) * 0.5];
+    let field4: Vec<[f32; 4]> = last_step_forces
+        .iter()
+        .map(|f| [f[0], f[1], f[2], 0.0])
+        .collect();
+    let (_f4, torque_lbm) = crate::job4_forces::totals_from_force_field(&field4, nx, ny, center);
     Ok(ExternalLbmResult {
         backend: "cpu_rayon".to_string(),
         nx,
@@ -403,6 +420,8 @@ pub fn solve_external_lbm_3d(
         cd: fx_total / q_dyn,
         cl: fy_total / q_dyn,
         cs: fz_total / q_dyn,
+        torque_lbm,
+        force_lbm: [fx_total, fy_total, fz_total],
         solid_cells: grid.solid_count,
         elapsed_ms,
         mlups,
@@ -607,17 +626,13 @@ fn try_solve_gpu(
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
     let mapped = slice.get_mapped_range().expect("mapped force range");
-    let force_vals: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-    let mut fx_total = 0.0_f64;
-    let mut fy_total = 0.0_f64;
-    let mut fz_total = 0.0_f64;
-    for f in force_vals {
-        fx_total += f[0] as f64;
-        fy_total += f[1] as f64;
-        fz_total += f[2] as f64;
-    }
+    let force_vals: Vec<[f32; 4]> = bytemuck::cast_slice(&mapped).to_vec();
     drop(mapped);
     read_buf.unmap();
+    let center = [(nx as f64 - 1.0) * 0.5, (ny as f64 - 1.0) * 0.5, (nz as f64 - 1.0) * 0.5];
+    let (force_lbm, torque_lbm) =
+        crate::job4_forces::totals_from_force_field(&force_vals, nx, ny, center);
+    let (fx_total, fy_total, fz_total) = (force_lbm[0], force_lbm[1], force_lbm[2]);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mlups = (n_cells as f64 * steps as f64) / (elapsed_ms * 1000.0);
@@ -632,6 +647,8 @@ fn try_solve_gpu(
         cd: fx_total / q_dyn,
         cl: fy_total / q_dyn,
         cs: fz_total / q_dyn,
+        torque_lbm,
+        force_lbm,
         solid_cells: grid.solid_count,
         elapsed_ms,
         mlups,
