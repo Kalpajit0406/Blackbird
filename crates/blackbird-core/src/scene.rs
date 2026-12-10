@@ -290,6 +290,32 @@ fn default_ncrit() -> f64 {
     9.0
 }
 
+/// Size field for Gmsh meshing. Only `uniform` exists in this slice.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MeshSizeField {
+    Uniform {
+        h_max: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        h_min: Option<f64>,
+    },
+}
+
+/// One named Gmsh physical group declared in the scene.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MeshPhysicalGroup {
+    pub name: String,
+    pub dimension: u8,
+}
+
+/// Mesh contract spec for a scene (F11). Optional; absent in old scenes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MeshSpec {
+    pub size_field: MeshSizeField,
+    #[serde(default)]
+    pub physical_groups: Vec<MeshPhysicalGroup>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CaseScene {
     pub schema_version: String,
@@ -310,6 +336,10 @@ pub struct CaseScene {
     /// solver config; see `blackbird-solvers::aircraft`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aircraft: Option<AircraftAssembly>,
+    /// Mesh contract spec (F11). Optional and not written when absent,
+    /// so old scenes parse unchanged and keep their hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshSpec>,
 }
 
 impl CaseScene {
@@ -512,5 +542,33 @@ mod tests {
             SolverChoice::demo_eligible_solver_names(),
             vec!["panel_2d", "vlm", "propwash", "unsteady", "rans", "lbm_poiseuille_cpu"]
         );
+    }
+
+    #[test]
+    fn scene_mesh_spec_parses_and_round_trips() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"mesh_box","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]}}"#;
+        let s = CaseScene::from_json_str(raw).unwrap();
+        let mesh = s.mesh.as_ref().expect("mesh present");
+        match &mesh.size_field {
+            MeshSizeField::Uniform { h_max, h_min } => {
+                assert_eq!(*h_max, 0.5);
+                assert!(h_min.is_none());
+            }
+        }
+        assert_eq!(mesh.physical_groups.len(), 1);
+        assert_eq!(mesh.physical_groups[0].name, "solid");
+        assert_eq!(mesh.physical_groups[0].dimension, 3);
+        let out = serde_json::to_string(&s).unwrap();
+        let s2 = CaseScene::from_json_str(&out).unwrap();
+        assert_eq!(s.canonical_hash().unwrap(), s2.canonical_hash().unwrap());
+    }
+
+    #[test]
+    fn scene_without_mesh_still_parses_and_hashes_stable() {
+        let old = r#"{"schema_version":"0.1.0","case_name":"naca0012","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#;
+        let s = CaseScene::from_json_str(old).unwrap();
+        assert!(s.mesh.is_none());
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(!out.contains("\"mesh\""), "absent mesh must not serialize: {out}");
     }
 }

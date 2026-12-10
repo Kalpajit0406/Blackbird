@@ -24,8 +24,8 @@ use blackbird_solvers::{
     solve_airfoil_2d, NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
 };
 use blackbird_structures::{
-    StructScene, load_material, preflight_struct_scene, run_struct_scene,
-    run_structures_verification,
+    StructScene, generate_mesh, load_gmsh_msh2, load_material, physical_groups_of,
+    preflight_struct_scene, run_struct_scene, run_structures_verification,
     buckling::run_linear_buckling,
     fatigue::{FatigueScene, run_fatigue_analysis},
     fracture::{FractureScene, run_fracture_analysis},
@@ -116,6 +116,12 @@ enum Commands {
     Aircraft {
         #[command(subcommand)]
         action: AircraftCommands,
+    },
+    /// Mesh contract: generate, inspect, and validate a Gmsh .msh
+    /// from a scene mesh spec (F11)
+    Mesh {
+        #[command(subcommand)]
+        action: MeshCommands,
     },
     /// Probe GPU adapter limits and test the 5.0 GB VRAM governor
     GpuInfo {
@@ -382,6 +388,32 @@ enum AircraftCommands {
 }
 
 #[derive(Subcommand)]
+enum MeshCommands {
+    /// Generate case.geo + case.msh from a scene's `mesh` spec via
+    /// external Gmsh and print the MeshReceipt as pretty JSON
+    Generate {
+        /// Scene JSON file carrying a `mesh` field
+        #[arg(long)]
+        scene: PathBuf,
+        /// Output directory for case.geo and case.msh
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Parse a Gmsh .msh (v2.2) file and print node/element counts
+    /// plus physical groups as pretty JSON
+    Info {
+        /// Path to the .msh file
+        file: PathBuf,
+    },
+    /// Exit 0 iff the .msh file parses and is non-empty (nodes > 0,
+    /// elements > 0); else a named error on stderr and non-zero exit
+    Validate {
+        /// Path to the .msh file
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum ScriptCommands {
     /// Parse and validate a Rune script without executing it
     Check { script_file: PathBuf },
@@ -519,6 +551,11 @@ fn main() -> Result<()> {
             }
             AircraftCommands::List { input } => cmd_aircraft_list(&input),
             AircraftCommands::Test { scene_file } => cmd_aircraft_test(&scene_file),
+        },
+        Commands::Mesh { action } => match action {
+            MeshCommands::Generate { scene, out } => cmd_mesh_generate(&scene, &out),
+            MeshCommands::Info { file } => cmd_mesh_info(&file),
+            MeshCommands::Validate { file } => cmd_mesh_validate(&file),
         },
         Commands::GpuInfo {
             check_dims,
@@ -1027,6 +1064,67 @@ fn cmd_cad_edit(
             "in_step": in_step.display().to_string(),
             "out_step": out_step.display().to_string(),
             "op": op_str,
+        }))?
+    );
+    Ok(())
+}
+
+fn cmd_mesh_generate(scene_file: &Path, out_dir: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading scene {}", scene_file.display()))?;
+    let scene = CaseScene::from_json_str(&raw)?;
+    let spec = scene.mesh.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "scene '{}' has no 'mesh' field; add one, e.g. \"mesh\": {{\"size_field\": {{\"kind\": \"uniform\", \"h_max\": 0.5}}, \"physical_groups\": [{{\"name\": \"solid\", \"dimension\": 3}}]}}",
+            scene_file.display()
+        )
+    })?;
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("creating output directory {}", out_dir.display()))?;
+    let geo_path = out_dir.join("case.geo");
+    let msh_path = out_dir.join("case.msh");
+    let (_mesh, receipt) = generate_mesh(spec, &geo_path, &msh_path)
+        .with_context(|| format!("generating mesh from scene {}", scene_file.display()))?;
+    if let Some(warning) = &receipt.version_mismatch_warning {
+        eprintln!("warning: {warning}");
+    }
+    println!("{}", serde_json::to_string_pretty(&receipt)?);
+    Ok(())
+}
+
+fn cmd_mesh_info(msh_file: &Path) -> Result<()> {
+    let mesh = load_gmsh_msh2(msh_file)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "file": msh_file.display().to_string(),
+            "format": "msh2",
+            "node_count": mesh.nodes.len(),
+            "element_count": mesh.elements.len(),
+            "physical_groups": physical_groups_of(&mesh),
+        }))?
+    );
+    Ok(())
+}
+
+fn cmd_mesh_validate(msh_file: &Path) -> Result<()> {
+    let mesh = load_gmsh_msh2(msh_file)?;
+    if mesh.nodes.is_empty() || mesh.elements.is_empty() {
+        anyhow::bail!(
+            "mesh '{}' is empty: {} nodes, {} elements",
+            msh_file.display(),
+            mesh.nodes.len(),
+            mesh.elements.len()
+        );
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "valid": true,
+            "file": msh_file.display().to_string(),
+            "node_count": mesh.nodes.len(),
+            "element_count": mesh.elements.len(),
+            "physical_groups": physical_groups_of(&mesh),
         }))?
     );
     Ok(())

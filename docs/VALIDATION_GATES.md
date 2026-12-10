@@ -43,6 +43,11 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
 - Missing `source` or `source_version == "unknown"` is not a failure but is reported per entry as `provenance_complete: false`.
 - Known discrepancy recorded in the manifest, not hidden: the NACA 2412 repo table disagrees with the AirfoilTools `xf-naca2412-il-1000000` polar at some alphas (alpha 6 Cd 0.008 repo vs 0.00945 AirfoilTools; alpha 4 Cl 0.682 repo vs 0.7153 AirfoilTools). The gates pass against the repo tables today; the values are not "fixed" in this slice — that is a separate decision for the user.
 
+## Measured today: Mesh contract (F11, in `blackbird mesh` + unit/integration tests)
+- Scene `mesh` spec (`size_field` uniform `h_max`, `physical_groups`) parses and round-trips; scenes without `mesh` still parse and keep their hash (first-flight hash `b991714a…` unchanged).
+- Box case, Gmsh 4.12.1 on this Linux VM (`/usr/bin/gmsh`), scene `{"size_field": {"kind": "uniform", "h_max": 0.5}, "physical_groups": [{"name": "solid", "dimension": 3}]}` → `case.geo` (`Box(1) = {0,0,0,1,1,1}`, `Physical Volume("solid") = {1}`, `Mesh.CharacteristicLengthMax = 0.5`) → `case.msh` v2.2: **341 nodes, 1140 elements, physical group `solid`** (receipt: runtime version `4.12.1` = pinned `4.12.1`, no mismatch warning).
+- `blackbird mesh info` / `mesh validate` on the produced `.msh` agree (341 / 1140 / `["solid"]`, exit 0); `mesh generate` on a scene without a `mesh` field fails naming the fix; a `.msh` with the declared group stripped reports no physical groups, and the generate-path group check fails naming the missing group (unit tamper test).
+
 ## Measured today: Phase 1 Closing Gates (`blackbird report`, Dell 2026-12-10)
 Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU`, Windows MSVC, release):
 - **Tier detection (`tier_all_green = true`)**: `discrete_gpu`, 5,000 MB governor ceiling, FP16 yes, deterministic one-line banner (`blackbird tier` / `blackbird-ui`).

@@ -35,7 +35,8 @@ pub use reference_data::{
 };
 pub use scene::{sha256_hex, AirfoilSource};
 pub use scene::{
-    CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, OperatingPoint, PropellerParams,
-    RansModelChoice, RansParams, RunReceipt, SceneError, SolverChoice, UnsteadyParams, WingConfig,
+    CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup, MeshSizeField,
+    MeshSpec, OperatingPoint, PropellerParams, RansModelChoice, RansParams, RunReceipt,
+    SceneError, SolverChoice, UnsteadyParams, WingConfig,
 };
 pub use verify_groups::VerifyGroup;

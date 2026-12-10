@@ -24,8 +24,10 @@ pub mod verify;
 
 pub use material::{Appearance, MaterialError, MaterialRecord, list_materials, load_material};
 pub use mesh::{
-    ElementKind, ElementRecord, MeshError, MeshValidationReport, StructMesh, generate_hex8_box,
-    load_gmsh_msh2, parse_gmsh_msh2, run_gmsh_external,
+    ElementKind, ElementRecord, MeshError, MeshReceipt, MeshValidationReport, StructMesh,
+    GMSH_PINNED_VERSION, generate_box_geo, generate_hex8_box, generate_mesh, gmsh_version,
+    load_gmsh_msh2, parse_gmsh_msh2, physical_groups_of, run_gmsh_external,
+    verify_physical_groups,
 };
 pub use preflight::preflight_struct_scene;
 pub use recover::{

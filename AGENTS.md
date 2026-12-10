@@ -213,7 +213,9 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   and Menter k-ω SST (default), `faer` pressure correction. The mesh is
   built in code (`build_3d_separated_mesh`); there is no Gmsh/CGNS import
   and no SIMPLE loop on a general unstructured mesh yet. Do not quote its
-  drag numbers against DPW data.
+  drag numbers against DPW data. (F11 mesh contract — scene `mesh` spec +
+  `blackbird mesh generate/info/validate`, pinned Gmsh 4.12.1, recorded
+  argv/version — is the first step toward S1 mesh import; see Section 8.)
 - **`stubs.rs`** — three design-only traits (`VortexLatticeSolver`,
   `LatticeBoltzmannSolver`, `FiniteVolumeRansSolver`) that return only a
   tier name. Real code lives in the modules above; the traits are unused
@@ -229,7 +231,7 @@ Subcommands: `run <scene.json | script.rn> [--scene S] [--seed N]`,
 [--ncrit 9] [--alpha-start -4] [--alpha-end 10] [--alpha-step 2]`,
 `scene validate <file>`, `cad validate <stl|ply|obj|3mf> --units <flag>` (required;
 units are never guessed), `aircraft build <assembly.json|scene.json> <out_dir> [--materials-dir <dir>]`,
-`aircraft list <assembly.json|scene.json>`, `aircraft test <scene.json>`, `script check|fmt <file.rn>`,
+`aircraft list <assembly.json|scene.json>`, `aircraft test <scene.json>`, `mesh generate --scene <scene.json> --out <dir>` (scene `mesh` spec → `case.geo` + `case.msh` via external Gmsh, prints the `MeshReceipt`), `mesh info <file.msh>`, `mesh validate <file.msh>`, `script check|fmt <file.rn>`,
 `gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
 `tier` (detect the hardware tier, print the one-line banner to stderr and JSON to stdout),
 `weather --lat .. --lon .. [--out-dir data]`, `vlm [--avl <file>] [--span ..] [--chord ..] [--alpha ..] [--mach ..] [--ground-height ..]` (`--avl` imports an AVL `.avl` geometry file and solves its first lifting surface; conflicts with `--span`/`--chord`), `propwash`,
@@ -297,6 +299,27 @@ before `run` on a new script. Integration tests live in
   (each holds `case.blackbird.json` + `xfoil_ref.json`),
   `cases/wing_vlm_re1e6/scene.json`, `cases/naca0012_rans_re3e6/scene.json`.
   Bundled first scene: `crates/blackbird-core/templates/first_flight_naca0012.json`.
+- **Mesh contract (F11)**: a scene may carry an optional `mesh` field
+  (`MeshSpec` in `blackbird-core::scene`, not written when absent, so
+  old scenes parse unchanged and keep their hash): `size_field`
+  (`{"kind": "uniform", "h_max": f64, "h_min": f64 (optional)}` — the
+  only kind in this slice) plus `physical_groups`
+  (`[{"name": String, "dimension": u8}]`). `blackbird-structures::mesh`
+  owns the run side: `generate_box_geo` writes the unit-box `.geo`
+  (`Box(1) = {0,0,0,1,1,1}`, one `Physical Volume("<name>") = {1};`
+  line per dimension-3 group, `Mesh.CharacteristicLengthMax = <h_max>`),
+  `generate_mesh` runs external Gmsh (`gmsh <geo> -3 -format msh2 -o
+  <out.msh>`, never linked) via the existing `run_gmsh_external`,
+  parses the output back with `parse_gmsh_msh2`, and fails loudly if
+  a declared physical group is missing from the `.msh`. The
+  `MeshReceipt` records the exact `gmsh` argv, the runtime
+  `gmsh --version` output, the pinned version
+  (`GMSH_PINNED_VERSION = "4.12.1"`, the version verified on the Linux
+  VM), the `.geo`/`.msh` paths, format `msh2`, node/element counts,
+  and the physical groups found; a runtime version different from the
+  pinned one is a warning in the receipt (and on stderr), never a
+  failure. Box case measured on this VM: 341 nodes, 1140 elements,
+  physical group `solid` (see `docs/VALIDATION_GATES.md`).
 - **Preflight** (`blackbird_core::preflight`): blockers stop a run before
   any solve. Codes: `missing_airfoil` (panel scene, no airfoil),
   `bad_reynolds` (not positive or not finite), `bad_mach` (outside

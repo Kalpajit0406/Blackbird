@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use blackbird_cad::ValidatedMesh;
+use blackbird_core::scene::{MeshPhysicalGroup, MeshSpec};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -471,9 +472,185 @@ pub fn load_gmsh_msh2(path: &Path) -> Result<StructMesh, MeshError> {
     parse_gmsh_msh2(&raw)
 }
 
+/// Gmsh version verified on the Linux VM; a different installed version
+/// is a warning, never a failure.
+pub const GMSH_PINNED_VERSION: &str = "4.12.1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MeshReceipt {
+    /// Exact argv run (including "gmsh" as argv[0]).
+    pub gmsh_argv: Vec<String>,
+    /// `gmsh --version` output as actually run.
+    pub gmsh_runtime_version: String,
+    /// Always `GMSH_PINNED_VERSION`.
+    pub gmsh_pinned_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_mismatch_warning: Option<String>,
+    pub geo_path: String,
+    pub msh_path: String,
+    /// Always `"msh2"`.
+    pub format: String,
+    pub node_count: usize,
+    pub element_count: usize,
+    /// Sorted, deduplicated physical groups found in the mesh.
+    pub physical_groups: Vec<String>,
+}
+
+/// Runs `gmsh --version` via the external Gmsh process.
+pub fn gmsh_version() -> Result<String, MeshError> {
+    let output = Command::new("gmsh")
+        .arg("--version")
+        .output()
+        .map_err(|e| MeshError::GmshUnavailable(e.to_string()))?;
+
+    if !output.status.success() {
+        return Err(MeshError::GmshFailed {
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty() {
+        return Ok(trimmed.to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stderr).trim().to_string())
+}
+
+/// Generates the `.geo` text for a unit box from the scene mesh spec.
+pub fn generate_box_geo(spec: &MeshSpec) -> Result<String, MeshError> {
+    use blackbird_core::scene::MeshSizeField;
+
+    let (h_max, h_min) = match &spec.size_field {
+        MeshSizeField::Uniform { h_max, h_min } => (*h_max, *h_min),
+    };
+
+    if !h_max.is_finite() || h_max <= 0.0 {
+        return Err(MeshError::InvalidMesh(format!(
+            "invalid h_max {h_max}: must be finite and > 0"
+        )));
+    }
+    if let Some(h_min_value) = h_min {
+        if !h_min_value.is_finite() || h_min_value <= 0.0 || h_min_value > h_max {
+            return Err(MeshError::InvalidMesh(format!(
+                "invalid h_min {h_min_value}: must be finite, > 0, and <= h_max {h_max}"
+            )));
+        }
+    }
+    for group in &spec.physical_groups {
+        if group.dimension != 3 {
+            return Err(MeshError::InvalidMesh(format!(
+                "physical group {:?} has dimension {}: only dimension-3 physical groups are supported by the box generator",
+                group.name, group.dimension
+            )));
+        }
+    }
+
+    let mut geo = String::new();
+    geo.push_str("SetFactory(\"OpenCASCADE\");\n");
+    geo.push_str("Box(1) = {0, 0, 0, 1, 1, 1};\n");
+    for group in &spec.physical_groups {
+        geo.push_str(&format!("Physical Volume(\"{}\") = {{1}};\n", group.name));
+    }
+    geo.push_str(&format!("Mesh.CharacteristicLengthMax = {h_max};\n"));
+    if let Some(h_min_value) = h_min {
+        geo.push_str(&format!("Mesh.CharacteristicLengthMin = {h_min_value};\n"));
+    }
+    Ok(geo)
+}
+
+/// Returns the sorted, deduplicated `physical_tag` values present on any element.
+pub fn physical_groups_of(mesh: &StructMesh) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for element in &mesh.elements {
+        if let Some(tag) = &element.physical_tag {
+            if !groups.contains(tag) {
+                groups.push(tag.clone());
+            }
+        }
+    }
+    groups.sort();
+    groups.dedup();
+    groups
+}
+
+/// Checks that every declared physical group appears in the mesh.
+pub fn verify_physical_groups(
+    mesh: &StructMesh,
+    declared: &[MeshPhysicalGroup],
+) -> Result<(), MeshError> {
+    let found = physical_groups_of(mesh);
+    for group in declared {
+        if !found.iter().any(|name| name == &group.name) {
+            return Err(MeshError::InvalidMesh(format!(
+                "declared physical group {:?} (dimension {}) not found in mesh; groups actually found: {:?}",
+                group.name, group.dimension, found
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// End-to-end mesh contract: writes the box `.geo`, runs external Gmsh,
+/// parses the `.msh2` output back, verifies physical groups, and returns
+/// the mesh together with a receipt recording how it was produced.
+pub fn generate_mesh(
+    spec: &MeshSpec,
+    geo_path: &Path,
+    out_msh: &Path,
+) -> Result<(StructMesh, MeshReceipt), MeshError> {
+    let geo_text = generate_box_geo(spec)?;
+    std::fs::write(geo_path, &geo_text).map_err(|source| MeshError::Io {
+        path: geo_path.display().to_string(),
+        source,
+    })?;
+
+    let gmsh_runtime_version = gmsh_version()?;
+
+    let gmsh_argv = vec![
+        "gmsh".to_string(),
+        geo_path.display().to_string(),
+        "-3".to_string(),
+        "-format".to_string(),
+        "msh2".to_string(),
+        "-o".to_string(),
+        out_msh.display().to_string(),
+    ];
+    run_gmsh_external(geo_path, out_msh, 3)?;
+
+    let mesh = load_gmsh_msh2(out_msh)?;
+    verify_physical_groups(&mesh, &spec.physical_groups)?;
+
+    let version_mismatch_warning = if gmsh_runtime_version != GMSH_PINNED_VERSION {
+        Some(format!(
+            "gmsh runtime version '{gmsh_runtime_version}' does not match pinned version '{GMSH_PINNED_VERSION}'"
+        ))
+    } else {
+        None
+    };
+
+    let receipt = MeshReceipt {
+        gmsh_argv,
+        gmsh_runtime_version,
+        gmsh_pinned_version: GMSH_PINNED_VERSION.to_string(),
+        version_mismatch_warning,
+        geo_path: geo_path.display().to_string(),
+        msh_path: out_msh.display().to_string(),
+        format: "msh2".to_string(),
+        node_count: mesh.nodes.len(),
+        element_count: mesh.elements.len(),
+        physical_groups: physical_groups_of(&mesh),
+    };
+
+    Ok((mesh, receipt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use blackbird_core::scene::MeshSizeField;
 
     #[test]
     fn generates_and_validates_hex8_box() {
@@ -510,5 +687,149 @@ $EndElements
         assert_eq!(mesh.nodes.len(), 4);
         assert_eq!(mesh.elements.len(), 2);
         assert_eq!(mesh.elements[0].physical_tag.as_deref(), Some("plate"));
+    }
+
+    #[test]
+    fn box_geo_contains_h_max_and_physical_lines() {
+        let spec = MeshSpec {
+            size_field: MeshSizeField::Uniform {
+                h_max: 0.5,
+                h_min: None,
+            },
+            physical_groups: vec![MeshPhysicalGroup {
+                name: "solid".to_string(),
+                dimension: 3,
+            }],
+        };
+        let geo = generate_box_geo(&spec).unwrap();
+        assert!(geo.contains("Box(1) = {0, 0, 0, 1, 1, 1}"));
+        assert!(geo.contains("Physical Volume(\"solid\") = {1}"));
+        assert!(geo.contains("Mesh.CharacteristicLengthMax = 0.5"));
+    }
+
+    #[test]
+    fn box_geo_rejects_non_volume_group() {
+        let spec = MeshSpec {
+            size_field: MeshSizeField::Uniform {
+                h_max: 0.5,
+                h_min: None,
+            },
+            physical_groups: vec![MeshPhysicalGroup {
+                name: "wall".to_string(),
+                dimension: 2,
+            }],
+        };
+        let err = generate_box_geo(&spec).unwrap_err();
+        assert!(err.to_string().contains("wall"));
+    }
+
+    #[test]
+    fn box_geo_rejects_nonpositive_h_max() {
+        let spec = MeshSpec {
+            size_field: MeshSizeField::Uniform {
+                h_max: 0.0,
+                h_min: None,
+            },
+            physical_groups: vec![MeshPhysicalGroup {
+                name: "solid".to_string(),
+                dimension: 3,
+            }],
+        };
+        assert!(generate_box_geo(&spec).is_err());
+    }
+
+    #[test]
+    fn mesh_receipt_serializes_with_argv_and_version() {
+        let receipt = MeshReceipt {
+            gmsh_argv: vec![
+                "gmsh".to_string(),
+                "case.geo".to_string(),
+                "-3".to_string(),
+                "-format".to_string(),
+                "msh2".to_string(),
+                "-o".to_string(),
+                "case.msh".to_string(),
+            ],
+            gmsh_runtime_version: "4.12.1".to_string(),
+            gmsh_pinned_version: "4.12.1".to_string(),
+            version_mismatch_warning: None,
+            geo_path: "case.geo".to_string(),
+            msh_path: "case.msh".to_string(),
+            format: "msh2".to_string(),
+            node_count: 341,
+            element_count: 1140,
+            physical_groups: vec!["solid".to_string()],
+        };
+        let json = serde_json::to_string_pretty(&receipt).unwrap();
+        assert!(json.contains("\"gmsh\""));
+        assert!(json.contains("\"4.12.1\""));
+        assert!(json.contains("\"msh2\""));
+        assert!(json.contains("341"));
+    }
+
+    #[test]
+    fn verify_physical_groups_reports_missing_group_by_name() {
+        let sample = "\
+$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$PhysicalNames
+1
+2 10 \"plate\"
+$EndPhysicalNames
+$Nodes
+4
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 1.0 1.0 0.0
+4 0.0 1.0 0.0
+$EndNodes
+$Elements
+2
+1 2 2 10 1 1 2 3
+2 2 2 10 1 1 3 4
+$EndElements
+";
+        let mesh = parse_gmsh_msh2(sample).unwrap();
+        let declared = vec![MeshPhysicalGroup {
+            name: "solid".to_string(),
+            dimension: 3,
+        }];
+        let err = verify_physical_groups(&mesh, &declared).unwrap_err();
+        assert!(err.to_string().contains("solid"));
+    }
+
+    #[test]
+    fn generate_mesh_box_end_to_end_with_real_gmsh() {
+        match std::process::Command::new("gmsh").arg("--version").output() {
+            Ok(_) => {}
+            Err(_) => {
+                eprintln!("skipping generate_mesh integration test: gmsh not installed");
+                return;
+            }
+        }
+        let spec = MeshSpec {
+            size_field: MeshSizeField::Uniform {
+                h_max: 0.5,
+                h_min: None,
+            },
+            physical_groups: vec![MeshPhysicalGroup {
+                name: "solid".to_string(),
+                dimension: 3,
+            }],
+        };
+        let dir = std::env::temp_dir()
+            .join(format!("blackbird_mesh_contract_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mesh, receipt) =
+            generate_mesh(&spec, &dir.join("case.geo"), &dir.join("case.msh")).unwrap();
+        assert!(!mesh.nodes.is_empty());
+        assert!(!mesh.elements.is_empty());
+        assert!(receipt.physical_groups.contains(&"solid".to_string()));
+        assert_eq!(receipt.gmsh_pinned_version.as_str(), GMSH_PINNED_VERSION);
+        assert!(!receipt.gmsh_runtime_version.is_empty());
+        assert_eq!(receipt.format.as_str(), "msh2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
