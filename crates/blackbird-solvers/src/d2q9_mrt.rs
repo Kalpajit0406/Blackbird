@@ -11,7 +11,6 @@
 //! solver and compares the profile to the parabola, then checks that the
 //! recovered viscosity matches the shear rate.
 
-use rayon::prelude::*;
 
 /// D2Q9 velocity set: (cx, cy) and weight/moment rows.
 pub const D2Q9_CX: [i32; 9] = [0, 1, -1, 0, 0, 1, -1, 1, -1];
