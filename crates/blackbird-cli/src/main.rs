@@ -10,7 +10,7 @@ use blackbird_cad::{
     load_and_validate_mesh,
 };
 use blackbird_core::scene::sha256_hex;
-use blackbird_core::{Airfoil, CaseScene, HardwareTier, Project};
+use blackbird_core::{Airfoil, CaseScene, HardwareTier, Preferences, Project};
 use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::verify::run_live_verification;
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
@@ -84,6 +84,11 @@ enum Commands {
     Project {
         #[command(subcommand)]
         action: ProjectCommands,
+    },
+    /// Read or change persisted preferences
+    Prefs {
+        #[command(subcommand)]
+        action: PrefsCommands,
     },
     /// CAD validation operations
     Cad {
@@ -211,6 +216,20 @@ enum ProjectCommands {
     },
     /// Validate a project file and print its summary
     Load { project_file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum PrefsCommands {
+    /// Print the effective preferences plus the preferences file path
+    Show,
+    /// Set one preference key to a value and save
+    Set {
+        /// Preference key: units, default_colormap, default_live_mode,
+        /// default_project_dir, log_verbosity
+        key: String,
+        /// New value for the key
+        value: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -357,6 +376,10 @@ fn main() -> Result<()> {
         Commands::Project {
             action: ProjectCommands::Load { project_file },
         } => cmd_project_load(&project_file),
+        Commands::Prefs { action } => match action {
+            PrefsCommands::Show => cmd_prefs_show(),
+            PrefsCommands::Set { key, value } => cmd_prefs_set(&key, &value),
+        },
         Commands::Cad {
             action:
                 CadCommands::Validate {
@@ -674,6 +697,32 @@ fn cmd_project_load(project_file: &Path) -> Result<()> {
     let report = Project::load(project_file)?;
     let summary = report.project.summary(&report.missing_runs)?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn cmd_prefs_show() -> Result<()> {
+    let (prefs, warning) = Preferences::load();
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    let out = serde_json::json!({
+        "preferences": prefs,
+        "path": Preferences::path().display().to_string(),
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_prefs_set(key: &str, value: &str) -> Result<()> {
+    let (mut prefs, warning) = Preferences::load();
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    prefs
+        .set(key, value)
+        .with_context(|| format!("setting preference '{key}'"))?;
+    prefs.save()?;
+    println!("{}", serde_json::to_string_pretty(&prefs)?);
     Ok(())
 }
 

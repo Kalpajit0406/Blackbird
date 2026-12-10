@@ -153,6 +153,9 @@ impl Project {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), ProjectError> {
+        if self.project_name.trim().is_empty() {
+            return Err(ProjectError::EmptyProjectName);
+        }
         let parent_dir = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -287,6 +290,34 @@ mod tests {
         assert_eq!(loaded.project.settings.units, "imperial");
         assert_eq!(loaded.project.settings.default_colormap, "turbo");
         assert_eq!(loaded.project.settings.log_verbosity, "debug");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn save_rejects_empty_project_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            "save_rejects_empty_project_name"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let project = Project::new("   ", scene);
+        let path = dir.join("project.blackbird.json");
+        let err = project
+            .save(&path)
+            .expect_err("empty project_name must be rejected at save");
+        assert!(
+            matches!(err, ProjectError::EmptyProjectName),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !path.exists(),
+            "save must not write anything for an empty project_name"
+        );
 
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }

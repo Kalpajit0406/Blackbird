@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use blackbird_core::{Airfoil, CaseScene, Project, RunReceipt, UiState};
+use blackbird_core::{Airfoil, CaseScene, Preferences, Project, RunReceipt, UiState, Units};
 use blackbird_gpu::{probe_gpu, tier_banner};
 use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::poiseuille::PoiseuilleLiveStepper;
@@ -217,6 +217,12 @@ struct BlackbirdApp {
     project_path_text: String,
     /// Open project dialog, if any.
     project_dialog: Option<ProjectDialogMode>,
+    /// The persisted preferences loaded at startup.
+    preferences: Preferences,
+    /// Settings window open, if any.
+    settings_dialog: bool,
+    /// Draft edited in the Settings window; saved on Save.
+    settings_draft: Preferences,
     /// Live solver handle (Phase L0-L4).
     /// The chosen mode shown in the selector, and the mode the
     /// live solver actually runs. The selector writes the first.
@@ -273,6 +279,23 @@ impl BlackbirdApp {
         let tier_banner_text = probe_gpu()
             .map(|r| tier_banner(&r))
             .unwrap_or_else(|e| format!("Tier: cpu_fallback - probe failed ({e})"));
+        let (preferences, prefs_warning) = Preferences::load();
+        let colormap = colormap_from_project_str(&preferences.default_colormap)
+            .unwrap_or(ColorMap::Viridis);
+        // The startup live mode follows the preferences default
+        // ("poiseuille" on fresh preferences), not the old hardcoded
+        // `LiveSimMode::UvlmWing`.
+        let live_mode = live_mode_from_project_str(&preferences.default_live_mode)
+            .unwrap_or(LiveSimMode::UvlmWing);
+        let project_dir = preferences.default_project_dir.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| ".".to_string())
+        });
+        let project_path_text = PathBuf::from(project_dir)
+            .join("project.blackbird.json")
+            .display()
+            .to_string();
         let (snap, demo_scene) = first_flight_snapshot();
         let mut app = Self {
             run: None,
@@ -289,7 +312,7 @@ impl BlackbirdApp {
             flat_shading: false,
             clip_enabled: false,
             clip_z: 0.0,
-            colormap: ColorMap::Viridis,
+            colormap,
             scalar_range: ScalarRange {
                 label: "Cp".to_string(),
                 min_val: -1.5,
@@ -308,9 +331,12 @@ impl BlackbirdApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            project_path_text: String::new(),
+            project_path_text,
             project_dialog: None,
-            live_mode: LiveSimMode::UvlmWing,
+            preferences: preferences.clone(),
+            settings_dialog: false,
+            settings_draft: preferences,
+            live_mode,
             live_active_mode: None,
             live_handle: None,
             live_running: false,
@@ -333,6 +359,10 @@ impl BlackbirdApp {
             demo_status: String::new(),
             demo_result: None,
         };
+
+        if let Some(warning) = prefs_warning {
+            app.logs.push(warning);
+        }
 
         if let Some(path) = &run_path {
             app.open_run_file(path);
@@ -437,6 +467,7 @@ impl BlackbirdApp {
                     self.logs
                         .push(format!("Project warning: run file missing: {missing}"));
                 }
+                self.project_path_text = path.display().to_string();
             }
             Err(e) => {
                 self.logs
@@ -457,6 +488,7 @@ impl BlackbirdApp {
                     project.project_name,
                     path.display()
                 ));
+                self.project_path_text = path.display().to_string();
             }
             Err(e) => {
                 self.logs
@@ -817,6 +849,13 @@ impl eframe::App for BlackbirdApp {
                         ui.close();
                     }
                 });
+                ui.menu_button("Settings", |ui| {
+                    if ui.button("Preferences...").clicked() {
+                        self.settings_draft = self.preferences.clone();
+                        self.settings_dialog = true;
+                        ui.close();
+                    }
+                });
             });
         });
 
@@ -849,6 +888,102 @@ impl eframe::App for BlackbirdApp {
                 ProjectDialogMode::Open => self.open_project_file(&path),
                 ProjectDialogMode::Save => self.save_project_file(&path),
             }
+        }
+
+        // Settings window: one control per preference field.
+        if self.settings_dialog {
+            egui::Window::new("Preferences").show(ui, |ui| {
+                egui::ComboBox::from_label("Units")
+                    .selected_text(match self.settings_draft.units {
+                        Units::Si => "si",
+                        Units::Imperial => "imperial",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings_draft.units, Units::Si, "si");
+                        ui.selectable_value(
+                            &mut self.settings_draft.units,
+                            Units::Imperial,
+                            "imperial",
+                        );
+                    });
+                egui::ComboBox::from_label("Default colormap")
+                    .selected_text(self.settings_draft.default_colormap.clone())
+                    .show_ui(ui, |ui| {
+                        for name in ["viridis", "turbo", "blue_white_red"] {
+                            ui.selectable_value(
+                                &mut self.settings_draft.default_colormap,
+                                name.to_string(),
+                                name,
+                            );
+                        }
+                    });
+                egui::ComboBox::from_label("Default live mode")
+                    .selected_text(self.settings_draft.default_live_mode.clone())
+                    .show_ui(ui, |ui| {
+                        for name in ["poiseuille", "cylinder", "uvlm", "newmark", "none"] {
+                            ui.selectable_value(
+                                &mut self.settings_draft.default_live_mode,
+                                name.to_string(),
+                                name,
+                            );
+                        }
+                    });
+                ui.label("Default project directory (empty = current directory):");
+                let mut project_dir = self
+                    .settings_draft
+                    .default_project_dir
+                    .clone()
+                    .unwrap_or_default();
+                if ui.text_edit_singleline(&mut project_dir).changed() {
+                    self.settings_draft.default_project_dir = if project_dir.trim().is_empty() {
+                        None
+                    } else {
+                        Some(project_dir.trim().to_string())
+                    };
+                }
+                egui::ComboBox::from_label("Log verbosity")
+                    .selected_text(self.settings_draft.log_verbosity.clone())
+                    .show_ui(ui, |ui| {
+                        for name in ["error", "warn", "info", "debug", "trace"] {
+                            ui.selectable_value(
+                                &mut self.settings_draft.log_verbosity,
+                                name.to_string(),
+                                name,
+                            );
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        self.preferences = self.settings_draft.clone();
+                        match self.preferences.save() {
+                            Ok(()) => {
+                                self.logs.push("Saved preferences.".to_string());
+                            }
+                            Err(e) => {
+                                self.logs
+                                    .push(format!("Could not save preferences: {e}"));
+                            }
+                        }
+                        if let Some(cm) =
+                            colormap_from_project_str(&self.preferences.default_colormap)
+                        {
+                            self.colormap = cm;
+                        }
+                        if let Some(mode) =
+                            live_mode_from_project_str(&self.preferences.default_live_mode)
+                        {
+                            self.live_mode = mode;
+                        }
+                        self.settings_dialog = false;
+                    }
+                    if ui.button("Reset to Defaults").clicked() {
+                        self.settings_draft = Preferences::default();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.settings_dialog = false;
+                    }
+                });
+            });
         }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
@@ -1442,6 +1577,9 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         run_path_text: String::new(),
         project_path_text: String::new(),
         project_dialog: None,
+        preferences: Preferences::default(),
+        settings_dialog: false,
+        settings_draft: Preferences::default(),
         live_mode: LiveSimMode::UvlmWing,
         live_active_mode: None,
         live_handle: None,

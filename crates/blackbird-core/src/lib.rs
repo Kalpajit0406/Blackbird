@@ -8,6 +8,7 @@ pub mod airfoil;
 pub mod atmosphere;
 pub mod governor;
 pub mod preflight;
+pub mod preferences;
 pub mod project;
 pub mod scene;
 
@@ -18,6 +19,7 @@ pub use preflight::{preflight, PreflightIssue, PreflightReport};
 pub use project::{
     Project, ProjectError, ProjectLoadReport, ProjectRunRef, ProjectSettings, UiState,
 };
+pub use preferences::{Preferences, PreferencesError, Units};
 pub use scene::{sha256_hex, AirfoilSource};
 pub use scene::{
     CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, OperatingPoint, PropellerParams,
