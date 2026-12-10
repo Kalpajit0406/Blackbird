@@ -28,6 +28,7 @@ pub use job4_mesh::sphere_mesh;
 pub use job7_geometry::{
     marching_cubes_mesh, mesh_signed_volume, mesh_total_area, voxelize_mesh_gpu,
 };
+pub use job5_particles::{q_criterion_2d, q_isosurface_cells};
 pub use verify::verify_tier;
 
 use std::future::Future;
