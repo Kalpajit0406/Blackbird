@@ -7,10 +7,27 @@
 
 pub mod cylinder_lbm;
 pub mod external_lbm;
+pub mod job4_forces;
+pub mod job4_mesh;
+pub mod job4_moving;
+pub mod job4_units;
+pub mod job5_blocked;
+pub mod job5_particles;
+pub mod job6_scale;
+pub mod job7_geometry;
 pub mod lbm;
 pub mod verify;
 pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData};
-pub use lbm::{LbmGpuBenchResult, run_lbm_gpu_bench, run_lbm_gpu_bench_with_mode};
+pub use lbm::{
+    LbmCase, LbmCheckpoint, LbmCollision, LbmFieldResult, LbmGpuBenchResult, TRT_MAGIC_LAMBDA,
+    run_lbm_case, run_lbm_case_checkpointed, run_lbm_case_from_checkpoint, run_lbm_gpu_bench,
+    run_lbm_gpu_bench_opts, run_lbm_gpu_bench_with_mode, trt_collide_pair, trt_omega_minus,
+};
+pub use external_lbm::voxelize_mesh_to_grid;
+pub use job4_mesh::sphere_mesh;
+pub use job7_geometry::{
+    marching_cubes_mesh, mesh_signed_volume, mesh_total_area, voxelize_mesh_gpu,
+};
 pub use verify::verify_tier;
 
 use std::future::Future;
