@@ -371,6 +371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blackbird-emag"
+version = "0.1.0"
+dependencies = [
+ "faer",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "blackbird-gpu"
 version = "0.1.0"
 dependencies = [
@@ -412,6 +421,15 @@ dependencies = [
  "blackbird-solvers",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "blackbird-opt"
+version = "0.1.0"
+dependencies = [
+ "faer",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

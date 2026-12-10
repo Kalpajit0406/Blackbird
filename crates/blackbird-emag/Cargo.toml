@@ -1,0 +1,10 @@
+[package]
+name = "blackbird-emag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+faer.workspace = true
+serde.workspace = true
+thiserror.workspace = true

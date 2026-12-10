@@ -4,8 +4,10 @@
 //! - Phase 0: Canonical verification suite (`verify`)
 //! - Phase 1–3: Trait stubs (`stubs`)
 
+pub mod acoustics;
 pub mod aircraft;
 pub mod avl;
+pub mod cht;
 pub mod demo;
 pub mod gust;
 pub mod lbm;
