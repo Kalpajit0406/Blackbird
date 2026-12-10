@@ -8,9 +8,11 @@ pub mod acoustics;
 pub mod aircraft;
 pub mod avl;
 pub mod cht;
+pub mod d2q9_mrt;
 pub mod demo;
 pub mod gust;
 pub mod lbm;
+pub mod mrt_run;
 pub mod neuralfoil;
 pub mod panel_2d;
 pub mod propulsion;
@@ -32,7 +34,12 @@ pub use avl::{
 };
 pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
 pub use gust::{DrydenConfig, DrydenGustFilter};
+pub use d2q9_mrt::{
+    d2q9_weights, mrt_rates, mrt_viscosity, poiseuille_profile, poiseuille_umax,
+    run_d2q9_channel,
+};
 pub use lbm::{LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille_cpu};
+pub use mrt_run::run_mrt_channel;
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
 pub use propulsion::{BemtResult, PropellerConfig, PropwashWingResult, solve_bemt_actuator_disk, solve_propwash_vlm};
