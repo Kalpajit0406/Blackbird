@@ -7,6 +7,7 @@ members = [
     "crates/blackbird-solvers",
     "crates/blackbird-live",
     "crates/blackbird-gpu",
+    "crates/blackbird-cluster",
     "crates/blackbird-data",
     "crates/blackbird-daemon",
     "crates/blackbird-mcp",

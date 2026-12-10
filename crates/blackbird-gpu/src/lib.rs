@@ -63,7 +63,7 @@ pub struct GpuAdapterReport {
     pub candidates: Vec<AdapterCandidate>,
 }
 
-fn block_on_ready<F: Future>(mut fut: F) -> F::Output {
+pub fn block_on_ready<F: Future>(mut fut: F) -> F::Output {
     fn noop(_: *const ()) {}
     fn clone(p: *const ()) -> RawWaker {
         RawWaker::new(p, &VTABLE)

@@ -324,6 +324,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blackbird-cluster"
+version = "0.1.0"
+dependencies = [
+ "blackbird-core",
+ "blackbird-gpu",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wgpu 31.0.1",
+]
+
+[[package]]
 name = "blackbird-core"
 version = "0.1.0"
 dependencies = [
