@@ -391,6 +391,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "stl_io",
  "thiserror 2.0.21",
  "tracing",
  "wgpu 31.0.1",
