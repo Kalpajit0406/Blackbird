@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::aircraft::AircraftAssembly;
 use crate::atmosphere::AtmosphereCondition;
+use crate::named_selection::{MaterialAssignment, NamedSelection};
 
 pub const CURRENT_SCHEMA_VERSION: &str = "0.1.0";
 
@@ -340,6 +341,14 @@ pub struct CaseScene {
     /// so old scenes parse unchanged and keep their hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshSpec>,
+    /// Named selections (F12). Optional in the JSON sense: absent or
+    /// empty in old scenes, so old scenes parse unchanged and keep
+    /// their hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_selections: Vec<NamedSelection>,
+    /// Material assignments by named selection (F12). Same rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_assignments: Vec<MaterialAssignment>,
 }
 
 impl CaseScene {
@@ -570,5 +579,34 @@ mod tests {
         assert!(s.mesh.is_none());
         let out = serde_json::to_string(&s).unwrap();
         assert!(!out.contains("\"mesh\""), "absent mesh must not serialize: {out}");
+    }
+
+    #[test]
+    fn scene_named_selections_round_trip_and_hash_stable() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"trainer","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"trainer","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},"named_selections":[{"name":"wing_sel","target":{"kind":"aircraft_component","component":"main_wing"}},{"name":"solid_sel","target":{"kind":"physical_group","group":"solid"}}],"material_assignments":[{"selection":"wing_sel","material":"Ti-6Al-4V"}]}"#;
+        let s = CaseScene::from_json_str(raw).unwrap();
+        assert_eq!(s.named_selections.len(), 2);
+        assert_eq!(s.material_assignments.len(), 1);
+        let out = serde_json::to_string(&s).unwrap();
+        let s2 = CaseScene::from_json_str(&out).unwrap();
+        assert_eq!(s, s2);
+        assert_eq!(s.canonical_hash().unwrap(), s2.canonical_hash().unwrap());
+    }
+
+    #[test]
+    fn scene_without_named_selections_does_not_serialize_them() {
+        let old = r#"{"schema_version":"0.1.0","case_name":"naca0012","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#;
+        let s = CaseScene::from_json_str(old).unwrap();
+        assert!(s.named_selections.is_empty());
+        assert!(s.material_assignments.is_empty());
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(
+            !out.contains("named_selections"),
+            "absent selections must not serialize: {out}"
+        );
+        assert!(
+            !out.contains("material_assignments"),
+            "absent assignments must not serialize: {out}"
+        );
     }
 }

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::aircraft::ComponentKind;
+use crate::named_selection::{selection_target_problem, SelectionTarget};
 use crate::scene::{AirfoilSource, CaseScene, SolverChoice};
 
 /// A single pre-flight issue, with a machine-readable code and a message naming the fix.
@@ -63,6 +64,93 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
                     ),
                 });
             }
+        }
+    }
+
+    for sel in &scene.named_selections {
+        if let Some((code, message)) = selection_target_problem(scene, sel) {
+            blockers.push(PreflightIssue { code, message });
+        }
+    }
+
+    let mut selection_names: Vec<&str> = scene
+        .named_selections
+        .iter()
+        .map(|sel| sel.name.as_str())
+        .collect();
+    selection_names.sort_unstable();
+    let mut duplicated_selection_names: Vec<&str> = Vec::new();
+    for pair in selection_names.windows(2) {
+        if pair[0] == pair[1] && !duplicated_selection_names.contains(&pair[0]) {
+            duplicated_selection_names.push(pair[0]);
+        }
+    }
+    for name in duplicated_selection_names {
+        blockers.push(PreflightIssue {
+            code: "duplicate_selection_name".to_string(),
+            message: format!(
+                "named selection '{name}' is declared more than once: rename one of the selections so every name is unique"
+            ),
+        });
+    }
+
+    for assignment in &scene.material_assignments {
+        if !scene
+            .named_selections
+            .iter()
+            .any(|sel| sel.name == assignment.selection)
+        {
+            blockers.push(PreflightIssue {
+                code: "assignment_unknown_selection".to_string(),
+                message: format!(
+                    "material assignment references selection '{}', which does not exist in this scene: add a named selection '{}', or fix the assignment to name an existing selection",
+                    assignment.selection, assignment.selection
+                ),
+            });
+        }
+    }
+
+    for (i, a) in scene.material_assignments.iter().enumerate() {
+        let Some(a_selection) = scene
+            .named_selections
+            .iter()
+            .find(|sel| sel.name == a.selection)
+        else {
+            continue;
+        };
+        let SelectionTarget::AircraftComponent {
+            component: a_component,
+        } = &a_selection.target
+        else {
+            continue;
+        };
+        for b in scene.material_assignments.iter().skip(i + 1) {
+            if a.material == b.material {
+                continue;
+            }
+            let Some(b_selection) = scene
+                .named_selections
+                .iter()
+                .find(|sel| sel.name == b.selection)
+            else {
+                continue;
+            };
+            let SelectionTarget::AircraftComponent {
+                component: b_component,
+            } = &b_selection.target
+            else {
+                continue;
+            };
+            if a_component != b_component {
+                continue;
+            }
+            blockers.push(PreflightIssue {
+                code: "assignment_conflict".to_string(),
+                message: format!(
+                    "material assignments '{}' (material '{}') and '{}' (material '{}') both select aircraft component '{}' with different materials: give the component one material, or retarget one of the selections",
+                    a.selection, a.material, b.selection, b.material, a_component
+                ),
+            });
         }
     }
 
@@ -265,5 +353,137 @@ mod tests {
         assert!(report.blockers.is_empty());
         assert_eq!(report.warnings.len(), 1);
         assert_eq!(report.warnings[0].code, "alpha_outside_verified_band");
+    }
+
+    #[test]
+    fn selection_empty_name_is_blocker() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"empty-selection","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},"named_selections":[{"name":"","target":{"kind":"physical_group","group":"solid"}}]}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(!report.ok, "blockers: {:?}", report.blockers);
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.code == "selection_empty_name" && b.message.contains("non-empty")),
+            "blockers: {:?}",
+            report.blockers
+        );
+    }
+
+    #[test]
+    fn duplicate_selection_name_is_blocker() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"duplicate-selection","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"duplicate-selection-wing","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"named_selections":[{"name":"wing_sel","target":{"kind":"aircraft_component","component":"main_wing"}},{"name":"wing_sel","target":{"kind":"aircraft_component","component":"main_wing"}}]}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(!report.ok, "blockers: {:?}", report.blockers);
+        assert_eq!(
+            report
+                .blockers
+                .iter()
+                .filter(|b| b.code == "duplicate_selection_name")
+                .count(),
+            1,
+            "blockers: {:?}",
+            report.blockers
+        );
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.code == "duplicate_selection_name" && b.message.contains("wing_sel")),
+            "blockers: {:?}",
+            report.blockers
+        );
+    }
+
+    #[test]
+    fn selection_unknown_group_is_blocker() {
+        let raws = [
+            r#"{"schema_version":"0.1.0","case_name":"unknown-group-with-mesh","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},"named_selections":[{"name":"boundary_sel","target":{"kind":"physical_group","group":"missing"}}]}"#,
+            r#"{"schema_version":"0.1.0","case_name":"unknown-group-no-mesh","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"named_selections":[{"name":"boundary_sel","target":{"kind":"physical_group","group":"missing"}}]}"#,
+        ];
+        for raw in raws {
+            let scene = CaseScene::from_json_str(raw).unwrap();
+            let report = preflight(&scene);
+            assert!(!report.ok, "blockers: {:?}", report.blockers);
+            assert!(
+                report.blockers.iter().any(|b| {
+                    b.code == "selection_unknown_group"
+                        && b.message.contains("missing")
+                        && b.message.contains("mesh.physical_groups")
+                }),
+                "blockers: {:?}",
+                report.blockers
+            );
+        }
+    }
+
+    #[test]
+    fn selection_unknown_component_is_blocker() {
+        let raws = [
+            r#"{"schema_version":"0.1.0","case_name":"unknown-component-with-aircraft","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"unknown-component-wing","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"named_selections":[{"name":"ghost_sel","target":{"kind":"aircraft_component","component":"ghost_wing"}}]}"#,
+            r#"{"schema_version":"0.1.0","case_name":"unknown-component-no-aircraft","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"named_selections":[{"name":"ghost_sel","target":{"kind":"aircraft_component","component":"ghost_wing"}}]}"#,
+        ];
+        for raw in raws {
+            let scene = CaseScene::from_json_str(raw).unwrap();
+            let report = preflight(&scene);
+            assert!(!report.ok, "blockers: {:?}", report.blockers);
+            assert!(
+                report.blockers.iter().any(|b| {
+                    b.code == "selection_unknown_component"
+                        && b.message.contains("ghost_wing")
+                        && b.message.contains("aircraft.components")
+                }),
+                "blockers: {:?}",
+                report.blockers
+            );
+        }
+    }
+
+    #[test]
+    fn assignment_unknown_selection_is_blocker() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"assignment-unknown-selection","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"assignment-unknown-wing","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"named_selections":[{"name":"wing_sel","target":{"kind":"aircraft_component","component":"main_wing"}}],"material_assignments":[{"selection":"no_such_selection","material":"Ti-6Al-4V"}]}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(!report.ok, "blockers: {:?}", report.blockers);
+        assert!(
+            report.blockers.iter().any(|b| {
+                b.code == "assignment_unknown_selection" && b.message.contains("no_such_selection")
+            }),
+            "blockers: {:?}",
+            report.blockers
+        );
+    }
+
+    #[test]
+    fn assignment_conflict_is_blocker() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"assignment-conflict","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"assignment-conflict-wing","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"named_selections":[{"name":"wing_ti","target":{"kind":"aircraft_component","component":"main_wing"}},{"name":"wing_al","target":{"kind":"aircraft_component","component":"main_wing"}}],"material_assignments":[{"selection":"wing_ti","material":"Ti-6Al-4V"},{"selection":"wing_al","material":"Al 7075-T6"}]}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(!report.ok, "blockers: {:?}", report.blockers);
+        assert!(
+            report.blockers.iter().any(|b| {
+                b.code == "assignment_conflict"
+                    && b.message.contains("main_wing")
+                    && b.message.contains("wing_ti")
+                    && b.message.contains("wing_al")
+            }),
+            "blockers: {:?}",
+            report.blockers
+        );
+    }
+
+    #[test]
+    fn same_material_twice_is_not_a_conflict() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"same-material-twice","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"same-material-wing","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"named_selections":[{"name":"wing_ti","target":{"kind":"aircraft_component","component":"main_wing"}},{"name":"wing_al","target":{"kind":"aircraft_component","component":"main_wing"}}],"material_assignments":[{"selection":"wing_ti","material":"Ti-6Al-4V"},{"selection":"wing_al","material":"Ti-6Al-4V"}]}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(report.ok, "blockers: {:?}", report.blockers);
+        assert!(
+            report.blockers.is_empty(),
+            "blockers: {:?}",
+            report.blockers
+        );
     }
 }

@@ -8,6 +8,7 @@ pub mod aircraft;
 pub mod airfoil;
 pub mod atmosphere;
 pub mod governor;
+pub mod named_selection;
 pub mod preflight;
 pub mod preferences;
 pub mod project;
@@ -23,6 +24,10 @@ pub use aircraft::{
 pub use airfoil::{Airfoil, CstAirfoil};
 pub use atmosphere::{AtmosphereCondition, AtmosphereState};
 pub use governor::{AllocationPlan, GovernorError, HardwareTier, VramBudget};
+pub use named_selection::{
+    selection_list_json, selection_target_problem, MaterialAssignment, NamedSelection,
+    SelectionTarget,
+};
 pub use preflight::{preflight, PreflightIssue, PreflightReport};
 pub use project::{
     Project, ProjectError, ProjectLoadReport, ProjectRunRef, ProjectSettings, UiState,

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use blackbird_core::{AircraftAssembly, CaseScene};
+use blackbird_core::{AircraftAssembly, CaseScene, selection_list_json};
 use blackbird_daemon::{DaemonConfig, PersistentJobQueue};
 use blackbird_script::{AdmissionReport, ScriptConfig, ScriptOutcome, check_script, run_script};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,18 @@ pub fn mcp_aircraft_list(project_root: &Path, assembly_rel: &str) -> Result<Valu
         })
         .collect();
     Ok(json!(components))
+}
+
+/// Lists the named selections of a project-relative scene file, with
+/// a `resolved` flag per selection. Same JSON shape as
+/// `blackbird selection list`. Read-only: dangling references are
+/// listed, not failed on. No materials resolution here (CLI-only).
+pub fn mcp_selection_list(project_root: &Path, scene_rel: &str) -> Result<Value, String> {
+    let full = resolve_project_script_path(project_root, scene_rel)?;
+    let raw = std::fs::read_to_string(&full)
+        .map_err(|e| format!("failed to read '{}': {e}", full.display()))?;
+    let scene = CaseScene::from_json_str(&raw).map_err(|e| e.to_string())?;
+    Ok(selection_list_json(&scene))
 }
 
 /// Parses a project-relative AVL `.avl` geometry file and solves its
@@ -207,6 +219,7 @@ impl McpServer {
                     { "name": "script.run", "description": "Submit a Rune script as an async task" },
                     { "name": "aircraft.build", "description": "Build every component of a project-relative aircraft assembly JSON into validated STL meshes (returns the build report; no mass — materials resolution is CLI-only)" },
                     { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" },
+                    { "name": "selection.list", "description": "List the named selections of a project-relative scene JSON with resolved flags and material assignments (same JSON as `blackbird selection list`; read-only, no materials resolution)" },
                     { "name": "vlm.avl", "description": "Parse a project-relative AVL .avl geometry file and solve its first lifting surface with the VLM (returns the same JSON as `blackbird vlm --avl`)" },
                 ]
             })),
@@ -275,6 +288,11 @@ impl McpServer {
                 let list = mcp_aircraft_list(&self.project_root, assembly_path)?;
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&list).unwrap() }] }))
             }
+            "selection.list" => {
+                let scene_path = args.get("scene").and_then(|s| s.as_str()).ok_or("missing 'scene'")?;
+                let list = mcp_selection_list(&self.project_root, scene_path)?;
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&list).unwrap() }] }))
+            }
             "vlm.avl" => {
                 let avl_path = args.get("avl_path").and_then(|s| s.as_str()).ok_or("missing 'avl_path'")?;
                 let alpha = args.get("alpha_deg").and_then(|a| a.as_f64()).unwrap_or(5.0);
@@ -337,7 +355,40 @@ mod tests {
             .collect();
         assert!(names.contains(&"aircraft.build"), "tools: {names:?}");
         assert!(names.contains(&"aircraft.list"), "tools: {names:?}");
+        assert!(names.contains(&"selection.list"), "tools: {names:?}");
         assert!(names.contains(&"vlm.avl"), "tools: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_list_dispatches_on_fixture_scene() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_test_selection");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene_json = r#"{"schema_version":"0.1.0","case_name":"f12_fixture","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"trainer","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},"named_selections":[{"name":"solid_sel","target":{"kind":"physical_group","group":"solid"}},{"name":"ghost_sel","target":{"kind":"aircraft_component","component":"ghost_wing"}}],"material_assignments":[{"selection":"solid_sel","material":"Ti-6Al-4V"}]}"#;
+        std::fs::write(dir.join("scene.json"), scene_json).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+
+        let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"selection.list","arguments":{"scene":"scene.json"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&req).unwrap();
+        assert!(resp.get("error").is_none(), "response: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["selections"][0]["name"], "solid_sel");
+        assert_eq!(out["selections"][0]["resolved"], true);
+        assert_eq!(out["selections"][0]["material"], "Ti-6Al-4V");
+        assert_eq!(out["selections"][1]["name"], "ghost_sel");
+        assert_eq!(out["selections"][1]["resolved"], false);
+        assert!(out["selections"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ghost_wing"));
+        assert_eq!(out["material_assignments"].as_array().unwrap().len(), 1);
+
+        // Absolute paths and `..` escapes are rejected, like the other tools.
+        let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"selection.list","arguments":{"scene":"../outside.json"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&bad).unwrap();
+        assert!(resp.get("error").is_some(), "escape must fail: {resp}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

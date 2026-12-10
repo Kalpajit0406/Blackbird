@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use blackbird_core::{
-    load_xfoil_ref, validate_reference_library, xfoil_point_at_alpha, Airfoil, CaseScene,
-    Preferences, Project, RunReceipt, UiState, Units, VerifyGroup,
+    load_xfoil_ref, selection_target_problem, validate_reference_library, xfoil_point_at_alpha,
+    Airfoil, CaseScene, Preferences, Project, RunReceipt, SelectionTarget, UiState, Units,
+    VerifyGroup,
 };
 use blackbird_gpu::{probe_gpu, run_lbm_gpu_bench, tier_banner, verify_tier};
 use blackbird_live::cylinder::CylinderLiveStepper;
@@ -45,6 +46,61 @@ use blackbird_ui::run_file::{
 use blackbird_ui::viewport::{ViewportCallback, ViewportRenderResources};
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
+
+/// One row of the Named Selections panel (F12): the display fields
+/// for a scene's named selection. Pure data, no egui: the panel
+/// renders these rows, and the unit test asserts on them.
+#[derive(Debug, Clone, PartialEq)]
+struct NamedSelectionRow {
+    /// Selection name.
+    name: String,
+    /// Target kind label: `"physical_group"` or `"aircraft_component"`.
+    target_kind: &'static str,
+    /// Target name (group name or component name).
+    target_name: String,
+    /// True when the target resolves against the scene.
+    resolved: bool,
+    /// Preflight message when unresolved, else `None`.
+    reason: Option<String>,
+    /// Assigned material name, if any.
+    material: Option<String>,
+}
+
+/// Builds the Named Selections panel rows for a scene, in scene
+/// order. The panel (and its test) read through this function so the
+/// displayed names, targets, and resolved flags are exactly the
+/// scene's data plus the shared preflight wording.
+fn named_selection_rows(scene: &CaseScene) -> Vec<NamedSelectionRow> {
+    scene
+        .named_selections
+        .iter()
+        .map(|sel| {
+            let problem = selection_target_problem(scene, sel);
+            let (target_kind, target_name) = match &sel.target {
+                SelectionTarget::PhysicalGroup { group } => ("physical_group", group.clone()),
+                SelectionTarget::AircraftComponent { component } => {
+                    ("aircraft_component", component.clone())
+                }
+            };
+            NamedSelectionRow {
+                name: sel.name.clone(),
+                target_kind,
+                target_name,
+                resolved: problem.is_none(),
+                reason: problem.map(|(_, message)| message),
+                material: scene
+                    .material_assignments
+                    .iter()
+                    .find(|assignment| assignment.selection == sel.name)
+                    .map(|assignment| assignment.material.clone()),
+            }
+        })
+        .collect()
+}
+
+/// Text the Named Selections panel shows when the loaded scene has
+/// no selections (no empty table, no fake rows).
+const SELECTIONS_EMPTY_TEXT: &str = "No named selections in this scene.";
 
 /// Project colormap string for a UI `ColorMap`.
 fn colormap_to_project_str(colormap: ColorMap) -> &'static str {
@@ -564,6 +620,8 @@ struct BlackbirdApp {
     materials_error: Option<String>,
     /// Name of the material selected in the Materials window.
     materials_selected: Option<String>,
+    /// Named Selections window open, if any (F12).
+    selections_dialog: bool,
     /// Live solver handle (Phase L0-L4).
     /// The chosen mode shown in the selector, and the mode the
     /// live solver actually runs. The selector writes the first.
@@ -698,6 +756,7 @@ impl BlackbirdApp {
             materials: Vec::new(),
             materials_error: None,
             materials_selected: None,
+            selections_dialog: false,
             live_mode,
             live_active_mode: None,
             live_handle: None,
@@ -993,6 +1052,55 @@ impl BlackbirdApp {
                     }
                 }
             }
+        });
+    }
+
+    /// Named Selections window (F12): one row per named selection of
+    /// the currently loaded scene (the matched scene for an open run,
+    /// else the first-flight demo scene) — name, target kind + target
+    /// name, resolved status, and any material assignment. Read-only:
+    /// editing is via the CLI (`blackbird selection add/remove`).
+    fn show_named_selections_window(&mut self, ui: &mut egui::Ui) {
+        let scene = self
+            .matched_scene
+            .as_ref()
+            .map(|matched| &matched.scene)
+            .unwrap_or(&self.demo_scene);
+        let rows = named_selection_rows(scene);
+        egui::Window::new("Named Selections").show(ui, |ui| {
+            ui.label("Read-only: edit selections with `blackbird selection add/remove`.");
+            if rows.is_empty() {
+                ui.label(SELECTIONS_EMPTY_TEXT);
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for row in &rows {
+                        ui.horizontal(|ui| {
+                            ui.label(&row.name);
+                            ui.label(row.target_kind);
+                            ui.label(&row.target_name);
+                            if row.resolved {
+                                ui.colored_label(egui::Color32::GREEN, "resolved");
+                            } else {
+                                ui.colored_label(egui::Color32::RED, "unresolved");
+                            }
+                            match &row.material {
+                                Some(material) => {
+                                    ui.label(format!("material: {material}"));
+                                }
+                                None => {
+                                    ui.label("no material");
+                                }
+                            }
+                        });
+                        if let Some(reason) = &row.reason {
+                            ui.colored_label(egui::Color32::RED, reason);
+                        }
+                        ui.separator();
+                    }
+                });
         });
     }
 
@@ -1544,6 +1652,12 @@ impl eframe::App for BlackbirdApp {
                         ui.close();
                     }
                 });
+                ui.menu_button("Selections", |ui| {
+                    if ui.button("Named Selections...").clicked() {
+                        self.selections_dialog = true;
+                        ui.close();
+                    }
+                });
                 ui.menu_button("Tests", |ui| {
                     if ui.button("Test Selection...").clicked() {
                         self.tests_dialog = true;
@@ -1684,6 +1798,12 @@ impl eframe::App for BlackbirdApp {
         // strength, weakness, and appearance. Display only.
         if self.materials_dialog {
             self.show_materials_window(ui);
+        }
+
+        // Named Selections window (F12): read-only list of the loaded
+        // scene's selections. Display only.
+        if self.selections_dialog {
+            self.show_named_selections_window(ui);
         }
 
         // Tests window (F3): test-selection tabs + worker-thread runner.
@@ -2485,6 +2605,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         materials: Vec::new(),
         materials_error: None,
         materials_selected: None,
+        selections_dialog: false,
         live_mode: LiveSimMode::UvlmWing,
         live_active_mode: None,
         live_handle: None,
@@ -2642,6 +2763,39 @@ fn xfoil_reference_lookup_returns_none_without_match() {
     let mut other_alpha = run.clone();
     other_alpha.alpha_deg = Some(3.0);
     assert!(xfoil_reference_for_run(&other_alpha, Some(&matched)).is_none());
+}
+
+/// The Named Selections panel (F12) rows come from the scene through
+/// `named_selection_rows`: two selections with the right names,
+/// targets, and resolved flags, plus the assigned material. An empty
+/// scene yields no rows, and the panel shows the plain "no
+/// selections" text instead of a table.
+#[test]
+fn named_selections_panel_rows_from_test_scene() {
+    let raw = r#"{"schema_version":"0.1.0","case_name":"f12_fixture","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"trainer","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},"named_selections":[{"name":"solid_sel","target":{"kind":"physical_group","group":"solid"}},{"name":"wing_sel","target":{"kind":"aircraft_component","component":"main_wing"}}],"material_assignments":[{"selection":"solid_sel","material":"Ti-6Al-4V"}]}"#;
+    let scene = CaseScene::from_json_str(raw).unwrap();
+    let rows = named_selection_rows(&scene);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "solid_sel");
+    assert_eq!(rows[0].target_kind, "physical_group");
+    assert_eq!(rows[0].target_name, "solid");
+    assert!(rows[0].resolved, "row: {:?}", rows[0]);
+    assert!(rows[0].reason.is_none());
+    assert_eq!(rows[0].material.as_deref(), Some("Ti-6Al-4V"));
+    assert_eq!(rows[1].name, "wing_sel");
+    assert_eq!(rows[1].target_kind, "aircraft_component");
+    assert_eq!(rows[1].target_name, "main_wing");
+    assert!(rows[1].resolved, "row: {:?}", rows[1]);
+    assert!(rows[1].reason.is_none());
+    assert!(rows[1].material.is_none());
+
+    // The empty scene shows the plain "no selections" text.
+    let empty = CaseScene::first_flight_naca0012_scene().unwrap();
+    assert!(named_selection_rows(&empty).is_empty());
+    assert_eq!(SELECTIONS_EMPTY_TEXT, "No named selections in this scene.");
+    // The test app opens with the panel closed.
+    let app = test_app(None, None);
+    assert!(!app.selections_dialog);
 }
 
 /// Builds a saved run from the template case directly (test-only).

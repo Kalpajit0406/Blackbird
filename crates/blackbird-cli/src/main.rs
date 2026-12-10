@@ -11,8 +11,9 @@ use blackbird_cad::{
 };
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{
-    load_reference_manifest, validate_reference_library, AircraftAssembly, Airfoil, CaseScene,
-    HardwareTier, Preferences, Project, VerifyGroup,
+    load_reference_manifest, preflight, selection_list_json, validate_reference_library,
+    AircraftAssembly, Airfoil, CaseScene, HardwareTier, MaterialAssignment, NamedSelection,
+    Preferences, Project, SelectionTarget, VerifyGroup,
 };
 use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::cylinder::CylinderLiveStepper;
@@ -24,7 +25,7 @@ use blackbird_solvers::{
     solve_airfoil_2d, NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
 };
 use blackbird_structures::{
-    StructScene, generate_mesh, load_gmsh_msh2, load_material, physical_groups_of,
+    MeshReceipt, StructScene, generate_mesh, load_gmsh_msh2, load_material, physical_groups_of,
     preflight_struct_scene, run_struct_scene, run_structures_verification,
     buckling::run_linear_buckling,
     fatigue::{FatigueScene, run_fatigue_analysis},
@@ -122,6 +123,11 @@ enum Commands {
     Mesh {
         #[command(subcommand)]
         action: MeshCommands,
+    },
+    /// Named selections: list, add, and remove geometry selections (F12)
+    Selection {
+        #[command(subcommand)]
+        action: SelectionCommands,
     },
     /// Probe GPU adapter limits and test the 5.0 GB VRAM governor
     GpuInfo {
@@ -414,6 +420,44 @@ enum MeshCommands {
 }
 
 #[derive(Subcommand)]
+enum SelectionCommands {
+    /// List the named selections of a scene with resolved flags
+    /// (read-only: dangling references are listed, not failed on)
+    List {
+        /// Scene JSON file
+        scene_file: PathBuf,
+    },
+    /// Add a named selection (and, with --material, a material
+    /// assignment for it); writes the scene back in place and never
+    /// writes a scene that fails preflight
+    Add {
+        /// Scene JSON file (written back in place)
+        scene_file: PathBuf,
+        /// Selection name (must be unique in the scene)
+        #[arg(long)]
+        name: String,
+        /// Target a Gmsh physical group declared in the scene's mesh
+        #[arg(long, conflicts_with = "target_component")]
+        target_group: Option<String>,
+        /// Target an aircraft component by name
+        #[arg(long, conflicts_with = "target_group")]
+        target_component: Option<String>,
+        /// Materials-DB name to assign to the new selection
+        #[arg(long)]
+        material: Option<String>,
+    },
+    /// Remove a named selection and any material assignment
+    /// referencing it; writes the scene back in place
+    Remove {
+        /// Scene JSON file (written back in place)
+        scene_file: PathBuf,
+        /// Selection name to remove
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ScriptCommands {
     /// Parse and validate a Rune script without executing it
     Check { script_file: PathBuf },
@@ -556,6 +600,35 @@ fn main() -> Result<()> {
             MeshCommands::Generate { scene, out } => cmd_mesh_generate(&scene, &out),
             MeshCommands::Info { file } => cmd_mesh_info(&file),
             MeshCommands::Validate { file } => cmd_mesh_validate(&file),
+        },
+        Commands::Selection { action } => match action {
+            SelectionCommands::List { scene_file } => {
+                let out = cmd_selection_list(&scene_file)?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                Ok(())
+            }
+            SelectionCommands::Add {
+                scene_file,
+                name,
+                target_group,
+                target_component,
+                material,
+            } => {
+                let out = cmd_selection_add(
+                    &scene_file,
+                    &name,
+                    target_group.as_deref(),
+                    target_component.as_deref(),
+                    material.as_deref(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                Ok(())
+            }
+            SelectionCommands::Remove { scene_file, name } => {
+                let out = cmd_selection_remove(&scene_file, &name)?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                Ok(())
+            }
         },
         Commands::GpuInfo {
             check_dims,
@@ -1069,7 +1142,10 @@ fn cmd_cad_edit(
     Ok(())
 }
 
-fn cmd_mesh_generate(scene_file: &Path, out_dir: &Path) -> Result<()> {
+/// Generates the mesh for a scene file and returns the receipt.
+/// Split out of `cmd_mesh_generate` so tests can assert on the
+/// receipt (counts, group echo) instead of on printed stdout.
+fn mesh_generate_from_scene(scene_file: &Path, out_dir: &Path) -> Result<MeshReceipt> {
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading scene {}", scene_file.display()))?;
     let scene = CaseScene::from_json_str(&raw)?;
@@ -1083,11 +1159,22 @@ fn cmd_mesh_generate(scene_file: &Path, out_dir: &Path) -> Result<()> {
         .with_context(|| format!("creating output directory {}", out_dir.display()))?;
     let geo_path = out_dir.join("case.geo");
     let msh_path = out_dir.join("case.msh");
-    let (_mesh, receipt) = generate_mesh(spec, &geo_path, &msh_path)
-        .with_context(|| format!("generating mesh from scene {}", scene_file.display()))?;
+    let (_mesh, receipt) = generate_mesh(
+        spec,
+        &geo_path,
+        &msh_path,
+        &scene.named_selections,
+        &scene.material_assignments,
+    )
+    .with_context(|| format!("generating mesh from scene {}", scene_file.display()))?;
     if let Some(warning) = &receipt.version_mismatch_warning {
         eprintln!("warning: {warning}");
     }
+    Ok(receipt)
+}
+
+fn cmd_mesh_generate(scene_file: &Path, out_dir: &Path) -> Result<()> {
+    let receipt = mesh_generate_from_scene(scene_file, out_dir)?;
     println!("{}", serde_json::to_string_pretty(&receipt)?);
     Ok(())
 }
@@ -1130,6 +1217,106 @@ fn cmd_mesh_validate(msh_file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Loads a scene JSON file (parse errors fail loudly).
+fn load_scene_file(path: &Path) -> Result<CaseScene> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading scene {}", path.display()))?;
+    Ok(CaseScene::from_json_str(&raw)?)
+}
+
+/// Writes a scene back as pretty JSON.
+fn write_scene_file(path: &Path, scene: &CaseScene) -> Result<()> {
+    let text = serde_json::to_string_pretty(scene)?;
+    std::fs::write(path, text).with_context(|| format!("writing scene {}", path.display()))
+}
+
+/// Lists a scene's named selections + material assignments with a
+/// `resolved` flag per selection. Read-only: a dangling reference is
+/// listed with `resolved: false` and the reason, never failed on —
+/// `scene validate` is the command that fails on it.
+fn cmd_selection_list(scene_file: &Path) -> Result<serde_json::Value> {
+    let scene = load_scene_file(scene_file)?;
+    Ok(selection_list_json(&scene))
+}
+
+/// Adds a named selection (and, with `material`, a material assignment
+/// for it) to a scene file, written back in place. Fails, without
+/// writing, on an empty or duplicate name, on both/neither target
+/// flag, or when the mutated scene would fail preflight.
+fn cmd_selection_add(
+    scene_file: &Path,
+    name: &str,
+    target_group: Option<&str>,
+    target_component: Option<&str>,
+    material: Option<&str>,
+) -> Result<serde_json::Value> {
+    if name.is_empty() {
+        anyhow::bail!("selection name must not be empty: give the selection a non-empty name");
+    }
+    let target = match (target_group, target_component) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!(
+                "selection '{name}' has both --target-group and --target-component: give exactly one target"
+            );
+        }
+        (None, None) => {
+            anyhow::bail!(
+                "selection '{name}' has no target: give exactly one of --target-group or --target-component"
+            );
+        }
+        (Some(group), None) => SelectionTarget::PhysicalGroup {
+            group: group.to_string(),
+        },
+        (None, Some(component)) => SelectionTarget::AircraftComponent {
+            component: component.to_string(),
+        },
+    };
+    let mut scene = load_scene_file(scene_file)?;
+    if scene.named_selections.iter().any(|sel| sel.name == name) {
+        anyhow::bail!(
+            "named selection '{name}' already exists in this scene: choose a different name"
+        );
+    }
+    scene.named_selections.push(NamedSelection {
+        name: name.to_string(),
+        target,
+    });
+    if let Some(material) = material {
+        scene.material_assignments.push(MaterialAssignment {
+            selection: name.to_string(),
+            material: material.to_string(),
+        });
+    }
+    // Never write a scene that fails preflight.
+    let report = preflight(&scene);
+    if !report.ok {
+        let first = &report.blockers[0];
+        anyhow::bail!(
+            "selection '{name}' would fail preflight ({}): {}",
+            first.code,
+            first.message
+        );
+    }
+    write_scene_file(scene_file, &scene)?;
+    Ok(selection_list_json(&scene))
+}
+
+/// Removes a named selection and any material assignment referencing
+/// it. Fails when the name does not exist.
+fn cmd_selection_remove(scene_file: &Path, name: &str) -> Result<serde_json::Value> {
+    let mut scene = load_scene_file(scene_file)?;
+    let before = scene.named_selections.len();
+    scene.named_selections.retain(|sel| sel.name != name);
+    if scene.named_selections.len() == before {
+        anyhow::bail!("no named selection '{name}' in this scene");
+    }
+    scene
+        .material_assignments
+        .retain(|assignment| assignment.selection != name);
+    write_scene_file(scene_file, &scene)?;
+    Ok(selection_list_json(&scene))
+}
+
 /// Loads an aircraft assembly from a standalone assembly JSON file
 /// or from a scene JSON file carrying an `aircraft` field (a scene
 /// file is recognised by having both `case_name` and `aircraft`).
@@ -1151,12 +1338,30 @@ fn load_assembly_file(path: &Path) -> Result<AircraftAssembly> {
     Ok(assembly)
 }
 
+/// Named selections + material assignments carried by a scene file,
+/// if the input is a scene JSON with an `aircraft` field; empty for
+/// standalone assembly files, which carry no selections.
+fn load_scene_selections(path: &Path) -> Result<(Vec<NamedSelection>, Vec<MaterialAssignment>)> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading assembly file {}", path.display()))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    if value.get("aircraft").is_some() && value.get("case_name").is_some() {
+        let scene = CaseScene::from_json_str(&raw)
+            .with_context(|| format!("parsing scene in {}", path.display()))?;
+        Ok((scene.named_selections, scene.material_assignments))
+    } else {
+        Ok((Vec::new(), Vec::new()))
+    }
+}
+
 fn cmd_aircraft_build(
     input: &Path,
     out_dir: &Path,
     materials_dir: Option<&Path>,
 ) -> Result<serde_json::Value> {
     let assembly = load_assembly_file(input)?;
+    let (named_selections, material_assignments) = load_scene_selections(input)?;
     let assembly_json = serde_json::to_value(&assembly)?;
     let report = build_aircraft(&assembly_json, out_dir)?;
 
@@ -1166,12 +1371,15 @@ fn cmd_aircraft_build(
     // propeller engine is a display representation, not a solid part.
     let mut out = serde_json::to_value(&report)?;
     let mut total_mass_kg = 0.0_f64;
-    let mut all_masses_known = true;
-    for (component, component_report) in assembly
-        .components
-        .iter()
-        .zip(out["components"].as_array_mut().expect("components array").iter_mut())
-    {
+    // Per component: (mass_kg, density, material_source); None when no
+    // material resolves for the component.
+    let mut resolved: Vec<Option<(f64, f64, String)>> = Vec::new();
+    for (component, component_report) in assembly.components.iter().zip(
+        out["components"]
+            .as_array_mut()
+            .expect("components array")
+            .iter_mut(),
+    ) {
         match &component.material {
             Some(name) => {
                 let record = load_material(name, materials_dir).with_context(|| {
@@ -1180,17 +1388,104 @@ fn cmd_aircraft_build(
                         component.name, name
                     )
                 })?;
-                let mass_kg = record.rho_kg_m3 * component_report["volume_m3"]
-                    .as_f64()
-                    .unwrap_or(0.0);
+                let mass_kg =
+                    record.rho_kg_m3 * component_report["volume_m3"].as_f64().unwrap_or(0.0);
                 total_mass_kg += mass_kg;
+                resolved.push(Some((mass_kg, record.rho_kg_m3, "component".to_string())));
+            }
+            None => {
+                resolved.push(None);
+            }
+        }
+    }
+
+    // F12: a material assignment whose selection targets an aircraft
+    // component wins over the component's own material. Two assignments
+    // selecting the same component with different materials fail loudly
+    // (preflight blocks this as `assignment_conflict`; the build does
+    // not run preflight, so it checks again here). The same material
+    // twice applies once.
+    let mut overridden: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    for assignment in &material_assignments {
+        let Some(selection) = named_selections
+            .iter()
+            .find(|sel| sel.name == assignment.selection)
+        else {
+            anyhow::bail!(
+                "material assignment references selection '{}', which does not exist in this scene: add a named selection '{}', or fix the assignment",
+                assignment.selection, assignment.selection
+            );
+        };
+        let SelectionTarget::AircraftComponent { component: target } = &selection.target else {
+            // Group-targeted assignments are mesh data, not build data.
+            continue;
+        };
+        let Some(idx) = assembly
+            .components
+            .iter()
+            .position(|component| &component.name == target)
+        else {
+            anyhow::bail!(
+                "selection '{}' targets aircraft component '{}', which is not in this assembly",
+                selection.name,
+                target
+            );
+        };
+        if let Some((previous_selection, previous_material)) = overridden.get(target) {
+            if previous_material != &assignment.material {
+                anyhow::bail!(
+                    "material assignments '{}' (material '{}') and '{}' (material '{}') both select aircraft component '{}' with different materials: give the component one material, or retarget one of the selections",
+                    previous_selection,
+                    previous_material,
+                    assignment.selection,
+                    assignment.material,
+                    target
+                );
+            }
+            continue;
+        }
+        overridden.insert(
+            target.clone(),
+            (assignment.selection.clone(), assignment.material.clone()),
+        );
+        let record = load_material(&assignment.material, materials_dir).with_context(|| {
+            format!(
+                "selection '{}': component '{}': material '{}' not found",
+                assignment.selection, target, assignment.material
+            )
+        })?;
+        let volume_m3 = out["components"][idx]["volume_m3"].as_f64().unwrap_or(0.0);
+        let mass_kg = record.rho_kg_m3 * volume_m3;
+        if let Some((old_mass_kg, _, _)) = resolved[idx] {
+            total_mass_kg -= old_mass_kg;
+        }
+        total_mass_kg += mass_kg;
+        resolved[idx] = Some((
+            mass_kg,
+            record.rho_kg_m3,
+            format!("selection:{}", assignment.selection),
+        ));
+    }
+
+    // Write the resolved masses back into the report.
+    let mut all_masses_known = true;
+    for (component_report, entry) in out["components"]
+        .as_array_mut()
+        .expect("components array")
+        .iter_mut()
+        .zip(resolved.iter())
+    {
+        match entry {
+            Some((mass_kg, density, source)) => {
                 component_report["mass_kg"] = serde_json::json!(mass_kg);
-                component_report["material_density_kg_m3"] =
-                    serde_json::json!(record.rho_kg_m3);
+                component_report["material_density_kg_m3"] = serde_json::json!(density);
+                component_report["material_source"] = serde_json::json!(source);
             }
             None => {
                 all_masses_known = false;
                 component_report["mass_kg"] = serde_json::Value::Null;
+                component_report["material_source"] = serde_json::Value::Null;
             }
         }
     }
@@ -1803,6 +2098,180 @@ mod tests {
         assert!(note.contains("solid-volume"), "{note}");
         assert!(note.contains("structural model"), "{note}");
         assert!(report["total_mass_kg"].as_f64().unwrap() > 0.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fixture scene (F12): vlm trainer wing + a mesh declaring group
+    /// `solid`, one resolving group selection with an assignment and
+    /// one dangling component selection.
+    fn f12_fixture_scene_json() -> &'static str {
+        r#"{"schema_version":"0.1.0","case_name":"f12_fixture","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"trainer","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},"named_selections":[{"name":"solid_sel","target":{"kind":"physical_group","group":"solid"}},{"name":"ghost_sel","target":{"kind":"aircraft_component","component":"ghost_wing"}}],"material_assignments":[{"selection":"solid_sel","material":"Ti-6Al-4V"}]}"#
+    }
+
+    /// Same fixture without the dangling selection: `selection add`
+    /// never writes a scene that fails preflight, so the add/remove
+    /// round-trip starts from a preflight-clean scene.
+    fn f12_clean_fixture_scene_json() -> &'static str {
+        r#"{"schema_version":"0.1.0","case_name":"f12_fixture","operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"vlm"},"aircraft":{"name":"trainer","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},"mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},"named_selections":[{"name":"solid_sel","target":{"kind":"physical_group","group":"solid"}}],"material_assignments":[{"selection":"solid_sel","material":"Ti-6Al-4V"}]}"#
+    }
+
+    fn f12_temp_dir(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("blackbird_f12_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn selection_list_reports_resolved_flags() {
+        let root = f12_temp_dir("list");
+        let scene_path = root.join("scene.json");
+        std::fs::write(&scene_path, f12_fixture_scene_json()).unwrap();
+        let out = cmd_selection_list(&scene_path).unwrap();
+        let selections = out["selections"].as_array().unwrap();
+        assert_eq!(selections.len(), 2);
+        assert_eq!(selections[0]["name"], "solid_sel");
+        assert_eq!(selections[0]["resolved"], true);
+        assert!(selections[0]["reason"].is_null());
+        assert_eq!(selections[0]["material"], "Ti-6Al-4V");
+        assert_eq!(selections[1]["name"], "ghost_sel");
+        assert_eq!(selections[1]["resolved"], false);
+        let reason = selections[1]["reason"].as_str().unwrap();
+        assert!(reason.contains("ghost_wing"), "reason: {reason}");
+        assert_eq!(out["material_assignments"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selection_add_remove_round_trip() {
+        let root = f12_temp_dir("add_remove");
+        let scene_path = root.join("scene.json");
+        std::fs::write(&scene_path, f12_clean_fixture_scene_json()).unwrap();
+
+        let out = cmd_selection_add(
+            &scene_path,
+            "wing_sel",
+            None,
+            Some("main_wing"),
+            Some("Al 7075-T6"),
+        )
+        .unwrap();
+        assert_eq!(out["selections"].as_array().unwrap().len(), 2);
+        let added = &out["selections"][1];
+        assert_eq!(added["name"], "wing_sel");
+        assert_eq!(added["resolved"], true);
+        assert_eq!(added["material"], "Al 7075-T6");
+
+        let out = cmd_selection_remove(&scene_path, "wing_sel").unwrap();
+        assert_eq!(out["selections"].as_array().unwrap().len(), 1);
+        // The removed selection's assignment is gone too; the other
+        // assignment survives.
+        assert_eq!(out["material_assignments"].as_array().unwrap().len(), 1);
+        // The removed selection's assignment is gone too.
+        assert!(out["material_assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["selection"] != "wing_sel"));
+
+        // Duplicate add fails.
+        assert!(cmd_selection_add(&scene_path, "solid_sel", Some("solid"), None, None).is_err());
+
+        // Add with an unknown group fails and leaves the file unchanged.
+        let before = std::fs::read(&scene_path).unwrap();
+        assert!(cmd_selection_add(&scene_path, "bad_sel", Some("missing"), None, None).is_err());
+        assert_eq!(std::fs::read(&scene_path).unwrap(), before);
+
+        // Both/neither target flag fails.
+        assert!(
+            cmd_selection_add(&scene_path, "x", Some("solid"), Some("main_wing"), None).is_err()
+        );
+        assert!(cmd_selection_add(&scene_path, "x", None, None, None).is_err());
+        // Removing a name that does not exist fails.
+        assert!(cmd_selection_remove(&scene_path, "no_such").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn aircraft_build_applies_selection_material_override() {
+        let root = f12_temp_dir("build_override");
+        let trainer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("cases")
+            .join("aircraft_trainer")
+            .join("scene.json");
+        let scene_path = root.join("scene.json");
+        std::fs::copy(&trainer, &scene_path).unwrap();
+        let materials_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("materials");
+
+        // Baseline: main_wing carries its own Al 7075-T6 (2810 kg/m3).
+        let base =
+            cmd_aircraft_build(&scene_path, &root.join("out_base"), Some(&materials_dir)).unwrap();
+        let base_wing = base["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "main_wing")
+            .unwrap();
+        assert_eq!(base_wing["material_source"], "component");
+        let base_mass = base_wing["mass_kg"].as_f64().unwrap();
+        let wing_volume = base_wing["volume_m3"].as_f64().unwrap();
+        assert!((base_mass - wing_volume * 2810.0).abs() < 1e-6 * base_mass.max(1.0));
+
+        // Override: selection assigns Ti-6Al-4V (4430 kg/m3) to main_wing.
+        cmd_selection_add(
+            &scene_path,
+            "wing_ti",
+            None,
+            Some("main_wing"),
+            Some("Ti-6Al-4V"),
+        )
+        .unwrap();
+        let report =
+            cmd_aircraft_build(&scene_path, &root.join("out"), Some(&materials_dir)).unwrap();
+        let components = report["components"].as_array().unwrap();
+        let wing = components
+            .iter()
+            .find(|c| c["name"] == "main_wing")
+            .unwrap();
+        assert_eq!(wing["material_source"], "selection:wing_ti");
+        let mass = wing["mass_kg"].as_f64().unwrap();
+        assert!((mass - wing_volume * 4430.0).abs() < 1e-6 * mass.max(1.0));
+        assert!(
+            mass > base_mass,
+            "Ti is denser than Al: {mass} vs {base_mass}"
+        );
+        assert_eq!(wing["material_density_kg_m3"], 4430.0);
+        // A component without an assignment keeps "component".
+        let fuselage = components.iter().find(|c| c["name"] == "fuselage").unwrap();
+        assert_eq!(fuselage["material_source"], "component");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mesh_generate_echoes_group_assignment() {
+        if std::process::Command::new("gmsh")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping mesh generate CLI test: gmsh not installed");
+            return;
+        }
+        let root = f12_temp_dir("mesh_echo");
+        let scene_path = root.join("scene.json");
+        std::fs::write(&scene_path, f12_fixture_scene_json()).unwrap();
+        let receipt = mesh_generate_from_scene(&scene_path, &root.join("out")).unwrap();
+        assert_eq!(receipt.node_count, 341);
+        assert_eq!(receipt.element_count, 1140);
+        assert_eq!(
+            receipt.material_assignments,
+            vec![("solid_sel".to_string(), "Ti-6Al-4V".to_string())]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

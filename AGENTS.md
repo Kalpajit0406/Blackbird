@@ -231,7 +231,7 @@ Subcommands: `run <scene.json | script.rn> [--scene S] [--seed N]`,
 [--ncrit 9] [--alpha-start -4] [--alpha-end 10] [--alpha-step 2]`,
 `scene validate <file>`, `cad validate <stl|ply|obj|3mf> --units <flag>` (required;
 units are never guessed), `aircraft build <assembly.json|scene.json> <out_dir> [--materials-dir <dir>]`,
-`aircraft list <assembly.json|scene.json>`, `aircraft test <scene.json>`, `mesh generate --scene <scene.json> --out <dir>` (scene `mesh` spec → `case.geo` + `case.msh` via external Gmsh, prints the `MeshReceipt`), `mesh info <file.msh>`, `mesh validate <file.msh>`, `script check|fmt <file.rn>`,
+`aircraft list <assembly.json|scene.json>`, `aircraft test <scene.json>`, `mesh generate --scene <scene.json> --out <dir>` (scene `mesh` spec → `case.geo` + `case.msh` via external Gmsh, prints the `MeshReceipt`), `mesh info <file.msh>`, `mesh validate <file.msh>`, `selection list <scene.json>`, `selection add <scene.json> --name <N> (--target-group <G> | --target-component <C>) [--material <M>]`, `selection remove <scene.json> --name <N>`, `script check|fmt <file.rn>`,
 `gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
 `tier` (detect the hardware tier, print the one-line banner to stderr and JSON to stdout),
 `weather --lat .. --lon .. [--out-dir data]`, `vlm [--avl <file>] [--span ..] [--chord ..] [--alpha ..] [--mach ..] [--ground-height ..]` (`--avl` imports an AVL `.avl` geometry file and solves its first lifting surface; conflicts with `--span`/`--chord`), `propwash`,
@@ -259,7 +259,9 @@ Tools: `run.submit`, `run.status`, `run.results`, `run.cancel` (backed by
 `PersistentJobQueue`, state at `.blackbird/jobs.json` under the project
 root) and `script.check`, `script.run` (task-based, returns `task_id`
 immediately) and `aircraft.build`, `aircraft.list` (build report carries
-no mass; materials resolution is CLI-only) and `vlm.avl` (parse a
+no mass; materials resolution is CLI-only) and `selection.list`
+(same JSON as `blackbird selection list`; read-only, no materials
+resolution, no mutation tool) and `vlm.avl` (parse a
 project-relative `.avl` file and solve its first lifting surface; same
 JSON as `blackbird vlm --avl`). Script and scene paths are project-scoped:
 `resolve_project_script_path` rejects absolute paths and `..` escapes.
@@ -320,6 +322,44 @@ before `run` on a new script. Integration tests live in
   pinned one is a warning in the receipt (and on stderr), never a
   failure. Box case measured on this VM: 341 nodes, 1140 elements,
   physical group `solid` (see `docs/VALIDATION_GATES.md`).
+- **Named selections (F12)**: a scene may carry `named_selections`
+  (`[{name, target}]`, target `{"kind": "physical_group", "group"}` or
+  `{"kind": "aircraft_component", "component"}`) and
+  `material_assignments` (`[{selection, material}]`) — `SelectionTarget`
+  / `NamedSelection` / `MaterialAssignment` in
+  `blackbird-core::named_selection`, name-based references only, never
+  resolved to mesh indices here. Both fields are absent-or-empty in old
+  scenes, so old scenes parse unchanged and keep their hash. Preflight
+  blockers (codes, each message naming the fix):
+  `selection_empty_name`, `duplicate_selection_name`,
+  `selection_unknown_group` (group not in `mesh.physical_groups`,
+  including no-`mesh` scenes), `selection_unknown_component`
+  (component not in `aircraft`, including no-`aircraft` scenes),
+  `assignment_unknown_selection`, `assignment_conflict` (two
+  assignments select the same aircraft component with different
+  materials; the same material twice is not a conflict). Whether the
+  assigned material exists is NOT a preflight check — it fails loudly
+  where the material is consumed. Binding: `aircraft build` applies
+  assignments whose selection targets an aircraft component (the
+  assignment's material wins over the component's own; the report
+  records per-component `material_source` `"component"` or
+  `"selection:<name>"` alongside `mass_kg` /
+  `material_density_kg_m3`); `mesh generate` echoes assignments whose
+  selection targets a physical group in the `MeshReceipt` as
+  `material_assignments` `[(selection, material)]` (a record, not a
+  solve; Gmsh does not consume materials). BC contract for S1: a
+  boundary condition will name a selection by its `name` string, and
+  preflight guarantees that name exists and selects the geometry the
+  BC needs — no scene-level BC type exists in this slice, do not invent
+  one. CLI: `selection list` (pretty JSON with a `resolved` flag and a
+  reason per selection; read-only, exit 0 on dangling references),
+  `selection add` / `selection remove` (write the scene back in place;
+  `add` never writes a scene that fails preflight). MCP:
+  `selection.list` (same JSON, project-scoped scene path; no mutation
+  tool). UI: Named Selections panel (menu Selections, read-only list
+  of the loaded scene's selections with resolved status and material;
+  editing is via the CLI). Gate evidence in
+  `docs/VALIDATION_GATES.md`.
 - **Preflight** (`blackbird_core::preflight`): blockers stop a run before
   any solve. Codes: `missing_airfoil` (panel scene, no airfoil),
   `bad_reynolds` (not positive or not finite), `bad_mach` (outside

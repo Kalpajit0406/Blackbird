@@ -7,6 +7,7 @@ use std::process::Command;
 
 use blackbird_cad::ValidatedMesh;
 use blackbird_core::scene::{MeshPhysicalGroup, MeshSpec};
+use blackbird_core::{MaterialAssignment, NamedSelection, SelectionTarget};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -494,6 +495,13 @@ pub struct MeshReceipt {
     pub element_count: usize,
     /// Sorted, deduplicated physical groups found in the mesh.
     pub physical_groups: Vec<String>,
+    /// Material assignments whose selections target a physical group in
+    /// this mesh, as recorded (selection → material). A record, not a
+    /// solve: Gmsh does not consume materials. The material name is
+    /// recorded verbatim; it is not validated against the materials
+    /// library here (structures has no materials-DB access).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_assignments: Vec<(String, String)>,
 }
 
 /// Runs `gmsh --version` via the external Gmsh process.
@@ -618,10 +626,18 @@ pub fn verify_physical_groups(
 /// End-to-end mesh contract: writes the box `.geo`, runs external Gmsh,
 /// parses the `.msh2` output back, verifies physical groups, and returns
 /// the mesh together with a receipt recording how it was produced.
+///
+/// `named_selections` / `material_assignments` are the scene's F12
+/// fields: assignments whose selection targets a physical group declared
+/// in `spec` are echoed in the receipt as (selection, material) pairs.
+/// Assignments targeting aircraft components are not mesh data and are
+/// never echoed here.
 pub fn generate_mesh(
     spec: &MeshSpec,
     geo_path: &Path,
     out_msh: &Path,
+    named_selections: &[NamedSelection],
+    material_assignments: &[MaterialAssignment],
 ) -> Result<(StructMesh, MeshReceipt), MeshError> {
     let geo_text = generate_box_geo(spec)?;
     std::fs::write(geo_path, &geo_text).map_err(|source| MeshError::Io {
@@ -664,9 +680,44 @@ pub fn generate_mesh(
         node_count: mesh.nodes.len(),
         element_count: mesh.elements.len(),
         physical_groups: physical_groups_of(&mesh),
+        material_assignments: group_material_assignments(
+            spec,
+            named_selections,
+            material_assignments,
+        ),
     };
 
     Ok((mesh, receipt))
+}
+
+/// Material assignments whose selections target a physical group
+/// declared in `spec`, as (selection, material) pairs in scene order.
+/// Component-targeted assignments and assignments naming a selection
+/// that does not exist are not mesh data and are skipped.
+fn group_material_assignments(
+    spec: &MeshSpec,
+    named_selections: &[NamedSelection],
+    material_assignments: &[MaterialAssignment],
+) -> Vec<(String, String)> {
+    material_assignments
+        .iter()
+        .filter_map(|assignment| {
+            let selection = named_selections
+                .iter()
+                .find(|sel| sel.name == assignment.selection)?;
+            let SelectionTarget::PhysicalGroup { group } = &selection.target else {
+                return None;
+            };
+            if !spec
+                .physical_groups
+                .iter()
+                .any(|declared| &declared.name == group)
+            {
+                return None;
+            }
+            Some((assignment.selection.clone(), assignment.material.clone()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -834,12 +885,14 @@ $EndElements
             node_count: 341,
             element_count: 1140,
             physical_groups: vec!["solid".to_string()],
+            material_assignments: vec![("solid".to_string(), "Ti-6Al-4V".to_string())],
         };
         let json = serde_json::to_string_pretty(&receipt).unwrap();
         assert!(json.contains("\"gmsh\""));
         assert!(json.contains("\"4.12.1\""));
         assert!(json.contains("\"msh2\""));
         assert!(json.contains("341"));
+        assert!(json.contains("Ti-6Al-4V"));
     }
 
     #[test]
@@ -897,14 +950,87 @@ $EndElements
             .join(format!("blackbird_mesh_contract_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (mesh, receipt) =
-            generate_mesh(&spec, &dir.join("case.geo"), &dir.join("case.msh")).unwrap();
+        let (mesh, receipt) = generate_mesh(
+            &spec,
+            &dir.join("case.geo"),
+            &dir.join("case.msh"),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(!mesh.nodes.is_empty());
         assert!(!mesh.elements.is_empty());
         assert!(receipt.physical_groups.contains(&"solid".to_string()));
         assert_eq!(receipt.gmsh_pinned_version.as_str(), GMSH_PINNED_VERSION);
         assert!(!receipt.gmsh_runtime_version.is_empty());
         assert_eq!(receipt.format.as_str(), "msh2");
+        assert!(receipt.material_assignments.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_mesh_echoes_group_material_assignments() {
+        match std::process::Command::new("gmsh").arg("--version").output() {
+            Ok(_) => {}
+            Err(_) => {
+                eprintln!("skipping generate_mesh integration test: gmsh not installed");
+                return;
+            }
+        }
+        let spec = MeshSpec {
+            size_field: MeshSizeField::Uniform {
+                h_max: 0.5,
+                h_min: None,
+            },
+            physical_groups: vec![MeshPhysicalGroup {
+                name: "solid".to_string(),
+                dimension: 3,
+            }],
+        };
+        let selections = vec![
+            NamedSelection {
+                name: "solid_sel".to_string(),
+                target: SelectionTarget::PhysicalGroup {
+                    group: "solid".to_string(),
+                },
+            },
+            // Component-targeted assignments are not mesh data: this
+            // one must NOT appear in the receipt.
+            NamedSelection {
+                name: "wing_sel".to_string(),
+                target: SelectionTarget::AircraftComponent {
+                    component: "main_wing".to_string(),
+                },
+            },
+        ];
+        let assignments = vec![
+            MaterialAssignment {
+                selection: "solid_sel".to_string(),
+                material: "Ti-6Al-4V".to_string(),
+            },
+            MaterialAssignment {
+                selection: "wing_sel".to_string(),
+                material: "Al 7075-T6".to_string(),
+            },
+        ];
+        let dir = std::env::temp_dir().join(format!("blackbird_mesh_f12_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_mesh, receipt) = generate_mesh(
+            &spec,
+            &dir.join("case.geo"),
+            &dir.join("case.msh"),
+            &selections,
+            &assignments,
+        )
+        .unwrap();
+        // The measured box receipt must not change: same counts.
+        assert_eq!(receipt.node_count, 341);
+        assert_eq!(receipt.element_count, 1140);
+        assert_eq!(
+            receipt.material_assignments,
+            vec![("solid_sel".to_string(), "Ti-6Al-4V".to_string())]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
