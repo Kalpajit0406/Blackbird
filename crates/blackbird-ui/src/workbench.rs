@@ -30,6 +30,8 @@ pub enum WorkbenchTab {
     ParametricOpt,
     ClusterMultiGpu,
     LbmJobs,
+    QWindow,
+    ClusterWindow,
 }
 
 pub type TriangleMeshData = (Vec<[f64; 3]>, Vec<[usize; 3]>);
@@ -77,6 +79,8 @@ pub struct WorkbenchState {
     pub lbm_job8_report: String,
     pub lbm_job9_report: String,
     pub lbm_job10_report: String,
+    pub q_report: String,
+    pub cluster_window_report: String,
     /// Queued 3D mesh + optional per-vertex scalar + label to push into the 3D wgpu viewport.
     pub pending_snapshot: Option<PendingViewportSnapshot>,
 }
@@ -118,6 +122,8 @@ impl Default for WorkbenchState {
             lbm_job8_report: String::new(),
             lbm_job9_report: String::new(),
             lbm_job10_report: String::new(),
+            q_report: String::new(),
+            cluster_window_report: String::new(),
             pending_snapshot: None,
         }
     }
@@ -443,6 +449,19 @@ impl WorkbenchState {
         self.lbm_job10_report = report;
         self.lbm_job_report = self.lbm_job10_report.clone();
     }
+
+    /// Row 29: Q-criterion window. Pushes the iso mesh to the 3D view.
+    pub fn run_q_window(&mut self) {
+        let (report, mesh) = crate::q_window::run_q_window();
+        self.q_report = report;
+        self.pending_snapshot = mesh;
+    }
+
+    /// Rows 30-32: cluster window (stats overlay, multi-GPU, CGNS).
+    pub fn run_cluster_window(&mut self) {
+        let (report, _mesh) = crate::q_window::run_cluster_window();
+        self.cluster_window_report = report;
+    }
 }
 
 /// Renders the Phase P8 Workbench Studio window.
@@ -458,6 +477,8 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                 ui.selectable_value(&mut state.tab, WorkbenchTab::ParametricOpt, "DOE & NSGA-II");
                 ui.selectable_value(&mut state.tab, WorkbenchTab::ClusterMultiGpu, "Cluster / Multi-GPU");
                 ui.selectable_value(&mut state.tab, WorkbenchTab::LbmJobs, "LBM Jobs 7-10");
+                ui.selectable_value(&mut state.tab, WorkbenchTab::QWindow, "Q Window");
+                ui.selectable_value(&mut state.tab, WorkbenchTab::ClusterWindow, "Cluster Window");
             });
             ui.separator();
 
@@ -662,6 +683,24 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         ui.monospace(&state.lbm_job10_report);
                     }
                 }
+                WorkbenchTab::QWindow => {
+                    ui.label("Row 29: Q-criterion isosurface from a shear field (shown in 3D view).");
+                    if ui.button("Run Q Window").clicked() {
+                        state.run_q_window();
+                    }
+                    if !state.q_report.is_empty() {
+                        ui.monospace(&state.q_report);
+                    }
+                }
+                WorkbenchTab::ClusterWindow => {
+                    ui.label("Rows 30-32: stats overlay + multi-GPU slabs + CGNS ADF export.");
+                    if ui.button("Run Cluster Window").clicked() {
+                        state.run_cluster_window();
+                    }
+                    if !state.cluster_window_report.is_empty() {
+                        ui.monospace(&state.cluster_window_report);
+                    }
+                }
             }
         });
 }
@@ -713,5 +752,12 @@ mod tests {
 
         st.run_lbm_job10();
         assert!(st.lbm_job10_report.contains("row 39:"));
+
+        st.run_q_window();
+        assert!(st.q_report.contains("Q WINDOW"));
+
+        st.run_cluster_window();
+        assert!(st.cluster_window_report.contains("LBM LIVE"));
+        assert!(st.cluster_window_report.contains("CGNS round-trip"));
     }
 }
