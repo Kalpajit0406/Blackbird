@@ -28,9 +28,12 @@ const W: array<f32, 19> = array<f32, 19>(
 );
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
     let n_cells = params.nx * params.ny * params.nz;
-    let idx = gid.x;
+    let idx = gid.x + gid.y * nwg.x * 64u;
     if (idx >= n_cells) {
         return;
     }

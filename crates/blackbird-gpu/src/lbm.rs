@@ -75,7 +75,8 @@ pub fn run_lbm_gpu_bench_with_mode(
 ) -> Result<LbmGpuBenchResult, GpuError> {
     let report = probe_gpu()?;
     let use_f16 = report.supports_f16 && !force_fp32;
-    let bytes_per_cell = if use_f16 { 55 } else { 93 };
+    // Ping-pong storage + staging init headroom: 2 * 19 * (2B or 4B) + 4B flags + staging
+    let bytes_per_cell = if use_f16 { 100 } else { 196 };
     let _plan = validate_lattice_budget(nx as u64, ny as u64, nz as u64, bytes_per_cell)?;
 
     let instance = wgpu::Instance::default();
@@ -248,14 +249,16 @@ pub fn run_lbm_gpu_bench_with_mode(
     });
 
     let wg_size = if use_f16 { 128 } else { 64 };
-    let wg = (n_cells as u32).div_ceil(wg_size);
+    let total_wg = (n_cells as u32).div_ceil(wg_size);
+    let wg_x = total_wg.min(65_535);
+    let wg_y = total_wg.div_ceil(wg_x);
     let t0 = Instant::now();
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     for s in 0..steps {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         pass.set_pipeline(&pipe);
         pass.set_bind_group(0, if s % 2 == 0 { &bg_ab } else { &bg_ba }, &[]);
-        pass.dispatch_workgroups(wg, 1, 1);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
     }
     queue.submit(Some(enc.finish()));
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
