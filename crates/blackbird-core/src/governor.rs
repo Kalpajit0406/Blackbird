@@ -108,6 +108,25 @@ impl VramBudget {
         }
     }
 
+    /// Remaining byte limit after already-tracked allocations.
+    pub fn limit_bytes(&self) -> u64 {
+        (self.hard_limit_mb * 1024 * 1024).saturating_sub(self.allocated_bytes)
+    }
+
+    /// Maximum number of cells that fit at `bytes_per_cell` (0 if invalid).
+    pub fn max_fitting_cells(&self, bytes_per_cell: u64) -> u64 {
+        if bytes_per_cell == 0 {
+            return 0;
+        }
+        self.limit_bytes() / bytes_per_cell
+    }
+
+    /// Largest uniform cubic dimension whose cube fits at `bytes_per_cell`.
+    /// Exact integer cube root of [`Self::max_fitting_cells`].
+    pub fn largest_fitting_cubic(&self, bytes_per_cell: u64) -> u64 {
+        integer_cbrt(self.max_fitting_cells(bytes_per_cell))
+    }
+
     /// Checks whether a 3D lattice of `nx * ny * nz` cells at `bytes_per_cell` fits
     /// within the remaining budget, and computes storage-buffer chunking.
     pub fn check_lattice(
@@ -125,13 +144,13 @@ impl VramBudget {
             .and_then(|v| v.checked_mul(nz))
             .unwrap_or(u64::MAX);
         let requested_bytes = total_cells.saturating_mul(bytes_per_cell);
-        let limit_bytes = (self.hard_limit_mb * 1024 * 1024).saturating_sub(self.allocated_bytes);
+        let limit_bytes = self.limit_bytes();
         let requested_mb = requested_bytes as f64 / (1024.0 * 1024.0);
         let limit_mb = limit_bytes as f64 / (1024.0 * 1024.0);
 
         if requested_bytes > limit_bytes {
-            let max_fitting_cells = limit_bytes / bytes_per_cell;
-            let suggested_cubic_dim = (max_fitting_cells as f64).cbrt().floor() as u64;
+            let max_fitting_cells = self.max_fitting_cells(bytes_per_cell);
+            let suggested_cubic_dim = self.largest_fitting_cubic(bytes_per_cell);
             return Err(GovernorError::VramExceeded {
                 tier: self.tier,
                 requested_mb,
@@ -168,6 +187,22 @@ impl VramBudget {
     }
 }
 
+/// Exact floor cube root for `u64` (float seed, then integer correction).
+fn integer_cbrt(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut r = (n as f64).cbrt() as u64;
+    let cube = |v: u64| -> u128 { (v as u128) * (v as u128) * (v as u128) };
+    while cube(r + 1) <= n as u128 {
+        r += 1;
+    }
+    while cube(r) > n as u128 {
+        r -= 1;
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +229,34 @@ mod tests {
         assert_eq!(plan.total_cells, 30_000_000);
         assert!(plan.requested_mb < 5_000.0);
         assert!(plan.num_chunks >= 1);
+    }
+
+    #[test]
+    fn largest_fitting_cubic_is_exact() {
+        let gov = VramBudget::default();
+        for bpc in [55_u64, 96, 93, 172] {
+            let d = gov.largest_fitting_cubic(bpc);
+            let cells = gov.max_fitting_cells(bpc);
+            let cube = |v: u64| -> u128 { (v as u128) * (v as u128) * (v as u128) };
+            assert!(cube(d) <= cells as u128, "bpc={bpc} d={d} too large");
+            assert!(cube(d + 1) > cells as u128, "bpc={bpc} d={d} too small");
+            assert!(gov.check_lattice(d, d, d, bpc).is_ok(), "bpc={bpc} d={d} must fit");
+            let err = gov.check_lattice(d + 1, d + 1, d + 1, bpc).unwrap_err();
+            assert!(matches!(err, GovernorError::VramExceeded { suggested_cubic_dim, .. } if suggested_cubic_dim == d));
+        }
+        assert_eq!(gov.max_fitting_cells(0), 0);
+        assert_eq!(gov.largest_fitting_cubic(0), 0);
+    }
+
+    #[test]
+    fn tracked_allocation_shrinks_largest_fit() {
+        let mut gov = VramBudget::default();
+        let before = gov.largest_fitting_cubic(55);
+        gov.track_allocation(4_000 * 1024 * 1024);
+        let after = gov.largest_fitting_cubic(55);
+        assert!(after < before);
+        gov.release_allocation(4_000 * 1024 * 1024);
+        assert_eq!(gov.largest_fitting_cubic(55), before);
     }
 
     #[test]
