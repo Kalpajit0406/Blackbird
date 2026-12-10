@@ -913,13 +913,23 @@ impl BlackbirdApp {
         let mut project = Project::new(&self.demo_scene.case_name, self.demo_scene.clone());
         project.ui_state = self.current_ui_state();
         // The test selection is stored as group names; an empty vec
-        // means all groups (the stored default).
+        // means the fresh-app default (all groups except Live). Only
+        // a selection equal to the default is stored as empty — any
+        // other selection is stored explicitly, so "all groups
+        // selected" (Live on) survives a save/load round-trip instead
+        // of silently dropping Live on load.
         let names: Vec<String> = self
             .selected_group_names()
             .iter()
             .map(|name| name.to_string())
             .collect();
-        project.settings.test_groups = if names.len() == VerifyGroup::all().len() {
+        let default_names: Vec<String> = VerifyGroup::all()
+            .iter()
+            .zip(DEFAULT_TEST_SELECTED.iter())
+            .filter(|(_, selected)| **selected)
+            .map(|(group, _)| group.name().to_string())
+            .collect();
+        project.settings.test_groups = if names == default_names {
             Vec::new()
         } else {
             names
@@ -2827,6 +2837,47 @@ fn empty_test_groups_apply_fresh_app_default_live_off() {
     assert!(app.test_selected[live_idx]);
     assert!(app.test_selected[0]);
     assert!(!app.test_selected[1]);
+}
+
+/// F3 nit (b) save side: only a selection equal to the fresh-app
+/// default is stored as an empty `test_groups`; any other selection
+/// — in particular all nine groups with Live on — is stored
+/// explicitly, so a save/load round-trip preserves it.
+#[test]
+fn test_groups_save_load_round_trip_preserves_selection() {
+    let dir = std::env::temp_dir().join("blackbird_test_groups_roundtrip");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("project.blackbird.json");
+    // All nine selected (Live on) must survive save -> load, and the
+    // stored list must name all nine groups explicitly.
+    let mut app = test_app(None, None);
+    app.test_selected = [true; 9];
+    app.save_project_file(&path);
+    let stored = Project::load(&path)
+        .expect("saved project must load")
+        .project
+        .settings
+        .test_groups;
+    assert_eq!(stored.len(), 9);
+    assert!(stored.contains(&"live".to_string()));
+    let mut loaded = test_app(None, None);
+    loaded.open_project_file(&path);
+    assert_eq!(loaded.test_selected, [true; 9]);
+    // The fresh-app default round-trips as the empty stored list.
+    let mut app2 = test_app(None, None);
+    assert_eq!(app2.test_selected, DEFAULT_TEST_SELECTED);
+    app2.save_project_file(&path);
+    let stored_default = Project::load(&path)
+        .expect("saved project must load")
+        .project
+        .settings
+        .test_groups;
+    assert!(stored_default.is_empty());
+    let mut loaded2 = test_app(None, None);
+    loaded2.open_project_file(&path);
+    assert_eq!(loaded2.test_selected, DEFAULT_TEST_SELECTED);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// F3 nit (c): the verify-run root resolves to the open project's

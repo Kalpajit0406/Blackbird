@@ -488,7 +488,7 @@ Full table: `docs/VALIDATION_GATES.md`. Phase 0 gates:
 - NACA 0012 / 2412 at Re=1e6, Ncrit=9, attached flow −5°..10°:
   `Cl` within 3% of XFoil reference, `Cd` within 10% in the bucket,
   polar in < 5 s on CPU. In `verify`, near-zero `Cl` points use an
-  absolute error < 0.03 instead of the relative test.
+  absolute error <= 0.03 instead of the relative test.
 - Scene dispatch (one case per CPU solver through `run_scene`): panel
   `Cl` band (NACA 0012 at 4 deg), VLM induced drag vs lifting line
   (5%), propwash BEMT slipstream vs actuator disk (5%), unsteady peak
