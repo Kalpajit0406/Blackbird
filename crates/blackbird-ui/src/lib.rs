@@ -6,6 +6,7 @@ pub mod gizmo;
 pub mod measures;
 pub mod lbm_panel;
 pub mod mesh_field;
+pub mod q_window;
 pub mod run_file;
 pub mod viewport;
 pub mod workbench;
