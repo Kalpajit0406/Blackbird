@@ -15,6 +15,7 @@ pub mod propulsion;
 pub mod rans;
 pub mod scene_run;
 pub mod stubs;
+pub mod unstructured_rans;
 pub mod unsteady;
 pub mod verify;
 pub mod vlm;
