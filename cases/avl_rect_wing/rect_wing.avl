@@ -1,0 +1,22 @@
+Rectangular wing AR 6 - Blackbird AVL reference case
+# Half-wing with YDUPLICATE; unswept, zero dihedral, single surface.
+# Geometry: span 6.0 m, chord 1.0 m, NACA 0012 (symmetric, zero camber).
+# Header per AVL 3.40 User Primer (Drela & Youngren, 22 Feb 22), section 5.2.1:
+# title, Mach, iYsym iZsym Zsym, Sref Cref Bref, Xref Yref Zref.
+0.0
+0 0 0.0
+6.0 1.0 6.0
+0.0 0.0 0.0
+SURFACE
+RectWing
+4 0.0 24 0.0
+YDUPLICATE
+0.0
+SECTION
+0.0 0.0 0.0 1.0 0.0
+NACA
+0012
+SECTION
+0.0 3.0 0.0 1.0 0.0
+NACA
+0012

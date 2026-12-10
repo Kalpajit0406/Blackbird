@@ -397,6 +397,7 @@ dependencies = [
  "blackbird-core",
  "blackbird-daemon",
  "blackbird-script",
+ "blackbird-solvers",
  "serde",
  "serde_json",
 ]

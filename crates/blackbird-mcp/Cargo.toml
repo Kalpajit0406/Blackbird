@@ -9,6 +9,7 @@ blackbird-cad = { path = "../blackbird-cad" }
 blackbird-core = { path = "../blackbird-core" }
 blackbird-daemon = { path = "../blackbird-daemon" }
 blackbird-script = { path = "../blackbird-script" }
+blackbird-solvers = { path = "../blackbird-solvers" }
 serde.workspace = true
 serde_json.workspace = true
 

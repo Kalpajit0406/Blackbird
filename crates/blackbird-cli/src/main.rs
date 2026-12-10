@@ -130,14 +130,21 @@ enum Commands {
         #[arg(long, default_value = "data")]
         out_dir: PathBuf,
     },
-    /// Run 3D horseshoe VLM wing analysis (with optional ground effect)
+    /// Run 3D horseshoe VLM wing analysis (with optional ground effect).
+    /// `--avl <file>` imports an AVL geometry file instead of the
+    /// rectangular wing built from `--span`/`--chord` (F8).
     Vlm {
-        #[arg(long, default_value_t = 6.0)]
-        span: f64,
-        #[arg(long, default_value_t = 1.0)]
-        chord: f64,
+        /// Import an AVL `.avl` geometry file; conflicts with --span/--chord
+        #[arg(long, conflicts_with_all = ["span", "chord"])]
+        avl: Option<PathBuf>,
+        #[arg(long)]
+        span: Option<f64>,
+        #[arg(long)]
+        chord: Option<f64>,
         #[arg(long, default_value_t = 5.0)]
         alpha: f64,
+        #[arg(long, default_value_t = 0.0)]
+        mach: f64,
         #[arg(long)]
         ground_height: Option<f64>,
     },
@@ -511,16 +518,32 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Vlm {
+            avl,
             span,
             chord,
             alpha,
+            mach,
             ground_height,
         } => {
+            if let Some(avl_path) = avl {
+                let text = std::fs::read_to_string(&avl_path)
+                    .with_context(|| format!("failed to read AVL file '{}'", avl_path.display()))?;
+                let file = blackbird_solvers::parse_avl(&text)?;
+                let out = blackbird_solvers::avl_solve_json(
+                    &file,
+                    &avl_path.display().to_string(),
+                    alpha,
+                    mach,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
             let cfg = blackbird_solvers::VlmWingConfig {
-                span_m: span,
-                root_chord_m: chord,
-                tip_chord_m: chord,
+                span_m: span.unwrap_or(6.0),
+                root_chord_m: chord.unwrap_or(1.0),
+                tip_chord_m: chord.unwrap_or(1.0),
                 alpha_deg: alpha,
+                mach,
                 ground_height_m: ground_height,
                 ..Default::default()
             };

@@ -151,7 +151,7 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 |---|---|
 | `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
 | `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`) |
-| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
+| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + `lbm_d3q19.wgsl`) |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
 | `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets) |
@@ -187,6 +187,17 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   The GPU bench stays in the adapters and is a benchmark only.
 - **VLM (`vlm::solve_vlm_wing`)** — 3D horseshoe vortex lattice with
   mirror-image ground effect; induced drag must match lifting-line theory.
+  **AVL import (`avl::parse_avl`, F8)** — keyword-driven `.avl` geometry
+  subset per the AVL 3.40 User Primer §5.2.1/§5.3 (SURFACE, SECTION,
+  NACA/AFILE/AIRFOIL, ANGLE, YDUPLICATE, TRANSLATE, SCALE, CONTROL,
+  BODY); control surfaces and bodies are parsed, recorded, and warned
+  about, never solved; sweep/dihedral are recorded and warned about, the
+  wing is solved unswept/flat; `avl_to_vlm_config` maps the first surface
+  to a `VlmWingConfig`. Gate: `cases/avl_rect_wing/` rectangular AR 6 wing
+  vs lifting-line theory (CL below Helmbold within 10%, CDi within 5%) +
+  parse/re-emit round-trip — no citable wing-only AVL numbers exist, so
+  the AVL-numbers comparison is deferred to cycle 5. AVL itself is never
+  ported, linked, or run (GPL oracle boundary).
 - **Propulsion (`propulsion`)** — BEMT actuator disk (`solve_bemt_actuator_disk`)
   and propwash superposition on the VLM wing (`solve_propwash_vlm`).
 - **Gust & unsteady (`gust`, `unsteady`)** — Dryden turbulence filter
@@ -221,7 +232,7 @@ units are never guessed), `aircraft build <assembly.json|scene.json> <out_dir> [
 `aircraft list <assembly.json|scene.json>`, `aircraft test <scene.json>`, `script check|fmt <file.rn>`,
 `gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
 `tier` (detect the hardware tier, print the one-line banner to stderr and JSON to stdout),
-`weather --lat .. --lon .. [--out-dir data]`, `vlm`, `propwash`,
+`weather --lat .. --lon .. [--out-dir data]`, `vlm [--avl <file>] [--span ..] [--chord ..] [--alpha ..] [--mach ..] [--ground-height ..]` (`--avl` imports an AVL `.avl` geometry file and solves its first lifting surface; conflicts with `--span`/`--chord`), `propwash`,
 `lbm-bench [--dim 128] [--steps 40]`, `unsteady`, `live cylinder [--frames 3]`, and `verify`.
 
 `verify` is the gate harness. It runs three groups and prints one JSON
@@ -246,7 +257,9 @@ Tools: `run.submit`, `run.status`, `run.results`, `run.cancel` (backed by
 `PersistentJobQueue`, state at `.blackbird/jobs.json` under the project
 root) and `script.check`, `script.run` (task-based, returns `task_id`
 immediately) and `aircraft.build`, `aircraft.list` (build report carries
-no mass; materials resolution is CLI-only). Script and scene paths are project-scoped:
+no mass; materials resolution is CLI-only) and `vlm.avl` (parse a
+project-relative `.avl` file and solve its first lifting surface; same
+JSON as `blackbird vlm --avl`). Script and scene paths are project-scoped:
 `resolve_project_script_path` rejects absolute paths and `..` escapes.
 This is a hand-written dispatcher, not the `rmcp` crate, and there is no
 HTTP transport yet.

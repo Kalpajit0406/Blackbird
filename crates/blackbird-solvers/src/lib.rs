@@ -5,6 +5,7 @@
 //! - Phase 1–3: Trait stubs (`stubs`)
 
 pub mod aircraft;
+pub mod avl;
 pub mod demo;
 pub mod gust;
 pub mod lbm;
@@ -21,6 +22,10 @@ pub mod vlm;
 pub use aircraft::{
     AircraftSolverError, aircraft_to_propeller_config, aircraft_to_vlm_config,
     assembly_freestream_m_s, assembly_mean_chord_m,
+};
+pub use avl::{
+    AvlBody, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json, avl_to_vlm_config,
+    emit_avl, parse_avl,
 };
 pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
 pub use gust::{DrydenConfig, DrydenGustFilter};

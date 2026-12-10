@@ -29,6 +29,7 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
 
 - Panel: NACA 0012 at 4 deg, Cl in the 0.35..0.55 band.
 - VLM: induced drag vs lifting-line theory within 5%.
+- AVL import (`cases/avl_rect_wing/rect_wing.avl`, rectangular AR 6 wing, alpha 5 deg, Mach 0): parses with one warning only (the flat-plate airfoil note); Blackbird VLM CL below the Helmbold elliptic estimate within 10% and CDi within 5% of CL^2/(pi*AR*0.98). No citable wing-only AVL output numbers exist (AVL-numbers comparison needs a citable reference — deferred to cycle 5); the gate is lifting-line theory + a parse/re-emit round-trip check.
 - Propwash: BEMT slipstream vs actuator disk within 5%.
 - Unsteady: peak Cl vs published 1.95 within 12%.
 - RANS: separated cells present, drag in 0.01..=1.5, headline cl=cm=0.

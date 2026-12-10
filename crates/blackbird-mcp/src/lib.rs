@@ -2,6 +2,8 @@
 //! - `run.submit`, `run.status`, `run.results`, `run.cancel` (via `PersistentJobQueue`)
 //! - `script.run`, `script.check` (via `blackbird-script`, path-scoped)
 //! - `aircraft.build`, `aircraft.list` (via `blackbird-cad`, path-scoped)
+//! - `vlm.avl` (via `blackbird-solvers`, path-scoped): parse an AVL
+//!   `.avl` geometry file and solve its first lifting surface with the VLM
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -106,6 +108,24 @@ pub fn mcp_aircraft_list(project_root: &Path, assembly_rel: &str) -> Result<Valu
     Ok(json!(components))
 }
 
+/// Parses a project-relative AVL `.avl` geometry file and solves its
+/// first lifting surface with the Blackbird VLM. Returns the same JSON
+/// shape as `blackbird vlm --avl`. Paths are project-scoped exactly
+/// like `aircraft.list`: absolute paths and `..` escapes are rejected.
+/// Alpha/mach default to 5 deg / 0.0 when omitted.
+pub fn mcp_vlm_avl(
+    project_root: &Path,
+    avl_rel: &str,
+    alpha_deg: f64,
+    mach: f64,
+) -> Result<Value, String> {
+    let full = resolve_project_script_path(project_root, avl_rel)?;
+    let text =
+        std::fs::read_to_string(&full).map_err(|e| format!("failed to read '{}': {e}", full.display()))?;
+    let file = blackbird_solvers::parse_avl(&text).map_err(|e| e.to_string())?;
+    blackbird_solvers::avl_solve_json(&file, avl_rel, alpha_deg, mach).map_err(|e| e.to_string())
+}
+
 pub fn mcp_script_check(
     project_root: &Path,
     input: &ScriptSourceInput,
@@ -186,7 +206,8 @@ impl McpServer {
                     { "name": "script.check", "description": "Admission-check a Rune script without executing it" },
                     { "name": "script.run", "description": "Submit a Rune script as an async task" },
                     { "name": "aircraft.build", "description": "Build every component of a project-relative aircraft assembly JSON into validated STL meshes (returns the build report; no mass — materials resolution is CLI-only)" },
-                    { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" }
+                    { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" },
+                    { "name": "vlm.avl", "description": "Parse a project-relative AVL .avl geometry file and solve its first lifting surface with the VLM (returns the same JSON as `blackbird vlm --avl`)" },
                 ]
             })),
             "tools/call" => self.call_tool(&params),
@@ -254,6 +275,13 @@ impl McpServer {
                 let list = mcp_aircraft_list(&self.project_root, assembly_path)?;
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&list).unwrap() }] }))
             }
+            "vlm.avl" => {
+                let avl_path = args.get("avl_path").and_then(|s| s.as_str()).ok_or("missing 'avl_path'")?;
+                let alpha = args.get("alpha_deg").and_then(|a| a.as_f64()).unwrap_or(5.0);
+                let mach = args.get("mach").and_then(|m| m.as_f64()).unwrap_or(0.0);
+                let out = mcp_vlm_avl(&self.project_root, avl_path, alpha, mach)?;
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
+            }
             other => Err(format!("unknown tool '{other}'")),
         }
     }
@@ -309,6 +337,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"aircraft.build"), "tools: {names:?}");
         assert!(names.contains(&"aircraft.list"), "tools: {names:?}");
+        assert!(names.contains(&"vlm.avl"), "tools: {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -353,6 +382,37 @@ mod tests {
 
         // Absolute paths and `..` escapes are rejected, like script paths.
         let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aircraft.list","arguments":{"assembly_path":"../outside.json"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&bad).unwrap();
+        assert!(resp.get("error").is_some(), "escape must fail: {resp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vlm_avl_dispatches_on_reference_file() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_test_vlm_avl");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Copy the committed AVL reference wing into the project dir.
+        let rect = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("cases")
+            .join("avl_rect_wing")
+            .join("rect_wing.avl");
+        std::fs::copy(&rect, dir.join("rect_wing.avl")).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+
+        let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vlm.avl","arguments":{"avl_path":"rect_wing.avl","alpha_deg":5.0,"mach":0.0}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&req).unwrap();
+        assert!(resp.get("error").is_none(), "response: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["solved_surface"], "RectWing");
+        assert!(out["vlm"]["cl"].as_f64().unwrap() > 0.0, "out: {out}");
+        assert!(out["warnings"].as_array().unwrap().len() == 1, "out: {out}");
+
+        // Absolute paths and `..` escapes are rejected, like script paths.
+        let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vlm.avl","arguments":{"avl_path":"../outside.avl"}}}).to_string();
         let resp = srv.handle_jsonrpc_line(&bad).unwrap();
         assert!(resp.get("error").is_some(), "escape must fail: {resp}");
         let _ = std::fs::remove_dir_all(&dir);
