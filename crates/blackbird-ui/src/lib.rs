@@ -2,6 +2,7 @@
 //! Client of `blackbird-core` & `blackbird-solvers`; no solver logic inside UI.
 
 pub mod camera;
+pub mod gizmo;
 pub mod mesh_field;
 pub mod run_file;
 pub mod viewport;

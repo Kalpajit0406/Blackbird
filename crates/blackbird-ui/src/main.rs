@@ -22,6 +22,10 @@ use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, Paramete
 use blackbird_solvers::{DemoSuiteResult, ProgressEvent, run_demo_suite};
 use blackbird_structures::{MaterialRecord, list_materials};
 use blackbird_ui::camera::OrbitCamera;
+use blackbird_ui::gizmo::{
+    GIZMO_PICK_RADIUS, GIZMO_SIZE, StandardView, apply_snap, pick_view, project_to_gizmo,
+    projected_axis_ends,
+};
 use blackbird_ui::mesh_field::{
     ColorMap, DisplaySnapshot, PickHit, ScalarRange, build_display_snapshot, build_live_snapshot,
     pick_mesh,
@@ -1528,7 +1532,20 @@ impl eframe::App for BlackbirdApp {
             let avail = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
 
-            if response.dragged_by(egui::PointerButton::Primary) {
+            // Orientation gizmo rect (top-right corner of the viewport). A
+            // press starting inside it must not orbit/pan the camera; the
+            // gizmo Area below handles the click (this guard is belt-and-braces).
+            let gizmo_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.max.x - GIZMO_SIZE - 8.0, rect.min.y + 8.0),
+                egui::vec2(GIZMO_SIZE, GIZMO_SIZE),
+            );
+            let press_in_gizmo = ui.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .is_some_and(|p| gizmo_rect.contains(p))
+            });
+
+            if !press_in_gizmo && response.dragged_by(egui::PointerButton::Primary) {
                 let d = response.drag_delta();
                 if ui.input(|i| i.modifiers.shift) {
                     self.camera.pan(d.x, d.y);
@@ -1537,7 +1554,7 @@ impl eframe::App for BlackbirdApp {
                 }
                 ctx.request_repaint();
             }
-            if response.dragged_by(egui::PointerButton::Secondary) {
+            if !press_in_gizmo && response.dragged_by(egui::PointerButton::Secondary) {
                 let d = response.drag_delta();
                 self.camera.pan(d.x, d.y);
                 ctx.request_repaint();
@@ -1583,6 +1600,105 @@ impl eframe::App for BlackbirdApp {
                 },
             );
             ui.painter().add(cb);
+
+            // Interactive XYZ orientation gizmo (view cube) in the
+            // top-right corner of the viewport. Stateless given the
+            // camera; drawn even with no run open.
+            egui::Area::new(egui::Id::unique("orientation_gizmo"))
+                .fixed_pos(gizmo_rect.min)
+                .show(&ctx, |ui| {
+                    let (grect, gresp) = ui.allocate_exact_size(
+                        egui::vec2(GIZMO_SIZE, GIZMO_SIZE),
+                        egui::Sense::click(),
+                    );
+                    let painter = ui.painter();
+                    let centre = grect.center();
+                    painter.rect_filled(grect, 6.0, egui::Color32::from_black_alpha(90));
+
+                    // Cube: project the 8 corners through the camera basis.
+                    let eye_dir =
+                        (self.camera.eye() - self.camera.target).normalize_or_zero();
+                    let corners: [glam::Vec3; 8] = [
+                        glam::Vec3::new(-1.0, -1.0, -1.0),
+                        glam::Vec3::new(1.0, -1.0, -1.0),
+                        glam::Vec3::new(-1.0, 1.0, -1.0),
+                        glam::Vec3::new(1.0, 1.0, -1.0),
+                        glam::Vec3::new(-1.0, -1.0, 1.0),
+                        glam::Vec3::new(1.0, -1.0, 1.0),
+                        glam::Vec3::new(-1.0, 1.0, 1.0),
+                        glam::Vec3::new(1.0, 1.0, 1.0),
+                    ];
+                    let projected: [egui::Pos2; 8] = corners.map(|c| {
+                        let (x, y) = project_to_gizmo(&self.camera, c.normalize());
+                        egui::pos2(centre.x + x * 0.55, centre.y + y * 0.55)
+                    });
+                    const EDGES: [(usize, usize); 12] = [
+                        (0, 1),
+                        (2, 3),
+                        (4, 5),
+                        (6, 7),
+                        (0, 2),
+                        (1, 3),
+                        (4, 6),
+                        (5, 7),
+                        (0, 4),
+                        (1, 5),
+                        (2, 6),
+                        (3, 7),
+                    ];
+                    for (a, b) in EDGES {
+                        // Dim edges on the far side of the cube.
+                        let mid = 0.5 * (corners[a] + corners[b]);
+                        let far_side = mid.dot(eye_dir) < 0.0;
+                        let color = if far_side {
+                            egui::Color32::DARK_GRAY
+                        } else {
+                            egui::Color32::GRAY
+                        };
+                        painter.line_segment(
+                            [projected[a], projected[b]],
+                            egui::Stroke::new(1.0, color),
+                        );
+                    }
+
+                    // Axis lines and labels at the projected ends.
+                    let ends = projected_axis_ends(&self.camera);
+                    for (point, view) in &ends {
+                        let color = match view {
+                            StandardView::Front | StandardView::Back => {
+                                egui::Color32::from_rgb(220, 80, 80)
+                            }
+                            StandardView::Top | StandardView::Bottom => {
+                                egui::Color32::from_rgb(80, 200, 90)
+                            }
+                            StandardView::Left | StandardView::Right => {
+                                egui::Color32::from_rgb(90, 140, 230)
+                            }
+                        };
+                        let end_pos = egui::pos2(centre.x + point.x, centre.y + point.y);
+                        painter.line_segment(
+                            [centre, end_pos],
+                            egui::Stroke::new(1.0, color),
+                        );
+                        painter.text(
+                            end_pos,
+                            egui::Align2::CENTER_CENTER,
+                            view.label(),
+                            egui::FontId::proportional(12.0),
+                            color,
+                        );
+                    }
+
+                    if gresp.clicked() {
+                        if let Some(pos) = gresp.interact_pointer_pos() {
+                            let click = (pos.x - centre.x, pos.y - centre.y);
+                            if let Some(view) = pick_view(click, &ends, GIZMO_PICK_RADIUS) {
+                                apply_snap(&mut self.camera, view);
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                });
 
             if let Some(hit) = &self.hover_hit {
                 egui::Tooltip::always_open(
