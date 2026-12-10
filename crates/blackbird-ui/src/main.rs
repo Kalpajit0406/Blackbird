@@ -657,6 +657,10 @@ struct BlackbirdApp {
     demo_result: Option<DemoSuiteResult>,
     /// Tests window open, if any.
     tests_dialog: bool,
+    /// Unified Workbench Studio window open (Phase P8).
+    workbench_dialog: bool,
+    /// Unified Workbench Studio state (Phase P8).
+    workbench_state: blackbird_ui::workbench::WorkbenchState,
     /// Active tab in the Tests window.
     tests_tab: TestsTab,
     /// One checkbox per verify group, in `VerifyGroup::all()` order.
@@ -780,6 +784,8 @@ impl BlackbirdApp {
             demo_status: String::new(),
             demo_result: None,
             tests_dialog: false,
+            workbench_dialog: false,
+            workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
             tests_tab: TestsTab::What,
             // All groups selected except Live (slow — minutes in release).
             test_selected: DEFAULT_TEST_SELECTED,
@@ -1708,6 +1714,12 @@ impl eframe::App for BlackbirdApp {
                         ui.close();
                     }
                 });
+                ui.menu_button("Workbench", |ui| {
+                    if ui.button("Workbench Studio...").clicked() {
+                        self.workbench_dialog = true;
+                        ui.close();
+                    }
+                });
             });
         });
 
@@ -1853,6 +1865,15 @@ impl eframe::App for BlackbirdApp {
         // Tests window (F3): test-selection tabs + worker-thread runner.
         if self.tests_dialog {
             self.show_tests_window(ui);
+        }
+
+        // Phase P8 Workbench Studio window.
+        if self.workbench_dialog {
+            blackbird_ui::workbench::show_workbench_window(
+                &ctx,
+                &mut self.workbench_dialog,
+                &mut self.workbench_state,
+            );
         }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
@@ -2675,6 +2696,8 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         demo_status: String::new(),
         demo_result: None,
         tests_dialog: false,
+        workbench_dialog: false,
+        workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
         tests_tab: TestsTab::What,
         // All groups selected except Live (slow — minutes in release).
         test_selected: [true, true, true, true, false, true, true, true, true],

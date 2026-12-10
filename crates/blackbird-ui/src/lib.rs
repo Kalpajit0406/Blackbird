@@ -7,3 +7,4 @@ pub mod measures;
 pub mod mesh_field;
 pub mod run_file;
 pub mod viewport;
+pub mod workbench;

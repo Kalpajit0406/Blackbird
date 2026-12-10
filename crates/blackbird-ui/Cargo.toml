@@ -9,9 +9,13 @@ name = "blackbird-ui"
 path = "src/main.rs"
 
 [dependencies]
+blackbird-cad = { path = "../blackbird-cad" }
+blackbird-cluster = { path = "../blackbird-cluster" }
 blackbird-core = { path = "../blackbird-core" }
+blackbird-emag = { path = "../blackbird-emag" }
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-live = { path = "../blackbird-live" }
+blackbird-opt = { path = "../blackbird-opt" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 blackbird-structures = { path = "../blackbird-structures" }
 bytemuck = { version = "1.25.2", features = ["derive"] }

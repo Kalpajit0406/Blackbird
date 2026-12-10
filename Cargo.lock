@@ -484,9 +484,13 @@ dependencies = [
 name = "blackbird-ui"
 version = "0.1.0"
 dependencies = [
+ "blackbird-cad",
+ "blackbird-cluster",
  "blackbird-core",
+ "blackbird-emag",
  "blackbird-gpu",
  "blackbird-live",
+ "blackbird-opt",
  "blackbird-solvers",
  "blackbird-structures",
  "bytemuck",
