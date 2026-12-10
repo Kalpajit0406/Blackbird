@@ -20,6 +20,7 @@ use blackbird_live::structures::NewmarkCantileverStepper;
 use blackbird_live::uvlm::UvlmWingStepper;
 use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, ParameterUpdate};
 use blackbird_solvers::{DemoSuiteResult, ProgressEvent, run_demo_suite};
+use blackbird_structures::{MaterialRecord, list_materials};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::mesh_field::{
     ColorMap, DisplaySnapshot, PickHit, ScalarRange, build_display_snapshot, build_live_snapshot,
@@ -72,6 +73,58 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
         "newmark" => Some(LiveSimMode::NewmarkCantilever),
         _ => None,
     }
+}
+
+/// One-line stiffness summary for a material row: `E` for isotropic,
+/// `E1`/`E2` for orthotropic.
+fn material_stiffness_line(rec: &MaterialRecord) -> String {
+    if let Some(el) = rec.elastic {
+        format!("E {:.1} GPa", el.e_pa / 1e9)
+    } else if let Some(el) = rec.orthotropic_elastic {
+        format!("E1 {:.1} GPa, E2 {:.1} GPa", el.e1_pa / 1e9, el.e2_pa / 1e9)
+    } else {
+        "no elastic data".to_string()
+    }
+}
+
+/// One-line strength summary for a material row: yield/ultimate for
+/// isotropic, Xt/Xc for orthotropic.
+fn material_strength_line(rec: &MaterialRecord) -> String {
+    if let Some(st) = rec.strength {
+        format!(
+            "yield {:.0} MPa, ultimate {:.0} MPa",
+            st.yield_pa / 1e6,
+            st.ultimate_pa / 1e6
+        )
+    } else if let Some(st) = rec.orthotropic_strength {
+        format!("Xt {:.0} MPa, Xc {:.0} MPa", st.xt_pa / 1e6, st.xc_pa / 1e6)
+    } else {
+        "no strength data".to_string()
+    }
+}
+
+/// Viewport swatch colour for a material, if it carries an appearance.
+fn material_swatch_color(rec: &MaterialRecord) -> Option<egui::Color32> {
+    let app = rec.appearance?;
+    let [r, g, b] = app.base_color_rgb;
+    Some(egui::Color32::from_rgb(
+        (r.clamp(0.0, 1.0) * 255.0) as u8,
+        (g.clamp(0.0, 1.0) * 255.0) as u8,
+        (b.clamp(0.0, 1.0) * 255.0) as u8,
+    ))
+}
+
+/// Paints a small colour swatch; no colour means a muted placeholder.
+fn color_swatch(ui: &mut egui::Ui, color: Option<egui::Color32>) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    let color = color.unwrap_or(egui::Color32::DARK_GRAY);
+    ui.painter().rect_filled(rect, 2.0, color);
+    ui.painter().rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0, egui::Color32::GRAY),
+        egui::StrokeKind::Middle,
+    );
 }
 
 /// The built-in first-flight scene, shown when no run file is open.
@@ -223,6 +276,16 @@ struct BlackbirdApp {
     settings_dialog: bool,
     /// Draft edited in the Settings window; saved on Save.
     settings_draft: Preferences,
+    /// Materials window open, if any.
+    materials_dialog: bool,
+    /// Text field for the materials directory (Materials window).
+    materials_dir_text: String,
+    /// Built-in materials loaded from the materials directory.
+    materials: Vec<MaterialRecord>,
+    /// Last materials load failure, if any.
+    materials_error: Option<String>,
+    /// Name of the material selected in the Materials window.
+    materials_selected: Option<String>,
     /// Live solver handle (Phase L0-L4).
     /// The chosen mode shown in the selector, and the mode the
     /// live solver actually runs. The selector writes the first.
@@ -336,6 +399,11 @@ impl BlackbirdApp {
             preferences: preferences.clone(),
             settings_dialog: false,
             settings_draft: preferences,
+            materials_dialog: false,
+            materials_dir_text: "materials".to_string(),
+            materials: Vec::new(),
+            materials_error: None,
+            materials_selected: None,
             live_mode,
             live_active_mode: None,
             live_handle: None,
@@ -495,6 +563,120 @@ impl BlackbirdApp {
                     .push(format!("Could not save project {}: {e}", path.display()));
             }
         }
+    }
+
+    /// (Re)loads the built-in materials from the directory named in
+    /// `materials_dir_text` ("materials" by default). Display only:
+    /// no solve, no file is written.
+    fn load_materials(&mut self) {
+        let dir = self.materials_dir_text.trim();
+        let dir_path = if dir.is_empty() {
+            PathBuf::from("materials")
+        } else {
+            PathBuf::from(dir)
+        };
+        match list_materials(Some(&dir_path)) {
+            Ok(records) => {
+                self.materials = records;
+                self.materials_error = None;
+            }
+            Err(e) => {
+                self.materials = Vec::new();
+                self.materials_error = Some(format!("{e}"));
+            }
+        }
+    }
+
+    /// Materials library window: one row per built-in material
+    /// (name, category, density, stiffness, strength, weakness,
+    /// colour swatch); clicking a row shows the full record below
+    /// the list. Display only.
+    fn show_materials_window(&mut self, ui: &mut egui::Ui) {
+        egui::Window::new("Materials").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Materials directory:");
+                ui.text_edit_singleline(&mut self.materials_dir_text);
+                if ui.button("Reload").clicked() {
+                    self.load_materials();
+                }
+                if ui.button("Close").clicked() {
+                    self.materials_dialog = false;
+                }
+            });
+            if let Some(err) = &self.materials_error {
+                ui.colored_label(egui::Color32::RED, err);
+            }
+            if self.materials.is_empty() && self.materials_error.is_none() {
+                ui.label("No materials loaded.");
+            }
+            let mut clicked: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for rec in &self.materials {
+                        ui.horizontal(|ui| {
+                            color_swatch(ui, material_swatch_color(rec));
+                            let selected = self
+                                .materials_selected
+                                .as_deref()
+                                .is_some_and(|name| name == rec.name);
+                            if ui.selectable_label(selected, &rec.name).clicked() {
+                                clicked = Some(rec.name.clone());
+                            }
+                            ui.label(&rec.category);
+                            ui.label(format!("{:.0} kg/m³", rec.rho_kg_m3));
+                            ui.label(material_stiffness_line(rec));
+                            ui.label(material_strength_line(rec));
+                            if let Some(weakness) = &rec.weakness {
+                                ui.label(weakness);
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+            if let Some(name) = clicked {
+                self.materials_selected = Some(name);
+            }
+            if let Some(selected) = &self.materials_selected {
+                if let Some(rec) = self.materials.iter().find(|r| &r.name == selected) {
+                    ui.separator();
+                    ui.heading(&rec.name);
+                    ui.label(format!("Category: {}", rec.category));
+                    ui.label(format!("Source: {}", rec.source));
+                    ui.label(format!("Density: {:.0} kg/m³", rec.rho_kg_m3));
+                    ui.label(material_stiffness_line(rec));
+                    ui.label(material_strength_line(rec));
+                    if let Some(weakness) = &rec.weakness {
+                        ui.label(format!("Weakness: {weakness}"));
+                    }
+                    if let Some(appearance) = rec.appearance {
+                        ui.horizontal(|ui| {
+                            color_swatch(ui, material_swatch_color(rec));
+                            ui.label(format!("Appearance: roughness {:.2}", appearance.roughness));
+                        });
+                    }
+                    match rec.thermal {
+                        Some(t) => {
+                            ui.label(format!(
+                                "Thermal: alpha {:.2e} /K, k {:.1} W/mK, cp {:.0} J/kgK",
+                                t.alpha_per_k, t.k_w_mk, t.cp_j_kgk
+                            ));
+                        }
+                        None => {
+                            ui.label("Thermal: no thermal data");
+                        }
+                    }
+                    match &rec.sn_curve {
+                        Some(pts) => {
+                            ui.label(format!("S-N curve: {} points", pts.len()));
+                        }
+                        None => {
+                            ui.label("S-N curve: none");
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Shows an opened run in the 3D view and the scene panel.
@@ -856,6 +1038,13 @@ impl eframe::App for BlackbirdApp {
                         ui.close();
                     }
                 });
+                ui.menu_button("Materials", |ui| {
+                    if ui.button("Materials Library...").clicked() {
+                        self.load_materials();
+                        self.materials_dialog = true;
+                        ui.close();
+                    }
+                });
             });
         });
 
@@ -984,6 +1173,12 @@ impl eframe::App for BlackbirdApp {
                     }
                 });
             });
+        }
+
+        // Materials library window (F4): built-in materials with
+        // strength, weakness, and appearance. Display only.
+        if self.materials_dialog {
+            self.show_materials_window(ui);
         }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
@@ -1580,6 +1775,11 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         preferences: Preferences::default(),
         settings_dialog: false,
         settings_draft: Preferences::default(),
+        materials_dialog: false,
+        materials_dir_text: "materials".to_string(),
+        materials: Vec::new(),
+        materials_error: None,
+        materials_selected: None,
         live_mode: LiveSimMode::UvlmWing,
         live_active_mode: None,
         live_handle: None,

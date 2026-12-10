@@ -23,5 +23,10 @@
     { "cycles": 1e5, "stress_amplitude_pa": 560000000.0 },
     { "cycles": 1e6, "stress_amplitude_pa": 480000000.0 },
     { "cycles": 1e7, "stress_amplitude_pa": 450000000.0 }
-  ]
+  ],
+  "weakness": "Heavy — 2.8x the density of aluminium; corrodes without a protective coating; needs quench-and-temper heat treatment to reach rated strength.",
+  "appearance": {
+    "base_color_rgb": [0.55, 0.56, 0.58],
+    "roughness": 0.4
+  }
 }

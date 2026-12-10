@@ -24,5 +24,10 @@
     { "cycles": 1e6, "stress_amplitude_pa": 115000000.0 },
     { "cycles": 1e7, "stress_amplitude_pa": 96500000.0 },
     { "cycles": 5e8, "stress_amplitude_pa": 96500000.0 }
-  ]
+  ],
+  "weakness": "Moderate strength — about half the yield of 7075-T6; the weld heat-affected zone loses temper strength; not suited to highly loaded primary structure.",
+  "appearance": {
+    "base_color_rgb": [0.75, 0.76, 0.74],
+    "roughness": 0.45
+  }
 }

@@ -454,6 +454,7 @@ dependencies = [
  "blackbird-gpu",
  "blackbird-live",
  "blackbird-solvers",
+ "blackbird-structures",
  "bytemuck",
  "eframe",
  "egui",

@@ -90,6 +90,11 @@ enum Commands {
         #[command(subcommand)]
         action: PrefsCommands,
     },
+    /// Materials library: list and show built-in materials
+    Materials {
+        #[command(subcommand)]
+        action: MaterialsCommands,
+    },
     /// CAD validation operations
     Cad {
         #[command(subcommand)]
@@ -216,6 +221,24 @@ enum ProjectCommands {
     },
     /// Validate a project file and print its summary
     Load { project_file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum MaterialsCommands {
+    /// List every built-in material as a pretty JSON array, sorted by name
+    List {
+        /// Materials directory; defaults to "materials" relative to the current directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Show one material record as pretty JSON
+    Show {
+        /// Material name (e.g. "Al 7075-T6") or file stem (e.g. al_7075_t6)
+        name: String,
+        /// Materials directory; defaults to "materials" relative to the current directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -379,6 +402,10 @@ fn main() -> Result<()> {
         Commands::Prefs { action } => match action {
             PrefsCommands::Show => cmd_prefs_show(),
             PrefsCommands::Set { key, value } => cmd_prefs_set(&key, &value),
+        },
+        Commands::Materials { action } => match action {
+            MaterialsCommands::List { dir } => cmd_materials_list(dir.as_deref()),
+            MaterialsCommands::Show { name, dir } => cmd_materials_show(&name, dir.as_deref()),
         },
         Commands::Cad {
             action:
@@ -723,6 +750,19 @@ fn cmd_prefs_set(key: &str, value: &str) -> Result<()> {
         .with_context(|| format!("setting preference '{key}'"))?;
     prefs.save()?;
     println!("{}", serde_json::to_string_pretty(&prefs)?);
+    Ok(())
+}
+
+fn cmd_materials_list(dir: Option<&Path>) -> Result<()> {
+    let records = blackbird_structures::list_materials(dir)?;
+    println!("{}", serde_json::to_string_pretty(&records)?);
+    Ok(())
+}
+
+fn cmd_materials_show(name: &str, dir: Option<&Path>) -> Result<()> {
+    let record = blackbird_structures::load_material(name, dir)
+        .with_context(|| format!("material '{name}' not found"))?;
+    println!("{}", serde_json::to_string_pretty(&record)?);
     Ok(())
 }
 

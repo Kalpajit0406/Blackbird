@@ -23,5 +23,10 @@
     { "cycles": 1e5, "stress_amplitude_pa": 560000000.0 },
     { "cycles": 1e6, "stress_amplitude_pa": 510000000.0 },
     { "cycles": 1e7, "stress_amplitude_pa": 500000000.0 }
-  ]
+  ],
+  "weakness": "Expensive relative to aluminium alloys; poor machinability and a tendency to gall; low wear resistance without surface treatment; low thermal conductivity concentrates heat when machining.",
+  "appearance": {
+    "base_color_rgb": [0.62, 0.64, 0.68],
+    "roughness": 0.3
+  }
 }

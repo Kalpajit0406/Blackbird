@@ -16,5 +16,10 @@
     "yt_pa": 57000000.0,
     "yc_pa": 228000000.0,
     "s12_pa": 71000000.0
+  },
+  "weakness": "Brittle — low impact tolerance and delamination risk; very weak transverse and through-thickness; properties collapse off-axis; matrix degrades with moisture and UV; galvanic corrosion risk against aluminium.",
+  "appearance": {
+    "base_color_rgb": [0.10, 0.10, 0.11],
+    "roughness": 0.65
   }
 }

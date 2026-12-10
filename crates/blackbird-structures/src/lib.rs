@@ -22,7 +22,7 @@ pub mod solve;
 pub mod thermal;
 pub mod verify;
 
-pub use material::{MaterialError, MaterialRecord, load_material};
+pub use material::{Appearance, MaterialError, MaterialRecord, list_materials, load_material};
 pub use mesh::{
     ElementKind, ElementRecord, MeshError, MeshValidationReport, StructMesh, generate_hex8_box,
     load_gmsh_msh2, parse_gmsh_msh2, run_gmsh_external,

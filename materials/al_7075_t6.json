@@ -24,5 +24,10 @@
     { "cycles": 1e6, "stress_amplitude_pa": 180000000.0 },
     { "cycles": 1e7, "stress_amplitude_pa": 160000000.0 },
     { "cycles": 1e8, "stress_amplitude_pa": 155000000.0 }
-  ]
+  ],
+  "weakness": "Poor corrosion resistance when unclad — needs cladding or anodising; susceptible to stress-corrosion cracking; poor weldability; lower fracture toughness than 2024-T3.",
+  "appearance": {
+    "base_color_rgb": [0.78, 0.79, 0.80],
+    "roughness": 0.35
+  }
 }

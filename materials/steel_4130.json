@@ -23,5 +23,10 @@
     { "cycles": 1e5, "stress_amplitude_pa": 340000000.0 },
     { "cycles": 1e6, "stress_amplitude_pa": 290000000.0 },
     { "cycles": 1e7, "stress_amplitude_pa": 275000000.0 }
-  ]
+  ],
+  "weakness": "Lower strength and hardenability than 4340; full through-hardening only in thin sections; corrodes without a protective coating.",
+  "appearance": {
+    "base_color_rgb": [0.45, 0.46, 0.48],
+    "roughness": 0.55
+  }
 }
