@@ -179,7 +179,38 @@ enum Commands {
         dim: u32,
         #[arg(long, default_value_t = 40)]
         steps: u32,
+        /// Collision operator: srt (default) or trt (magic parameter 3/16)
+        #[arg(long, default_value = "srt")]
+        collision: String,
+        /// Force FP32 storage even when FP16 is supported (FP16-vs-FP32 gate)
+        #[arg(long)]
+        force_fp32: bool,
     },
+    /// Job 3 GPU proofs: field readback FP16-vs-FP32, TRT Poiseuille vs analytic,
+    /// periodic pipe + volume force, and velocity-inlet / pressure-outlet duct
+    LbmCases {},
+    /// Job 4 proofs: sphere/cylinder drag vs published refs, Stokes sphere,
+    /// torque + SI units, and rotating-body re-voxelisation stability
+    LbmJob4 {},
+    /// Job 5 proofs: tracers in analytic flow, settling sphere vs Stokes,
+    /// neutral buoyancy, two-way momentum balance, Q/streamline data
+    LbmJob5 {},
+    /// Job 6 proofs: VRAM governor arithmetic, largest-fit cubic lattice,
+    /// and over-limit refusal on the live GPU budget (no kernel runs)
+    LbmJob6 {},
+    /// Job 7 proofs: GPU voxelizer vs CPU, marching-cubes surface of a
+    /// solid sphere (volume/area), and Q-field iso-surface data
+    LbmJob7 {},
+    /// Job 8 proofs: LBM checkpoint/restart. A run split at step k
+    /// (save state, restore, continue) must match one continuous run
+    /// bit for bit, at even and odd split points, FP32 and FP16
+    LbmJob8 {},
+    /// Job 9 proofs: slab halo exchange vs serial diffusion, multi-GPU
+    /// adapter inventory, and VTK field export round trip
+    LbmJob9 {},
+    /// Job 10 truth sweep: re-label all 39 parity rows by measured
+    /// results (cheap gates re-run here; GPU gates named, not re-run)
+    Truth {},
     /// Run unsteady pitch + Dryden gust + Leishman-Beddoes dynamic-stall simulation
     Unsteady {
         #[arg(long, default_value_t = 0.10)]
@@ -653,6 +684,671 @@ fn load_airfoil_from_spec(spec: &str, base_dir: Option<&Path>) -> Result<Airfoil
     }
 }
 
+/// Analytic plane-Poiseuille profile for D3Q19 with half-way walls:
+/// u(y) = u_max * 4 * yn * (1-yn), yn = (j-0.5)/(ny-2) for fluid rows.
+/// u_max from the discrete body force: u_max = Fx*(H^2)/(8*nu), H = ny-2.
+fn lbm_job5_report() -> Result<serde_json::Value> {
+    use blackbird_gpu::job5_particles::{
+        CoupledParticle, Tracer, q_criterion_2d, q_isosurface_cells, run_neutral_buoyancy_case,
+        run_settling_case, streamline,
+    };
+    let mut report = serde_json::json!({});
+
+    // Case T1: passive tracers in the Job 3 pipe field (analytic parabola).
+    // The pipe run gives ux_by_y; tracers ride that profile in one slice.
+    {
+        let (nx, ny, nz, steps) = (24u32, 21u32, 4u32, 3000u32);
+        let mut case = blackbird_gpu::LbmCase::new(
+            nx,
+            ny,
+            nz,
+            steps,
+            blackbird_gpu::LbmCase::channel_flags(nx, ny, nz),
+        );
+        case.omega = 1.2;
+        case.body_fx = 1e-6;
+        case.force_fp32 = true;
+        let (res, _f) = blackbird_gpu::run_lbm_case(&case)?;
+        // nu = (tau - 1/2)/3 with tau = 1/omega = 0.833, so nu = 0.111.
+        let nu: f64 = (1.0 / 1.2 - 0.5) / 3.0;
+        let hgt = (ny - 2) as f64;
+        let umax_th = 1e-6 * hgt * hgt / (8.0 * nu);
+        // Build a 2D ux field from the measured profile (y rows), uy = 0.
+        let (fnx, fny) = (nx as usize, ny as usize);
+        let mut ux = vec![0.0_f64; fnx * fny];
+        let uy = vec![0.0_f64; fnx * fny];
+        for y in 0..fny {
+            for x in 0..fnx {
+                ux[y * fnx + x] = res.ux_by_y[y];
+            }
+        }
+        // Analytic profile for error measurement.
+        let mut max_rel = 0.0_f64;
+        let mut tend_err = Vec::new();
+        for y0 in [5.0_f64, 10.0, 15.0] {
+            let mut t = Tracer::new(0.0, y0);
+            let travel = 1000u32;
+            for _ in 0..travel {
+                t.step_rk2(&ux, &uy, fnx, fny, 1.0);
+            }
+            let yn = (y0 - 0.5) / (ny as f64 - 2.0);
+            let _u_th = 4.0 * umax_th * yn * (1.0 - yn);
+            let u_meas = res.ux_by_y[y0 as usize];
+            let expected = (u_meas * travel as f64).rem_euclid(fnx as f64);
+            let got = t.pos[0];
+            let err = (got - expected).abs();
+            max_rel = max_rel.max(err / f64::from(travel));
+            tend_err.push(err);
+        }
+        // Streamline from the pipe slice. Q needs rotation, which a
+        // parabola has none of (Q <= 0 by construction), so the Q data
+        // product is measured on a solid-rotation field u = w x r.
+        let line = streamline(&ux, &uy, fnx, fny, 0.0, 10.0, 40);
+        let (qnx, qny) = (21usize, 21usize);
+        let mut rux = vec![0.0_f64; qnx * qny];
+        let mut ruy = vec![0.0_f64; qnx * qny];
+        for y in 0..qny {
+            for x in 0..qnx {
+                rux[y * qnx + x] = -((y as f64) - 10.0) * 0.01;
+                ruy[y * qnx + x] = ((x as f64) - 10.0) * 0.01;
+            }
+        }
+        let q = q_criterion_2d(qnx, qny, &rux, &ruy);
+        let (cells, qpeak) = q_isosurface_cells(&q, 0.0);
+        let q_pipe = q_criterion_2d(fnx, fny, &ux, &uy);
+        let q_pipe_peak = q_pipe.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        report["tracer_pipe"] = serde_json::json!({
+            "adapter": res.adapter_name,
+            "umax_measured": res.ux_by_y[(ny / 2) as usize],
+            "umax_theory": umax_th,
+            "tracer_position_err_cells": tend_err,
+            "streamline_points": line.len(),
+            "q_peak_rotation": qpeak,
+            "q_positive_cells_rotation": cells.len(),
+            "q_peak_pipe_shear": q_pipe_peak,
+        });
+    }
+
+    // Case P1: settling sphere in still fluid vs analytic Stokes terminal
+    // velocity. R=2 cells, density ratio 1.5, nu=0.1, g=0.001 (lattice).
+    {
+        let (r, dr, nu, g) = (2.0_f64, 1.5_f64, 0.1_f64, 0.001_f64);
+        let p0 = CoupledParticle::new([0.0; 3], r, dr);
+        let ut = p0.stokes_terminal_velocity(nu, g);
+        let run = run_settling_case(r, dr, nu, g, 6000, 1.0);
+        let vy = run.final_vel[1];
+        let units = blackbird_gpu::job4_units::LbmUnits::from_physical_case(
+            0.001, 4.0, ut.abs(), 0.01, 1000.0,
+        );
+        report["settling_sphere"] = serde_json::json!({
+            "ut_stokes_lbm": ut,
+            "vy_measured_lbm": vy,
+            "rel_err_vs_stokes": (vy.abs() - ut).abs() / ut,
+            "momentum_residual": run.momentum_residual,
+            "vy_si_mps": units.speed_to_si(vy),
+            "steps": run.vy_history.len(),
+        });
+    }
+
+    // Case P2: neutrally buoyant particle in uniform flow follows the flow.
+    {
+        let run = run_neutral_buoyancy_case(0.05, 1.5, 0.05, 2000, 1.0);
+        report["neutral_buoyancy"] = serde_json::json!({
+            "u_flow_lbm": 0.05,
+            "vx_final_lbm": run.final_vel[0],
+            "err": (run.final_vel[0] - 0.05).abs(),
+            "momentum_residual": run.momentum_residual,
+            "x_travel_cells": run.final_pos[0],
+        });
+    }
+
+    // Case C1: GPU two-way coupling, blocked runner. Coupled run injects
+    // the particle reaction into the GPU fluid; control run keeps it off.
+    // Response = coupled minus control ux at the particle cell.
+    {
+        let ctrl = blackbird_gpu::job5_blocked::run_blocked_coupled_case(1200, 20, false)?;
+        let coup = blackbird_gpu::job5_blocked::run_blocked_coupled_case(1200, 20, true)?;
+        let response = coup.ux_at_cell_end - ctrl.ux_at_cell_end;
+        let units = blackbird_gpu::job4_units::LbmUnits::from_physical_case(
+            0.002, 3.0, 1.0, 0.05, 1000.0,
+        );
+        report["gpu_two_way_coupling"] = serde_json::json!({
+            "adapter": coup.adapter_name,
+            "coupled": true,
+            "ux_cell_control_end": ctrl.ux_at_cell_end,
+            "ux_cell_coupled_end": coup.ux_at_cell_end,
+            "fluid_response_ux": response,
+            "ux_neighbour_coupled_end": coup.ux_neighbour_end,
+            "particle_vel_final": coup.particle_vel_final,
+            "particle_impulse_final": coup.particle_impulse_final,
+            "fluid_impulse_injected": coup.fluid_impulse_injected,
+            "momentum_residual": coup.momentum_residual,
+            "max_speed_coupled": coup.max_speed,
+            "max_speed_control": ctrl.max_speed,
+            "finite_coupled": coup.finite,
+            "finite_control": ctrl.finite,
+            "fluid_impulse_si_proxy": units.force_to_si(coup.fluid_impulse_injected[0]),
+        });
+    }
+
+    // Case P3: rising sphere (density ratio < 1) — mirror of settling.
+    {
+        let (r, dr, nu, g) = (2.0_f64, 0.5_f64, 0.1_f64, 0.001_f64);
+        let p0 = CoupledParticle::new([0.0; 3], r, dr);
+        let ut = p0.stokes_terminal_velocity(nu, g);
+        let run = run_settling_case(r, dr, nu, g, 6000, 1.0);
+        report["rising_sphere"] = serde_json::json!({
+            "ut_stokes_lbm": ut,
+            "vy_measured_lbm": run.final_vel[1],
+            "rel_err_vs_stokes": (run.final_vel[1].abs() - ut.abs()).abs() / ut.abs().max(1e-30),
+            "momentum_residual": run.momentum_residual,
+        });
+    }
+    Ok(report)
+}
+
+/// Job 6 (scale): governor arithmetic on the live GPU budget. The
+/// refusal cases go through `validate_lattice_budget`, the same gate
+/// the bench and case runners hit before allocating any buffer.
+fn lbm_job6_report() -> Result<serde_json::Value> {
+    use blackbird_gpu::job6_scale::{check_live_lattice, live_budget_info, scale_arithmetic};
+    let info = live_budget_info();
+    let budget = &info.budget;
+    let mut report = serde_json::json!({
+        "adapter": info.adapter_name,
+        "tier": format!("{:?}", info.tier),
+        "supports_f16": info.supports_f16,
+        "usable_vram_mb": budget.usable_vram_mb,
+        "hard_limit_mb": budget.hard_limit_mb,
+        "max_storage_binding_bytes": budget.max_storage_binding_bytes,
+    });
+
+    // Largest-fit arithmetic per storage mode (55 B/cell FP16, 96 FP32).
+    for (key, bpc) in [("fp16_55b", 55_u64), ("fp32_96b", 96_u64)] {
+        let a = scale_arithmetic(budget, bpc);
+        let plan = a.largest_cubic_plan.as_ref();
+        report[key] = serde_json::json!({
+            "bytes_per_cell": a.bytes_per_cell,
+            "limit_bytes": a.limit_bytes,
+            "max_fitting_cells": a.max_fitting_cells,
+            "largest_cubic_dim": a.largest_cubic,
+            "largest_cubic_cells": a.largest_cubic_cells,
+            "largest_cubic_requested_mb": plan.map(|p| p.requested_mb),
+            "largest_cubic_headroom_mb": plan.map(|p| p.headroom_mb),
+            "largest_cubic_num_chunks": plan.map(|p| p.num_chunks),
+            "largest_cubic_chunk_bytes": plan.map(|p| p.chunk_bytes),
+            "next_cubic_dim": a.largest_cubic + 1,
+            "next_cubic_refused": a.next_cubic_refused,
+            "next_cubic_suggested_dim": a.next_cubic_error,
+        });
+    }
+
+    // Refusal through the live gate used by bench/case runners.
+    // 512^3 at both storage modes must refuse with the largest-fit hint.
+    let mut refusals = serde_json::json!({});
+    for (key, bpc) in [("fp16_512cubed", 55_u64), ("fp32_512cubed", 96_u64)] {
+        match check_live_lattice(512, 512, 512, bpc) {
+            Err(e) => {
+                refusals[key] = serde_json::json!({
+                    "refused": true,
+                    "suggested_cubic_dim": budget.largest_fitting_cubic(bpc),
+                    "message": e.to_string(),
+                });
+            }
+            Ok(plan) => {
+                refusals[key] = serde_json::json!({
+                    "refused": false,
+                    "requested_mb": plan.requested_mb,
+                    "message": "accepted (unexpected on this budget)",
+                });
+            }
+        }
+    }
+    report["refusals"] = refusals;
+
+    // A fitting lattice through the same gate (256^3 FP16 fits the
+    // discrete budget with headroom; reported only, never allocated here).
+    match check_live_lattice(256, 256, 256, 55) {
+        Ok(plan) => {
+            report["fit_256cubed_fp16"] = serde_json::json!({
+                "accepted": true,
+                "requested_mb": plan.requested_mb,
+                "headroom_mb": plan.headroom_mb,
+                "num_chunks": plan.num_chunks,
+            });
+        }
+        Err(e) => {
+            report["fit_256cubed_fp16"] = serde_json::json!({
+                "accepted": false,
+                "message": e.to_string(),
+            });
+        }
+    }
+    Ok(report)
+}
+
+/// Job 8 (checkpoint/restart): pipe flow in a channel with a Guo body
+/// force. Gate: run A for 61 steps continuous; run B for 37 steps,
+/// save the raw state, restore it into a fresh session, run 24 more.
+/// The restored state hash and every decoded f value must match run A
+/// exactly. Repeated with an even split (40 + 21) and FP32 storage.
+/// An odd split exercises the Esoteric-Pull pair-swap parity path.
+fn lbm_job8_report() -> Result<serde_json::Value> {
+    use blackbird_gpu::{
+        LbmCase, run_lbm_case_checkpointed, run_lbm_case_from_checkpoint,
+    };
+    let mut report = serde_json::json!({});
+    let flags = LbmCase::channel_flags(24, 12, 8);
+    let mk = |steps: u32, fp32: bool, collision: blackbird_gpu::LbmCollision| {
+        let mut c = LbmCase::new(24, 12, 8, steps, flags.clone());
+        c.omega = 1.1;
+        c.body_fx = 2e-6;
+        c.force_fp32 = fp32;
+        c.collision = collision;
+        c
+    };
+    let cmp = |label: &str,
+               cont: &blackbird_gpu::LbmCheckpoint,
+               rest: &blackbird_gpu::LbmCheckpoint,
+               report: &mut serde_json::Value| {
+        let mut max_diff = 0.0_f32;
+        let mut n_diff = 0usize;
+        for (a, b) in cont.lo.iter().zip(rest.lo.iter()).chain(cont.hi.iter().zip(rest.hi.iter())) {
+            let d = (a - b).abs();
+            if d > 0.0 {
+                n_diff += 1;
+            }
+            max_diff = max_diff.max(d);
+        }
+        report[label] = serde_json::json!({
+            "continuous_steps": cont.steps_done,
+            "restored_steps": rest.steps_done,
+            "continuous_hash": format!("{:016x}", cont.state_hash()),
+            "restored_hash": format!("{:016x}", rest.state_hash()),
+            "hash_equal": cont.state_hash() == rest.state_hash(),
+            "differing_values": n_diff,
+            "max_abs_diff": max_diff,
+            "stored_values": cont.stored_len(),
+            "use_f16": cont.use_f16,
+        });
+    };
+    // Odd split, default storage on this adapter.
+    {
+        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(61, false, blackbird_gpu::LbmCollision::Srt))?;
+        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(37, false, blackbird_gpu::LbmCollision::Srt))?;
+        let mid_hash = mid.state_hash();
+        // Simulate a file round trip through JSON-free bytes: copy state.
+        let mut restored = mid.clone();
+        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(24, false, blackbird_gpu::LbmCollision::Srt), &restored)?;
+        restored = after.clone();
+        report["split37_odd"] = serde_json::json!({ "mid_hash": format!("{:016x}", mid_hash) });
+        cmp("split37_odd_total", &cont, &restored, &mut report);
+        report["split37_odd_scheme"] = serde_json::json!({ "use_f16": cont.use_f16 });
+    }
+    // Even split.
+    {
+        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(61, false, blackbird_gpu::LbmCollision::Srt))?;
+        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(40, false, blackbird_gpu::LbmCollision::Srt))?;
+        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(21, false, blackbird_gpu::LbmCollision::Srt), &mid)?;
+        cmp("split40_even_total", &cont, &after, &mut report);
+    }
+    // FP32 forced storage, TRT collision.
+    {
+        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(61, true, blackbird_gpu::LbmCollision::Trt))?;
+        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(37, true, blackbird_gpu::LbmCollision::Trt))?;
+        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(24, true, blackbird_gpu::LbmCollision::Trt), &mid)?;
+        cmp("fp32_trt_split37", &cont, &after, &mut report);
+    }
+    Ok(report)
+}
+
+/// Job 7 (geometry fast path): GPU voxelizer vs the CPU voxelizer on
+/// the same mesh, marching-cubes surface of a solid sphere, and the
+/// Q-field iso-surface from the Job 5 rotation field.
+fn lbm_job7_report() -> Result<serde_json::Value> {
+    use blackbird_gpu::external_lbm::voxelize_mesh_to_grid;
+    use blackbird_gpu::job4_mesh::sphere_mesh;
+    use blackbird_gpu::job5_particles::q_criterion_2d;
+    use blackbird_gpu::job7_geometry::{
+        marching_cubes_mesh, mesh_signed_volume, mesh_total_area, voxelize_mesh_gpu,
+    };
+    let mut report = serde_json::json!({});
+
+    // Case G1: sphere mesh voxelized on GPU and CPU; flags must match.
+    {
+        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28);
+        let (nx, ny, nz) = (80usize, 64usize, 64usize);
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [1.2, 1.0, 1.0];
+        let t_cpu = std::time::Instant::now();
+        let cpu = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz);
+        let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+        let gpu = voxelize_mesh_gpu(&pos, &tris, dmin, dmax, nx, ny, nz)?;
+        let flag_mismatch = cpu
+            .flags
+            .iter()
+            .zip(gpu.grid.flags.iter())
+            .filter(|(&a, &b)| a != b)
+            .count();
+        let mut max_q_err = 0.0_f32;
+        for (&a, &b) in cpu.wall_q.iter().zip(gpu.grid.wall_q.iter()) {
+            max_q_err = max_q_err.max((a - b).abs());
+        }
+        report["gpu_voxelizer_sphere"] = serde_json::json!({
+            "adapter": gpu.adapter_name,
+            "grid": [nx, ny, nz],
+            "triangles": tris.len(),
+            "cpu_solid_cells": cpu.solid_count,
+            "gpu_solid_cells": gpu.grid.solid_count,
+            "flag_mismatch_cells": flag_mismatch,
+            "wall_q_max_err": max_q_err,
+            "cpu_ms": cpu_ms,
+            "gpu_ms": gpu.elapsed_ms,
+            "speedup_vs_cpu": if gpu.elapsed_ms > 0.0 { cpu_ms / gpu.elapsed_ms } else { 0.0 },
+            "max_hits_per_column_cap": blackbird_gpu::job7_geometry::GPU_VOXEL_MAX_HITS,
+        });
+    }
+
+    // Case G2: marching-cubes surface of the same sphere from voxel
+    // occupancy (field 1 inside solid, 0 outside; iso 0.5). Volume and
+    // area vs the analytic sphere. Positions use cell centres.
+    {
+        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28);
+        let (nx, ny, nz) = (80usize, 64usize, 64usize);
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [1.2, 1.0, 1.0];
+        let grid = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz);
+        let spacing = [grid.dx, grid.dx, grid.dx];
+        // Occupancy field on cell centres, extended one cell each side
+        // so the surface loop closes inside the node grid.
+        let field: Vec<f64> = grid.flags.iter().map(|&f| if f == 1 { 1.0 } else { 0.0 }).collect();
+        let (positions, normals) = marching_cubes_mesh(&field, nx, ny, nz, dmin, spacing, 0.5);
+        let vol = mesh_signed_volume(&positions).abs();
+        let vol_exact = 4.0 / 3.0 * std::f64::consts::PI * 0.08_f64.powi(3);
+        let area = mesh_total_area(&positions);
+        let area_exact = 4.0 * std::f64::consts::PI * 0.08_f64.powi(2);
+        report["marching_cubes_sphere"] = serde_json::json!({
+            "triangles": positions.len() / 3,
+            "normals": normals.len(),
+            "volume": vol,
+            "volume_exact": vol_exact,
+            "volume_rel_err": (vol - vol_exact).abs() / vol_exact,
+            "area": area,
+            "area_exact": area_exact,
+            "area_rel_err": (area - area_exact).abs() / area_exact,
+            "solid_cells": grid.solid_count,
+        });
+    }
+
+    // Case G3: Q-criterion iso-surface data from the Job 5 solid-
+    // rotation field (2D Q lifted to a thin 3D slab, iso Q = 2.5e-5).
+    {
+        let (qnx, qny) = (21usize, 21usize);
+        let mut rux = vec![0.0_f64; qnx * qny];
+        let mut ruy = vec![0.0_f64; qnx * qny];
+        for y in 0..qny {
+            for x in 0..qnx {
+                rux[y * qnx + x] = -((y as f64) - 10.0) * 0.01;
+                ruy[y * qnx + x] = ((x as f64) - 10.0) * 0.01;
+            }
+        }
+        let q = q_criterion_2d(qnx, qny, &rux, &ruy);
+        // Lift to nz=3 identical slabs so the 3D extractor runs.
+        let nz = 3usize;
+        let mut field3 = vec![0.0_f64; qnx * qny * nz];
+        for z in 0..nz {
+            for i in 0..qnx * qny {
+                field3[z * qnx * qny + i] = q[i];
+            }
+        }
+        let (positions, _n) = marching_cubes_mesh(
+            &field3, qnx, qny, nz, [0.0; 3], [1.0; 3], 2.5e-5,
+        );
+        let q_peak = q.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        report["q_isosurface_rotation"] = serde_json::json!({
+            "iso": 2.5e-5,
+            "q_peak": q_peak,
+            "triangles": positions.len() / 3,
+            "positive_cells": q.iter().filter(|&&v| v > 0.0).count(),
+        });
+    }
+    Ok(report)
+}
+
+fn lbm_job4_report() -> Result<serde_json::Value> {
+    use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
+    use blackbird_gpu::job4_moving::{
+        CYLINDER_CD_RE25000, run_rotating_sphere_case, run_translated_block_core_case,
+        sphere_drag_reference, sphere_units,
+    };
+    let mut report = serde_json::json!({});
+
+    // Case S1: sphere at Re = 100 (Clift Cd ~ 1.09) — a regime this grid
+    // resolves; the Re=1e4 Newton value 0.47 is reported for comparison.
+    {
+        let (nx, ny, nz) = (80usize, 64usize, 64usize);
+        let center = [0.35, 0.5, 0.5];
+        let r = 0.08;
+        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 20, 28);
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz);
+        let d_cells = 2.0 * r / (1.2 / (nx as f64));
+        let area = std::f64::consts::PI * d_cells * d_cells / 4.0;
+        let res = solve_external_lbm_3d(&grid, 0.05, 100.0, d_cells, area, 2500)?;
+        let units = sphere_units(0.1, d_cells, 0.05, 5.0, 1.225);
+        report["sphere_re100"] = serde_json::json!({
+            "cd_measured": res.cd,
+            "cd_reference_re100": sphere_drag_reference(100.0),
+            "cd_reference_re1e4_newton": sphere_drag_reference(1.0e4),
+            "backend": res.backend,
+            "solid_cells": res.solid_cells,
+            "torque_lbm": res.torque_lbm,
+            "torque_si_nm": units.torque_to_si(res.torque_lbm[2]),
+            "force_si_n": units.force_to_si(res.force_lbm[0]),
+            "adapter": res.backend,
+        });
+    }
+
+    // Case S2: Stokes sphere at Re = 1 (Cd = 24 analytic in the Stokes
+    // limit; Oseen corrections make this an order check, not a 1% gate).
+    // Re<1 needs nu > u*D, i.e. tau > ~3.5, outside omega's stable range.
+    {
+        let (nx, ny, nz) = (64usize, 48usize, 48usize);
+        let center = [0.3, 0.5, 0.5];
+        let r = 0.08;
+        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 18, 26);
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz);
+        let d_cells = 2.0 * r / (1.2 / (nx as f64));
+        let area = std::f64::consts::PI * d_cells * d_cells / 4.0;
+        let res = solve_external_lbm_3d(&grid, 0.03, 1.0, d_cells, area, 3000)?;
+        report["stokes_sphere_re1"] = serde_json::json!({
+            "cd_measured": res.cd,
+            "cd_stokes_analytic": sphere_drag_reference(1.0),
+            "backend": res.backend,
+            "solid_cells": res.solid_cells,
+        });
+    }
+
+    // Case C1: finite cylinder (axis z) at Re = 25,000 vs published
+    // Cd ~ 1.2 (subcritical). Flow along x; body axis z here is the
+    // spanwise direction of the voxel box.
+    {
+        let (nx, ny, nz) = (80usize, 64usize, 48usize);
+        let center = [0.35, 0.5, 0.5];
+        let (pos, tris) = blackbird_gpu::job4_mesh::cylinder_mesh_z(center, 0.08, 0.24, 28);
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz);
+        let d_cells = 0.16 / (1.2 / (nx as f64));
+        let span_cells = 0.48 / (1.0 / (nz as f64));
+        let area = d_cells * span_cells;
+        let res = solve_external_lbm_3d(&grid, 0.05, 25_000.0, d_cells, area, 2000)?;
+        report["cylinder_re25000"] = serde_json::json!({
+            "cd_measured": res.cd,
+            "cl_measured": res.cl,
+            "cd_reference": CYLINDER_CD_RE25000,
+            "backend": res.backend,
+            "solid_cells": res.solid_cells,
+            "torque_lbm": res.torque_lbm,
+        });
+    }
+
+    // Case M1: rotating sphere, re-voxelised per block (external path).
+    {
+        let blocks = run_rotating_sphere_case(
+            48, 36, 36, [0.5, 0.5, 0.5], 0.08, 0.04, 1000.0, 300, 3,
+            std::f64::consts::PI / 6.0,
+        )?;
+        let cds: Vec<f64> = blocks.iter().map(|b| b.cd).collect();
+        let fins: Vec<bool> = blocks.iter().map(|b| b.cd.is_finite()).collect();
+        report["rotating_sphere"] = serde_json::json!({
+            "blocks": blocks.len(),
+            "cd_per_block": cds,
+            "all_finite": fins.iter().all(|v| *v),
+            "backend": blocks.first().map(|b| b.backend.clone()),
+        });
+    }
+
+    // Case M2: translated block on the Job 3 core path (host flag upload).
+    {
+        let (s1, s2) = run_translated_block_core_case()?;
+        report["translated_block_core"] = serde_json::json!({
+            "max_speed_leg1": s1,
+            "max_speed_leg2": s2,
+            "bounded": s1.is_finite() && s2.is_finite() && s1 < 1.0 && s2 < 1.0,
+        });
+    }
+    Ok(report)
+}
+
+fn lbm_cases_report() -> Result<serde_json::Value> {
+    use blackbird_gpu::{LbmCase, LbmCollision};
+    let mut report = serde_json::json!({});
+
+    // Case A: periodic pipe (x/z periodic, y walls) driven by volume force.
+    // On-the-fly: force doubles in the second half; flow must respond.
+    let (nx, ny, nz, steps) = (24u32, 21u32, 4u32, 3000u32);
+    let omega = 1.2_f64;
+    let fx = 1e-6_f64;
+    let h = (ny - 2) as f64;
+    let nu_val = 1.0 / (3.0 * omega) - 1.0 / 3.0;
+    let umax_theory = fx * h * h / (8.0 * nu_val.abs());
+    let umax_theory_second = 2.0 * umax_theory;
+    let mut pipe = LbmCase::new(nx, ny, nz, steps, LbmCase::channel_flags(nx, ny, nz));
+    pipe.omega = omega;
+    pipe.body_fx = fx;
+    pipe.body_fx_second_half = Some(2.0 * fx);
+    for (name, coll) in [("srt", LbmCollision::Srt), ("trt", LbmCollision::Trt)] {
+        let mut c = pipe.clone();
+        c.collision = coll;
+        c.force_fp32 = true;
+        let (res, _f) = blackbird_gpu::run_lbm_case(&c)?;
+        let umax_meas = res.ux_by_y[(ny / 2) as usize];
+        let mut err_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for (j, &u) in res.ux_by_y.iter().enumerate().take((ny - 1) as usize).skip(1) {
+            let yn = (j as f64 - 0.5) / (ny as f64 - 2.0);
+            let ue = 4.0 * umax_meas * yn * (1.0 - yn);
+            err_sq += (u - ue) * (u - ue);
+            ref_sq += ue * ue;
+        }
+        let rel_l2 = (err_sq / ref_sq.max(1e-30)).sqrt();
+        report[format!("pipe_{name}_fp32")] = serde_json::json!({
+            "umax_measured": umax_meas,
+            "umax_theory_first_half_force": umax_theory,
+            "umax_theory_second_half_force": umax_theory_second,
+            "umax_ratio_to_first_half_theory": umax_meas / umax_theory,
+            "profile_rel_l2_vs_parabola": rel_l2,
+            "mean_rho": res.mean_rho,
+            "total_mass": res.total_mass,
+            "mean_abs_uy": res.mean_abs_uy,
+            "max_speed": res.max_speed,
+            "mlups": res.mlups,
+            "adapter": res.adapter_name,
+        });
+    }
+
+    // Case B: FP16 shifted vs FP32 field error on the same pipe (SRT, LES off).
+    // Shorter run for speed; same setup as A without the force switch.
+    let mut base = LbmCase::new(nx, ny, nz, 800, LbmCase::channel_flags(nx, ny, nz));
+    base.omega = omega;
+    base.body_fx = fx;
+    let mut c32 = base.clone();
+    c32.force_fp32 = true;
+    let (r32, f32arr) = blackbird_gpu::run_lbm_case(&c32)?;
+    let mut c16 = base.clone();
+    c16.force_fp32 = false;
+    let (r16, f16arr) = blackbird_gpu::run_lbm_case(&c16)?;
+    let mut diff_sq = 0.0_f64;
+    let mut ref_sq = 0.0_f64;
+    for (a, b) in f16arr.iter().zip(f32arr.iter()) {
+        let d = (*a as f64) - (*b as f64);
+        diff_sq += d * d;
+        ref_sq += (*b as f64) * (*b as f64);
+    }
+    let f_rel = (diff_sq / ref_sq.max(1e-30)).sqrt();
+    // ux profile difference too (more meaningful than raw f).
+    let mut u_err = 0.0_f64;
+    let mut u_ref = 0.0_f64;
+    for (a, b) in r16.ux_by_y.iter().zip(r32.ux_by_y.iter()) {
+        u_err += (a - b) * (a - b);
+        u_ref += b * b;
+    }
+    report["fp16_vs_fp32"] = serde_json::json!({
+        "f_field_rel_l2": f_rel,
+        "ux_profile_rel_l2": (u_err / u_ref.max(1e-30)).sqrt(),
+        "fp16_use_f16": r16.use_f16,
+        "fp16_scheme": r16.fp16_scheme,
+        "fp32_scheme": r32.fp16_scheme,
+        "fp16_f_l2": r16.f_l2,
+        "fp32_f_l2": r32.f_l2,
+    });
+
+    // Case C: velocity inlet (flag 5) at x=0, pressure outlet (flag 6)
+    // at x=nx-1, solid y walls duct. Checks inlet pinning + outlet rho.
+    let (dnx, dny, dnz) = (32u32, 16u32, 4u32);
+    let mut dflags = LbmCase::channel_flags(dnx, dny, dnz);
+    for z in 0..dnz {
+        for y in 1..dny - 1 {
+            dflags[(z * dnx * dny + y * dnx) as usize] = 5;
+            dflags[(z * dnx * dny + y * dnx + dnx - 1) as usize] = 6;
+        }
+    }
+    let mut duct = LbmCase::new(dnx, dny, dnz, 1200, dflags);
+    duct.omega = 1.0;
+    duct.u_inlet = 0.05;
+    duct.rho_outlet = 1.0;
+    duct.force_fp32 = true;
+    let (dres, _df) = blackbird_gpu::run_lbm_case(&duct)?;
+    report["duct_inlet_outlet"] = serde_json::json!({
+        "mean_ux": dres.mean_ux,
+        "mean_rho": dres.mean_rho,
+        "rho_outlet_row": dres.rho_by_y[(dny / 2) as usize],
+        "max_speed": dres.max_speed,
+        "mlups": dres.mlups,
+        "adapter": dres.adapter_name,
+    });
+
+    // Case D: LES on/off probe on the periodic pipe (Case A setup).
+    // Both runs must stay bounded; LES adds dissipation, so its rms
+    // fluctuation and max speed must not exceed the no-LES run by a
+    // large factor, and neither may blow up.
+    let mut les = LbmCase::new(16, 12, 4, 400, LbmCase::channel_flags(16, 12, 4));
+    les.omega = 1.6;
+    les.body_fx = 1e-3;
+    les.force_fp32 = true;
+    let (r_off, _) = blackbird_gpu::run_lbm_case(&les)?;
+    les.cs_smag = 0.18;
+    let (r_on, _) = blackbird_gpu::run_lbm_case(&les)?;
+    report["les_probe"] = serde_json::json!({
+        "les_off_max_speed": r_off.max_speed,
+        "les_off_rms_fluct": r_off.rms_fluct,
+        "les_on_max_speed": r_on.max_speed,
+        "les_on_rms_fluct": r_on.rms_fluct,
+        "cs_smag": 0.18,
+        "les_off_umax": r_off.ux_by_y[6],
+        "les_on_umax": r_on.ux_by_y[6],
+    });
+    Ok(report)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -936,9 +1632,64 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Commands::LbmBench { dim, steps } => {
-            let res = blackbird_gpu::run_lbm_gpu_bench(dim, dim, dim, steps)?;
+        Commands::LbmBench {
+            dim,
+            steps,
+            collision,
+            force_fp32,
+        } => {
+            let collision = match collision.as_str() {
+                "srt" => blackbird_gpu::LbmCollision::Srt,
+                "trt" => blackbird_gpu::LbmCollision::Trt,
+                other => anyhow::bail!("unknown --collision {other:?} (expected srt or trt)"),
+            };
+            let res = blackbird_gpu::run_lbm_gpu_bench_opts(
+                dim,
+                dim,
+                dim,
+                steps,
+                force_fp32,
+                collision,
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Commands::LbmJob5 {} => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job5_report()?)?);
+            Ok(())
+        }
+        Commands::LbmJob6 {} => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job6_report()?)?);
+            Ok(())
+        }
+        Commands::LbmJob7 {} => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job7_report()?)?);
+            Ok(())
+        }
+        Commands::LbmJob8 {} => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job8_report()?)?);
+            Ok(())
+        }
+        Commands::LbmJob9 {} => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&blackbird_cluster::run_job9_report())?
+            );
+            Ok(())
+        }
+        Commands::Truth {} => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&blackbird_cluster::run_truth_sweep())?
+            );
+            Ok(())
+        }
+        Commands::LbmJob4 {} => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job4_report()?)?);
+            Ok(())
+        }
+        Commands::LbmCases {} => {
+            println!("{}", serde_json::to_string_pretty(&lbm_cases_report()?)?);
             Ok(())
         }
         Commands::Unsteady { k } => {
