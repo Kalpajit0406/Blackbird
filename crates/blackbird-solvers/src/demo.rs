@@ -20,6 +20,10 @@ pub struct DemoSolverOutcome {
     pub wall_ms: f64,
     pub results_hash: String,
     pub passed: bool,
+    /// The gate the `passed` rule checks, shown next to the outcome
+    /// so a demo line never claims a pass without naming the rule.
+    #[serde(default)]
+    pub gate: String,
     pub note: String,
 }
 
@@ -73,14 +77,19 @@ where
         let out = run_scene_with_events(&sc, project_root, &mut sink)?;
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let h = out.receipt.headline_coefficients;
-        let passed = match out.receipt.solver.as_str() {
-            "panel_2d" => h.cl > 0.35 && h.cl < 0.55 && h.cd > 0.0,
-            "vlm" => h.cl > 0.2 && h.cd > 0.0,
-            "propwash" => h.cl > 0.2,
-            "unsteady" => h.cl > 1.2,
-            "rans" => h.cd >= 0.01 && h.cd <= 1.5,
-            "lbm_poiseuille_cpu" => h.cl > 0.0,
-            _ => false,
+        // The gate string and the rule are one source of truth:
+        // the string names exactly the band the booleans check.
+        let (passed, gate) = match out.receipt.solver.as_str() {
+            "panel_2d" => (
+                h.cl > 0.35 && h.cl < 0.55 && h.cd > 0.0,
+                "Cl in 0.35..0.55, Cd > 0",
+            ),
+            "vlm" => (h.cl > 0.2 && h.cd > 0.0, "Cl > 0.2, Cd > 0"),
+            "propwash" => (h.cl > 0.2, "Cl > 0.2"),
+            "unsteady" => (h.cl > 1.2, "Cl > 1.2"),
+            "rans" => (h.cd >= 0.01 && h.cd <= 1.5, "Cd in 0.01..=1.5"),
+            "lbm_poiseuille_cpu" => (h.cl > 0.0, "Cl > 0"),
+            _ => (false, ""),
         };
         solvers.push(DemoSolverOutcome {
             solver: out.receipt.solver,
@@ -89,6 +98,7 @@ where
             wall_ms,
             results_hash: out.receipt.results_hash,
             passed,
+            gate: gate.to_string(),
             note: note.to_string(),
         });
     }
@@ -113,6 +123,9 @@ mod tests {
         assert!(r1.all_passed, "demo failed: {:?}", r1.solvers);
         assert_eq!(r1.solvers.len(), 6);
         assert_eq!(evs1.len(), 24);
+        for s in &r1.solvers {
+            assert!(!s.gate.is_empty(), "demo outcome for {} has no gate", s.solver);
+        }
         for (a, b) in r1.solvers.iter().zip(r2.solvers.iter()) {
             assert_eq!(a.results_hash, b.results_hash);
         }

@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use blackbird_core::{
-    Airfoil, CaseScene, Preferences, Project, RunReceipt, UiState, Units, VerifyGroup,
+    load_xfoil_ref, xfoil_point_at_alpha, Airfoil, CaseScene, Preferences, Project,
+    RunReceipt, UiState, Units, VerifyGroup,
 };
 use blackbird_gpu::{probe_gpu, run_lbm_gpu_bench, tier_banner, verify_tier};
 use blackbird_live::cylinder::CylinderLiveStepper;
@@ -36,9 +37,10 @@ use blackbird_ui::mesh_field::{
     ColorMap, DisplaySnapshot, PickHit, ScalarRange, build_display_snapshot, build_live_snapshot,
     pick_mesh,
 };
+use blackbird_ui::measures::{MeasuredValue, rel_err};
 use blackbird_ui::run_file::{
-    SavedRun, case_tree_lines, find_scene_by_hash, load_run_file, resolve_airfoil,
-    scene_lines,
+    MatchedScene, SavedRun, case_tree_lines, find_scene_by_hash, load_run_file,
+    resolve_airfoil, scene_lines,
 };
 use blackbird_ui::viewport::{ViewportCallback, ViewportRenderResources};
 use eframe::egui;
@@ -83,6 +85,64 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
         "newmark" => Some(LiveSimMode::NewmarkCantilever),
         _ => None,
     }
+}
+
+/// Stored XFoil reference `(ref_cl, ref_cd, source_label)` for an open
+/// panel run, if one exists.
+///
+/// Returns `None` — and the receipt lines say "no stored reference" —
+/// unless ALL of these hold: the run's solver is `panel_2d`; the matched
+/// scene has a NACA 4-digit airfoil with code `0012` or `2412`; a stored
+/// reference table is found; and the table has a point at the run's alpha
+/// (exact within 0.01 deg — `xfoil_point_at_alpha`; no nearest-point
+/// fallback, so a missing alpha says "no stored reference at this alpha").
+/// Table search order: `<current_dir>/cases/naca{code}_re1e6/xfoil_ref.json`,
+/// then `<matched scene base dir>/cases/naca{code}_re1e6/xfoil_ref.json`.
+/// The source label names the table, e.g. `"XFoil NACA 0012 @ 4 deg"`.
+/// Any failure returns `None`; no reference value is ever invented.
+///
+/// Note: the spec names this helper with `Option<&CaseScene>`, but the
+/// second search path needs the matched scene's `base_dir`, which only
+/// `MatchedScene` carries — hence `Option<&MatchedScene>`.
+fn xfoil_reference_for_run(
+    run: &SavedRun,
+    matched: Option<&MatchedScene>,
+) -> Option<(f64, f64, String)> {
+    if run.receipt.solver != "panel_2d" {
+        return None;
+    }
+    let matched = matched?;
+    let code = match &matched.scene.airfoil {
+        Some(blackbird_core::scene::AirfoilSource::Naca4 { code })
+            if code == "0012" || code == "2412" =>
+        {
+            code.clone()
+        }
+        _ => return None,
+    };
+    let alpha = run
+        .alpha_deg
+        .unwrap_or(matched.scene.operating_point.angle_of_attack_deg);
+    let file = format!("naca{code}_re1e6/xfoil_ref.json");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("cases").join(&file));
+    }
+    candidates.push(matched.base_dir.join("cases").join(&file));
+    for path in candidates {
+        if let Ok(table) = load_xfoil_ref(&path) {
+            // A table was found: no fallback to the other path, and no
+            // nearest-point fallback — a missing alpha is "no reference".
+            return xfoil_point_at_alpha(&table, alpha).map(|pt| {
+                (
+                    pt.cl,
+                    pt.cd,
+                    format!("XFoil NACA {code} @ {alpha} deg"),
+                )
+            });
+        }
+    }
+    None
 }
 
 /// One-line stiffness summary for a material row: `E` for isotropic,
@@ -411,7 +471,15 @@ struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
     run: Option<SavedRun>,
     /// The case matched to the open run by receipt hash, if found.
-    matched_scene: Option<blackbird_core::CaseScene>,
+    /// Kept as `MatchedScene` (not just the scene) so its `base_dir`
+    /// can resolve the stored XFoil reference table for the run.
+    matched_scene: Option<MatchedScene>,
+    /// Stored XFoil reference for the open run, computed once when the
+    /// run opens (`xfoil_reference_for_run`): `(ref_cl, ref_cd, source)`.
+    /// The source string is leaked once per run open so it can serve as
+    /// the `&'static str` that `MeasuredValue::reference_source` takes;
+    /// one small string per opened run, never per frame.
+    run_xfoil_ref: Option<(f64, f64, &'static str)>,
     /// True when the shown 3D geometry is not part of the open run.
     geometry_is_demo: bool,
     /// Bumped on every successful open so the viewport re-uploads.
@@ -553,6 +621,7 @@ impl BlackbirdApp {
         let mut app = Self {
             run: None,
             matched_scene: None,
+            run_xfoil_ref: None,
             geometry_is_demo: true,
             snapshot_version: 1,
             scene_path: scene_path.clone(),
@@ -702,6 +771,7 @@ impl BlackbirdApp {
                 // run is closed; the project scene is what is shown.
                 self.run = None;
                 self.matched_scene = None;
+                self.run_xfoil_ref = None;
                 let scene = project.scene.clone();
                 self.demo_scene = scene.clone();
                 // Rebuild the 3D view from the project scene's airfoil
@@ -1003,7 +1073,7 @@ impl BlackbirdApp {
         self.stop_live_mode();
         let matched = find_scene_by_hash(&run.receipt.scene_hash, self.scene_path.as_deref());
         let mut built_run_geometry = false;
-        let (scene_opt, geometry_note) = match &matched {
+        let geometry_note = match &matched {
             Some(m) => {
                 let scene = m.scene.clone();
                 match resolve_airfoil(&scene, &m.base_dir) {
@@ -1031,7 +1101,7 @@ impl BlackbirdApp {
                             max_val: 1.0,
                         };
                         built_run_geometry = true;
-                        let note = if n > 0 {
+                        if n > 0 {
                             format!(
                                 "3D view shows this run: saved Cp ({n} points) on {} from the matched case.",
                                 foil.name
@@ -1041,13 +1111,12 @@ impl BlackbirdApp {
                                 "3D view shows {} from the matched case. This run saved no surface data.",
                                 foil.name
                             )
-                        };
-                        (Some(scene), note)
+                        }
                     }
-                    Err(reason) => (Some(scene), format!("Could not load case geometry: {reason}")),
+                    Err(reason) => format!("Could not load case geometry: {reason}"),
                 }
             }
-            None => (None, "3D geometry is not part of this run.".to_string()),
+            None => "3D geometry is not part of this run.".to_string(),
         };
         if !built_run_geometry {
             // Show the built-in first-flight mesh, never the
@@ -1073,7 +1142,18 @@ impl BlackbirdApp {
                 "This run saved no surface pressure data (panel runs only).".to_string(),
             );
         }
-        self.matched_scene = scene_opt;
+        self.matched_scene = matched;
+        // Stored XFoil reference for the receipt panel, looked up once
+        // here (not per frame): the file read happens at run-open only.
+        self.run_xfoil_ref = xfoil_reference_for_run(&run, self.matched_scene.as_ref()).map(
+            |(ref_cl, ref_cd, source)| {
+                (
+                    ref_cl,
+                    ref_cd,
+                    Box::leak(source.into_boxed_str()) as &'static str,
+                )
+            },
+        );
         self.run = Some(run);
     }
 
@@ -1707,10 +1787,11 @@ impl eframe::App for BlackbirdApp {
             if let Some(suite) = &self.demo_result {
                 for s in &suite.solvers {
                     ui.label(format!(
-                        "  {} | Cl={:.4} Cd={:.5} ({:.1} ms) [{}]",
+                        "  {} | Cl={:.4} Cd={:.5} | gate: {} ({:.1} ms) [{}]",
                         s.solver,
                         s.headline.cl,
                         s.headline.cd,
+                        s.gate,
                         s.wall_ms,
                         if s.passed { "ok" } else { "FAIL" }
                     ));
@@ -1837,6 +1918,7 @@ impl eframe::App for BlackbirdApp {
                         .show(ui, |plot_ui| {
                             plot_ui.line(Line::new("primary", pts));
                         });
+                    ui.label("Live trace (primary metric vs sim time). No reference — live values are not gated.");
                 }
             }
             ui.separator();
@@ -1844,7 +1926,7 @@ impl eframe::App for BlackbirdApp {
             ui.label("Scene");
             match &self.run {
                 Some(run) => {
-                    for line in scene_lines(run, self.matched_scene.as_ref()) {
+                    for line in scene_lines(run, self.matched_scene.as_ref().map(|m| &m.scene)) {
                         ui.label(line);
                     }
                     if self.geometry_is_demo {
@@ -1882,9 +1964,40 @@ impl eframe::App for BlackbirdApp {
             ui.label("Results (saved receipt)");
             if let Some(r) = self.shown_receipt() {
                 let h = &r.headline_coefficients;
-                ui.label(format!("  Cl {:.4}", h.cl));
-                ui.label(format!("  Cd {:.5}", h.cd));
-                ui.label(format!("  Cm {:.4}", h.cm));
+                // The verify airfoil gates: Cl within 3%, Cd within 10%.
+                // Near zero lift (|ref Cl| <= 0.15) the verify gate uses
+                // absolute Cl error < 0.03 instead of the relative test,
+                // and the gate label says so rather than claiming 3%.
+                let (ref_cl, ref_cd, source) = match self.run_xfoil_ref {
+                    Some((cl, cd, s)) => (Some(cl), Some(cd), Some(s)),
+                    None => (None, None, None),
+                };
+                let mut cl_value = MeasuredValue::new("Cl", h.cl);
+                if let Some(ref_cl) = ref_cl {
+                    cl_value.reference = Some(ref_cl);
+                    cl_value.reference_source = source;
+                    if ref_cl.abs() > 0.15 {
+                        cl_value.gate = Some("Cl within 3%");
+                        cl_value.passed = rel_err(h.cl, ref_cl).map(|e| e <= 0.03);
+                    } else {
+                        cl_value.gate = Some("Cl abs err < 0.03");
+                        cl_value.passed = Some((h.cl - ref_cl).abs() < 0.03);
+                    }
+                }
+                let mut cd_value = MeasuredValue::new("Cd", h.cd);
+                cd_value.decimals = 5;
+                if let Some(ref_cd) = ref_cd {
+                    cd_value.reference = Some(ref_cd);
+                    cd_value.reference_source = source;
+                    cd_value.gate = Some("Cd within 10%");
+                    cd_value.passed = rel_err(h.cd, ref_cd).map(|e| e <= 0.10);
+                }
+                // Cm has no reference in the stored XFoil tables, so it
+                // always says "no stored reference".
+                let cm_value = MeasuredValue::new("Cm", h.cm);
+                ui.label(format!("  {}", cl_value.line()));
+                ui.label(format!("  {}", cd_value.line()));
+                ui.label(format!("  {}", cm_value.line()));
                 ui.label(format!("  Attached: {}", h.attached_flow));
                 ui.label(format!("  Status: {}", r.status));
             } else {
@@ -1934,6 +2047,14 @@ impl eframe::App for BlackbirdApp {
                             Plot::new("cp_plot").height(135.0).show(&mut cols[0], |plot_ui| {
                                 plot_ui.line(Line::new("Cp", pts));
                             });
+                            // No Cp reference curve exists in any stored
+                            // table (they hold Cl/Cd points only), so no
+                            // reference curve is drawn here; Cl/Cd are
+                            // checked against XFoil in Results.
+                            cols[0].label(format!(
+                                "Cp from saved run ({} points). No stored Cp reference curve exists — Cl/Cd are checked against XFoil in Results.",
+                                run.cp_surface.len()
+                            ));
                         }
                         Some(_) => {
                             cols[0].label("No saved surface data in this run (panel runs only).");
@@ -2290,6 +2411,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
     let mut app = BlackbirdApp {
         run: None,
         matched_scene: None,
+        run_xfoil_ref: None,
         geometry_is_demo: true,
         snapshot_version: 1,
         scene_path: None,
@@ -2441,6 +2563,50 @@ fn ui_tier_banner_and_demo_headlines_match_cli() {
     let suite = run_demo_suite(std::path::Path::new("."), |_| {}).unwrap();
     assert!(suite.all_passed);
     assert_eq!(suite.solvers.len(), 6);
+}
+
+/// The stored XFoil point for the first-flight run: NACA 0012 @ 4 deg,
+/// Re=1e6. Tests run with the crate dir as cwd, so the `<cwd>/cases`
+/// path misses and the lookup must succeed via the matched scene's
+/// `base_dir` (the repo root here).
+#[test]
+fn xfoil_reference_lookup_finds_first_flight_point() {
+    let run = run_file_from_template();
+    let scene = CaseScene::first_flight_naca0012_scene().unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let matched = MatchedScene {
+        scene,
+        base_dir: repo_root,
+    };
+    let (ref_cl, ref_cd, source) =
+        xfoil_reference_for_run(&run, Some(&matched)).expect("first-flight point must resolve");
+    assert!((ref_cl - 0.44).abs() < 1e-12);
+    assert!((ref_cd - 0.0066).abs() < 1e-12);
+    assert_eq!(source, "XFoil NACA 0012 @ 4 deg");
+    // The template run's measured values pass the verify airfoil gates.
+    assert!(rel_err(0.4379, ref_cl).unwrap() <= 0.03);
+    assert!(rel_err(0.00667, ref_cd).unwrap() <= 0.10);
+}
+
+#[test]
+fn xfoil_reference_lookup_returns_none_without_match() {
+    let run = run_file_from_template();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = CaseScene::first_flight_naca0012_scene().unwrap();
+    let matched = MatchedScene {
+        scene,
+        base_dir: repo_root,
+    };
+    // Non-panel solver: no reference, even with a matched scene.
+    let mut vlm_run = run.clone();
+    vlm_run.receipt.solver = "vlm".to_string();
+    assert!(xfoil_reference_for_run(&vlm_run, Some(&matched)).is_none());
+    // No matched scene at all.
+    assert!(xfoil_reference_for_run(&run, None).is_none());
+    // Alpha with no stored point (table has 0, 2, 4, 6, 8 deg only).
+    let mut other_alpha = run.clone();
+    other_alpha.alpha_deg = Some(3.0);
+    assert!(xfoil_reference_for_run(&other_alpha, Some(&matched)).is_none());
 }
 
 /// Builds a saved run from the template case directly (test-only).

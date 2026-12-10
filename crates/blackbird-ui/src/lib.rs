@@ -3,6 +3,7 @@
 
 pub mod camera;
 pub mod gizmo;
+pub mod measures;
 pub mod mesh_field;
 pub mod run_file;
 pub mod viewport;
