@@ -126,11 +126,14 @@ blackbird-gpu      → core
 blackbird-data     → core
 blackbird-daemon   → core, solvers, gpu       (library only, no binary)
 blackbird-structures → core, cad
-blackbird-live     → core, gpu, solvers, structures
-blackbird-script   → core, daemon, data, solvers
-blackbird-mcp      → core, cad, daemon, script, solvers
-blackbird-cli      → core, cad, solvers, gpu, data, script, structures, live
-blackbird-ui       → core, solvers, gpu, live, structures (GUI; excluded from headless/CI builds)
+blackbird-emag       → core
+blackbird-opt        → core
+blackbird-cluster    → core, gpu
+blackbird-live       → core, gpu, solvers, structures
+blackbird-script     → core, daemon, data, solvers
+blackbird-mcp        → core, cad, daemon, script, solvers
+blackbird-cli        → core, cad, solvers, gpu, data, script, structures, live
+blackbird-ui         → core, cad, cluster, emag, gpu, live, opt, solvers, structures (GUI; excluded from headless/CI builds)
 ```
 
 Design rule: **library-first, thin adapters**. All simulation logic lives
@@ -150,15 +153,18 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 | Crate | Contents |
 |---|---|
 | `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
-| `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`) |
-| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
-| `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + `lbm_d3q19.wgsl`) |
+| `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`); Phase P7 `sketch` (2D constraint solver), `feature_tree` (parametric SolidWorks-style features), `mates` (assembly mates, interference, sheet-metal bend allowance, 2D orthographic SVG) |
+| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm` (+ viscous/compressible S5), `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `unstructured_rans` (S1-S3/S6/S7 Gmsh `.msh` v2 FVM RANS + VTK), `cht` (conjugate heat transfer), `acoustics` (FWH compact dipole + 1D Helmholtz duct modes), `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
+| `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + 2D dispatch WGSL), `external_lbm` (S4 GPU external-flow LBM with Smagorinsky LES & momentum-exchange force integration) |
+| `blackbird-cluster` | Phase P5 distributed scaling: `partition` (RCB + LBM slab decomposition), `comm` (`RankCommunicator`, `ThreadRankTeam`, `probe_multi_gpu_inventory`), `export` (`export_su2_case`) |
+| `blackbird-emag` | Phase P6.4 Maxwell-FEM: 2D Tri3 magnetostatics (`solve_magnetostatics_2d`), Lorentz `J x B` force, eddy-current skin depth & loss |
+| `blackbird-opt` | Phase P6.5 parametric exploration: `latin_hypercube_sample`, `RbfSurrogate`, `nsga2_minimize` multi-objective Pareto optimizer |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
 | `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets) |
 | `blackbird-script` | Sandboxed Rune 0.14.2 layer: `host.rs` (state, budgets, path scoping), `module.rs` (the script API), `check_script` / `format_script` / `run_script` |
 | `blackbird-mcp` | Hand-written stdio JSON-RPC MCP server (`src/lib.rs` dispatcher + `src/main.rs` loop); tools in Section 7 |
 | `blackbird-cli` | The `blackbird` binary; all subcommands in Section 7 |
-| `blackbird-ui` | `eframe`/`egui-wgpu` viewport: `camera.rs` (orbit/pan/dolly, pick rays), `mesh_field.rs` (display snapshots, RK2 streamlines, picking), `viewport.rs` (wgpu render callback), `shaders.wgsl`; binary `blackbird-ui` |
+| `blackbird-ui` | `eframe`/`egui-wgpu` viewport: `camera.rs` (orbit/pan/dolly, pick rays), `mesh_field.rs` (display snapshots, RK2 streamlines, picking), `viewport.rs` (wgpu render callback), `workbench.rs` (Phase P8 unified CAD/Multiphysics/DOE/Cluster Studio), `shaders.wgsl`; binary `blackbird-ui` |
 
 ## 6. Solvers — what is real, and its limits
 

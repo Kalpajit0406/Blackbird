@@ -158,3 +158,47 @@ Starting from `main` at `d806941` (Step 3 tier detection + Step 4 Dryden/$M_{cr}
    - Measure saturating-grid MLUPS (`256^3`, `384^3`) on `blackbird lbm-bench` vs `1,000` MLUPS gate, and blocked-transpose CPU fallback timing.
 7. **Job 14 — Doc & Hygiene Sweep**:
    - Align Strouhal band in `docs/VALIDATION_GATES.md`, record `Cd` provenance (`xfoil_ref.json` vs AirfoilTools), document NACA 2412 `65-pt` (`2.89%`) vs `129-pt` (`3.92%`) margin cause, and clean stale `AGENTS.md` lines.
+
+---
+
+## 7. Master Roadmap Toward Full ANSYS & SolidWorks Parity (Phases P4–P9)
+
+Starting from `main` at `16f44b4` (GUI F1–F12, Phase 0–1 Aero, Structures S0–S7, Live L0–L5, CAD C1–C6, `229` workspace tests green). Every new module follows the library-first rule, deterministic seeded execution, `MIT OR Apache-2.0` licensing in core crates (external process boundary for GPL/LGPL tools unless explicitly lifted), and Dell RTX 3050 6 GB (`5,000 MB` governor) + distributed MPI/multi-GPU scaling.
+
+### Phase P4 — CFD Parity (`S1–S7`, First Priority)
+1. **Unstructured FVM RANS (`S1–S3`, `blackbird-solvers`)**:
+   - Bind F11 Gmsh `.msh` + F12 Named Selections into cell-centred unstructured FVM (`SIMPLE` / `PISO` pressure-velocity coupling, 2nd-order upwind, `Spalart-Allmaras` & `k-ω SST`) with named `inlet`, `outlet`, `wall`, `symmetry`, `farfield` BCs.
+   - Surface force & moment integration (`S2`: `CL`, `CDp`, `CDf`, `CM`) replacing drag-only headlines. Gate: Ladson NACA 0012 `CD` within `5` counts (`Re = 6e6`), 3-grid convergence study (`S3`).
+2. **GPU External-Flow LBM (`S4`, `blackbird-gpu`)**:
+   - Fix the 1D `65535` workgroup dispatch wall (Job 13 finding) with 2D/3D workgroup dispatch so `256^3`–`384^3` saturate the RTX 3050 6 GB (`>= 1,000 MLUPS` gate).
+   - Add octree/GPU STL voxelizer, Bouzidi interpolated curved-wall bounce-back, Smagorinsky LES, velocity/pressure BCs, and momentum-exchange `CD`/`CL` integration. Gate: 3D cylinder drag within `5%` at `Re = 25,000`; NACA 0012 3D wing `CL` `5%` / `CD` `10%`.
+3. **Compressible/Viscous VLM & Export (`S5–S7`)**:
+   - Prandtl–Glauert / Kármán–Tsien compressibility + viscous strip-theory drag in VLM (`S5`); standard VTK/CGNS + residual history export (`S6`); per-receipt gate summary (`S7`).
+
+### Phase P5 — Distributed MPI / Multi-GPU Execution (`blackbird-daemon`, `blackbird-gpu`, `blackbird-solvers`)
+- **Domain Decomposition**: Graph/METIS-style mesh partitioning (RANS/FEA) and slab/brick lattice halo exchange (LBM).
+- **Multi-GPU & MPI Transport**: Multi-adapter `wgpu` dispatch + optional MPI rank communicator (`blackbird-cluster` / feature-gated `mpi`) alongside single-host Dell execution, plus standard CGNS/VTK/SU2-case export for external HPC clusters.
+
+### Phase P6 — ANSYS Multiphysics Modules
+1. **2-Way Fluid-Structure Interaction (FSI) & Aeroelastic Flutter (`blackbird-live` / `blackbird-structures`)**:
+   - Conservative RBF/nearest-element load & displacement transfer on named wetted-wall selections, partitioned Newmark/static-structural <-> UVLM/RANS/LBM sub-iterations, and flutter boundary (`V-g` / `p-k`) sweep.
+2. **Conjugate Heat Transfer (CHT)**:
+   - Coupled fluid-solid thermal conduction + convective heat-transfer coefficient interface across shared named selections.
+3. **Aeroacoustics (`blackbird-acoustics` or `blackbird-solvers::acoustics`)**:
+   - Ffowcs Williams–Hawkings (FWH) permeable-surface far-field noise integration from unsteady LBM/UVLM + Helmholtz FEM interior acoustics.
+4. **Electromagnetics (`blackbird-emag`)**:
+   - Maxwell-FEM for magnetostatics, eddy currents (quasi-static `A-V` / `T-Ω`), Lorentz force coupling to structures, and electric motor/actuator torque & loss maps.
+5. **Parametric Design Exploration & Optimization (`blackbird-opt`)**:
+   - Latin Hypercube / Sobol DOE, Kriging/RBF Response Surface Models (RSM), sensitivity analysis, and multi-objective NSGA-II / gradient optimization across CAD, CFD, and FEA parameters.
+
+### Phase P7 — SolidWorks-Grade Parametric CAD (`blackbird-cad`)
+1. **2D Sketcher & Constraint Solver**:
+   - Entities (line, arc, circle, spline, construction geometry) + geometric/dimensional constraints (coincident, parallel, perpendicular, tangent, equal, distance, angle) solved via damped Newton–Raphson / Levenberg–Marquardt.
+2. **Parametric Feature Tree**:
+   - Versioned feature history (`Extrude`, `Revolve`, `Loft`, `Sweep`, `Fillet`, `Chamfer`, `Shell`, `Linear/Circular Pattern`, `Boolean Union/Cut/Intersect`) with roll-back, suppression, and topological naming, evaluated via a `BrepBackend` trait (pure-Rust + external `freecadcmd`/`Gmsh` processes, or optional `cadrum` OCCT if enabled).
+3. **Assembly Mates, Sheet Metal & 2D Drawings**:
+   - Rigid/kinematic assembly mates (`Coincident`, `Concentric`, `Distance`, `Angle`), interference/clearance detection, sheet-metal bend/unfold, and 2D orthographic/section/GD&T drawing projection (SVG/DXF/PDF).
+
+### Phase P8 — Unified ANSYS Workbench + SolidWorks UI (`blackbird-ui`)
+- **Pre/Post Workbench**: Unified project/feature/physics tree (CAD Feature Tree, Mesh & Named Selections, FEA Loads/BCs/Contacts, Fluid BCs, Multiphysics Couplings).
+- **Advanced Post-Processing**: Von Mises / principal stress / modal animation (`eigenvector display` labelled), fluid pathlines, Q-criterion isosurfaces, section/clip probes, FWH acoustic spectra, EMAG flux lines, and DOE Pareto/tradeoff plots.
