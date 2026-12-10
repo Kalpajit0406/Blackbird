@@ -1,5 +1,18 @@
-// Clean-room D3Q19 BGK LBM compute shader (FP32 fallback when SHADER_F16 is absent).
+// Clean-room D3Q19 SRT/TRT LBM compute shader (FP32 fallback when SHADER_F16 is absent).
 // Single-buffer in-place Esoteric-Pull streaming (Lehmann 2022, Computation 10(6):92).
+// Collision: mode 0 = SRT/BGK; mode 1 = TRT (Ginzburg et al., public LBM
+// literature): symmetric part of each opposite pair relaxes at omega,
+// antisymmetric part at omega_minus, magic parameter 3/16 on host side.
+// Job 3 boundaries (original clean-room implementation): x/z periodic by
+// wrap; solid cells (flag 1) and moving-lid cells (flag 2) bounce back
+// half-way; flag 5 = velocity inlet (equilibrium at u_inlet, rho from
+// moments); flag 6 = pressure outlet (density rho_outlet, velocity from
+// moments). body_fx is a Guo-style volume force (Guo et al. 2002, public
+// LBM literature), updatable by the host between step blocks.
+// Smagorinsky-Lilly LES (Smagorinsky 1963; Lilly 1967, public literature):
+// same non-equilibrium norm form as the external path (lbm_external.wgsl),
+// tau_eff = tau_0 + tau_sgs; TRT omega_minus is re-derived from tau_eff by
+// the magic parameter so the wall location stays at Lambda = 3/16.
 
 struct LbmParams {
     nx: u32,
@@ -9,13 +22,23 @@ struct LbmParams {
     omega: f32,
     body_fx: f32,
     u_lid: f32,
-    _pad: f32,
+    omega_minus: f32,
+    collision_mode: u32,
+    init_mode: u32,
+    u_inlet: f32,
+    rho_outlet: f32,
+    cs_smag: f32,
+    couple_on: u32,
+    couple_idx: u32,
+    couple_fx: f32,
+    couple_fy: f32,
+    couple_fz: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: LbmParams;
 @group(0) @binding(1) var<storage, read_write> f_lo: array<f32>; // q = 0..9
 @group(0) @binding(2) var<storage, read_write> f_hi: array<f32>; // q = 10..18
-@group(0) @binding(3) var<storage, read_write> flags: array<u32>; // 0=fluid, 1=wall, 2=moving_lid
+@group(0) @binding(3) var<storage, read_write> flags: array<u32>; // 0=fluid, 1=solid, 2=moving_lid, 5=velocity_inlet, 6=pressure_outlet
 
 const CX: array<i32, 19> = array<i32, 19>(0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0);
 const CY: array<i32, 19> = array<i32, 19>(0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1);
@@ -53,14 +76,19 @@ fn init_main(
     if (idx >= n_cells) {
         return;
     }
-    let y = (idx / params.nx) % params.ny;
-    var fl: u32 = 0u;
-    if (y == 0u) {
-        fl = 1u;
-    } else if (y == params.ny - 1u) {
-        fl = 2u;
+    if (params.init_mode == 0u) {
+        let y = (idx / params.nx) % params.ny;
+        var fl: u32 = 0u;
+        if (y == 0u) {
+            fl = 1u;
+        } else if (y == params.ny - 1u) {
+            fl = 2u;
+        }
+        flags[idx] = fl;
     }
-    flags[idx] = fl;
+    if (params.init_mode == 2u) {
+        return; // Job 8 restore: host-uploaded state is already in place
+    }
     for (var q: u32 = 0u; q < 19u; q = q + 1u) {
         store_f(q, idx, n_cells, W[q]);
     }
@@ -78,7 +106,7 @@ fn main(
     }
 
     let flag = flags[idx];
-    if (flag != 0u) {
+    if (flag == 1u || flag == 2u) {
         return;
     }
 
@@ -138,22 +166,271 @@ fn main(
     ux = ux * inv_rho + 0.5 * params.body_fx * inv_rho;
     uy = uy * inv_rho;
     uz = uz * inv_rho;
+
+
+
+    // Job 3 boundary cells: velocity inlet pins u; pressure outlet pins rho.
+    var rho_eff = rho;
+    if (flag == 5u) {
+        ux = params.u_inlet;
+        uy = 0.0;
+        uz = 0.0;
+    } else if (flag == 6u) {
+        rho_eff = params.rho_outlet;
+    }
     let uu = 1.5 * (ux * ux + uy * uy + uz * uz);
 
-    let feq0 = W[0] * rho * (1.0 - uu);
-    store_f(0u, idx, n_cells, f_loc[0] - params.omega * (f_loc[0] - feq0));
+    var feq_arr: array<f32, 19>;
+    var has_feq_arr = false;
+    if (params.cs_smag > 0.0) {
+        has_feq_arr = true;
+        for (var q: u32 = 0u; q < 19u; q = q + 1u) {
+            let cu_q = f32(CX[q]) * ux + f32(CY[q]) * uy + f32(CZ[q]) * uz;
+            feq_arr[q] = W[q] * rho_eff * (1.0 + 3.0 * cu_q + 4.5 * cu_q * cu_q - uu);
+        }
+    }
+
+    // Smagorinsky-Lilly: effective symmetric rate from non-equilibrium norm.
+    var omega_p_eff = params.omega;
+    var omega_m_eff = params.omega_minus;
+    if (has_feq_arr) {
+        var pi_sq = 0.0;
+        for (var q: u32 = 0u; q < 19u; q = q + 1u) {
+            let fneq = f_loc[q] - feq_arr[q];
+            pi_sq = pi_sq + fneq * fneq;
+        }
+        let tau0 = 1.0 / max(params.omega, 0.1);
+        let q_mag = sqrt(max(pi_sq, 0.0));
+        let tau_sgs = 0.5 * (sqrt(tau0 * tau0 + 18.0 * params.cs_smag * params.cs_smag * q_mag / max(rho_eff, 1e-4)) - tau0);
+        let tau_eff = max(tau0 + tau_sgs, 0.505);
+        omega_p_eff = 1.0 / tau_eff;
+        if (params.collision_mode == 1u) {
+            let tau_minus_eff = 0.1875 / max(tau_eff - 0.5, 1e-4) + 0.5;
+            omega_m_eff = 1.0 / tau_minus_eff;
+        }
+    }
+    // Guo volume-force coefficient (x only); zero when body_fx is zero.
+    let ft_coeff = (1.0 - 0.5 * omega_p_eff) * 3.0 * params.body_fx;
+
+    var feq0 = W[0] * rho_eff * (1.0 - uu);
+    if (has_feq_arr) {
+        feq0 = feq_arr[0];
+    }
+    store_f(0u, idx, n_cells, f_loc[0] - omega_p_eff * (f_loc[0] - feq0));
 
     for (var p: u32 = 0u; p < 9u; p = p + 1u) {
         let q_pos = 1u + 2u * p;
         let q_neg = q_pos + 1u;
 
-        let cu_pos = f32(CX[q_pos]) * ux + f32(CY[q_pos]) * uy + f32(CZ[q_pos]) * uz;
-        let feq_pos = W[q_pos] * rho * (1.0 + 3.0 * cu_pos + 4.5 * cu_pos * cu_pos - uu);
-        let f_star_pos = f_loc[q_pos] - params.omega * (f_loc[q_pos] - feq_pos);
+        var feq_pos = feq_arr[q_pos];
+        var feq_neg = feq_arr[q_neg];
+        if (!has_feq_arr) {
+            let cu_p = f32(CX[q_pos]) * ux + f32(CY[q_pos]) * uy + f32(CZ[q_pos]) * uz;
+            feq_pos = W[q_pos] * rho_eff * (1.0 + 3.0 * cu_p + 4.5 * cu_p * cu_p - uu);
+            feq_neg = W[q_neg] * rho_eff * (1.0 - 3.0 * cu_p + 4.5 * cu_p * cu_p - uu);
+        }
+        var ft_pos = ft_coeff * W[q_pos] * f32(CX[q_pos]);
+        var ft_neg = ft_coeff * W[q_neg] * f32(CX[q_neg]);
 
-        let cu_neg = -cu_pos;
-        let feq_neg = W[q_neg] * rho * (1.0 + 3.0 * cu_neg + 4.5 * cu_neg * cu_neg - uu);
-        let f_star_neg = f_loc[q_neg] - params.omega * (f_loc[q_neg] - feq_neg);
+        var f_star_pos: f32;
+        var f_star_neg: f32;
+        if (params.collision_mode == 1u) {
+            // TRT: split pair into symmetric/antisymmetric parts, relax each
+            // at its own rate, recombine. Reduces to SRT when rates are equal.
+            let f_sym = 0.5 * (f_loc[q_pos] + f_loc[q_neg]);
+            let f_anti = 0.5 * (f_loc[q_pos] - f_loc[q_neg]);
+            let e_sym = 0.5 * (feq_pos + feq_neg);
+            let e_anti = 0.5 * (feq_pos - feq_neg);
+            let d_sym = omega_p_eff * (f_sym - e_sym);
+            let d_anti = omega_m_eff * (f_anti - e_anti);
+            f_star_pos = f_loc[q_pos] - d_sym - d_anti + ft_pos;
+            f_star_neg = f_loc[q_neg] - d_sym + d_anti + ft_neg;
+        } else {
+            f_star_pos = f_loc[q_pos] - omega_p_eff * (f_loc[q_pos] - feq_pos) + ft_pos;
+            f_star_neg = f_loc[q_neg] - omega_p_eff * (f_loc[q_neg] - feq_neg) + ft_neg;
+        }
+
+        let nb = nb_arr[p];
+        if (even) {
+            store_f(q_neg, nb, n_cells, f_star_pos);
+            store_f(q_pos, idx, n_cells, f_star_neg);
+        } else {
+            store_f(q_pos, nb, n_cells, f_star_pos);
+            store_f(q_neg, idx, n_cells, f_star_neg);
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn main_coupled(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let use_couple = params.couple_on == 1u && (gid.x + gid.y * nwg.x * 64u) == params.couple_idx;
+    let n_cells = params.nx * params.ny * params.nz;
+    let idx = gid.x + gid.y * nwg.x * 64u;
+    if (idx >= n_cells) {
+        return;
+    }
+
+    let flag = flags[idx];
+    if (flag == 1u || flag == 2u) {
+        return;
+    }
+
+    let x = i32(idx % params.nx);
+    let y = i32((idx / params.nx) % params.ny);
+    let z = i32(idx / (params.nx * params.ny));
+    let even = (params.step_parity == 0u);
+
+    var f_loc: array<f32, 19>;
+    var nb_arr: array<u32, 9>;
+
+    f_loc[0] = load_f(0u, idx, n_cells);
+
+    for (var p: u32 = 0u; p < 9u; p = p + 1u) {
+        let q_pos = 1u + 2u * p;
+        let q_neg = q_pos + 1u;
+        let nx_i = (x + CX[q_pos] + i32(params.nx)) % i32(params.nx);
+        let ny_i = clamp(y + CY[q_pos], 0, i32(params.ny) - 1);
+        let nz_i = (z + CZ[q_pos] + i32(params.nz)) % i32(params.nz);
+        let nb = u32(nz_i) * params.nx * params.ny + u32(ny_i) * params.nx + u32(nx_i);
+        nb_arr[p] = nb;
+
+        if (even) {
+            f_loc[q_pos] = load_f(q_pos, idx, n_cells);
+            f_loc[q_neg] = load_f(q_neg, nb, n_cells);
+        } else {
+            f_loc[q_pos] = load_f(q_neg, idx, n_cells);
+            f_loc[q_neg] = load_f(q_pos, nb, n_cells);
+        }
+    }
+
+    for (var p: u32 = 0u; p < 9u; p = p + 1u) {
+        let q_pos = 1u + 2u * p;
+        let q_neg = q_pos + 1u;
+        let nb = nb_arr[p];
+        let nb_flag = flags[nb];
+        if (nb_flag == 1u) {
+            f_loc[q_neg] = f_loc[q_pos];
+        } else if (nb_flag == 2u) {
+            f_loc[q_neg] = f_loc[q_pos] + 6.0 * W[q_neg] * f32(CX[q_neg]) * params.u_lid;
+        }
+    }
+
+    var rho: f32 = f_loc[0];
+    var ux: f32 = 0.0;
+    var uy: f32 = 0.0;
+    var uz: f32 = 0.0;
+    for (var q: u32 = 1u; q < 19u; q = q + 1u) {
+        let fq = f_loc[q];
+        rho = rho + fq;
+        ux = ux + fq * f32(CX[q]);
+        uy = uy + fq * f32(CY[q]);
+        uz = uz + fq * f32(CZ[q]);
+    }
+
+    let inv_rho = 1.0 / max(rho, 1e-4);
+    ux = ux * inv_rho + 0.5 * params.body_fx * inv_rho;
+    uy = uy * inv_rho;
+    uz = uz * inv_rho;
+    var cfx = 0.0;
+    var cfy = 0.0;
+    var cfz = 0.0;
+    if (use_couple) {
+        cfx = params.couple_fx;
+        cfy = params.couple_fy;
+        cfz = params.couple_fz;
+        ux = ux + 0.5 * cfx * inv_rho;
+        uy = uy + 0.5 * cfy * inv_rho;
+        uz = uz + 0.5 * cfz * inv_rho;
+    }
+    // Job 3 boundary cells: velocity inlet pins u; pressure outlet pins rho.
+    var rho_eff = rho;
+    if (flag == 5u) {
+        ux = params.u_inlet;
+        uy = 0.0;
+        uz = 0.0;
+    } else if (flag == 6u) {
+        rho_eff = params.rho_outlet;
+    }
+    let uu = 1.5 * (ux * ux + uy * uy + uz * uz);
+
+    var feq_arr: array<f32, 19>;
+    var has_feq_arr = false;
+    if (params.cs_smag > 0.0) {
+        has_feq_arr = true;
+        for (var q: u32 = 0u; q < 19u; q = q + 1u) {
+            let cu_q = f32(CX[q]) * ux + f32(CY[q]) * uy + f32(CZ[q]) * uz;
+            feq_arr[q] = W[q] * rho_eff * (1.0 + 3.0 * cu_q + 4.5 * cu_q * cu_q - uu);
+        }
+    }
+
+    // Smagorinsky-Lilly: effective symmetric rate from non-equilibrium norm.
+    var omega_p_eff = params.omega;
+    var omega_m_eff = params.omega_minus;
+    if (has_feq_arr) {
+        var pi_sq = 0.0;
+        for (var q: u32 = 0u; q < 19u; q = q + 1u) {
+            let fneq = f_loc[q] - feq_arr[q];
+            pi_sq = pi_sq + fneq * fneq;
+        }
+        let tau0 = 1.0 / max(params.omega, 0.1);
+        let q_mag = sqrt(max(pi_sq, 0.0));
+        let tau_sgs = 0.5 * (sqrt(tau0 * tau0 + 18.0 * params.cs_smag * params.cs_smag * q_mag / max(rho_eff, 1e-4)) - tau0);
+        let tau_eff = max(tau0 + tau_sgs, 0.505);
+        omega_p_eff = 1.0 / tau_eff;
+        if (params.collision_mode == 1u) {
+            let tau_minus_eff = 0.1875 / max(tau_eff - 0.5, 1e-4) + 0.5;
+            omega_m_eff = 1.0 / tau_minus_eff;
+        }
+    }
+    // Guo volume-force coefficient (x only); zero when body_fx is zero.
+    let ft_coeff = (1.0 - 0.5 * omega_p_eff) * 3.0 * params.body_fx;
+
+    var feq0 = W[0] * rho_eff * (1.0 - uu);
+    if (has_feq_arr) {
+        feq0 = feq_arr[0];
+    }
+    store_f(0u, idx, n_cells, f_loc[0] - omega_p_eff * (f_loc[0] - feq0));
+
+    let c_coeff = (1.0 - 0.5 * omega_p_eff) * 3.0;
+    var cdot_arr: array<f32, 9>;
+    for (var p0: u32 = 0u; p0 < 9u; p0 = p0 + 1u) {
+        let qp0 = 1u + 2u * p0;
+        cdot_arr[p0] = cfx * f32(CX[qp0]) + cfy * f32(CY[qp0]) + cfz * f32(CZ[qp0]);
+    }
+    for (var p: u32 = 0u; p < 9u; p = p + 1u) {
+        let q_pos = 1u + 2u * p;
+        let q_neg = q_pos + 1u;
+
+        var feq_pos = feq_arr[q_pos];
+        var feq_neg = feq_arr[q_neg];
+        if (!has_feq_arr) {
+            let cu_p = f32(CX[q_pos]) * ux + f32(CY[q_pos]) * uy + f32(CZ[q_pos]) * uz;
+            feq_pos = W[q_pos] * rho_eff * (1.0 + 3.0 * cu_p + 4.5 * cu_p * cu_p - uu);
+            feq_neg = W[q_neg] * rho_eff * (1.0 - 3.0 * cu_p + 4.5 * cu_p * cu_p - uu);
+        }
+        var ft_pos = ft_coeff * W[q_pos] * f32(CX[q_pos]) + c_coeff * W[q_pos] * cdot_arr[p];
+        var ft_neg = ft_coeff * W[q_neg] * f32(CX[q_neg]) - c_coeff * W[q_neg] * cdot_arr[p];
+
+        var f_star_pos: f32;
+        var f_star_neg: f32;
+        if (params.collision_mode == 1u) {
+            // TRT: split pair into symmetric/antisymmetric parts, relax each
+            // at its own rate, recombine. Reduces to SRT when rates are equal.
+            let f_sym = 0.5 * (f_loc[q_pos] + f_loc[q_neg]);
+            let f_anti = 0.5 * (f_loc[q_pos] - f_loc[q_neg]);
+            let e_sym = 0.5 * (feq_pos + feq_neg);
+            let e_anti = 0.5 * (feq_pos - feq_neg);
+            let d_sym = omega_p_eff * (f_sym - e_sym);
+            let d_anti = omega_m_eff * (f_anti - e_anti);
+            f_star_pos = f_loc[q_pos] - d_sym - d_anti + ft_pos;
+            f_star_neg = f_loc[q_neg] - d_sym + d_anti + ft_neg;
+        } else {
+            f_star_pos = f_loc[q_pos] - omega_p_eff * (f_loc[q_pos] - feq_pos) + ft_pos;
+            f_star_neg = f_loc[q_neg] - omega_p_eff * (f_loc[q_neg] - feq_neg) + ft_neg;
+        }
 
         let nb = nb_arr[p];
         if (even) {
