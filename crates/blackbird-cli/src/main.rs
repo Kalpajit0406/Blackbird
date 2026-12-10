@@ -211,6 +211,20 @@ enum Commands {
     /// Job 10 truth sweep: re-label all 39 parity rows by measured
     /// results (cheap gates re-run here; GPU gates named, not re-run)
     Truth {},
+    /// Build a real drone or airplane: validated parts, one GLB with
+    /// names and materials, one STL per part, mass report JSON
+    Vehicle {
+        /// drone or airplane
+        kind: String,
+        /// Output directory for model.glb, part STLs, mass_report.json
+        out_dir: PathBuf,
+        /// Materials directory; defaults to "materials" in current dir
+        #[arg(long)]
+        materials_dir: Option<PathBuf>,
+        /// JSON file with model numbers; defaults are used when omitted
+        #[arg(long)]
+        params: Option<PathBuf>,
+    },
     /// Run unsteady pitch + Dryden gust + Leishman-Beddoes dynamic-stall simulation
     Unsteady {
         #[arg(long, default_value_t = 0.10)]
@@ -1682,6 +1696,60 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&blackbird_cluster::run_truth_sweep())?
             );
+            Ok(())
+        }
+        Commands::Vehicle { kind, out_dir, materials_dir, params } => {
+            use blackbird_cad::{AirplaneParams, DroneParams, VehiclePart};
+            let mat_dir = materials_dir.unwrap_or_else(|| PathBuf::from("materials"));
+            let materials = blackbird_structures::list_materials(Some(&mat_dir))
+                .map_err(|e| anyhow::anyhow!("materials in {}: {e}", mat_dir.display()))?;
+            let density = |name: &str| -> Option<f64> {
+                materials.iter().find(|m| m.name == name).map(|m| m.rho_kg_m3)
+            };
+            let appearance = |name: &str| -> Option<([f32; 3], f64)> {
+                materials
+                    .iter()
+                    .find(|m| m.name == name)
+                    .and_then(|m| m.appearance)
+                    .map(|a| (a.base_color_rgb, a.roughness))
+            };
+            let parts: Vec<VehiclePart>;
+            let params_json: serde_json::Value;
+            match kind.as_str() {
+                "drone" => {
+                    let p: DroneParams = match &params {
+                        Some(f) => serde_json::from_str(&std::fs::read_to_string(f)?)?,
+                        None => DroneParams::default(),
+                    };
+                    params_json = serde_json::to_value(&p)?;
+                    parts = blackbird_cad::build_drone(&p)
+                        .map_err(|e| anyhow::anyhow!("drone build: {e}"))?;
+                }
+                "airplane" => {
+                    let p: AirplaneParams = match &params {
+                        Some(f) => serde_json::from_str(&std::fs::read_to_string(f)?)?,
+                        None => AirplaneParams::default(),
+                    };
+                    params_json = serde_json::to_value(&p)?;
+                    parts = blackbird_cad::build_airplane(&p)
+                        .map_err(|e| anyhow::anyhow!("airplane build: {e}"))?;
+                }
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "kind must be drone or airplane (got '{other}')"
+                    ));
+                }
+            }
+            let report = blackbird_cad::write_vehicle_output(
+                &kind,
+                &params_json,
+                &parts,
+                &out_dir,
+                &density,
+                &appearance,
+            )
+            .map_err(|e| anyhow::anyhow!("vehicle output: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Commands::LbmJob4 {} => {
