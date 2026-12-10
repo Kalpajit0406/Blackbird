@@ -27,6 +27,9 @@ use thiserror::Error;
 use tracing::info;
 
 pub mod assembly;
+pub mod feature_tree;
+pub mod mates;
+pub mod sketch;
 pub mod step_brep;
 pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
 pub use step_brep::{
