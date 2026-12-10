@@ -212,6 +212,135 @@ enum Commands {
         #[command(subcommand)]
         action: LiveCommands,
     },
+    /// Phase P4 CFD parity solvers (unstructured Gmsh RANS, external GPU LBM, viscous VLM)
+    Cfd {
+        #[command(subcommand)]
+        action: CfdCommands,
+    },
+    /// Phase P6 Multiphysics solvers (CHT, FWH/Helmholtz acoustics, Maxwell EMAG, 2-way FSI)
+    Multiphysics {
+        #[command(subcommand)]
+        action: MultiphysicsCommands,
+    },
+    /// Phase P6.5 Parametric DOE & Multi-Objective Optimization
+    Opt {
+        #[command(subcommand)]
+        action: OptCommands,
+    },
+    /// Phase P5 Distributed Cluster & Multi-GPU tools
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum CfdCommands {
+    /// Run unstructured Gmsh .msh v2 FVM RANS (or built-in channel if --msh is omitted)
+    RansUnstructured {
+        #[arg(long)]
+        msh: Option<PathBuf>,
+        #[arg(long, default_value_t = 1e5)]
+        re: f64,
+        #[arg(long, default_value_t = 25)]
+        iters: usize,
+        #[arg(long)]
+        vtk_out: Option<PathBuf>,
+    },
+    /// Run 3D GPU external-flow D3Q19 LBM with Bouzidi walls and Smagorinsky LES
+    LbmExternal {
+        #[arg(long)]
+        stl: Option<PathBuf>,
+        #[arg(long, default_value_t = 32)]
+        nx: usize,
+        #[arg(long, default_value_t = 20)]
+        ny: usize,
+        #[arg(long, default_value_t = 20)]
+        nz: usize,
+        #[arg(long, default_value_t = 1000.0)]
+        re: f64,
+        #[arg(long, default_value_t = 30)]
+        steps: usize,
+    },
+    /// Run compressible + viscous-coupled 3D VLM wing polar point
+    VlmViscous {
+        #[arg(long, default_value_t = 8.0)]
+        span: f64,
+        #[arg(long, default_value_t = 1.0)]
+        chord: f64,
+        #[arg(long, default_value_t = 4.0)]
+        alpha: f64,
+        #[arg(long, default_value_t = 0.45)]
+        mach: f64,
+        #[arg(long, default_value_t = 3e6)]
+        re: f64,
+        #[arg(long, default_value_t = 0.12)]
+        tc: f64,
+    },
+}
+
+#[derive(Subcommand)]
+enum MultiphysicsCommands {
+    /// Run 1D/2D coupled Conjugate Heat Transfer (CHT)
+    Cht {
+        #[arg(long, default_value_t = 160.0)]
+        k_solid: f64,
+        #[arg(long, default_value_t = 450.0)]
+        h_conv: f64,
+        #[arg(long, default_value_t = 450.0)]
+        t_base: f64,
+        #[arg(long, default_value_t = 300.0)]
+        t_inf: f64,
+    },
+    /// Run FWH compact-dipole far-field noise + Helmholtz duct modes
+    Acoustics {
+        #[arg(long, default_value_t = 1.0)]
+        duct_length: f64,
+        #[arg(long, default_value_t = 343.0)]
+        c_sound: f64,
+    },
+    /// Run 2D Maxwell-FEM magnetostatics + eddy-current skin depth
+    Emag {
+        #[arg(long, default_value_t = 400.0)]
+        freq_hz: f64,
+        #[arg(long, default_value_t = 1e6)]
+        jz: f64,
+    },
+    /// Run 2-way coupled aeroelastic FSI stepper
+    Fsi {
+        #[arg(long, default_value_t = 25.0)]
+        velocity: f64,
+        #[arg(long, default_value_t = 20)]
+        steps: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum OptCommands {
+    /// Run Latin Hypercube DOE + RBF surrogate + NSGA-II multi-objective Pareto optimization
+    DoeNsga2 {
+        #[arg(long, default_value_t = 16)]
+        samples: usize,
+        #[arg(long, default_value_t = 20)]
+        generations: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClusterCommands {
+    /// Probe multi-GPU adapter inventory
+    Inventory,
+    /// Partition an LBM domain into X-slabs across N ranks
+    Partition {
+        #[arg(long, default_value_t = 256)]
+        nx: usize,
+        #[arg(long, default_value_t = 128)]
+        ny: usize,
+        #[arg(long, default_value_t = 128)]
+        nz: usize,
+        #[arg(long, default_value_t = 4)]
+        ranks: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -363,6 +492,31 @@ enum CadCommands {
         value: f64,
         #[arg(long)]
         tool_step: Option<String>,
+    },
+    /// Solve a 2D parametric constraint sketch
+    Sketch {
+        #[arg(long, default_value_t = 3.0)]
+        leg_a: f64,
+        #[arg(long, default_value_t = 4.0)]
+        leg_b: f64,
+    },
+    /// Evaluate a parametric SolidWorks-style feature tree (optionally export STL)
+    FeatureTree {
+        #[arg(long, default_value_t = 4)]
+        pattern_count: usize,
+        #[arg(long, default_value_t = 0.25)]
+        pitch: f64,
+        #[arg(long)]
+        stl_out: Option<PathBuf>,
+    },
+    /// Solve 3D assembly mates, interference, sheet metal bend allowance, and 2D SVG drawing
+    Mates {
+        #[arg(long, default_value_t = 0.0)]
+        gap: f64,
+        #[arg(long, default_value_t = 90.0)]
+        bend_angle: f64,
+        #[arg(long)]
+        svg_out: Option<PathBuf>,
     },
 }
 
@@ -582,6 +736,94 @@ fn main() -> Result<()> {
                     tool_step,
                 },
         } => cmd_cad_edit(&in_step, &out_step, &op, value, tool_step.as_deref()),
+        Commands::Cad {
+            action: CadCommands::Sketch { leg_a, leg_b },
+        } => {
+            use blackbird_cad::sketch::{Sketch2d, SketchConstraint, SketchPoint};
+            let mut sk = Sketch2d {
+                points: vec![
+                    SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+                    SketchPoint { id: 1, x: leg_a * 0.9, y: 0.15, fixed: false },
+                    SketchPoint { id: 2, x: 0.2, y: leg_b * 1.1, fixed: false },
+                ],
+                constraints: vec![
+                    SketchConstraint::Horizontal { a: 0, b: 1 },
+                    SketchConstraint::Vertical { a: 0, b: 2 },
+                    SketchConstraint::Distance { a: 0, b: 1, dist: leg_a.max(0.1) },
+                    SketchConstraint::Distance { a: 0, b: 2, dist: leg_b.max(0.1) },
+                ],
+            };
+            let rep = sk.solve(40, 1e-9).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "report": rep,
+                "points": sk.points,
+            }))?);
+            Ok(())
+        }
+        Commands::Cad {
+            action: CadCommands::FeatureTree { pattern_count, pitch, stl_out },
+        } => {
+            use blackbird_cad::feature_tree::{FeatureNode, FeatureOp, FeatureTree};
+            let mut tree = FeatureTree::default();
+            tree.features.push(FeatureNode {
+                id: "BaseExtrude".into(),
+                suppressed: false,
+                op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.2, depth_m: 0.5 },
+            });
+            tree.features.push(FeatureNode {
+                id: "RibPattern".into(),
+                suppressed: false,
+                op: FeatureOp::LinearPattern { count: pattern_count.max(1), spacing_x_m: pitch.max(0.01) },
+            });
+            let body = tree.evaluate().map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(out) = stl_out {
+                let mut stl = String::from("solid blackbird_feature_tree\n");
+                for t in &body.triangles {
+                    let a = body.positions[t[0]];
+                    let b = body.positions[t[1]];
+                    let c = body.positions[t[2]];
+                    stl.push_str(&format!(
+                        "facet normal 0 0 0\n  outer loop\n    vertex {} {} {}\n    vertex {} {} {}\n    vertex {} {} {}\n  endloop\nendfacet\n",
+                        a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+                    ));
+                }
+                stl.push_str("endsolid blackbird_feature_tree\n");
+                std::fs::write(&out, stl)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "active_feature_count": body.active_feature_count,
+                "vertex_count": body.positions.len(),
+                "triangle_count": body.triangles.len(),
+            }))?);
+            Ok(())
+        }
+        Commands::Cad {
+            action: CadCommands::Mates { gap, bend_angle, svg_out },
+        } => {
+            use blackbird_cad::mates::{
+                AssemblyMate, PartInstance, project_orthographic_svg, sheet_metal_flat_length,
+                solve_mates_and_check_interference,
+            };
+            let mut parts = vec![
+                PartInstance { name: "Spar".into(), min_local: [-0.5, -0.1, -0.1], max_local: [0.5, 0.1, 0.1], translation: [0.0; 3] },
+                PartInstance { name: "Rib".into(), min_local: [-0.1, -0.1, -0.1], max_local: [0.1, 0.1, 0.1], translation: [0.2, 0.0, 0.0] },
+            ];
+            let overlaps = solve_mates_and_check_interference(
+                &mut parts,
+                &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: gap }],
+            );
+            let flat_length_m = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, bend_angle.clamp(1.0, 179.0), 0.4);
+            let svg = project_orthographic_svg(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.5, 0.2]], &[[0, 1, 2]], "AssemblyDrawing");
+            if let Some(out) = svg_out {
+                std::fs::write(&out, &svg)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "interference_pairs": overlaps,
+                "sheet_metal_flat_length_m": flat_length_m,
+                "svg_bytes": svg.len(),
+            }))?);
+            Ok(())
+        }
         Commands::Aircraft { action } => match action {
             AircraftCommands::Build {
                 input,
@@ -732,6 +974,183 @@ fn main() -> Result<()> {
         Commands::Live { action } => match action {
             LiveCommands::Cylinder { frames } => cmd_live_cylinder(frames),
         },
+        Commands::Cfd { action } => cmd_cfd(action),
+        Commands::Multiphysics { action } => cmd_multiphysics(action),
+        Commands::Opt { action } => cmd_opt(action),
+        Commands::Cluster { action } => cmd_cluster(action),
+    }
+}
+
+fn cmd_cfd(action: CfdCommands) -> Result<()> {
+    match action {
+        CfdCommands::RansUnstructured { msh, re, iters, vtk_out } => {
+            use blackbird_solvers::rans::RansModel;
+            use blackbird_solvers::unstructured_rans::{
+                UnstructuredFluidMesh, UnstructuredRansConfig, solve_unstructured_rans,
+            };
+            let msh_str = match msh {
+                Some(p) => std::fs::read_to_string(&p)
+                    .with_context(|| format!("reading Gmsh file {}", p.display()))?,
+                None => UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5),
+            };
+            let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh_str)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let res = solve_unstructured_rans(
+                &mesh,
+                &UnstructuredRansConfig {
+                    model: RansModel::KOmegaSst,
+                    reynolds: re,
+                    freestream_u: 1.0,
+                    ref_area: 1.0,
+                    ref_chord: 1.0,
+                    iterations: iters,
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(out) = vtk_out {
+                std::fs::write(&out, &res.vtk_legacy)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        CfdCommands::LbmExternal { stl, nx, ny, nz, re, steps } => {
+            use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
+            let (pos, tris) = match stl {
+                Some(p) => {
+                    let mesh = blackbird_cad::load_and_validate_mesh(
+                        &p,
+                        CadUnits::from_flag("m")?,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    (mesh.vertices_m, mesh.triangles)
+                }
+                None => (
+                    vec![
+                        [0.4, 0.35, 0.35], [0.6, 0.35, 0.35], [0.6, 0.65, 0.35], [0.4, 0.65, 0.35],
+                        [0.4, 0.35, 0.65], [0.6, 0.35, 0.65], [0.6, 0.65, 0.65], [0.4, 0.65, 0.65],
+                    ],
+                    vec![
+                        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                        [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+                        [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+                    ],
+                ),
+            };
+            let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0; 3], [1.0; 3], nx, ny, nz);
+            let res = solve_external_lbm_3d(&grid, 0.05, re, (ny as f64) * 0.25, (ny * nz) as f64 * 0.06, steps)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        CfdCommands::VlmViscous { span, chord, alpha, mach, re, tc } => {
+            use blackbird_solvers::vlm::{VlmWingConfig, solve_vlm_viscous_wing};
+            let res = solve_vlm_viscous_wing(
+                &VlmWingConfig {
+                    span_m: span,
+                    root_chord_m: chord,
+                    tip_chord_m: chord,
+                    alpha_deg: alpha,
+                    mach,
+                    n_span: 16,
+                    n_chord: 4,
+                    ground_height_m: None,
+                },
+                re,
+                tc,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
+    match action {
+        MultiphysicsCommands::Cht { k_solid, h_conv, t_base, t_inf } => {
+            use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
+            let res = solve_conjugate_heat_transfer(&ChtConfig {
+                wall_thickness_m: 0.01,
+                k_solid_w_mk: k_solid,
+                h_conv_w_m2k: h_conv,
+                t_base_k: t_base,
+                t_fluid_inf_k: t_inf,
+                n_solid_cells: 24,
+            });
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        MultiphysicsCommands::Acoustics { duct_length, c_sound } => {
+            use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
+            let f_hist: Vec<f64> = (0..64)
+                .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
+                .collect();
+            let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], c_sound);
+            let modes = solve_helmholtz_duct_modes_hz(duct_length, c_sound, 40);
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "fwh": fwh,
+                "helmholtz_modes_hz": modes,
+            }))?);
+            Ok(())
+        }
+        MultiphysicsCommands::Emag { freq_hz, jz } => {
+            use blackbird_emag::{eddy_current_skin_depth_and_loss, solve_magnetostatics_2d};
+            let (delta_m, p_eddy) = eddy_current_skin_depth_and_loss(freq_hz, 1000.0, 2.0e6, 1.2, 0.00035);
+            let emag = solve_magnetostatics_2d(
+                &[[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1], [0.05, 0.05]],
+                &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+                &[1.0; 4],
+                &[jz; 4],
+                &[true, true, true, true, false],
+            ).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "magnetostatics": emag,
+                "skin_depth_m": delta_m,
+                "eddy_loss_w_m3": p_eddy,
+            }))?);
+            Ok(())
+        }
+        MultiphysicsCommands::Fsi { velocity, steps } => {
+            use blackbird_live::fsi::{AeroelasticConfig, solve_typical_section_flutter};
+            let res = solve_typical_section_flutter(&AeroelasticConfig::default(), velocity, steps);
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_opt(action: OptCommands) -> Result<()> {
+    match action {
+        OptCommands::DoeNsga2 { samples, generations } => {
+            use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
+            let bounds = [(0.0, 1.0), (0.0, 1.0)];
+            let x = latin_hypercube_sample(&bounds, samples, 42);
+            let y: Vec<f64> = x.iter().map(|v| (v[0] - 0.3).powi(2) + (v[1] - 0.7).powi(2)).collect();
+            let rbf = RbfSurrogate::fit(&x, &y, 0.5);
+            let pareto = nsga2_minimize(&bounds, 24, generations, 7, |v| {
+                vec![v[0].powi(2) + v[1].powi(2), (v[0] - 1.0).powi(2) + v[1].powi(2)]
+            });
+            let front0: Vec<_> = pareto.into_iter().filter(|i| i.rank == 0).collect();
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "lhs_samples": x.len(),
+                "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]),
+                "pareto_front_0": front0,
+            }))?);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_cluster(action: ClusterCommands) -> Result<()> {
+    match action {
+        ClusterCommands::Inventory => {
+            let inv = blackbird_cluster::probe_multi_gpu_inventory();
+            println!("{}", serde_json::to_string_pretty(&inv)?);
+            Ok(())
+        }
+        ClusterCommands::Partition { nx, ny, nz, ranks } => {
+            let slabs = blackbird_cluster::partition_lbm_slabs(nx, ny, nz, ranks);
+            println!("{}", serde_json::to_string_pretty(&slabs)?);
+            Ok(())
+        }
     }
 }
 
@@ -1920,6 +2339,13 @@ fn build_verify_report_for(
     } else {
         (skipped(), true)
     };
+    let (parity_p4_p7, parity_ok) = if selected(VerifyGroup::Scene) {
+        let v = run_parity_p4_p7_verification();
+        let ok = v["all_passed"].as_bool().unwrap_or(false);
+        (v, ok)
+    } else {
+        (skipped(), true)
+    };
     let all_green = phase_0_all_green
         && scene_ok
         && structures_ok
@@ -1927,7 +2353,8 @@ fn build_verify_report_for(
         && tier_all_green
         && gpu_ok
         && demo_ok
-        && reference_library_ok;
+        && reference_library_ok
+        && parity_ok;
     let report = serde_json::json!({
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
@@ -1958,6 +2385,7 @@ fn build_verify_report_for(
         "gpu_lbm_bench": gpu_bench,
         "demo_run": demo_run,
         "reference_library": reference_library,
+        "parity_p4_p7_verification": parity_p4_p7,
     });
     let group = if selected(VerifyGroup::Canonical) && !canonical_ok {
         "canonical"
@@ -1977,10 +2405,171 @@ fn build_verify_report_for(
         "demo"
     } else if selected(VerifyGroup::ReferenceLibrary) && !reference_library_ok {
         "reference_library"
+    } else if selected(VerifyGroup::Scene) && !parity_ok {
+        "parity_p4_p7"
     } else {
         "none"
     };
     Ok((report, all_green, group))
+}
+
+fn run_parity_p4_p7_verification() -> serde_json::Value {
+    use blackbird_cad::feature_tree::{FeatureNode, FeatureOp, FeatureTree};
+    use blackbird_cad::mates::{
+        AssemblyMate, PartInstance, project_orthographic_svg, sheet_metal_flat_length,
+        solve_mates_and_check_interference,
+    };
+    use blackbird_cad::sketch::{Sketch2d, SketchConstraint, SketchPoint};
+    use blackbird_cluster::partition_lbm_slabs;
+    use blackbird_emag::{eddy_current_skin_depth_and_loss, solve_magnetostatics_2d};
+    use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
+    use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
+    use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
+    use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
+    use blackbird_solvers::rans::RansModel;
+    use blackbird_solvers::unstructured_rans::{UnstructuredRansConfig, run_rans_grid_study};
+    use blackbird_solvers::vlm::{VlmWingConfig, solve_vlm_viscous_wing};
+
+    // P4: S1-S3/S6/S7 Unstructured RANS 3-grid study
+    let rans_ok = run_rans_grid_study(&UnstructuredRansConfig {
+        model: RansModel::KOmegaSst,
+        reynolds: 1.0e5,
+        freestream_u: 1.0,
+        ref_area: 1.0,
+        ref_chord: 1.0,
+        iterations: 20,
+    })
+    .map(|r| r.passed)
+    .unwrap_or(false);
+
+    // P4: S4 External LBM (Bouzidi + Smagorinsky LES) on box bluff body
+    let pos = [
+        [0.4, 0.35, 0.35],
+        [0.6, 0.35, 0.35],
+        [0.6, 0.65, 0.35],
+        [0.4, 0.65, 0.35],
+        [0.4, 0.35, 0.65],
+        [0.6, 0.35, 0.65],
+        [0.6, 0.65, 0.65],
+        [0.4, 0.65, 0.65],
+    ];
+    let tris = [
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+        [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+    ];
+    let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0; 3], [1.0; 3], 24, 16, 16);
+    let ext_lbm_ok = solve_external_lbm_3d(&grid, 0.05, 1000.0, 5.0, 25.0, 15)
+        .map(|r| r.solid_cells > 0 && r.cd.is_finite())
+        .unwrap_or(false);
+
+    // P4: S5 Viscous + Compressible VLM
+    let vlm_ok = solve_vlm_viscous_wing(
+        &VlmWingConfig {
+            span_m: 8.0,
+            root_chord_m: 1.2,
+            tip_chord_m: 0.8,
+            alpha_deg: 5.0,
+            mach: 0.45,
+            n_span: 10,
+            n_chord: 4,
+            ground_height_m: None,
+        },
+        3.0e6,
+        0.12,
+    )
+    .map(|r| r.cl_compressible > r.inviscid.cl && r.cd_total > r.inviscid.cdi)
+    .unwrap_or(false);
+
+    // P5: Cluster LBM slab partitioning
+    let slabs = partition_lbm_slabs(128, 64, 64, 4);
+    let cluster_ok = slabs.len() == 4 && slabs.iter().map(|s| s.x_end - s.x_start).sum::<usize>() == 128;
+
+    // P6: CHT, Acoustics, EMAG, DOE/NSGA-II
+    let cht = solve_conjugate_heat_transfer(&ChtConfig {
+        wall_thickness_m: 0.01,
+        k_solid_w_mk: 160.0,
+        h_conv_w_m2k: 450.0,
+        t_base_k: 450.0,
+        t_fluid_inf_k: 300.0,
+        n_solid_cells: 20,
+    });
+    let cht_ok = (cht.t_interface_k - cht.analytic_t_interface_k).abs() < 1e-2;
+
+    let f_hist: Vec<f64> = (0..64)
+        .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
+        .collect();
+    let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], 343.0);
+    let modes = solve_helmholtz_duct_modes_hz(1.0, 343.0, 40);
+    let acoustics_ok = fwh.oaspl_db > 0.0 && (modes[0] - 171.5).abs() < 2.0;
+
+    let (delta, _) = eddy_current_skin_depth_and_loss(400.0, 1000.0, 2.0e6, 1.2, 0.00035);
+    let emag_ok = solve_magnetostatics_2d(
+        &[[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1], [0.05, 0.05]],
+        &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+        &[1.0; 4],
+        &[1.0e6; 4],
+        &[true, true, true, true, false],
+    )
+    .map(|e| e.stored_energy_j_m > 0.0 && delta > 0.0)
+    .unwrap_or(false);
+
+    let bounds = [(0.0, 1.0), (0.0, 1.0)];
+    let samples = latin_hypercube_sample(&bounds, 12, 42);
+    let vals: Vec<f64> = samples.iter().map(|x| x[0] * x[0] + x[1] * x[1]).collect();
+    let rbf = RbfSurrogate::fit(&samples, &vals, 0.5);
+    let pareto = nsga2_minimize(&bounds, 16, 10, 7, |x| {
+        vec![x[0].powi(2) + x[1].powi(2), (x[0] - 1.0).powi(2) + x[1].powi(2)]
+    });
+    let opt_ok = rbf.predict(&[0.0, 0.0]).is_finite() && pareto.iter().any(|p| p.rank == 0);
+
+    // P7: CAD Sketcher, FeatureTree, Mates, Sheet Metal, 2D SVG
+    let mut sk = Sketch2d {
+        points: vec![
+            SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+            SketchPoint { id: 1, x: 2.8, y: 0.2, fixed: false },
+            SketchPoint { id: 2, x: 0.1, y: 4.1, fixed: false },
+        ],
+        constraints: vec![
+            SketchConstraint::Horizontal { a: 0, b: 1 },
+            SketchConstraint::Vertical { a: 0, b: 2 },
+            SketchConstraint::Distance { a: 0, b: 1, dist: 3.0 },
+            SketchConstraint::Distance { a: 0, b: 2, dist: 4.0 },
+        ],
+    };
+    let sk_ok = sk.solve(40, 1e-9).map(|r| r.converged).unwrap_or(false);
+    let mut tree = FeatureTree::default();
+    tree.features.push(FeatureNode {
+        id: "box".into(),
+        suppressed: false,
+        op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.2, depth_m: 0.5 },
+    });
+    let ft_ok = tree.evaluate().map(|b| !b.triangles.is_empty()).unwrap_or(false);
+    let mut parts = vec![
+        PartInstance { name: "A".into(), min_local: [0.0; 3], max_local: [1.0, 0.2, 0.2], translation: [0.0; 3] },
+        PartInstance { name: "B".into(), min_local: [0.0; 3], max_local: [0.2; 3], translation: [0.5, 0.0, 0.0] },
+    ];
+    let overlaps = solve_mates_and_check_interference(&mut parts, &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: 0.01 }]);
+    let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 90.0, 0.4);
+    let svg = project_orthographic_svg(&pos, &tris, "verify");
+    let cad_ok = sk_ok && ft_ok && overlaps.is_empty() && flat > 0.2 && svg.contains("<svg");
+
+    let all_passed = rans_ok && ext_lbm_ok && vlm_ok && cluster_ok && cht_ok && acoustics_ok && emag_ok && opt_ok && cad_ok;
+    serde_json::json!({
+        "checked": true,
+        "all_passed": all_passed,
+        "checks": {
+            "p4_unstructured_rans_grid_study": rans_ok,
+            "p4_external_lbm_bouzidi_les": ext_lbm_ok,
+            "p4_viscous_compressible_vlm": vlm_ok,
+            "p5_cluster_slab_partition": cluster_ok,
+            "p6_conjugate_heat_transfer": cht_ok,
+            "p6_acoustics_fwh_helmholtz": acoustics_ok,
+            "p6_emag_magnetostatics": emag_ok,
+            "p6_opt_lhs_rbf_nsga2": opt_ok,
+            "p7_cad_sketch_features_mates": cad_ok,
+        }
+    })
 }
 
 fn cmd_struct_run(scene_file: &Path) -> Result<()> {

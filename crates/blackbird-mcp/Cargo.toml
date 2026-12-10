@@ -6,8 +6,13 @@ license.workspace = true
 
 [dependencies]
 blackbird-cad = { path = "../blackbird-cad" }
+blackbird-cluster = { path = "../blackbird-cluster" }
 blackbird-core = { path = "../blackbird-core" }
 blackbird-daemon = { path = "../blackbird-daemon" }
+blackbird-emag = { path = "../blackbird-emag" }
+blackbird-gpu = { path = "../blackbird-gpu" }
+blackbird-live = { path = "../blackbird-live" }
+blackbird-opt = { path = "../blackbird-opt" }
 blackbird-script = { path = "../blackbird-script" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 serde.workspace = true

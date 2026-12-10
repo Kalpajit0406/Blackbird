@@ -827,6 +827,105 @@ pub fn build_live_snapshot(
     }
 }
 
+/// Builds a 3D `DisplaySnapshot` from an arbitrary triangle mesh (CAD FeatureTree,
+/// Assembly Mates, EMAG field, or Cluster slab domains) with wireframe edges,
+/// ground grid, and CPU ray-cast picking support.
+pub fn build_triangle_mesh_snapshot(
+    version: u64,
+    positions: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    scalars: Option<&[f64]>,
+    label: &str,
+    colormap: ColorMap,
+) -> (DisplaySnapshot, ScalarRange) {
+    let mut bmin = Vec3::splat(f32::MAX);
+    let mut bmax = Vec3::splat(f32::MIN);
+    let mut pick_positions = Vec::with_capacity(positions.len());
+    let mut pick_cp = Vec::with_capacity(positions.len());
+
+    let (min_s, max_s) = if let Some(sc) = scalars {
+        let lo = sc.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if (hi - lo).abs() < 1e-12 { (lo, lo + 1.0) } else { (lo, hi) }
+    } else {
+        let lo = positions.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let hi = positions.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        if (hi - lo).abs() < 1e-12 { (lo, lo + 1.0) } else { (lo, hi) }
+    };
+
+    for (i, p) in positions.iter().enumerate() {
+        let v = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        bmin = bmin.min(v);
+        bmax = bmax.max(v);
+        pick_positions.push(v.to_array());
+        let s = scalars.and_then(|arr| arr.get(i).copied()).unwrap_or(p[1]);
+        pick_cp.push(s as f32);
+    }
+    if positions.is_empty() {
+        bmin = Vec3::ZERO;
+        bmax = Vec3::ONE;
+    }
+
+    let max_tris = triangles.len().min(MAX_DISPLAY_TRIS);
+    let mut mesh_vertices = Vec::with_capacity(max_tris * 3);
+    let mut mesh_indices = Vec::with_capacity(max_tris * 3);
+    let mut wire_vertices = Vec::with_capacity(max_tris * 18);
+    let mut pick_tris = Vec::with_capacity(max_tris);
+
+    for t in triangles.iter().take(max_tris) {
+        let [i0, i1, i2] = *t;
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue;
+        }
+        let p0 = Vec3::new(positions[i0][0] as f32, positions[i0][1] as f32, positions[i0][2] as f32);
+        let p1 = Vec3::new(positions[i1][0] as f32, positions[i1][1] as f32, positions[i1][2] as f32);
+        let p2 = Vec3::new(positions[i2][0] as f32, positions[i2][1] as f32, positions[i2][2] as f32);
+        let n = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Y).to_array();
+        let base = mesh_vertices.len() as u32;
+        for &idx in &[i0, i1, i2] {
+            let s = scalars.and_then(|arr| arr.get(idx).copied()).unwrap_or(positions[idx][1]);
+            let norm_t = ((s - min_s) / (max_s - min_s)) as f32;
+            let p = Vec3::new(positions[idx][0] as f32, positions[idx][1] as f32, positions[idx][2] as f32);
+            mesh_vertices.push(MeshVertex {
+                pos: p.to_array(),
+                normal: n,
+                color: map_scalar(norm_t, colormap),
+            });
+        }
+        mesh_indices.extend_from_slice(&[base, base + 1, base + 2]);
+        pick_tris.push([i0 as u32, i1 as u32, i2 as u32]);
+        let wc = [0.15, 0.18, 0.22, 0.85];
+        push_ribbon_segment(&mut wire_vertices, p0, p1, wc);
+        push_ribbon_segment(&mut wire_vertices, p1, p2, wc);
+        push_ribbon_segment(&mut wire_vertices, p2, p0, wc);
+    }
+
+    let extent = (bmax - bmin).length().max(1.0);
+    let snap = DisplaySnapshot {
+        version,
+        mesh_vertices,
+        mesh_indices,
+        wire_vertices,
+        grid_vertices: build_ground_grid_and_axes(extent * 0.75, bmin.y - 0.05),
+        stream_vertices: Vec::new(),
+        slice_vertices: Vec::new(),
+        slice_indices: Vec::new(),
+        bbox_min: bmin,
+        bbox_max: bmax,
+        pick_positions,
+        pick_cp,
+        pick_tris,
+    };
+    (
+        snap,
+        ScalarRange {
+            label: label.to_string(),
+            min_val: min_s as f32,
+            max_val: max_s as f32,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

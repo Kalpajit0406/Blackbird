@@ -1,4 +1,5 @@
-// Clean-room D3Q19 BGK LBM compute shader (Lehmann 2022 Esoteric-Pull pattern).
+// Clean-room D3Q19 BGK LBM compute shader (FP32 fallback when SHADER_F16 is absent).
+// Single-buffer in-place Esoteric-Pull streaming (Lehmann 2022, Computation 10(6):92).
 
 struct LbmParams {
     nx: u32,
@@ -12,20 +13,58 @@ struct LbmParams {
 };
 
 @group(0) @binding(0) var<uniform> params: LbmParams;
-@group(0) @binding(1) var<storage, read> f_in: array<f32>;
-@group(0) @binding(2) var<storage, read_write> f_out: array<f32>;
-@group(0) @binding(3) var<storage, read> flags: array<u32>; // 0=fluid, 1=wall, 2=moving_lid
+@group(0) @binding(1) var<storage, read_write> f_lo: array<f32>; // q = 0..9
+@group(0) @binding(2) var<storage, read_write> f_hi: array<f32>; // q = 10..18
+@group(0) @binding(3) var<storage, read_write> flags: array<u32>; // 0=fluid, 1=wall, 2=moving_lid
 
 const CX: array<i32, 19> = array<i32, 19>(0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0);
 const CY: array<i32, 19> = array<i32, 19>(0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1);
 const CZ: array<i32, 19> = array<i32, 19>(0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1);
-const OPP: array<u32, 19> = array<u32, 19>(0u, 2u, 1u, 4u, 3u, 6u, 5u, 8u, 7u, 10u, 9u, 12u, 11u, 14u, 13u, 16u, 15u, 18u, 17u);
 const W: array<f32, 19> = array<f32, 19>(
     0.33333334,
     0.055555556, 0.055555556, 0.055555556, 0.055555556, 0.055555556, 0.055555556,
     0.027777778, 0.027777778, 0.027777778, 0.027777778, 0.027777778, 0.027777778,
     0.027777778, 0.027777778, 0.027777778, 0.027777778, 0.027777778, 0.027777778
 );
+
+fn load_f(q: u32, idx: u32, n_cells: u32) -> f32 {
+    if (q < 10u) {
+        return f_lo[q * n_cells + idx];
+    } else {
+        return f_hi[(q - 10u) * n_cells + idx];
+    }
+}
+
+fn store_f(q: u32, idx: u32, n_cells: u32, val: f32) {
+    if (q < 10u) {
+        f_lo[q * n_cells + idx] = val;
+    } else {
+        f_hi[(q - 10u) * n_cells + idx] = val;
+    }
+}
+
+@compute @workgroup_size(64)
+fn init_main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let n_cells = params.nx * params.ny * params.nz;
+    let idx = gid.x + gid.y * nwg.x * 64u;
+    if (idx >= n_cells) {
+        return;
+    }
+    let y = (idx / params.nx) % params.ny;
+    var fl: u32 = 0u;
+    if (y == 0u) {
+        fl = 1u;
+    } else if (y == params.ny - 1u) {
+        fl = 2u;
+    }
+    flags[idx] = fl;
+    for (var q: u32 = 0u; q < 19u; q = q + 1u) {
+        store_f(q, idx, n_cells, W[q]);
+    }
+}
 
 @compute @workgroup_size(64)
 fn main(
@@ -39,37 +78,56 @@ fn main(
     }
 
     let flag = flags[idx];
-    let x = i32(idx % params.nx);
-    let y = i32((idx / params.nx) % params.ny);
-    let z = i32(idx / (params.nx * params.ny));
-
     if (flag != 0u) {
-        for (var q: u32 = 0u; q < 19u; q = q + 1u) {
-            f_out[q * n_cells + idx] = W[q];
-        }
         return;
     }
 
+    let x = i32(idx % params.nx);
+    let y = i32((idx / params.nx) % params.ny);
+    let z = i32(idx / (params.nx * params.ny));
+    let even = (params.step_parity == 0u);
+
     var f_loc: array<f32, 19>;
-    var rho: f32 = 0.0;
+    var nb_arr: array<u32, 9>;
+
+    f_loc[0] = load_f(0u, idx, n_cells);
+
+    for (var p: u32 = 0u; p < 9u; p = p + 1u) {
+        let q_pos = 1u + 2u * p;
+        let q_neg = q_pos + 1u;
+        let nx_i = (x + CX[q_pos] + i32(params.nx)) % i32(params.nx);
+        let ny_i = clamp(y + CY[q_pos], 0, i32(params.ny) - 1);
+        let nz_i = (z + CZ[q_pos] + i32(params.nz)) % i32(params.nz);
+        let nb = u32(nz_i) * params.nx * params.ny + u32(ny_i) * params.nx + u32(nx_i);
+        nb_arr[p] = nb;
+
+        if (even) {
+            f_loc[q_pos] = load_f(q_pos, idx, n_cells);
+            f_loc[q_neg] = load_f(q_neg, nb, n_cells);
+        } else {
+            f_loc[q_pos] = load_f(q_neg, idx, n_cells);
+            f_loc[q_neg] = load_f(q_pos, nb, n_cells);
+        }
+    }
+
+    for (var p: u32 = 0u; p < 9u; p = p + 1u) {
+        let q_pos = 1u + 2u * p;
+        let q_neg = q_pos + 1u;
+        let nb = nb_arr[p];
+        let nb_flag = flags[nb];
+        if (nb_flag == 1u) {
+            f_loc[q_neg] = f_loc[q_pos];
+        } else if (nb_flag == 2u) {
+            f_loc[q_neg] = f_loc[q_pos] + 6.0 * W[q_neg] * f32(CX[q_neg]) * params.u_lid;
+        }
+    }
+
+    var rho: f32 = f_loc[0];
     var ux: f32 = 0.0;
     var uy: f32 = 0.0;
     var uz: f32 = 0.0;
-
-    for (var q: u32 = 0u; q < 19u; q = q + 1u) {
-        let nx_i = (x - CX[q] + i32(params.nx)) % i32(params.nx);
-        let ny_i = clamp(y - CY[q], 0, i32(params.ny) - 1);
-        let nz_i = (z - CZ[q] + i32(params.nz)) % i32(params.nz);
-        let nb = u32(nz_i) * params.nx * params.ny + u32(ny_i) * params.nx + u32(nx_i);
-        var fq: f32;
-        if (flags[nb] == 1u) {
-            fq = f_in[OPP[q] * n_cells + idx];
-        } else if (flags[nb] == 2u) {
-            fq = f_in[OPP[q] * n_cells + idx] + 6.0 * W[q] * f32(CX[q]) * params.u_lid;
-        } else {
-            fq = f_in[q * n_cells + nb];
-        }
-        f_loc[q] = fq;
+    for (var q: u32 = 1u; q < 19u; q = q + 1u) {
+        let fq = f_loc[q];
         rho = rho + fq;
         ux = ux + fq * f32(CX[q]);
         uy = uy + fq * f32(CY[q]);
@@ -82,10 +140,28 @@ fn main(
     uz = uz * inv_rho;
     let uu = 1.5 * (ux * ux + uy * uy + uz * uz);
 
-    for (var q: u32 = 0u; q < 19u; q = q + 1u) {
-        let cu = f32(CX[q]) * ux + f32(CY[q]) * uy + f32(CZ[q]) * uz;
-        let feq = W[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu);
-        let force_term = (1.0 - 0.5 * params.omega) * 3.0 * W[q] * f32(CX[q]) * params.body_fx;
-        f_out[q * n_cells + idx] = f_loc[q] - params.omega * (f_loc[q] - feq) + force_term;
+    let feq0 = W[0] * rho * (1.0 - uu);
+    store_f(0u, idx, n_cells, f_loc[0] - params.omega * (f_loc[0] - feq0));
+
+    for (var p: u32 = 0u; p < 9u; p = p + 1u) {
+        let q_pos = 1u + 2u * p;
+        let q_neg = q_pos + 1u;
+
+        let cu_pos = f32(CX[q_pos]) * ux + f32(CY[q_pos]) * uy + f32(CZ[q_pos]) * uz;
+        let feq_pos = W[q_pos] * rho * (1.0 + 3.0 * cu_pos + 4.5 * cu_pos * cu_pos - uu);
+        let f_star_pos = f_loc[q_pos] - params.omega * (f_loc[q_pos] - feq_pos);
+
+        let cu_neg = -cu_pos;
+        let feq_neg = W[q_neg] * rho * (1.0 + 3.0 * cu_neg + 4.5 * cu_neg * cu_neg - uu);
+        let f_star_neg = f_loc[q_neg] - params.omega * (f_loc[q_neg] - feq_neg);
+
+        let nb = nb_arr[p];
+        if (even) {
+            store_f(q_neg, nb, n_cells, f_star_pos);
+            store_f(q_pos, idx, n_cells, f_star_neg);
+        } else {
+            store_f(q_pos, nb, n_cells, f_star_pos);
+            store_f(q_neg, idx, n_cells, f_star_neg);
+        }
     }
 }

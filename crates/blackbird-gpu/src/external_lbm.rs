@@ -29,6 +29,7 @@ pub struct VoxelGrid {
     pub ny: usize,
     pub nz: usize,
     pub flags: Vec<u32>,
+    pub wall_q: Vec<f32>,
     pub solid_count: usize,
     pub dx: f64,
     pub origin: [f64; 3],
@@ -105,10 +106,12 @@ pub fn voxelize_mesh_to_grid(
         .collect();
 
     let mut flags = vec![0_u32; nx * ny * nz];
+    let mut wall_q = vec![0.5_f32; nx * ny * nz];
     flags
         .par_chunks_mut(nx)
+        .zip(wall_q.par_chunks_mut(nx))
         .enumerate()
-        .for_each(|(yz_idx, row)| {
+        .for_each(|(yz_idx, (row, q_row))| {
             let iy = yz_idx % ny;
             let iz = yz_idx / ny;
             let py = domain_min[1] + (iy as f64 + 0.000137) * dy;
@@ -125,7 +128,7 @@ pub fn voxelize_mesh_to_grid(
             }
             x_hits.sort_by(f64::total_cmp);
 
-            for (ix, cell_flag) in row.iter_mut().enumerate() {
+            for (ix, (cell_flag, q_cell)) in row.iter_mut().zip(q_row.iter_mut()).enumerate() {
                 if ix == 0 {
                     *cell_flag = 2; // inlet
                     continue;
@@ -138,6 +141,13 @@ pub fn voxelize_mesh_to_grid(
                 let count_ahead = x_hits.iter().filter(|&&xh| xh > px).count();
                 if count_ahead % 2 == 1 {
                     *cell_flag = 1; // inside solid
+                } else if let Some(min_dist) = x_hits
+                    .iter()
+                    .map(|&xh| (xh - px).abs())
+                    .filter(|&d| d <= dx)
+                    .min_by(f64::total_cmp)
+                {
+                    *q_cell = (min_dist / dx).clamp(0.05, 0.95) as f32;
                 }
             }
         });
@@ -148,6 +158,7 @@ pub fn voxelize_mesh_to_grid(
         ny,
         nz,
         flags,
+        wall_q,
         solid_count,
         dx,
         origin: domain_min,
@@ -445,6 +456,11 @@ fn try_solve_gpu(
         contents: bytemuck::cast_slice(&grid.flags),
         usage: wgpu::BufferUsages::STORAGE,
     });
+    let wall_q_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("ext_lbm_wall_q"),
+        contents: bytemuck::cast_slice(&grid.wall_q),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
     let force_bytes = (n_cells * std::mem::size_of::<[f32; 4]>()) as u64;
     let force_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ext_lbm_forces"),
@@ -530,6 +546,16 @@ fn try_solve_gpu(
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let make_bg = |in_b: &wgpu::Buffer, out_b: &wgpu::Buffer| {
@@ -542,6 +568,7 @@ fn try_solve_gpu(
                 wgpu::BindGroupEntry { binding: 2, resource: out_b.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: flag_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: force_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wall_q_buf.as_entire_binding() },
             ],
         })
     };

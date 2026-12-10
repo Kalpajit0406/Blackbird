@@ -308,10 +308,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blackbird-cad",
+ "blackbird-cluster",
  "blackbird-core",
  "blackbird-data",
+ "blackbird-emag",
  "blackbird-gpu",
  "blackbird-live",
+ "blackbird-opt",
  "blackbird-script",
  "blackbird-solvers",
  "blackbird-structures",
@@ -415,8 +418,13 @@ name = "blackbird-mcp"
 version = "0.1.0"
 dependencies = [
  "blackbird-cad",
+ "blackbird-cluster",
  "blackbird-core",
  "blackbird-daemon",
+ "blackbird-emag",
+ "blackbird-gpu",
+ "blackbird-live",
+ "blackbird-opt",
  "blackbird-script",
  "blackbird-solvers",
  "serde",

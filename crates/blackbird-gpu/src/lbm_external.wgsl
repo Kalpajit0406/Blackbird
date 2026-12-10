@@ -17,6 +17,7 @@ struct ExtLbmParams {
 @group(0) @binding(2) var<storage, read_write> f_out: array<f32>;
 @group(0) @binding(3) var<storage, read> flags: array<u32>; // 0=fluid, 1=solid, 2=inlet, 3=outlet, 4=slip_wall
 @group(0) @binding(4) var<storage, read_write> forces: array<vec4<f32>>; // (fx, fy, fz, speed) per cell
+@group(0) @binding(5) var<storage, read> wall_q: array<f32>; // normalized Bouzidi sub-voxel wall distance (0.05..0.95)
 
 const CX: array<i32, 19> = array<i32, 19>(0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0);
 const CY: array<i32, 19> = array<i32, 19>(0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1);
@@ -125,10 +126,21 @@ fn main(
             let nb = u32(nz_i) * params.nx * params.ny + u32(ny_i) * params.nx + u32(sx);
             if (flags[nb] == 1u) {
                 let f_bb = f_in[OPP[q] * n_cells + idx];
-                fq = f_bb;
-                fx_acc = fx_acc - 2.0 * f_bb * f32(CX[q]);
-                fy_acc = fy_acc - 2.0 * f_bb * f32(CY[q]);
-                fz_acc = fz_acc - 2.0 * f_bb * f32(CZ[q]);
+                let qw = clamp(wall_q[idx], 0.05, 0.95);
+                if (qw < 0.5) {
+                    let bx = clamp(x + CX[q], 0, i32(params.nx) - 1);
+                    let by = clamp(y + CY[q], 0, i32(params.ny) - 1);
+                    let bz = (z + CZ[q] + i32(params.nz)) % i32(params.nz);
+                    let b_idx = u32(bz) * params.nx * params.ny + u32(by) * params.nx + u32(bx);
+                    let f_back = select(f_bb, f_in[OPP[q] * n_cells + b_idx], flags[b_idx] == 0u);
+                    fq = 2.0 * qw * f_bb + (1.0 - 2.0 * qw) * f_back;
+                } else {
+                    let f_same = f_in[q * n_cells + idx];
+                    fq = (0.5 / qw) * f_bb + ((2.0 * qw - 1.0) / (2.0 * qw)) * f_same;
+                }
+                fx_acc = fx_acc - (f_bb + fq) * f32(CX[q]);
+                fy_acc = fy_acc - (f_bb + fq) * f32(CY[q]);
+                fz_acc = fz_acc - (f_bb + fq) * f32(CZ[q]);
             } else {
                 fq = f_in[q_pull * n_cells + nb];
             }

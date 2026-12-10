@@ -36,7 +36,7 @@ use blackbird_ui::gizmo::{
 };
 use blackbird_ui::mesh_field::{
     ColorMap, DisplaySnapshot, PickHit, ScalarRange, build_display_snapshot, build_live_snapshot,
-    pick_mesh,
+    build_triangle_mesh_snapshot, pick_mesh,
 };
 use blackbird_ui::measures::{MeasuredValue, rel_err};
 use blackbird_ui::run_file::{
@@ -1874,6 +1874,22 @@ impl eframe::App for BlackbirdApp {
                 &mut self.workbench_dialog,
                 &mut self.workbench_state,
             );
+        }
+        if let Some((pos, tris, scalars, label)) = self.workbench_state.pending_snapshot.take() {
+            self.snapshot_version += 1;
+            let (snap, range) = build_triangle_mesh_snapshot(
+                self.snapshot_version,
+                &pos,
+                &tris,
+                scalars.as_deref(),
+                &label,
+                self.colormap,
+            );
+            self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+            self.snapshot = Arc::new(snap);
+            self.scalar_range = range;
+            self.geometry_is_demo = false;
+            ctx.request_repaint();
         }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)

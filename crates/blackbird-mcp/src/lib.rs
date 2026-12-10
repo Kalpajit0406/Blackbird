@@ -221,6 +221,18 @@ impl McpServer {
                     { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" },
                     { "name": "selection.list", "description": "List the named selections of a project-relative scene JSON with resolved flags and material assignments (same JSON as `blackbird selection list`; read-only, no materials resolution)" },
                     { "name": "vlm.avl", "description": "Parse a project-relative AVL .avl geometry file and solve its first lifting surface with the VLM (returns the same JSON as `blackbird vlm --avl`)" },
+                    { "name": "cfd.rans_unstructured", "description": "Run unstructured Gmsh .msh v2 FVM RANS (project-relative msh_path or built-in channel)" },
+                    { "name": "cfd.lbm_external", "description": "Run 3D external-flow D3Q19 LBM with Bouzidi walls and Smagorinsky LES" },
+                    { "name": "cfd.vlm_viscous", "description": "Run compressible + viscous-coupled 3D VLM wing polar point" },
+                    { "name": "multiphysics.cht", "description": "Run coupled Conjugate Heat Transfer (CHT)" },
+                    { "name": "multiphysics.acoustics", "description": "Run FWH compact-dipole + Helmholtz duct modes" },
+                    { "name": "multiphysics.emag", "description": "Run 2D Maxwell-FEM magnetostatics + eddy-current skin depth" },
+                    { "name": "multiphysics.fsi", "description": "Run 2-way coupled aeroelastic flutter FSI sweep" },
+                    { "name": "opt.doe_nsga2", "description": "Run Latin Hypercube DOE + RBF surrogate + NSGA-II Pareto optimization" },
+                    { "name": "cluster.inventory", "description": "Probe multi-GPU adapter inventory" },
+                    { "name": "cad.sketch", "description": "Solve a 2D parametric constraint sketch" },
+                    { "name": "cad.feature_tree", "description": "Evaluate a parametric SolidWorks-style feature tree" },
+                    { "name": "cad.mates", "description": "Solve 3D assembly mates, interference, sheet metal bend allowance, and 2D SVG drawing" },
                 ]
             })),
             "tools/call" => self.call_tool(&params),
@@ -299,6 +311,201 @@ impl McpServer {
                 let mach = args.get("mach").and_then(|m| m.as_f64()).unwrap_or(0.0);
                 let out = mcp_vlm_avl(&self.project_root, avl_path, alpha, mach)?;
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
+            }
+            "cfd.rans_unstructured" => {
+                use blackbird_solvers::rans::RansModel;
+                use blackbird_solvers::unstructured_rans::{
+                    UnstructuredFluidMesh, UnstructuredRansConfig, solve_unstructured_rans,
+                };
+                let msh_str = match args.get("msh_path").and_then(|s| s.as_str()) {
+                    Some(rel) => {
+                        let p = resolve_project_script_path(&self.project_root, rel)?;
+                        std::fs::read_to_string(&p).map_err(|e| format!("failed to read '{}': {e}", p.display()))?
+                    }
+                    None => UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5),
+                };
+                let re = args.get("re").and_then(|v| v.as_f64()).unwrap_or(1e5);
+                let iters = args.get("iters").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+                let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh_str).map_err(|e| e.to_string())?;
+                let res = solve_unstructured_rans(
+                    &mesh,
+                    &UnstructuredRansConfig {
+                        model: RansModel::KOmegaSst,
+                        reynolds: re,
+                        freestream_u: 1.0,
+                        ref_area: 1.0,
+                        ref_chord: 1.0,
+                        iterations: iters,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+            }
+            "cfd.lbm_external" => {
+                use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
+                let nx = args.get("nx").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+                let ny = args.get("ny").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+                let nz = args.get("nz").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+                let re = args.get("re").and_then(|v| v.as_f64()).unwrap_or(1000.0);
+                let steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(15) as usize;
+                let pos = [
+                    [0.4, 0.35, 0.35], [0.6, 0.35, 0.35], [0.6, 0.65, 0.35], [0.4, 0.65, 0.35],
+                    [0.4, 0.35, 0.65], [0.6, 0.35, 0.65], [0.6, 0.65, 0.65], [0.4, 0.65, 0.65],
+                ];
+                let tris = [
+                    [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                    [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+                    [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+                ];
+                let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0; 3], [1.0; 3], nx, ny, nz);
+                let res = solve_external_lbm_3d(&grid, 0.05, re, (ny as f64) * 0.25, (ny * nz) as f64 * 0.06, steps)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+            }
+            "cfd.vlm_viscous" => {
+                use blackbird_solvers::vlm::{VlmWingConfig, solve_vlm_viscous_wing};
+                let span_m = args.get("span_m").and_then(|v| v.as_f64()).unwrap_or(8.0);
+                let chord_m = args.get("chord_m").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let alpha_deg = args.get("alpha_deg").and_then(|v| v.as_f64()).unwrap_or(4.0);
+                let mach = args.get("mach").and_then(|v| v.as_f64()).unwrap_or(0.45);
+                let re = args.get("reynolds").and_then(|v| v.as_f64()).unwrap_or(3e6);
+                let tc = args.get("thickness_ratio").and_then(|v| v.as_f64()).unwrap_or(0.12);
+                let res = solve_vlm_viscous_wing(
+                    &VlmWingConfig {
+                        span_m,
+                        root_chord_m: chord_m,
+                        tip_chord_m: chord_m,
+                        alpha_deg,
+                        mach,
+                        n_span: 16,
+                        n_chord: 4,
+                        ground_height_m: None,
+                    },
+                    re,
+                    tc,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+            }
+            "multiphysics.cht" => {
+                use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
+                let res = solve_conjugate_heat_transfer(&ChtConfig {
+                    wall_thickness_m: 0.01,
+                    k_solid_w_mk: args.get("k_solid").and_then(|v| v.as_f64()).unwrap_or(160.0),
+                    h_conv_w_m2k: args.get("h_conv").and_then(|v| v.as_f64()).unwrap_or(450.0),
+                    t_base_k: args.get("t_base").and_then(|v| v.as_f64()).unwrap_or(450.0),
+                    t_fluid_inf_k: args.get("t_inf").and_then(|v| v.as_f64()).unwrap_or(300.0),
+                    n_solid_cells: 24,
+                });
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+            }
+            "multiphysics.acoustics" => {
+                use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
+                let duct_l = args.get("duct_length_m").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let c_s = args.get("c_sound_m_s").and_then(|v| v.as_f64()).unwrap_or(343.0);
+                let f_hist: Vec<f64> = (0..64)
+                    .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
+                    .collect();
+                let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], c_s);
+                let modes = solve_helmholtz_duct_modes_hz(duct_l, c_s, 40);
+                Ok(json!({ "content": [{ "type": "text", "text": json!({"fwh": fwh, "helmholtz_modes_hz": modes}).to_string() }] }))
+            }
+            "multiphysics.emag" => {
+                use blackbird_emag::{eddy_current_skin_depth_and_loss, solve_magnetostatics_2d};
+                let freq = args.get("freq_hz").and_then(|v| v.as_f64()).unwrap_or(400.0);
+                let jz = args.get("jz").and_then(|v| v.as_f64()).unwrap_or(1e6);
+                let (delta_m, p_eddy) = eddy_current_skin_depth_and_loss(freq, 1000.0, 2.0e6, 1.2, 0.00035);
+                let emag = solve_magnetostatics_2d(
+                    &[[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1], [0.05, 0.05]],
+                    &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+                    &[1.0; 4],
+                    &[jz; 4],
+                    &[true, true, true, true, false],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(json!({ "content": [{ "type": "text", "text": json!({"magnetostatics": emag, "skin_depth_m": delta_m, "eddy_loss_w_m3": p_eddy}).to_string() }] }))
+            }
+            "multiphysics.fsi" => {
+                use blackbird_live::fsi::{AeroelasticConfig, solve_typical_section_flutter};
+                let u_max = args.get("velocity_m_s").and_then(|v| v.as_f64()).unwrap_or(25.0);
+                let n_speeds = args.get("n_speeds").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                let res = solve_typical_section_flutter(&AeroelasticConfig::default(), u_max, n_speeds);
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+            }
+            "opt.doe_nsga2" => {
+                use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
+                let samples = args.get("samples").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+                let gens = args.get("generations").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                let bounds = [(0.0, 1.0), (0.0, 1.0)];
+                let x = latin_hypercube_sample(&bounds, samples, 42);
+                let y: Vec<f64> = x.iter().map(|v| (v[0] - 0.3).powi(2) + (v[1] - 0.7).powi(2)).collect();
+                let rbf = RbfSurrogate::fit(&x, &y, 0.5);
+                let pareto = nsga2_minimize(&bounds, 24, gens, 7, |v| {
+                    vec![v[0].powi(2) + v[1].powi(2), (v[0] - 1.0).powi(2) + v[1].powi(2)]
+                });
+                let front0: Vec<_> = pareto.into_iter().filter(|i| i.rank == 0).collect();
+                Ok(json!({ "content": [{ "type": "text", "text": json!({"lhs_samples": x.len(), "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]), "pareto_front_0": front0}).to_string() }] }))
+            }
+            "cluster.inventory" => {
+                let inv = blackbird_cluster::probe_multi_gpu_inventory();
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&inv).unwrap() }] }))
+            }
+            "cad.sketch" => {
+                use blackbird_cad::sketch::{Sketch2d, SketchConstraint, SketchPoint};
+                let leg_a = args.get("leg_a").and_then(|v| v.as_f64()).unwrap_or(3.0);
+                let leg_b = args.get("leg_b").and_then(|v| v.as_f64()).unwrap_or(4.0);
+                let mut sk = Sketch2d {
+                    points: vec![
+                        SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+                        SketchPoint { id: 1, x: leg_a * 0.9, y: 0.15, fixed: false },
+                        SketchPoint { id: 2, x: 0.2, y: leg_b * 1.1, fixed: false },
+                    ],
+                    constraints: vec![
+                        SketchConstraint::Horizontal { a: 0, b: 1 },
+                        SketchConstraint::Vertical { a: 0, b: 2 },
+                        SketchConstraint::Distance { a: 0, b: 1, dist: leg_a.max(0.1) },
+                        SketchConstraint::Distance { a: 0, b: 2, dist: leg_b.max(0.1) },
+                    ],
+                };
+                let rep = sk.solve(40, 1e-9).map_err(|e| e.to_string())?;
+                Ok(json!({ "content": [{ "type": "text", "text": json!({"report": rep, "points": sk.points}).to_string() }] }))
+            }
+            "cad.feature_tree" => {
+                use blackbird_cad::feature_tree::{FeatureNode, FeatureOp, FeatureTree};
+                let count = args.get("pattern_count").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                let pitch = args.get("pitch_m").and_then(|v| v.as_f64()).unwrap_or(0.25);
+                let mut tree = FeatureTree::default();
+                tree.features.push(FeatureNode {
+                    id: "BaseExtrude".into(),
+                    suppressed: false,
+                    op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.2, depth_m: 0.5 },
+                });
+                tree.features.push(FeatureNode {
+                    id: "RibPattern".into(),
+                    suppressed: false,
+                    op: FeatureOp::LinearPattern { count: count.max(1), spacing_x_m: pitch.max(0.01) },
+                });
+                let body = tree.evaluate().map_err(|e| e.to_string())?;
+                Ok(json!({ "content": [{ "type": "text", "text": json!({"active_feature_count": body.active_feature_count, "vertex_count": body.positions.len(), "triangle_count": body.triangles.len()}).to_string() }] }))
+            }
+            "cad.mates" => {
+                use blackbird_cad::mates::{
+                    AssemblyMate, PartInstance, project_orthographic_svg, sheet_metal_flat_length,
+                    solve_mates_and_check_interference,
+                };
+                let gap = args.get("gap_m").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let angle = args.get("bend_angle_deg").and_then(|v| v.as_f64()).unwrap_or(90.0);
+                let mut parts = vec![
+                    PartInstance { name: "Spar".into(), min_local: [-0.5, -0.1, -0.1], max_local: [0.5, 0.1, 0.1], translation: [0.0; 3] },
+                    PartInstance { name: "Rib".into(), min_local: [-0.1, -0.1, -0.1], max_local: [0.1, 0.1, 0.1], translation: [0.2, 0.0, 0.0] },
+                ];
+                let overlaps = solve_mates_and_check_interference(
+                    &mut parts,
+                    &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: gap }],
+                );
+                let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, angle.clamp(1.0, 179.0), 0.4);
+                let svg = project_orthographic_svg(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.5, 0.2]], &[[0, 1, 2]], "AssemblyDrawing");
+                Ok(json!({ "content": [{ "type": "text", "text": json!({"interference_pairs": overlaps, "sheet_metal_flat_length_m": flat, "svg_bytes": svg.len()}).to_string() }] }))
             }
             other => Err(format!("unknown tool '{other}'")),
         }
@@ -466,6 +673,28 @@ mod tests {
         let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vlm.avl","arguments":{"avl_path":"../outside.avl"}}}).to_string();
         let resp = srv.handle_jsonrpc_line(&bad).unwrap();
         assert!(resp.get("error").is_some(), "escape must fail: {resp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_exposes_and_runs_p4_to_p7_tools() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_p4_p7_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+
+        for (id, tool, args) in [
+            (10, "cfd.vlm_viscous", json!({"alpha_deg": 5.0, "mach": 0.45})),
+            (11, "multiphysics.cht", json!({"k_solid": 160.0})),
+            (12, "opt.doe_nsga2", json!({"samples": 12, "generations": 10})),
+            (13, "cad.sketch", json!({"leg_a": 3.0, "leg_b": 4.0})),
+            (14, "cad.feature_tree", json!({"pattern_count": 3})),
+            (15, "cad.mates", json!({"gap_m": 0.01})),
+        ] {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            let resp = srv.handle_jsonrpc_line(&req).unwrap();
+            assert!(resp.get("error").is_none(), "tool {tool} failed: {resp}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
