@@ -1002,7 +1002,7 @@ fn cmd_verify(group: Option<&str>, list_groups: bool) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "groups": groups,
-                "note": "verify groups only; blackbird report adds realism_2d, progress_events and demo_run, which are report groups, not verify groups",
+                "note": "verify groups only; blackbird report adds realism_2d and progress_events, which are report groups, not verify groups",
             }))?
         );
         return Ok(());
@@ -1230,12 +1230,23 @@ fn build_verify_report_for(
     } else {
         true
     };
+    // Demo suite (the 6 demo-eligible CPU solvers). It has a real slot in
+    // this report: selecting only `demo` must run it, never report green
+    // for having run nothing.
+    let (demo_run, demo_ok) = if selected(VerifyGroup::Demo) {
+        let suite = blackbird_solvers::run_demo_suite(&project_root, |_| {})?;
+        let ok = suite.all_passed;
+        (serde_json::to_value(&suite)?, ok)
+    } else {
+        (skipped(), true)
+    };
     let all_green = phase_0_all_green
         && scene_ok
         && structures_ok
         && live_all_green
         && tier_all_green
-        && gpu_ok;
+        && gpu_ok
+        && demo_ok;
     let report = serde_json::json!({
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
@@ -1264,6 +1275,7 @@ fn build_verify_report_for(
             .unwrap_or_else(&skipped),
         "tier_verification": tier_verification,
         "gpu_lbm_bench": gpu_bench,
+        "demo_run": demo_run,
     });
     let group = if selected(VerifyGroup::Canonical) && !canonical_ok {
         "canonical"
@@ -1279,6 +1291,8 @@ fn build_verify_report_for(
         "tier"
     } else if selected(VerifyGroup::GpuLbmBench) && !gpu_ok {
         "gpu_lbm_bench"
+    } else if selected(VerifyGroup::Demo) && !demo_ok {
+        "demo"
     } else {
         "none"
     };
