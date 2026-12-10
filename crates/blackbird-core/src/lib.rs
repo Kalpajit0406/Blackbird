@@ -28,7 +28,11 @@ pub use project::{
     Project, ProjectError, ProjectLoadReport, ProjectRunRef, ProjectSettings, UiState,
 };
 pub use preferences::{Preferences, PreferencesError, Units};
-pub use reference_data::{load_xfoil_ref, xfoil_point_at_alpha, XfoilRefPoint, XfoilRefTable};
+pub use reference_data::{
+    load_reference_manifest, load_xfoil_ref, validate_reference_library,
+    xfoil_point_at_alpha, ReferenceEntry, ReferenceEntryReport, ReferenceKind,
+    ReferenceLibraryReport, ReferenceManifest, XfoilRefPoint, XfoilRefTable,
+};
 pub use scene::{sha256_hex, AirfoilSource};
 pub use scene::{
     CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, OperatingPoint, PropellerParams,

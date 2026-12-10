@@ -12,6 +12,7 @@ pub enum VerifyGroup {
     Tier,
     GpuLbmBench,
     Demo,
+    ReferenceLibrary,
 }
 
 impl VerifyGroup {
@@ -25,6 +26,7 @@ impl VerifyGroup {
             VerifyGroup::Tier => "tier",
             VerifyGroup::GpuLbmBench => "gpu_lbm_bench",
             VerifyGroup::Demo => "demo",
+            VerifyGroup::ReferenceLibrary => "reference_library",
         }
     }
 
@@ -38,11 +40,12 @@ impl VerifyGroup {
             "tier" => Some(VerifyGroup::Tier),
             "gpu_lbm_bench" => Some(VerifyGroup::GpuLbmBench),
             "demo" => Some(VerifyGroup::Demo),
+            "reference_library" => Some(VerifyGroup::ReferenceLibrary),
             _ => None,
         }
     }
 
-    pub fn all() -> [VerifyGroup; 8] {
+    pub fn all() -> [VerifyGroup; 9] {
         [
             VerifyGroup::Canonical,
             VerifyGroup::Airfoil,
@@ -52,6 +55,7 @@ impl VerifyGroup {
             VerifyGroup::Tier,
             VerifyGroup::GpuLbmBench,
             VerifyGroup::Demo,
+            VerifyGroup::ReferenceLibrary,
         ]
     }
 
@@ -65,6 +69,9 @@ impl VerifyGroup {
             VerifyGroup::Tier => "Hardware tier detection checks",
             VerifyGroup::GpuLbmBench => "GPU LBM benchmark smoke check (32^3)",
             VerifyGroup::Demo => "Demo suite (6 solvers, fast)",
+            VerifyGroup::ReferenceLibrary => {
+                "Reference-numbers library (manifest parses, every entry complete)"
+            }
         }
     }
 
@@ -100,9 +107,10 @@ mod tests {
             "tier",
             "gpu_lbm_bench",
             "demo",
+            "reference_library",
         ];
         let all = VerifyGroup::all();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         for (group, expected_name) in all.iter().zip(expected.iter()) {
             assert_eq!(group.name(), *expected_name);
             assert_eq!(VerifyGroup::from_name(group.name()), Some(*group));

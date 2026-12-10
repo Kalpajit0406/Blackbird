@@ -149,7 +149,7 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 
 | Crate | Contents |
 |---|---|
-| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
+| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
 | `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`) |
 | `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm`, `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + `lbm_d3q19.wgsl`) |
@@ -492,7 +492,8 @@ crates/                           the 12 crates in Section 5
 cases/                            naca0012_re1e6, naca2412_re1e6 (scene + xfoil_ref),
                                   wing_vlm_re1e6, naca0012_rans_re3e6 (scene.json),
                                   avl_rect_wing (rect_wing.avl + avl_ref.json),
-                                  aircraft_trainer (assembly + scene)
+                                  aircraft_trainer (assembly + scene),
+                                  reference/ (manifest.json indexing the validation numbers)
 crates/blackbird-core/templates/  first_flight_naca0012.json (bundled first scene)
 data/                             frozen weather JSON (hash-named)
 scripts/cargo-msvc.ps1            mandatory Windows cargo wrapper

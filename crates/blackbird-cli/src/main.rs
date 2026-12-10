@@ -11,7 +11,8 @@ use blackbird_cad::{
 };
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{
-    AircraftAssembly, Airfoil, CaseScene, HardwareTier, Preferences, Project, VerifyGroup,
+    load_reference_manifest, validate_reference_library, AircraftAssembly, Airfoil, CaseScene,
+    HardwareTier, Preferences, Project, VerifyGroup,
 };
 use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::cylinder::CylinderLiveStepper;
@@ -99,6 +100,11 @@ enum Commands {
     Materials {
         #[command(subcommand)]
         action: MaterialsCommands,
+    },
+    /// Reference-numbers library: list the manifest entries
+    Reference {
+        #[command(subcommand)]
+        action: ReferenceCommands,
     },
     /// CAD validation operations
     Cad {
@@ -282,6 +288,12 @@ enum MaterialsCommands {
 }
 
 #[derive(Subcommand)]
+enum ReferenceCommands {
+    /// List every reference-library entry as pretty JSON
+    List,
+}
+
+#[derive(Subcommand)]
 enum PrefsCommands {
     /// Print the effective preferences plus the preferences file path
     Show,
@@ -459,6 +471,9 @@ fn main() -> Result<()> {
         Commands::Materials { action } => match action {
             MaterialsCommands::List { dir } => cmd_materials_list(dir.as_deref()),
             MaterialsCommands::Show { name, dir } => cmd_materials_show(&name, dir.as_deref()),
+        },
+        Commands::Reference { action } => match action {
+            ReferenceCommands::List => cmd_reference_list(),
         },
         Commands::Cad {
             action:
@@ -870,6 +885,13 @@ fn cmd_prefs_set(key: &str, value: &str) -> Result<()> {
         .with_context(|| format!("setting preference '{key}'"))?;
     prefs.save()?;
     println!("{}", serde_json::to_string_pretty(&prefs)?);
+    Ok(())
+}
+
+fn cmd_reference_list() -> Result<()> {
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manifest = load_reference_manifest(&project_root).map_err(anyhow::Error::msg)?;
+    println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())
 }
 
@@ -1484,13 +1506,35 @@ fn build_verify_report_for(
     } else {
         (skipped(), true)
     };
+    // Reference-numbers library (F9). Same honesty rule as demo:
+    // selecting only `reference_library` must run it, never report
+    // green for having run nothing. A manifest that cannot be loaded
+    // at all fails the group with the error, not a silent pass.
+    let (reference_library, reference_library_ok) = if selected(VerifyGroup::ReferenceLibrary) {
+        match validate_reference_library(&project_root) {
+            Ok(report) => {
+                let ok = report.all_ok;
+                let mut value = serde_json::to_value(&report)?;
+                value["checked"] = serde_json::json!(true);
+                value["passed"] = serde_json::json!(ok);
+                (value, ok)
+            }
+            Err(e) => (
+                serde_json::json!({"checked": true, "passed": false, "error": e}),
+                false,
+            ),
+        }
+    } else {
+        (skipped(), true)
+    };
     let all_green = phase_0_all_green
         && scene_ok
         && structures_ok
         && live_all_green
         && tier_all_green
         && gpu_ok
-        && demo_ok;
+        && demo_ok
+        && reference_library_ok;
     let report = serde_json::json!({
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
@@ -1520,6 +1564,7 @@ fn build_verify_report_for(
         "tier_verification": tier_verification,
         "gpu_lbm_bench": gpu_bench,
         "demo_run": demo_run,
+        "reference_library": reference_library,
     });
     let group = if selected(VerifyGroup::Canonical) && !canonical_ok {
         "canonical"
@@ -1537,6 +1582,8 @@ fn build_verify_report_for(
         "gpu_lbm_bench"
     } else if selected(VerifyGroup::Demo) && !demo_ok {
         "demo"
+    } else if selected(VerifyGroup::ReferenceLibrary) && !reference_library_ok {
+        "reference_library"
     } else {
         "none"
     };

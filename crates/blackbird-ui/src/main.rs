@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use blackbird_core::{
-    load_xfoil_ref, xfoil_point_at_alpha, Airfoil, CaseScene, Preferences, Project,
-    RunReceipt, UiState, Units, VerifyGroup,
+    load_xfoil_ref, validate_reference_library, xfoil_point_at_alpha, Airfoil, CaseScene,
+    Preferences, Project, RunReceipt, UiState, Units, VerifyGroup,
 };
 use blackbird_gpu::{probe_gpu, run_lbm_gpu_bench, tier_banner, verify_tier};
 use blackbird_live::cylinder::CylinderLiveStepper;
@@ -464,13 +464,43 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
             }
             Err(e) => (TestStatus::Failed, format!("demo suite failed: {e}")),
         },
+        VerifyGroup::ReferenceLibrary => match validate_reference_library(root) {
+            Ok(report) => {
+                let summary = report
+                    .entries
+                    .iter()
+                    .filter(|e| !e.provenance_complete)
+                    .map(|e| e.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    if report.all_ok {
+                        TestStatus::Passed
+                    } else {
+                        TestStatus::Failed
+                    },
+                    if summary.is_empty() {
+                        format!("{}/{} entries ok", report.entries_ok, report.entries_checked)
+                    } else {
+                        format!(
+                            "{}/{} entries ok; incomplete provenance: {summary}",
+                            report.entries_ok, report.entries_checked
+                        )
+                    },
+                )
+            }
+            Err(e) => (
+                TestStatus::Failed,
+                format!("reference library failed to load: {e}"),
+            ),
+        },
     }
 }
 
 /// Fresh-app test-group selection: all groups except Live (slow —
 /// minutes in release). Shared by the app default and by project
 /// load when a project stores an empty `test_groups` list.
-const DEFAULT_TEST_SELECTED: [bool; 8] = [true, true, true, true, false, true, true, true];
+const DEFAULT_TEST_SELECTED: [bool; 9] = [true, true, true, true, false, true, true, true, true];
 
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
@@ -572,7 +602,7 @@ struct BlackbirdApp {
     /// Active tab in the Tests window.
     tests_tab: TestsTab,
     /// One checkbox per verify group, in `VerifyGroup::all()` order.
-    test_selected: [bool; 8],
+    test_selected: [bool; 9],
     /// Stop the run after the first failed group.
     stop_on_first_failure: bool,
     /// A test run is in progress on the worker thread.
@@ -2482,7 +2512,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         tests_dialog: false,
         tests_tab: TestsTab::What,
         // All groups selected except Live (slow — minutes in release).
-        test_selected: [true, true, true, true, false, true, true, true],
+        test_selected: [true, true, true, true, false, true, true, true, true],
         stop_on_first_failure: false,
         tests_running: false,
         tests_rx: None,
