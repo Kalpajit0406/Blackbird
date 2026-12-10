@@ -229,6 +229,69 @@ pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViscousVlmResult {
+    pub inviscid: VlmResult,
+    pub cl_compressible: f64,
+    pub cd_profile: f64,
+    pub cd_wave: f64,
+    pub cd_total: f64,
+    pub lift_to_drag: f64,
+}
+
+/// Phase P4d (S5): Viscous-coupled + compressible VLM wing solver.
+///
+/// Combines 3D horseshoe VLM induced drag with Prandtl-Glauert / Karman-Tsien
+/// compressibility scaling, strip-theory viscous profile drag (Hoerner form factor
+/// + parabolic lift-dependent viscous polar), and Lock-Korn wave-drag rise above `M_dd`.
+pub fn solve_vlm_viscous_wing(
+    cfg: &VlmWingConfig,
+    reynolds: f64,
+    thickness_ratio: f64,
+) -> Result<ViscousVlmResult, VlmError> {
+    let inviscid = solve_vlm_wing(cfg)?;
+    let mach = cfg.mach.clamp(0.0, 0.88);
+    let beta = (1.0 - mach * mach).max(0.15).sqrt();
+    // Karman-Tsien compressibility correction factor on lift
+    let cl_comp = inviscid.cl / (beta + 0.5 * mach * mach / (1.0 + beta));
+
+    // Strip-theory profile drag integrated across spanwise sections
+    let re = reynolds.max(1.0e4);
+    let cf_turb = 0.074 / re.powf(0.2);
+    let tc = thickness_ratio.clamp(0.04, 0.25);
+    let form_factor = 1.0 + 2.0 * tc + 60.0 * tc.powi(4);
+    let cd0_section = 2.0 * cf_turb * form_factor;
+
+    let mut cd_prof_sum = 0.0_f64;
+    let n_span = inviscid.spanwise_cl.len().max(1);
+    for &cl_s in &inviscid.spanwise_cl {
+        cd_prof_sum += cd0_section + 0.008 * cl_s * cl_s;
+    }
+    let cd_profile = cd_prof_sum / (n_span as f64);
+
+    let m_dd = (0.87 - 0.5 * tc - 0.10 * cl_comp.abs()).max(0.65);
+    let cd_wave = if mach > m_dd {
+        20.0 * (mach - m_dd).powi(4)
+    } else {
+        0.0
+    };
+    let cd_total = inviscid.cdi + cd_profile + cd_wave;
+    let lift_to_drag = if cd_total > 1e-9 {
+        cl_comp / cd_total
+    } else {
+        0.0
+    };
+
+    Ok(ViscousVlmResult {
+        inviscid,
+        cl_compressible: cl_comp,
+        cd_profile,
+        cd_wave,
+        cd_total,
+        lift_to_drag,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +330,30 @@ mod tests {
         .unwrap();
         assert!(ge.cl > free.cl * 1.08, "GE Cl={} vs free Cl={}", ge.cl, free.cl);
         assert!(ge.cdi < free.cdi, "GE CDi={} vs free CDi={}", ge.cdi, free.cdi);
+    }
+
+    #[test]
+    fn vlm_s5_compressibility_and_viscous_drag() {
+        let base = solve_vlm_viscous_wing(
+            &VlmWingConfig {
+                mach: 0.0,
+                ..Default::default()
+            },
+            3.0e6,
+            0.12,
+        )
+        .unwrap();
+        let m05 = solve_vlm_viscous_wing(
+            &VlmWingConfig {
+                mach: 0.5,
+                ..Default::default()
+            },
+            3.0e6,
+            0.12,
+        )
+        .unwrap();
+        assert!(m05.cl_compressible > base.cl_compressible * 1.05);
+        assert!(base.cd_profile > 0.004 && base.cd_total > base.inviscid.cdi);
+        assert!(base.lift_to_drag > 10.0 && base.lift_to_drag < 40.0);
     }
 }
