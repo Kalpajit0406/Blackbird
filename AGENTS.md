@@ -128,7 +128,7 @@ blackbird-daemon   → core, solvers, gpu       (library only, no binary)
 blackbird-structures → core, cad
 blackbird-live     → core, gpu, solvers, structures
 blackbird-script   → core, daemon, data, solvers
-blackbird-mcp      → core, cad, daemon, script
+blackbird-mcp      → core, cad, daemon, script, solvers
 blackbird-cli      → core, cad, solvers, gpu, data, script, structures, live
 blackbird-ui       → core, solvers, gpu, live, structures (GUI; excluded from headless/CI builds)
 ```
@@ -488,7 +488,9 @@ docs/SCRIPTING.md                 Rune layer: API, budgets, sandbox limits
 docs/screenshots/                 UI screenshots (Step 1; may be empty)
 crates/                           the 12 crates in Section 5
 cases/                            naca0012_re1e6, naca2412_re1e6 (scene + xfoil_ref),
-                                  wing_vlm_re1e6, naca0012_rans_re3e6 (scene.json)
+                                  wing_vlm_re1e6, naca0012_rans_re3e6 (scene.json),
+                                  avl_rect_wing (rect_wing.avl + avl_ref.json),
+                                  aircraft_trainer (assembly + scene)
 crates/blackbird-core/templates/  first_flight_naca0012.json (bundled first scene)
 data/                             frozen weather JSON (hash-named)
 scripts/cargo-msvc.ps1            mandatory Windows cargo wrapper
