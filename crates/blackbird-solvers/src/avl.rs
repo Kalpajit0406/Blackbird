@@ -64,6 +64,23 @@ pub enum AvlError {
     },
 }
 
+/// One AVL CONTROL definition, stored verbatim as declared in the file
+/// (AVL primer section 5.3: `name gain Xhinge hx hy hz SgnDup`).
+/// Parsed and re-emitted, never solved by the VLM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvlControl {
+    /// Control-surface name.
+    pub name: String,
+    /// Deflection gain (control deflection per unit input).
+    pub gain: f64,
+    /// Chord fraction of the hinge line.
+    pub x_hinge: f64,
+    /// Hinge-line direction vector.
+    pub hinge: [f64; 3],
+    /// Hinge sign / duplicate flag.
+    pub sign_dup: f64,
+}
+
 /// One AVL SECTION, after SCALE, TRANSLATE, and ANGLE have been applied.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvlSection {
@@ -79,8 +96,8 @@ pub struct AvlSection {
     pub ainc_deg: f64,
     /// Recorded airfoil declaration, for example `NACA 0012`.
     pub airfoil: Option<String>,
-    /// Names of CONTROL definitions attached to this section.
-    pub controls: Vec<String>,
+    /// CONTROL definitions attached to this section, with hinge geometry.
+    pub controls: Vec<AvlControl>,
 }
 
 /// One AVL SURFACE with its sections and resolved lattice counts.
@@ -134,6 +151,9 @@ pub struct AvlFile {
     pub cref_m: f64,
     /// Header reference span [m].
     pub bref_m: f64,
+    /// Header symmetry flags (iYsym, iZsym, Zsym): mirror flags and the
+    /// symmetry-plane offset [m] from the header line.
+    pub symmetry: (i64, i64, f64),
     /// Lifting surfaces in file order.
     pub surfaces: Vec<AvlSurface>,
     /// Bodies in file order.
@@ -169,7 +189,27 @@ pub fn parse_avl(text: &str) -> Result<AvlFile, AvlError> {
     let title = lines[0].1.clone();
     let mach_values = header_floats(&lines[1].1, lines[1].0, 1, "Mach")?;
     let mach = mach_values[0];
-    let _symmetry_values = header_floats(&lines[2].1, lines[2].0, 3, "iYsym iZsym Zsym")?;
+    // iYsym and iZsym are integer mirror flags; Zsym is the plane offset.
+    // parse_int_token accepts integral floats, so "0.0" headers still parse.
+    let symmetry_tokens: Vec<&str> = lines[2].1.split_whitespace().collect();
+    if symmetry_tokens.len() != 3 {
+        return Err(AvlError::InvalidHeader {
+            line: lines[2].0,
+            detail: format!(
+                "expected 3 iYsym iZsym Zsym value(s), found {}",
+                symmetry_tokens.len()
+            ),
+        });
+    }
+    let symmetry_error = |detail: String| AvlError::InvalidHeader {
+        line: lines[2].0,
+        detail: format!("iYsym iZsym Zsym: {detail}"),
+    };
+    let symmetry = (
+        parse_int_token(symmetry_tokens[0]).map_err(&symmetry_error)?,
+        parse_int_token(symmetry_tokens[1]).map_err(&symmetry_error)?,
+        parse_f64_token(symmetry_tokens[2]).map_err(symmetry_error)?,
+    );
     let reference_values = header_floats(&lines[3].1, lines[3].0, 3, "Sref Cref Bref")?;
     let sref_m2 = reference_values[0];
     let cref_m = reference_values[1];
@@ -625,17 +665,25 @@ pub fn parse_avl(text: &str) -> Result<AvlFile, AvlError> {
                             ),
                         ));
                     }
-                    for token in &tokens[1..] {
-                        if let Err(detail) = parse_f64_token(token) {
-                            let surface_name = builder.surface.name.clone();
-                            return Err(malformed(
-                                data_line,
-                                format!(
-                                    "CONTROL data line on surface '{}': {}",
-                                    surface_name, detail
-                                ),
-                            ));
-                        }
+                    // CONTROL data line: name gain Xhinge hx hy hz SgnDup.
+                    // Store every value so emit can write them back verbatim;
+                    // fabricating hinge geometry on emit would corrupt the
+                    // round-trip.
+                    let mut numbers = [0.0f64; 6];
+                    for (index, token) in tokens[1..].iter().enumerate() {
+                        numbers[index] = match parse_f64_token(token) {
+                            Ok(value) => value,
+                            Err(detail) => {
+                                let surface_name = builder.surface.name.clone();
+                                return Err(malformed(
+                                    data_line,
+                                    format!(
+                                        "CONTROL data line on surface '{}': {}",
+                                        surface_name, detail
+                                    ),
+                                ));
+                            }
+                        };
                     }
                     if builder.surface.sections.is_empty() {
                         let surface_name = builder.surface.name.clone();
@@ -647,9 +695,15 @@ pub fn parse_avl(text: &str) -> Result<AvlFile, AvlError> {
                             ),
                         ));
                     }
-                    let control_name = tokens[0].to_string();
+                    let control = AvlControl {
+                        name: tokens[0].to_string(),
+                        gain: numbers[0],
+                        x_hinge: numbers[1],
+                        hinge: [numbers[2], numbers[3], numbers[4]],
+                        sign_dup: numbers[5],
+                    };
                     if let Some(section) = builder.surface.sections.last_mut() {
-                        section.controls.push(control_name);
+                        section.controls.push(control);
                     }
                 }
                 "DESIGN" => {
@@ -755,6 +809,7 @@ pub fn parse_avl(text: &str) -> Result<AvlFile, AvlError> {
         sref_m2,
         cref_m,
         bref_m,
+        symmetry,
         surfaces,
         bodies,
         warnings,
@@ -762,10 +817,13 @@ pub fn parse_avl(text: &str) -> Result<AvlFile, AvlError> {
 }
 
 /// Map an AVL surface to the straight tapered-wing VLM configuration.
+/// Lattice counts above the VLM limits are clamped and reported through
+/// `warnings` (the same channel `avl_solve_json` returns), never silently.
 pub fn avl_to_vlm_config(
     surface: &AvlSurface,
     alpha_deg: f64,
     mach: f64,
+    warnings: &mut Vec<String>,
 ) -> Result<VlmWingConfig, AvlError> {
     if surface.sections.len() < 2 {
         return Err(AvlError::InvalidMapping {
@@ -830,6 +888,12 @@ pub fn avl_to_vlm_config(
 
     let n_span_raw = surface.n_span.unwrap_or(24);
     let n_span = n_span_raw.min(48);
+    if n_span_raw > 48 {
+        warnings.push(format!(
+            "Nspan {} on surface '{}' exceeds the VLM lattice limit and was clamped to 48",
+            n_span_raw, surface.name
+        ));
+    }
     if n_span < 2 {
         return Err(AvlError::InvalidMapping {
             detail: format!(
@@ -840,6 +904,12 @@ pub fn avl_to_vlm_config(
     }
     let n_chord_raw = surface.n_chord.unwrap_or(4);
     let n_chord = n_chord_raw.min(8);
+    if n_chord_raw > 8 {
+        warnings.push(format!(
+            "Nchord {} on surface '{}' exceeds the VLM lattice limit and was clamped to 8",
+            n_chord_raw, surface.name
+        ));
+    }
     if n_chord < 1 {
         return Err(AvlError::InvalidMapping {
             detail: format!(
@@ -867,7 +937,10 @@ pub fn emit_avl(file: &AvlFile) -> String {
     output.push_str(&file.title);
     output.push('\n');
     output.push_str(&format!("{:.6}\n", file.mach));
-    output.push_str("0 0 0.0\n");
+    output.push_str(&format!(
+        "{} {} {:.6}\n",
+        file.symmetry.0, file.symmetry.1, file.symmetry.2
+    ));
     output.push_str(&format!(
         "{:.6} {:.6} {:.6}\n",
         file.sref_m2, file.cref_m, file.bref_m
@@ -921,13 +994,19 @@ pub fn emit_avl(file: &AvlFile) -> String {
                 }
             }
 
-            for control_name in &section.controls {
-                // The emit writes a nominal control line; AvlSection stores
-                // only the control name, not its hinge geometry.
+            for control in &section.controls {
+                // Stored hinge geometry, emitted verbatim so a
+                // parse -> emit -> parse round-trip preserves it.
                 output.push_str("CONTROL\n");
                 output.push_str(&format!(
-                    "{} 1.0 0.7 0.0 1.0 0.0 1.0\n",
-                    control_name
+                    "{} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
+                    control.name,
+                    control.gain,
+                    control.x_hinge,
+                    control.hinge[0],
+                    control.hinge[1],
+                    control.hinge[2],
+                    control.sign_dup
                 ));
             }
         }
@@ -964,7 +1043,10 @@ pub fn avl_solve_json(
         .surfaces
         .first()
         .ok_or(AvlError::NoLiftingSurface)?;
-    let cfg = avl_to_vlm_config(first, alpha_deg, mach)?;
+    // Mapping warnings (e.g. lattice-count clamping) join the parse
+    // warnings in the same "warnings" array the CLI and MCP return.
+    let mut warnings = file.warnings.clone();
+    let cfg = avl_to_vlm_config(first, alpha_deg, mach, &mut warnings)?;
     let vlm = crate::vlm::solve_vlm_wing(&cfg).map_err(|e| AvlError::InvalidMapping {
         detail: format!("VLM solve failed for surface '{}': {e}", first.name),
     })?;
@@ -977,7 +1059,7 @@ pub fn avl_solve_json(
     Ok(serde_json::json!({
         "file": file_label,
         "surfaces": file.surfaces,
-        "warnings": file.warnings,
+        "warnings": warnings,
         "solved_surface": first.name,
         "unsolved_surfaces": unsolved,
         "vlm": vlm,
@@ -1368,7 +1450,7 @@ fn finalize_surface(
         .surface
         .sections
         .iter()
-        .flat_map(|section| section.controls.iter().cloned())
+        .flat_map(|section| section.controls.iter().map(|control| control.name.clone()))
         .collect();
     if !control_names.is_empty() {
         warnings.push(format!(
@@ -1414,7 +1496,7 @@ mod tests {
             file.warnings[0]
         );
 
-        let config = avl_to_vlm_config(surface, 5.0, 0.0).unwrap();
+        let config = avl_to_vlm_config(surface, 5.0, 0.0, &mut Vec::new()).unwrap();
         assert!((config.span_m - 6.0).abs() < 1.0e-9);
         assert!((config.root_chord_m - 1.0).abs() < 1.0e-9);
         assert!((config.tip_chord_m - 1.0).abs() < 1.0e-9);
@@ -1488,7 +1570,7 @@ SECTION
 0.0 2.0 0.0 1.0 0.0
 ";
         let file = parse_avl(text).unwrap();
-        let config = avl_to_vlm_config(&file.surfaces[0], 5.0, 0.0).unwrap();
+        let config = avl_to_vlm_config(&file.surfaces[0], 5.0, 0.0, &mut Vec::new()).unwrap();
         assert!((config.span_m - 4.0).abs() < 1.0e-9);
         assert!((config.root_chord_m - 2.0).abs() < 1.0e-9);
         assert!((config.tip_chord_m - 1.0).abs() < 1.0e-9);
@@ -1656,7 +1738,7 @@ SECTION
             file.surfaces[0].sections[0]
                 .controls
                 .iter()
-                .any(|name| name == "flaperon")
+                .any(|control| control.name == "flaperon")
         );
         assert!(
             file.warnings
@@ -1684,7 +1766,7 @@ SECTION
 ";
         let full_wing = parse_avl(full_wing_text).unwrap();
         let full_config =
-            avl_to_vlm_config(&full_wing.surfaces[0], 5.0, 0.0).unwrap();
+            avl_to_vlm_config(&full_wing.surfaces[0], 5.0, 0.0, &mut Vec::new()).unwrap();
         assert!((full_config.root_chord_m - 1.0).abs() < 1.0e-9);
         assert!((full_config.span_m - 4.0).abs() < 1.0e-9);
 
@@ -1705,10 +1787,106 @@ SECTION
 ";
         let tapered = parse_avl(tapered_text).unwrap();
         let tapered_config =
-            avl_to_vlm_config(&tapered.surfaces[0], 5.0, 0.0).unwrap();
+            avl_to_vlm_config(&tapered.surfaces[0], 5.0, 0.0, &mut Vec::new()).unwrap();
         assert!((tapered_config.root_chord_m - 2.0).abs() < 1.0e-9);
         assert!((tapered_config.tip_chord_m - 0.5).abs() < 1.0e-9);
         assert!((tapered_config.span_m - 6.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn control_round_trip_preserves_hinge_geometry() {
+        let text = r"Test Wing
+0.0
+0 0 0.0
+6.0 1.0 6.0
+0.0 0.0 0.0
+SURFACE
+Wing
+4 0.0
+SECTION
+0.0 0.0 0.0 1.0 0.0
+CONTROL
+flaperon 0.8 0.65 0.1 0.9 -0.2 -1.0
+SECTION
+0.0 2.0 0.0 1.0 0.0
+";
+        let file = parse_avl(text).unwrap();
+        let control = &file.surfaces[0].sections[0].controls[0];
+        assert_eq!(control.name, "flaperon");
+        assert!((control.gain - 0.8).abs() < 1.0e-9);
+        assert!((control.x_hinge - 0.65).abs() < 1.0e-9);
+        assert!((control.hinge[0] - 0.1).abs() < 1.0e-9);
+        assert!((control.hinge[1] - 0.9).abs() < 1.0e-9);
+        assert!((control.hinge[2] + 0.2).abs() < 1.0e-9);
+        assert!((control.sign_dup + 1.0).abs() < 1.0e-9);
+
+        let emitted = emit_avl(&file);
+        let reparsed = parse_avl(&emitted).unwrap();
+        let round_tripped = &reparsed.surfaces[0].sections[0].controls[0];
+        assert_eq!(round_tripped.name, control.name);
+        assert!((round_tripped.gain - control.gain).abs() < 1.0e-9);
+        assert!((round_tripped.x_hinge - control.x_hinge).abs() < 1.0e-9);
+        for axis in 0..3 {
+            assert!((round_tripped.hinge[axis] - control.hinge[axis]).abs() < 1.0e-9);
+        }
+        assert!((round_tripped.sign_dup - control.sign_dup).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn symmetry_round_trip_preserves_header() {
+        let text = r"Test Wing
+0.0
+1 0 0.0
+6.0 1.0 6.0
+0.0 0.0 0.0
+SURFACE
+Wing
+4 0.0
+SECTION
+0.0 0.0 0.0 1.0 0.0
+SECTION
+0.0 2.0 0.0 1.0 0.0
+";
+        let file = parse_avl(text).unwrap();
+        assert_eq!(file.symmetry, (1, 0, 0.0));
+        let emitted = emit_avl(&file);
+        let reparsed = parse_avl(&emitted).unwrap();
+        assert_eq!(reparsed.symmetry, (1, 0, 0.0));
+    }
+
+    #[test]
+    fn lattice_counts_clamp_with_warning() {
+        let text = r"Test Wing
+0.0
+0 0 0.0
+6.0 1.0 6.0
+0.0 0.0 0.0
+SURFACE
+Wing
+12 0.0 64 0.0
+SECTION
+0.0 0.0 0.0 1.0 0.0
+SECTION
+0.0 2.0 0.0 1.0 0.0
+";
+        let file = parse_avl(text).unwrap();
+        let mut warnings = Vec::new();
+        let config =
+            avl_to_vlm_config(&file.surfaces[0], 5.0, 0.0, &mut warnings).unwrap();
+        assert_eq!(config.n_span, 48);
+        assert_eq!(config.n_chord, 8);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("Nspan 64") && warning.contains("48")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("Nchord 12") && warning.contains("8")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

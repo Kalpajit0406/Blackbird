@@ -356,7 +356,9 @@ before `run` on a new script. Integration tests live in
   takes the VLM wing (and propeller engine, for propwash) from the
   assembly, with the freestream derived as `V = Re * nu / MAC`.
   CLI: `aircraft build <assembly.json|scene.json> <out_dir>`
-  (adds per-component mass from the materials DB),
+  (adds per-component solid-volume mass from the materials DB — density x
+  built-mesh volume, not a hollow-structure mass; the build report carries
+  `mass_basis: "solid-volume"` and a `mass_note` saying so),
   `aircraft list`, `aircraft test`. MCP: `aircraft.build` /
   `aircraft.list` (project-scoped paths; the build report carries no
   mass — materials resolution is CLI-only). Reference aircraft:

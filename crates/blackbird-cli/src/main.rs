@@ -496,7 +496,12 @@ fn main() -> Result<()> {
                 input,
                 out_dir,
                 materials_dir,
-            } => cmd_aircraft_build(&input, &out_dir, materials_dir.as_deref()),
+            } => {
+                let report =
+                    cmd_aircraft_build(&input, &out_dir, materials_dir.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                Ok(())
+            }
             AircraftCommands::List { input } => cmd_aircraft_list(&input),
             AircraftCommands::Test { scene_file } => cmd_aircraft_test(&scene_file),
         },
@@ -1030,7 +1035,7 @@ fn cmd_aircraft_build(
     input: &Path,
     out_dir: &Path,
     materials_dir: Option<&Path>,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     let assembly = load_assembly_file(input)?;
     let assembly_json = serde_json::to_value(&assembly)?;
     let report = build_aircraft(&assembly_json, out_dir)?;
@@ -1071,8 +1076,17 @@ fn cmd_aircraft_build(
     }
     out["total_mass_kg"] = serde_json::json!(total_mass_kg);
     out["all_masses_known"] = serde_json::json!(all_masses_known);
-    println!("{}", serde_json::to_string_pretty(&out)?);
-    Ok(())
+    // Masses are solid-volume masses (density x built-mesh volume), not
+    // hollow-structure masses: the parametric bodies are solid, so the
+    // numbers overstate a real airframe. Label the basis on the report
+    // so the figure is never mistaken for a flight mass.
+    out["mass_basis"] = serde_json::json!("solid-volume");
+    out["mass_note"] = serde_json::json!(
+        "Component masses are solid-volume masses (material density x built-mesh volume), \
+         not hollow-structure masses, and must not be used for performance estimates \
+         without a structural model."
+    );
+    Ok(out)
 }
 
 fn cmd_aircraft_list(input: &Path) -> Result<()> {
@@ -1611,4 +1625,39 @@ fn cmd_struct_optimize(nx: usize, ny: usize, vol_frac: f64) -> Result<()> {
     let res = run_simp_mbb_2d(nx, ny, vol_frac, 3.0, 1.5, 25)?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn aircraft_build_report_labels_solid_volume_mass() {
+        let root = std::env::temp_dir()
+            .join(format!("blackbird_mass_label_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assembly_path = root.join("assembly.json");
+        let mut assembly_file = std::fs::File::create(&assembly_path).unwrap();
+        assembly_file
+            .write_all(
+                br#"{"name":"test-trainer","components":[{"kind":"wing","material":"Al 7075-T6","name":"main_wing","params":{"kind":"wing","span_m":4.0,"root_chord_m":1.0,"tip_chord_m":0.8,"thickness_ratio":0.12,"span_stations":5,"chord_points":12}}]}"#,
+            )
+            .unwrap();
+        drop(assembly_file);
+        let out_dir = root.join("out");
+        let materials_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("materials");
+        let report =
+            cmd_aircraft_build(&assembly_path, &out_dir, Some(&materials_dir)).unwrap();
+        assert_eq!(report["mass_basis"], "solid-volume");
+        let note = report["mass_note"].as_str().expect("mass_note string");
+        assert!(note.contains("solid-volume"), "{note}");
+        assert!(note.contains("structural model"), "{note}");
+        assert!(report["total_mass_kg"].as_f64().unwrap() > 0.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

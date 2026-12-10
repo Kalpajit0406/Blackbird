@@ -24,8 +24,8 @@ pub use aircraft::{
     assembly_freestream_m_s, assembly_mean_chord_m,
 };
 pub use avl::{
-    AvlBody, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json, avl_to_vlm_config,
-    emit_avl, parse_avl,
+    AvlBody, AvlControl, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json,
+    avl_to_vlm_config, emit_avl, parse_avl,
 };
 pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
 pub use gust::{DrydenConfig, DrydenGustFilter};
