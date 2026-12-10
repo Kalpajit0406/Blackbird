@@ -1330,6 +1330,37 @@ impl BlackbirdApp {
         }
     }
 
+    /// Project root for a verify test run, resolved before the worker
+    /// thread spawns so the groups run from the open project's root
+    /// and find its `cases/` — not from the process CWD, which is
+    /// wherever the UI happened to be launched from. Chain, in order:
+    /// the directory containing the loaded project file (when
+    /// `project_path_text` names an existing file), the preferred
+    /// default project directory when set, then `"."` as last resort.
+    /// A bare filename in the CWD has an empty parent, which also
+    /// falls through to `"."`.
+    fn resolve_test_run_root(
+        project_path_text: &str,
+        default_project_dir: Option<&str>,
+    ) -> PathBuf {
+        let trimmed = project_path_text.trim();
+        if !trimmed.is_empty() {
+            let path = Path::new(trimmed);
+            if path.is_file() {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        return parent.to_path_buf();
+                    }
+                }
+                return PathBuf::from(".");
+            }
+        }
+        match default_project_dir {
+            Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
+            _ => PathBuf::from("."),
+        }
+    }
+
     /// Starts the selected verify groups on a worker thread (same mpsc
     /// pattern as the demo suite). Results arrive as `TestUiMsg`s; the
     /// UI never blocks on the run.
@@ -1339,13 +1370,16 @@ impl BlackbirdApp {
         }
         let selected = self.test_selected;
         let stop_on_first_failure = self.stop_on_first_failure;
+        let root = Self::resolve_test_run_root(
+            &self.project_path_text,
+            self.preferences.default_project_dir.as_deref(),
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         self.tests_rx = Some(rx);
         self.tests_running = true;
         self.tests_results.clear();
         self.tests_status = "Starting selected verify groups...".to_string();
         std::thread::spawn(move || {
-            let root = std::path::PathBuf::from(".");
             let mut all_passed = true;
             let mut stopped = false;
             for (idx, group) in VerifyGroup::all().iter().enumerate() {
@@ -2763,6 +2797,79 @@ fn xfoil_reference_lookup_returns_none_without_match() {
     let mut other_alpha = run.clone();
     other_alpha.alpha_deg = Some(3.0);
     assert!(xfoil_reference_for_run(&other_alpha, Some(&matched)).is_none());
+}
+
+/// F3 nit (b): a project load with an empty stored `test_groups` list
+/// applies exactly the fresh-app default — all groups except Live
+/// (index 4, slow in release) — so loading a project can never
+/// silently re-enable Live. Both paths share `DEFAULT_TEST_SELECTED`.
+#[test]
+fn empty_test_groups_apply_fresh_app_default_live_off() {
+    let live_idx = VerifyGroup::all()
+        .iter()
+        .position(|g| *g == VerifyGroup::Live)
+        .expect("Live must be one of the verify groups");
+    assert_eq!(live_idx, 4);
+    assert!(
+        !DEFAULT_TEST_SELECTED[live_idx],
+        "default must leave Live off"
+    );
+    let mut app = test_app(None, None);
+    assert_eq!(app.test_selected, DEFAULT_TEST_SELECTED);
+    // Deliberately select everything, then apply an empty list: the
+    // result must be the fresh-app default again, Live off.
+    app.test_selected = [true; 9];
+    app.apply_test_groups(&[]);
+    assert_eq!(app.test_selected, DEFAULT_TEST_SELECTED);
+    assert!(!app.test_selected[live_idx]);
+    // A non-empty list still selects exactly the named groups.
+    app.apply_test_groups(&["canonical".to_string(), "live".to_string()]);
+    assert!(app.test_selected[live_idx]);
+    assert!(app.test_selected[0]);
+    assert!(!app.test_selected[1]);
+}
+
+/// F3 nit (c): the verify-run root resolves to the open project's
+/// directory, not the process CWD. The chain is: parent of the loaded
+/// project file, then the default project directory, then `"."`.
+#[test]
+fn test_run_root_resolution_chain() {
+    // Project file in a subdir -> its parent.
+    let dir = std::env::temp_dir().join("blackbird_test_run_root");
+    let _ = std::fs::create_dir_all(&dir);
+    let project_file = dir.join("project.blackbird.json");
+    std::fs::write(&project_file, "{}").unwrap();
+    assert_eq!(
+        BlackbirdApp::resolve_test_run_root(
+            project_file.to_str().unwrap(),
+            Some("/somewhere/else")
+        ),
+        dir
+    );
+    // Missing project file -> default project directory wins.
+    assert_eq!(
+        BlackbirdApp::resolve_test_run_root(
+            dir.join("no-such-project.blackbird.json").to_str().unwrap(),
+            Some("/somewhere/else")
+        ),
+        PathBuf::from("/somewhere/else")
+    );
+    // Empty project path + default dir set -> default dir.
+    assert_eq!(
+        BlackbirdApp::resolve_test_run_root("", Some("/somewhere/else")),
+        PathBuf::from("/somewhere/else")
+    );
+    // Both empty -> "." (the old behaviour, kept as last resort).
+    assert_eq!(
+        BlackbirdApp::resolve_test_run_root("", None),
+        PathBuf::from(".")
+    );
+    assert_eq!(
+        BlackbirdApp::resolve_test_run_root("   ", Some("  ")),
+        PathBuf::from(".")
+    );
+    let _ = std::fs::remove_file(&project_file);
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// The Named Selections panel (F12) rows come from the scene through

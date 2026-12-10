@@ -76,7 +76,7 @@ pub fn run_airfoil_gates(project_root: &Path) -> Result<Vec<AirfoilGateResult>, 
                 let cl_err = (res.cl - pt.cl).abs() / pt.cl.abs();
                 max_cl_rel_err = max_cl_rel_err.max(cl_err);
             } else {
-                // Near zero-lift, check absolute Cl error < 0.03
+                // Near zero-lift, check absolute Cl error <= 0.03
                 let cl_abs = (res.cl - pt.cl).abs();
                 max_cl_rel_err = max_cl_rel_err.max(cl_abs);
             }
