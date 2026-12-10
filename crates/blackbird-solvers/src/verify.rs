@@ -4,11 +4,14 @@
 //! 3. Lid-driven cavity at Re = 100 (Ghia, Ghia & Shin 1982 centerline tables)
 
 use std::path::Path;
+use std::time::Instant;
 
-use blackbird_core::CaseScene;
+use anyhow::Result;
+use blackbird_core::{Airfoil, CaseScene};
 use serde::{Deserialize, Serialize};
 
-use crate::scene_run::{SceneRunError, run_scene};
+use crate::panel_2d::{solve_airfoil_2d, Panel2dConfig};
+use crate::scene_run::{run_scene, SceneRunError};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseVerificationResult {
@@ -24,6 +27,76 @@ pub struct CaseVerificationResult {
 pub struct VerificationReport {
     pub all_passed: bool,
     pub cases: Vec<CaseVerificationResult>,
+}
+
+/// One airfoil's XFoil gate result, with exactly the JSON fields the CLI
+/// `verify` report emits for `airfoil_gates`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AirfoilGateResult {
+    pub airfoil: String,
+    pub reynolds: f64,
+    pub points_checked: usize,
+    pub max_cl_rel_err: f64,
+    pub max_cd_rel_err: f64,
+    pub elapsed_ms: u128,
+    pub passed: bool,
+}
+
+/// NACA 0012 / 2412 XFoil gates, moved verbatim from the CLI
+/// `build_verify_report` loop: 65-pt mesh, `reynolds`/`n_crit 9` from the
+/// table, near-zero-Cl absolute rule, `Cd` rel rule, 5 s limit,
+/// `passed = cl <= 0.03 && cd <= 0.10 && elapsed < 5_000`. On a
+/// missing/unparsable reference file it returns the error, as the
+/// CLI's `?` did.
+pub fn run_airfoil_gates(project_root: &Path) -> Result<Vec<AirfoilGateResult>, anyhow::Error> {
+    let naca_cases = [
+        ("0012", "cases/naca0012_re1e6/xfoil_ref.json"),
+        ("2412", "cases/naca2412_re1e6/xfoil_ref.json"),
+    ];
+
+    let mut airfoil_gates = Vec::new();
+
+    for (code, ref_path) in naca_cases {
+        let t0 = Instant::now();
+        let foil = Airfoil::naca4(code, 65)?;
+        let table = blackbird_core::load_xfoil_ref(&project_root.join(ref_path))
+            .map_err(anyhow::Error::msg)?;
+        let cfg = Panel2dConfig {
+            reynolds: table.reynolds,
+            mach: 0.0,
+            n_crit: 9.0,
+            ..Default::default()
+        };
+
+        let mut max_cl_rel_err = 0.0_f64;
+        let mut max_cd_rel_err = 0.0_f64;
+        for pt in &table.points {
+            let res = solve_airfoil_2d(&foil, pt.alpha_deg, &cfg)?;
+            if pt.cl.abs() > 0.15 {
+                let cl_err = (res.cl - pt.cl).abs() / pt.cl.abs();
+                max_cl_rel_err = max_cl_rel_err.max(cl_err);
+            } else {
+                // Near zero-lift, check absolute Cl error < 0.03
+                let cl_abs = (res.cl - pt.cl).abs();
+                max_cl_rel_err = max_cl_rel_err.max(cl_abs);
+            }
+            let cd_err = (res.cd - pt.cd).abs() / pt.cd;
+            max_cd_rel_err = max_cd_rel_err.max(cd_err);
+        }
+        let elapsed_ms = t0.elapsed().as_millis();
+        let passed = max_cl_rel_err <= 0.03 && max_cd_rel_err <= 0.10 && elapsed_ms < 5_000;
+        airfoil_gates.push(AirfoilGateResult {
+            airfoil: table.airfoil,
+            reynolds: table.reynolds,
+            points_checked: table.points.len(),
+            max_cl_rel_err,
+            max_cd_rel_err,
+            elapsed_ms,
+            passed,
+        });
+    }
+
+    Ok(airfoil_gates)
 }
 
 /// Runs all three canonical Phase 0 verification cases.
@@ -501,5 +574,36 @@ mod tests {
             assert!(c.passed, "{} failed: {} = {}", c.name, c.metric_name, c.measured_value);
         }
         assert!(rep.all_passed);
+    }
+
+    #[test]
+    fn airfoil_gates_match_cli_computation() {
+        let gates = run_airfoil_gates(&root()).expect("airfoil gates must run");
+        assert_eq!(gates.len(), 2, "expected gates for 0012 and 2412");
+        let gate_0012 = gates
+            .iter()
+            .find(|g| g.airfoil == "NACA 0012")
+            .expect("0012 gate present");
+        let gate_2412 = gates
+            .iter()
+            .find(|g| g.airfoil == "NACA 2412")
+            .expect("2412 gate present");
+        assert_eq!(gate_0012.points_checked, 5, "0012 table has 5 points");
+        assert_eq!(gate_2412.points_checked, 5, "2412 table has 5 points");
+        assert!(
+            gate_0012.passed,
+            "0012 gate must pass: max_cl_rel_err={} max_cd_rel_err={} elapsed_ms={}",
+            gate_0012.max_cl_rel_err, gate_0012.max_cd_rel_err, gate_0012.elapsed_ms
+        );
+        assert!(
+            gate_2412.passed,
+            "2412 gate must pass: max_cl_rel_err={} max_cd_rel_err={} elapsed_ms={}",
+            gate_2412.max_cl_rel_err, gate_2412.max_cd_rel_err, gate_2412.elapsed_ms
+        );
+        assert!(
+            (gate_2412.max_cl_rel_err - 0.0289).abs() <= 0.001,
+            "2412 max_cl_rel_err must be 0.0289 +- 0.001, got {}",
+            gate_2412.max_cl_rel_err
+        );
     }
 }

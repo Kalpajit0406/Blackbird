@@ -7,8 +7,10 @@
 
 pub mod cylinder_lbm;
 pub mod lbm;
+pub mod verify;
 pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData};
 pub use lbm::{LbmGpuBenchResult, run_lbm_gpu_bench, run_lbm_gpu_bench_with_mode};
+pub use verify::verify_tier;
 
 use std::future::Future;
 use std::pin::Pin;

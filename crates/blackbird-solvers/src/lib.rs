@@ -27,5 +27,8 @@ pub use scene_run::{
     ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
     run_scene, run_scene_with_events,
 };
-pub use verify::{VerificationReport, run_canonical_verification, run_scene_verification};
+pub use verify::{
+    run_airfoil_gates, run_canonical_verification, run_scene_verification, AirfoilGateResult,
+    VerificationReport,
+};
 pub use vlm::{VlmError, VlmResult, VlmWingConfig, solve_vlm_wing};

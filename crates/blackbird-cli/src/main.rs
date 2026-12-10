@@ -10,13 +10,13 @@ use blackbird_cad::{
     load_and_validate_mesh,
 };
 use blackbird_core::scene::sha256_hex;
-use blackbird_core::{Airfoil, CaseScene, HardwareTier, Preferences, Project};
+use blackbird_core::{Airfoil, CaseScene, HardwareTier, Preferences, Project, VerifyGroup};
 use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::verify::run_live_verification;
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
+    run_airfoil_gates, run_canonical_verification, run_scene_verification, solve_airfoil_2d,
     NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
-    run_canonical_verification, run_scene_verification, solve_airfoil_2d,
 };
 use blackbird_structures::{
     StructScene, preflight_struct_scene, run_struct_scene, run_structures_verification,
@@ -27,7 +27,7 @@ use blackbird_structures::{
     thermal::{ThermalScene, run_modal_analysis, run_thermal_analysis},
 };
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 #[derive(Parser)]
 #[command(name = "blackbird", version, about = "Blackbird headless physics simulator")]
@@ -162,8 +162,15 @@ enum Commands {
     },
     /// Emit a single Phase 1 closing JSON report covering tier, 2D realism, progress events, demo, and verify
     Report,
-    /// Run all Phase 0 canonical and airfoil verification gates
-    Verify,
+    /// Run Phase 0 canonical and airfoil verification gates
+    Verify {
+        /// Comma-separated verify groups to run (default: all groups)
+        #[arg(long)]
+        group: Option<String>,
+        /// List the verify groups and exit without running anything
+        #[arg(long)]
+        list_groups: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -328,20 +335,6 @@ struct PolarOutput {
     results_hash: String,
     elapsed_ms: u128,
     points: Vec<PolarPoint>,
-}
-
-#[derive(Deserialize)]
-struct XfoilRefPoint {
-    alpha_deg: f64,
-    cl: f64,
-    cd: f64,
-}
-
-#[derive(Deserialize)]
-struct XfoilRefTable {
-    airfoil: String,
-    reynolds: f64,
-    points: Vec<XfoilRefPoint>,
 }
 
 fn load_airfoil_from_spec(spec: &str, base_dir: Option<&Path>) -> Result<Airfoil> {
@@ -520,7 +513,7 @@ fn main() -> Result<()> {
         },
         Commands::Demo { progress } => cmd_demo(progress),
         Commands::Report => cmd_report(),
-        Commands::Verify => cmd_verify(),
+        Commands::Verify { group, list_groups } => cmd_verify(group.as_deref(), list_groups),
     }
 }
 
@@ -981,97 +974,41 @@ fn cmd_tier() -> Result<()> {
 }
 
 fn tier_verification() -> serde_json::Value {
-    let report = match probe_gpu() {
-        Ok(report) => report,
+    match probe_gpu() {
+        Ok(report) => blackbird_gpu::verify_tier(&report),
         Err(e) => {
-            return serde_json::json!({
+            serde_json::json!({
                 "checked": false,
                 "all_passed": false,
                 "error": e.to_string(),
-            });
+            })
         }
-    };
-    let banner = tier_banner(&report);
-    let banner_second = tier_banner(&report);
-    let tier = match report.chosen_tier {
-        HardwareTier::DiscreteGpu => "discrete_gpu",
-        HardwareTier::IntegratedGpu => "integrated_gpu",
-        HardwareTier::CpuFallback => "cpu_fallback",
-        HardwareTier::SoftwareFallback => "software_fallback",
-    };
-    let sanitized_adapter: String = report
-        .name
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    let banner_one_line = !banner.is_empty() && !banner.contains('\n') && !banner.contains('\r');
-    let banner_names_tier = banner.contains(tier);
-    let banner_names_adapter = banner.contains(&sanitized_adapter);
-    let banner_deterministic = banner == banner_second;
-    let whitelist_excludes_bench = !blackbird_core::scene::SolverChoice::GpuLbmBench {
-        lbm: Default::default(),
     }
-    .is_demo_eligible();
-    let whitelist_includes_panel = blackbird_core::scene::SolverChoice::Panel2d.is_demo_eligible()
-        && blackbird_core::scene::SolverChoice::Vlm {
-            wing: Default::default(),
-        }
-        .is_demo_eligible()
-        && blackbird_core::scene::SolverChoice::Propwash {
-            wing: Default::default(),
-            propeller: Default::default(),
-        }
-        .is_demo_eligible()
-        && blackbird_core::scene::SolverChoice::Unsteady {
-            unsteady: Default::default(),
-        }
-        .is_demo_eligible()
-        && blackbird_core::scene::SolverChoice::Rans {
-            rans: Default::default(),
-        }
-        .is_demo_eligible()
-        && blackbird_core::scene::SolverChoice::LbmPoiseuilleCpu {
-            lbm: Default::default(),
-        }
-        .is_demo_eligible();
-    let eligible_names = blackbird_core::scene::SolverChoice::demo_eligible_solver_names();
-    let eligible_names_exact = eligible_names
-        == vec![
-            "panel_2d",
-            "vlm",
-            "propwash",
-            "unsteady",
-            "rans",
-            "lbm_poiseuille_cpu",
-        ];
-    let all_passed = banner_one_line
-        && banner_names_tier
-        && banner_names_adapter
-        && banner_deterministic
-        && whitelist_excludes_bench
-        && whitelist_includes_panel
-        && eligible_names_exact;
-    serde_json::json!({
-        "checked": true,
-        "tier": tier,
-        "adapter": report.name,
-        "banner": banner,
-        "demo_eligible": eligible_names,
-        "checks": {
-            "banner_one_line": banner_one_line,
-            "banner_names_tier": banner_names_tier,
-            "banner_names_adapter": banner_names_adapter,
-            "banner_deterministic": banner_deterministic,
-            "whitelist_excludes_bench": whitelist_excludes_bench,
-            "whitelist_includes_panel": whitelist_includes_panel,
-            "eligible_names_exact": eligible_names_exact,
-        },
-        "all_passed": all_passed,
-    })
 }
 
-fn cmd_verify() -> Result<()> {
-    let (report, all_green, fail_group) = build_verify_report()?;
+fn cmd_verify(group: Option<&str>, list_groups: bool) -> Result<()> {
+    if list_groups {
+        let groups: Vec<serde_json::Value> = VerifyGroup::all()
+            .iter()
+            .map(|g| {
+                serde_json::json!({
+                    "name": g.name(),
+                    "label": g.label(),
+                    "in_verify": true,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "groups": groups,
+                "note": "verify groups only; blackbird report adds realism_2d, progress_events and demo_run, which are report groups, not verify groups",
+            }))?
+        );
+        return Ok(());
+    }
+    let groups = VerifyGroup::parse_list(group.unwrap_or("")).map_err(anyhow::Error::msg)?;
+    let (report, all_green, fail_group) = build_verify_report_for(&groups)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     if !all_green {
         anyhow::bail!("verification failed in group: {fail_group}");
@@ -1186,98 +1123,116 @@ fn cmd_report() -> Result<()> {
 }
 
 fn build_verify_report() -> Result<(serde_json::Value, bool, &'static str)> {
+    build_verify_report_for(&VerifyGroup::all())
+}
+
+/// Runs only the selected verify groups. Unselected groups are not run;
+/// their JSON slots carry `{"checked": false, "skipped": true, "reason":
+/// "not selected"}`. `all_green` is computed over selected groups only,
+/// and `fail_group` names the first failing selected group (or `"none"`).
+fn build_verify_report_for(
+    groups: &[VerifyGroup],
+) -> Result<(serde_json::Value, bool, &'static str)> {
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let canonical = run_canonical_verification();
-    let scene_verification = run_scene_verification(&project_root);
-    let structures_verification = run_structures_verification(Some(&project_root.join("materials")));
-    let live_verification = run_live_verification();
+    let selected = |group: VerifyGroup| groups.contains(&group);
+    let skipped =
+        || serde_json::json!({"checked": false, "skipped": true, "reason": "not selected"});
 
-    let naca_cases = [
-        ("0012", "cases/naca0012_re1e6/xfoil_ref.json"),
-        ("2412", "cases/naca2412_re1e6/xfoil_ref.json"),
-    ];
+    let canonical = if selected(VerifyGroup::Canonical) {
+        Some(run_canonical_verification())
+    } else {
+        None
+    };
+    let scene_verification = if selected(VerifyGroup::Scene) {
+        Some(run_scene_verification(&project_root))
+    } else {
+        None
+    };
+    let structures_verification = if selected(VerifyGroup::Structures) {
+        Some(run_structures_verification(Some(
+            &project_root.join("materials"),
+        )))
+    } else {
+        None
+    };
+    let live_verification = if selected(VerifyGroup::Live) {
+        Some(run_live_verification())
+    } else {
+        None
+    };
 
-    let mut airfoil_gates = Vec::new();
-    let mut all_airfoils_ok = true;
-
-    for (code, ref_path) in naca_cases {
-        let t0 = Instant::now();
-        let foil = Airfoil::naca4(code, 65)?;
-        let raw_ref = std::fs::read_to_string(ref_path)
-            .with_context(|| format!("reading oracle reference {ref_path}"))?;
-        let table: XfoilRefTable = serde_json::from_str(&raw_ref)?;
-        let cfg = Panel2dConfig {
-            reynolds: table.reynolds,
-            mach: 0.0,
-            n_crit: 9.0,
-            ..Default::default()
-        };
-
-        let mut max_cl_rel_err = 0.0_f64;
-        let mut max_cd_rel_err = 0.0_f64;
-        for pt in &table.points {
-            let res = solve_airfoil_2d(&foil, pt.alpha_deg, &cfg)?;
-            if pt.cl.abs() > 0.15 {
-                let cl_err = (res.cl - pt.cl).abs() / pt.cl.abs();
-                max_cl_rel_err = max_cl_rel_err.max(cl_err);
-            } else {
-                // Near zero-lift, check absolute Cl error < 0.03
-                let cl_abs = (res.cl - pt.cl).abs();
-                max_cl_rel_err = max_cl_rel_err.max(cl_abs);
-            }
-            let cd_err = (res.cd - pt.cd).abs() / pt.cd;
-            max_cd_rel_err = max_cd_rel_err.max(cd_err);
-        }
-        let elapsed_ms = t0.elapsed().as_millis();
-        let passed = max_cl_rel_err <= 0.03 && max_cd_rel_err <= 0.10 && elapsed_ms < 5_000;
-        if !passed {
-            all_airfoils_ok = false;
-        }
-        airfoil_gates.push(serde_json::json!({
-            "airfoil": table.airfoil,
-            "reynolds": table.reynolds,
-            "points_checked": table.points.len(),
-            "max_cl_rel_err": max_cl_rel_err,
-            "max_cd_rel_err": max_cd_rel_err,
-            "elapsed_ms": elapsed_ms,
-            "passed": passed,
-        }));
-    }
+    let (airfoil_gates, all_airfoils_ok) = if selected(VerifyGroup::Airfoil) {
+        let gates = run_airfoil_gates(&project_root)?;
+        let ok = gates.iter().all(|g| g.passed);
+        let values: Vec<serde_json::Value> = gates
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()?;
+        (values, ok)
+    } else {
+        (Vec::new(), true)
+    };
 
     // GPU bench smoke check (adapter level only; solvers cannot call gpu).
     // A tiny grid keeps verify fast. Success means "ran and reported MLUPS",
     // not a validated flow solve. Failure is reported, never faked as a pass.
     // NoAdapter is skipped (checked=false, skipped=true), not a failure.
-    let gpu_bench = match blackbird_gpu::run_lbm_gpu_bench(32, 32, 32, 5) {
-        Ok(b) => serde_json::json!({
-            "checked": true,
-            "passed": b.mlups.is_finite() && b.mlups >= 0.0,
-            "adapter": b.adapter_name,
-            "mlups": b.mlups,
-            "note": "benchmark smoke check only; not a validated body-flow solve",
-        }),
-        Err(blackbird_gpu::GpuError::NoAdapter) => serde_json::json!({
-            "checked": false,
-            "skipped": true,
-            "reason": "no suitable GPU adapter found via wgpu",
-            "note": "bench was not run because this machine has no GPU adapter",
-        }),
-        Err(e) => serde_json::json!({
-            "checked": true,
-            "passed": false,
-            "error": e.to_string(),
-            "note": "adapter-level only; see lbm-bench command",
-        }),
+    let gpu_bench = if selected(VerifyGroup::GpuLbmBench) {
+        match blackbird_gpu::run_lbm_gpu_bench(32, 32, 32, 5) {
+            Ok(b) => serde_json::json!({
+                "checked": true,
+                "passed": b.mlups.is_finite() && b.mlups >= 0.0,
+                "adapter": b.adapter_name,
+                "mlups": b.mlups,
+                "note": "benchmark smoke check only; not a validated body-flow solve",
+            }),
+            Err(blackbird_gpu::GpuError::NoAdapter) => serde_json::json!({
+                "checked": false,
+                "skipped": true,
+                "reason": "no suitable GPU adapter found via wgpu",
+                "note": "bench was not run because this machine has no GPU adapter",
+            }),
+            Err(e) => serde_json::json!({
+                "checked": true,
+                "passed": false,
+                "error": e.to_string(),
+                "note": "adapter-level only; see lbm-bench command",
+            }),
+        }
+    } else {
+        skipped()
     };
-    let gpu_ok = gpu_bench["passed"].as_bool().unwrap_or(false) || gpu_bench["skipped"].as_bool().unwrap_or(false);
+    let gpu_ok = !selected(VerifyGroup::GpuLbmBench)
+        || gpu_bench["passed"].as_bool().unwrap_or(false)
+        || gpu_bench["skipped"].as_bool().unwrap_or(false);
 
-    let phase_0_all_green = canonical.all_passed && all_airfoils_ok;
-    let live_all_green = live_verification.all_passed;
-    let tier_verification = tier_verification();
-    let tier_all_green = tier_verification["all_passed"].as_bool().unwrap_or(false);
+    let canonical_ok = canonical.as_ref().map(|r| r.all_passed).unwrap_or(true);
+    let scene_ok = scene_verification
+        .as_ref()
+        .map(|r| r.all_passed)
+        .unwrap_or(true);
+    let structures_ok = structures_verification
+        .as_ref()
+        .map(|r| r.all_passed)
+        .unwrap_or(true);
+    let live_all_green = live_verification
+        .as_ref()
+        .map(|r| r.all_passed)
+        .unwrap_or(true);
+    let phase_0_all_green = canonical_ok && all_airfoils_ok;
+    let tier_verification = if selected(VerifyGroup::Tier) {
+        tier_verification()
+    } else {
+        skipped()
+    };
+    let tier_all_green = if selected(VerifyGroup::Tier) {
+        tier_verification["all_passed"].as_bool().unwrap_or(false)
+    } else {
+        true
+    };
     let all_green = phase_0_all_green
-        && scene_verification.all_passed
-        && structures_verification.all_passed
+        && scene_ok
+        && structures_ok
         && live_all_green
         && tier_all_green
         && gpu_ok;
@@ -1286,27 +1241,43 @@ fn build_verify_report() -> Result<(serde_json::Value, bool, &'static str)> {
         "phase_0_all_green": phase_0_all_green,
         "live_all_green": live_all_green,
         "tier_all_green": tier_all_green,
-        "canonical_verification": canonical,
+        "canonical_verification": canonical
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?
+            .unwrap_or_else(&skipped),
         "airfoil_gates": airfoil_gates,
-        "scene_verification": scene_verification,
-        "structures_verification": structures_verification,
-        "live_verification": live_verification,
+        "scene_verification": scene_verification
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?
+            .unwrap_or_else(&skipped),
+        "structures_verification": structures_verification
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?
+            .unwrap_or_else(&skipped),
+        "live_verification": live_verification
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?
+            .unwrap_or_else(&skipped),
         "tier_verification": tier_verification,
         "gpu_lbm_bench": gpu_bench,
     });
-    let group = if !canonical.all_passed {
+    let group = if selected(VerifyGroup::Canonical) && !canonical_ok {
         "canonical"
-    } else if !all_airfoils_ok {
+    } else if selected(VerifyGroup::Airfoil) && !all_airfoils_ok {
         "airfoil"
-    } else if !report["scene_verification"]["all_passed"].as_bool().unwrap_or(false) {
+    } else if selected(VerifyGroup::Scene) && !scene_ok {
         "scene"
-    } else if !structures_verification.all_passed {
+    } else if selected(VerifyGroup::Structures) && !structures_ok {
         "structures"
-    } else if !live_all_green {
+    } else if selected(VerifyGroup::Live) && !live_all_green {
         "live"
-    } else if !tier_all_green {
+    } else if selected(VerifyGroup::Tier) && !tier_all_green {
         "tier"
-    } else if !gpu_ok {
+    } else if selected(VerifyGroup::GpuLbmBench) && !gpu_ok {
         "gpu_lbm_bench"
     } else {
         "none"

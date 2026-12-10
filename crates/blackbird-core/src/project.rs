@@ -33,6 +33,10 @@ pub struct ProjectSettings {
     pub default_colormap: String,
     #[serde(default = "default_log_verbosity")]
     pub log_verbosity: String,
+    /// Selected verify groups by name (`VerifyGroup::name`); empty means
+    /// all groups. Stored by the Tests window (F3).
+    #[serde(default)]
+    pub test_groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -132,6 +136,7 @@ impl Default for ProjectSettings {
             units: default_units(),
             default_colormap: default_colormap(),
             log_verbosity: default_log_verbosity(),
+            test_groups: Vec::new(),
         }
     }
 }
@@ -290,6 +295,35 @@ mod tests {
         assert_eq!(loaded.project.settings.units, "imperial");
         assert_eq!(loaded.project.settings.default_colormap, "turbo");
         assert_eq!(loaded.project.settings.log_verbosity, "debug");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn test_groups_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            "test_groups_round_trip"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let mut project = Project::new("first-flight", scene);
+        project.settings.test_groups = vec!["canonical".to_string(), "demo".to_string()];
+
+        let path = dir.join("project.blackbird.json");
+        project.save(&path).expect("save project");
+
+        let loaded = Project::load(&path).expect("load project");
+        assert_eq!(
+            loaded.project.settings.test_groups,
+            vec!["canonical".to_string(), "demo".to_string()]
+        );
+
+        // Default is empty (all groups).
+        assert_eq!(ProjectSettings::default().test_groups, Vec::<String>::new());
 
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }

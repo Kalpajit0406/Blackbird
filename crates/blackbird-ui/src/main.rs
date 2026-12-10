@@ -12,15 +12,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use blackbird_core::{Airfoil, CaseScene, Preferences, Project, RunReceipt, UiState, Units};
-use blackbird_gpu::{probe_gpu, tier_banner};
+use blackbird_core::{
+    Airfoil, CaseScene, Preferences, Project, RunReceipt, UiState, Units, VerifyGroup,
+};
+use blackbird_gpu::{probe_gpu, run_lbm_gpu_bench, tier_banner, verify_tier};
 use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::poiseuille::PoiseuilleLiveStepper;
 use blackbird_live::structures::NewmarkCantileverStepper;
 use blackbird_live::uvlm::UvlmWingStepper;
+use blackbird_live::verify::run_live_verification;
 use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, ParameterUpdate};
-use blackbird_solvers::{DemoSuiteResult, ProgressEvent, run_demo_suite};
-use blackbird_structures::{MaterialRecord, list_materials};
+use blackbird_solvers::{
+    run_airfoil_gates, run_canonical_verification, run_demo_suite, run_scene_verification,
+    DemoSuiteResult, ProgressEvent,
+};
+use blackbird_structures::{list_materials, run_structures_verification, MaterialRecord};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::gizmo::{
     GIZMO_PICK_RADIUS, GIZMO_SIZE, StandardView, apply_snap, pick_view, project_to_gizmo,
@@ -236,6 +242,171 @@ enum DemoUiMsg {
     Done(Result<DemoSuiteResult, String>),
 }
 
+/// Tabs of the Tests window (F3): what to test, how to test, when to test.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TestsTab {
+    What,
+    How,
+    When,
+}
+
+/// Per-group outcome shown in the Tests window: never a single
+/// all-green line only.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TestStatus {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+struct TestGroupResult {
+    group: VerifyGroup,
+    status: TestStatus,
+    summary: String,
+    duration_ms: f64,
+}
+
+enum TestUiMsg {
+    GroupFinished(TestGroupResult),
+    Done(bool),
+}
+
+/// Runs one verify group on the Tests worker thread and returns its
+/// status plus a one-line summary. No UI state is touched here.
+fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
+    match group {
+        VerifyGroup::Canonical => {
+            let rep = run_canonical_verification();
+            let passed = rep.cases.iter().filter(|c| c.passed).count();
+            let total = rep.cases.len();
+            (
+                if rep.all_passed {
+                    TestStatus::Passed
+                } else {
+                    TestStatus::Failed
+                },
+                format!("{passed}/{total} cases passed"),
+            )
+        }
+        VerifyGroup::Airfoil => match run_airfoil_gates(root) {
+            Ok(gates) => {
+                let g0012 = gates.iter().find(|g| g.airfoil == "NACA 0012");
+                let g2412 = gates.iter().find(|g| g.airfoil == "NACA 2412");
+                let passed = gates.iter().all(|g| g.passed);
+                let summary = match (g0012, g2412) {
+                    (Some(a), Some(b)) => format!(
+                        "0012 max Cl err {:.1}% (gate 3%), 2412 {:.1}%",
+                        a.max_cl_rel_err * 100.0,
+                        b.max_cl_rel_err * 100.0
+                    ),
+                    _ => "airfoil gates incomplete".to_string(),
+                };
+                (
+                    if passed {
+                        TestStatus::Passed
+                    } else {
+                        TestStatus::Failed
+                    },
+                    summary,
+                )
+            }
+            Err(e) => (TestStatus::Failed, format!("airfoil gates failed: {e}")),
+        },
+        VerifyGroup::Scene => {
+            let rep = run_scene_verification(root);
+            let passed = rep.cases.iter().filter(|c| c.passed).count();
+            let total = rep.cases.len();
+            (
+                if rep.all_passed {
+                    TestStatus::Passed
+                } else {
+                    TestStatus::Failed
+                },
+                format!("{passed}/{total} cases passed"),
+            )
+        }
+        VerifyGroup::Structures => {
+            let rep = run_structures_verification(Some(&root.join("materials")));
+            let passed = rep.cases.iter().filter(|c| c.passed).count();
+            let total = rep.cases.len();
+            (
+                if rep.all_passed {
+                    TestStatus::Passed
+                } else {
+                    TestStatus::Failed
+                },
+                if rep.all_passed {
+                    "all passed".to_string()
+                } else {
+                    format!("{passed}/{total} cases passed")
+                },
+            )
+        }
+        VerifyGroup::Live => {
+            let rep = run_live_verification();
+            let passed = rep.cases.iter().filter(|c| c.passed).count();
+            let total = rep.cases.len();
+            (
+                if rep.all_passed {
+                    TestStatus::Passed
+                } else {
+                    TestStatus::Failed
+                },
+                if rep.all_passed {
+                    "all passed".to_string()
+                } else {
+                    format!("{passed}/{total} gates passed")
+                },
+            )
+        }
+        VerifyGroup::Tier => match probe_gpu() {
+            Ok(report) => {
+                let value = verify_tier(&report);
+                let passed = value["all_passed"].as_bool().unwrap_or(false);
+                let banner = value["banner"].as_str().unwrap_or("").to_string();
+                (
+                    if passed {
+                        TestStatus::Passed
+                    } else {
+                        TestStatus::Failed
+                    },
+                    format!("banner: {banner}"),
+                )
+            }
+            Err(e) => (TestStatus::Failed, format!("GPU probe failed: {e}")),
+        },
+        VerifyGroup::GpuLbmBench => match run_lbm_gpu_bench(32, 32, 32, 5) {
+            Ok(b) => (
+                if b.mlups.is_finite() && b.mlups >= 0.0 {
+                    TestStatus::Passed
+                } else {
+                    TestStatus::Failed
+                },
+                format!("MLUPS {:.1}", b.mlups),
+            ),
+            Err(blackbird_gpu::GpuError::NoAdapter) => {
+                (TestStatus::Skipped, "skipped — no adapter".to_string())
+            }
+            Err(e) => (TestStatus::Failed, format!("GPU bench failed: {e}")),
+        },
+        VerifyGroup::Demo => match run_demo_suite(root, |_| {}) {
+            Ok(suite) => {
+                let passed = suite.solvers.iter().filter(|s| s.passed).count();
+                let total = suite.solvers.len();
+                (
+                    if suite.all_passed {
+                        TestStatus::Passed
+                    } else {
+                        TestStatus::Failed
+                    },
+                    format!("{passed}/{total} solvers, {:.1} ms", suite.total_wall_ms),
+                )
+            }
+            Err(e) => (TestStatus::Failed, format!("demo suite failed: {e}")),
+        },
+    }
+}
+
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
     run: Option<SavedRun>,
@@ -323,6 +494,21 @@ struct BlackbirdApp {
     demo_completed_solvers: usize,
     demo_status: String,
     demo_result: Option<DemoSuiteResult>,
+    /// Tests window open, if any.
+    tests_dialog: bool,
+    /// Active tab in the Tests window.
+    tests_tab: TestsTab,
+    /// One checkbox per verify group, in `VerifyGroup::all()` order.
+    test_selected: [bool; 8],
+    /// Stop the run after the first failed group.
+    stop_on_first_failure: bool,
+    /// A test run is in progress on the worker thread.
+    tests_running: bool,
+    tests_rx: Option<std::sync::mpsc::Receiver<TestUiMsg>>,
+    /// Per-group results of the last (or running) test run.
+    tests_results: Vec<TestGroupResult>,
+    /// One-line status of the test run.
+    tests_status: String,
 }
 
 impl BlackbirdApp {
@@ -430,6 +616,15 @@ impl BlackbirdApp {
             demo_completed_solvers: 0,
             demo_status: String::new(),
             demo_result: None,
+            tests_dialog: false,
+            tests_tab: TestsTab::What,
+            // All groups selected except Live (slow — minutes in release).
+            test_selected: [true, true, true, true, false, true, true, true],
+            stop_on_first_failure: false,
+            tests_running: false,
+            tests_rx: None,
+            tests_results: Vec::new(),
+            tests_status: String::new(),
         };
 
         if let Some(warning) = prefs_warning {
@@ -528,6 +723,7 @@ impl BlackbirdApp {
                     self.geometry_is_demo = false;
                 }
                 self.apply_ui_state(&project.ui_state);
+                self.apply_test_groups(&project.settings.test_groups);
                 self.logs.push(format!(
                     "Opened project '{}' from {} (scene '{}', hash {hash}, {} run refs)",
                     project.project_name,
@@ -552,6 +748,18 @@ impl BlackbirdApp {
     fn save_project_file(&mut self, path: &Path) {
         let mut project = Project::new(&self.demo_scene.case_name, self.demo_scene.clone());
         project.ui_state = self.current_ui_state();
+        // The test selection is stored as group names; an empty vec
+        // means all groups (the stored default).
+        let names: Vec<String> = self
+            .selected_group_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        project.settings.test_groups = if names.len() == VerifyGroup::all().len() {
+            Vec::new()
+        } else {
+            names
+        };
         match project.save(path) {
             Ok(()) => {
                 let hash = project.scene_hash().unwrap_or_else(|_| "?".to_string());
@@ -683,6 +891,103 @@ impl BlackbirdApp {
         });
     }
 
+    /// Tests window (F3): three tabs — What to test (one checkbox per
+    /// verify group), How to test (detected tier, run options, the
+    /// equivalent CLI command), When to test (Run now only; scheduling
+    /// is a later slice). The run happens on a worker thread via mpsc,
+    /// same pattern as the demo suite, and the results list shows a
+    /// PASS/FAIL/SKIPPED line per group. The selection is stored in
+    /// the project on save; a plain app restart keeps it only via a
+    /// project.
+    fn show_tests_window(&mut self, ui: &mut egui::Ui) {
+        egui::Window::new("Tests").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (tab, label) in [
+                    (TestsTab::What, "What to test"),
+                    (TestsTab::How, "How to test"),
+                    (TestsTab::When, "When to test"),
+                ] {
+                    if ui.selectable_label(self.tests_tab == tab, label).clicked() {
+                        self.tests_tab = tab;
+                    }
+                }
+                if ui.button("Close").clicked() {
+                    self.tests_dialog = false;
+                }
+            });
+            ui.separator();
+            match self.tests_tab {
+                TestsTab::What => {
+                    for (idx, group) in VerifyGroup::all().iter().enumerate() {
+                        let mut note = String::new();
+                        if *group == VerifyGroup::Live {
+                            note = " (slow — minutes in release)".to_string();
+                        } else if *group == VerifyGroup::GpuLbmBench {
+                            note = " (skipped on machines without a GPU adapter)".to_string();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.test_selected[idx], group.name());
+                            ui.label(format!("{}{}", group.label(), note));
+                        });
+                    }
+                    ui.label(
+                        "The selection is stored in the project on save; a plain app \
+                        restart keeps it only via a project.",
+                    );
+                }
+                TestsTab::How => {
+                    ui.label("Detected tier:");
+                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.tier_banner_text);
+                    ui.checkbox(&mut self.stop_on_first_failure, "Stop on first failure");
+                    ui.label("Equivalent CLI command:");
+                    let names = self.selected_group_names();
+                    let cli_line = if names.len() == VerifyGroup::all().len() {
+                        "blackbird verify".to_string()
+                    } else {
+                        format!("blackbird verify --group {}", names.join(","))
+                    };
+                    ui.label(cli_line);
+                }
+                TestsTab::When => {
+                    let any_selected = self.test_selected.iter().any(|s| *s);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.tests_running && any_selected,
+                                egui::Button::new("Run now"),
+                            )
+                            .clicked()
+                        {
+                            self.start_test_run();
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                    ui.label(
+                        "Scheduled and on-change runs come from the daemon queue in a later slice.",
+                    );
+                }
+            }
+            if self.tests_running || !self.tests_results.is_empty() {
+                ui.separator();
+                ui.label(&self.tests_status);
+                for result in &self.tests_results {
+                    let mark = match result.status {
+                        TestStatus::Passed => "PASS",
+                        TestStatus::Failed => "FAIL",
+                        TestStatus::Skipped => "SKIPPED",
+                    };
+                    ui.label(format!(
+                        "  [{}] {} — {} ({:.0} ms)",
+                        mark,
+                        result.group.name(),
+                        result.summary,
+                        result.duration_ms
+                    ));
+                }
+            }
+        });
+    }
+
     /// Shows an opened run in the 3D view and the scene panel.
     ///
     /// When the case behind the run is found by receipt hash and
@@ -776,6 +1081,81 @@ impl BlackbirdApp {
     /// or none before a run opens.
     fn shown_receipt(&self) -> Option<&RunReceipt> {
         self.run.as_ref().map(|r| &r.receipt)
+    }
+
+    /// Names of the currently selected verify groups, in
+    /// `VerifyGroup::all()` order.
+    fn selected_group_names(&self) -> Vec<&'static str> {
+        VerifyGroup::all()
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.test_selected[*idx])
+            .map(|(_, g)| g.name())
+            .collect()
+    }
+
+    /// Applies a project's stored test-group selection: empty means all
+    /// groups selected; otherwise only the named groups are selected.
+    /// Unknown names are ignored.
+    fn apply_test_groups(&mut self, test_groups: &[String]) {
+        if test_groups.is_empty() {
+            self.test_selected = [true; 8];
+            return;
+        }
+        for (idx, group) in VerifyGroup::all().iter().enumerate() {
+            self.test_selected[idx] = test_groups.iter().any(|name| name == group.name());
+        }
+    }
+
+    /// Starts the selected verify groups on a worker thread (same mpsc
+    /// pattern as the demo suite). Results arrive as `TestUiMsg`s; the
+    /// UI never blocks on the run.
+    fn start_test_run(&mut self) {
+        if self.tests_running {
+            return;
+        }
+        let selected = self.test_selected;
+        let stop_on_first_failure = self.stop_on_first_failure;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tests_rx = Some(rx);
+        self.tests_running = true;
+        self.tests_results.clear();
+        self.tests_status = "Starting selected verify groups...".to_string();
+        std::thread::spawn(move || {
+            let root = std::path::PathBuf::from(".");
+            let mut all_passed = true;
+            let mut stopped = false;
+            for (idx, group) in VerifyGroup::all().iter().enumerate() {
+                if !selected[idx] {
+                    continue;
+                }
+                if stopped {
+                    let _ = tx.send(TestUiMsg::GroupFinished(TestGroupResult {
+                        group: *group,
+                        status: TestStatus::Skipped,
+                        summary: "stopped after first failure".to_string(),
+                        duration_ms: 0.0,
+                    }));
+                    continue;
+                }
+                let t0 = Instant::now();
+                let (status, summary) = run_test_group(*group, &root);
+                let result = TestGroupResult {
+                    group: *group,
+                    status,
+                    summary,
+                    duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+                if result.status == TestStatus::Failed {
+                    all_passed = false;
+                    if stop_on_first_failure {
+                        stopped = true;
+                    }
+                }
+                let _ = tx.send(TestUiMsg::GroupFinished(result));
+            }
+            let _ = tx.send(TestUiMsg::Done(all_passed));
+        });
     }
 
     fn start_demo_suite(&mut self) {
@@ -1049,6 +1429,12 @@ impl eframe::App for BlackbirdApp {
                         ui.close();
                     }
                 });
+                ui.menu_button("Tests", |ui| {
+                    if ui.button("Test Selection...").clicked() {
+                        self.tests_dialog = true;
+                        ui.close();
+                    }
+                });
             });
         });
 
@@ -1185,6 +1571,11 @@ impl eframe::App for BlackbirdApp {
             self.show_materials_window(ui);
         }
 
+        // Tests window (F3): test-selection tabs + worker-thread runner.
+        if self.tests_dialog {
+            self.show_tests_window(ui);
+        }
+
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
         if let Some(h) = &self.live_handle {
             let new_mons = h.poll_monitors();
@@ -1255,6 +1646,47 @@ impl eframe::App for BlackbirdApp {
             if finished {
                 self.demo_rx = None;
             } else if self.demo_running {
+                ctx.request_repaint();
+            }
+        }
+
+        // Drain the Tests worker channel (non-blocking, same pattern as
+        // the demo drain). The status line names the group now running.
+        if let Some(rx) = &self.tests_rx {
+            let mut finished = false;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    TestUiMsg::GroupFinished(result) => {
+                        self.tests_results.push(result);
+                        let done = self.tests_results.len();
+                        let total = self.test_selected.iter().filter(|s| **s).count();
+                        let next_name: Option<&'static str> = VerifyGroup::all()
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, g)| {
+                                self.test_selected[*idx]
+                                    && !self.tests_results.iter().any(|r| r.group == **g)
+                            })
+                            .map(|(_, g)| g.name());
+                        self.tests_status = match next_name {
+                            Some(name) => format!("Running {name}... ({done}/{total})"),
+                            None => format!("Finishing... ({done}/{total})"),
+                        };
+                    }
+                    TestUiMsg::Done(all_passed) => {
+                        self.tests_running = false;
+                        finished = true;
+                        self.tests_status = if all_passed {
+                            "All selected groups passed".to_string()
+                        } else {
+                            "One or more selected groups failed".to_string()
+                        };
+                    }
+                }
+            }
+            if finished {
+                self.tests_rx = None;
+            } else if self.tests_running {
                 ctx.request_repaint();
             }
         }
@@ -1920,6 +2352,15 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         demo_completed_solvers: 0,
         demo_status: String::new(),
         demo_result: None,
+        tests_dialog: false,
+        tests_tab: TestsTab::What,
+        // All groups selected except Live (slow — minutes in release).
+        test_selected: [true, true, true, true, false, true, true, true],
+        stop_on_first_failure: false,
+        tests_running: false,
+        tests_rx: None,
+        tests_results: Vec::new(),
+        tests_status: String::new(),
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);

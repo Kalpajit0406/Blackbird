@@ -9,6 +9,7 @@ blackbird-core = { path = "../blackbird-core" }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 rayon = "1.12.0"
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wgpu.workspace = true

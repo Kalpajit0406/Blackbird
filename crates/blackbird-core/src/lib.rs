@@ -10,7 +10,9 @@ pub mod governor;
 pub mod preflight;
 pub mod preferences;
 pub mod project;
+pub mod reference_data;
 pub mod scene;
+pub mod verify_groups;
 
 pub use airfoil::{Airfoil, CstAirfoil};
 pub use atmosphere::{AtmosphereCondition, AtmosphereState};
@@ -20,8 +22,10 @@ pub use project::{
     Project, ProjectError, ProjectLoadReport, ProjectRunRef, ProjectSettings, UiState,
 };
 pub use preferences::{Preferences, PreferencesError, Units};
+pub use reference_data::{load_xfoil_ref, xfoil_point_at_alpha, XfoilRefPoint, XfoilRefTable};
 pub use scene::{sha256_hex, AirfoilSource};
 pub use scene::{
     CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, OperatingPoint, PropellerParams,
     RansModelChoice, RansParams, RunReceipt, SceneError, SolverChoice, UnsteadyParams, WingConfig,
 };
+pub use verify_groups::VerifyGroup;

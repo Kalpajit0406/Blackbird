@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 blackbird-core = { path = "../blackbird-core" }
 faer.workspace = true
 nalgebra.workspace = true
