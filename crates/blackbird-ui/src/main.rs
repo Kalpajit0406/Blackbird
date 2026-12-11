@@ -1276,8 +1276,10 @@ impl BlackbirdApp {
                     self.logs.push(format!(
                         "Terrain {}x{} over {:.0} m, wavelength {wavelength:.0} m: steepest surface \
                          slope |dh/dx| {peak_slope:.4} = {:.2} deg; at the stated {height:.0} m \
-                         height exp(-2*pi*z/L) = {decay:.4} of it, so the model sees up to \
-                         {peak_deg:.2} deg of station incidence",
+                         height exp(-2*pi*z/L) = {decay:.4} of it, so the steepest upwash this \
+                         field can present is {peak_deg:.2} deg. The solve samples the slope \
+                         along the span stations, and the peak it actually applied is in the \
+                         run's `terrain.peak_incidence_deg`.",
                         t.nx,
                         t.ny,
                         t.extent_m,
