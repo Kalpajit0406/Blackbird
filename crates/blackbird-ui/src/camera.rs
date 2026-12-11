@@ -74,7 +74,16 @@ impl OrbitCamera {
     pub fn pan(&mut self, delta_x_px: f32, delta_y_px: f32) {
         let eye = self.eye();
         let forward = (self.target - eye).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        // Looking straight down, forward x Y is degenerate; fall back to X so
+        // panning still moves the camera instead of doing nothing.
+        let right = {
+            let r = forward.cross(Vec3::Y);
+            if r.length_squared() < 1e-8 {
+                forward.cross(Vec3::X).normalize_or_zero()
+            } else {
+                r.normalize()
+            }
+        };
         let up = right.cross(forward).normalize_or_zero();
         let scale = self.distance * 0.0015;
         self.target += (-right * delta_x_px + up * delta_y_px) * scale;
@@ -128,5 +137,40 @@ mod tests {
 
         cam.dolly(100.0);
         assert!(cam.distance < 5.0);
+    }
+
+    #[test]
+    fn panning_straight_down_still_moves_the_target() {
+        // Top-down view: forward is parallel to Y, the usual right vector
+        // collapses, and pan used to do nothing at all.
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            azimuth_rad: 0.0,
+            elevation_rad: std::f32::consts::FRAC_PI_2,
+            distance: 4.0,
+            ..Default::default()
+        };
+        let before = cam.target;
+        cam.pan(50.0, 0.0);
+        assert!(
+            (cam.target - before).length() > 1e-4,
+            "pan at the pole moved nothing"
+        );
+        cam.pan(0.0, 50.0);
+        assert!((cam.target - before).length() > 1e-4);
+    }
+
+    #[test]
+    fn frame_bounds_fits_the_model_in_the_frustum() {
+        let mut cam = OrbitCamera::default();
+        cam.frame_bounds(Vec3::new(-5.0, -1.0, -5.0), Vec3::new(5.0, 1.0, 5.0));
+        assert!((cam.target - Vec3::ZERO).length() < 1e-6);
+        let radius = (10.0_f32 * 10.0 + 2.0 * 2.0 + 10.0 * 10.0).sqrt() * 0.5;
+        let half_fov = cam.fov_y_rad * 0.5;
+        assert!(
+            cam.distance > radius / half_fov.tan(),
+            "distance {} must clear the bounding sphere radius {radius}",
+            cam.distance
+        );
     }
 }
