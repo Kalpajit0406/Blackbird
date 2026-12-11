@@ -14,7 +14,8 @@ struct ExtLbmParams {
     omega_0: f32,
     cs_smag: f32,
     u_inlet: f32,
-    _pad: f32,
+    // Density floor, from MIN_LATTICE_RHO on the host.
+    rho_floor: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: ExtLbmParams;
