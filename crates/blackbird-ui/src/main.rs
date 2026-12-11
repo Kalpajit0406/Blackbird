@@ -1173,13 +1173,23 @@ impl BlackbirdApp {
             }
         };
         let dir = path.parent().unwrap_or(Path::new("."));
-        let foil = match resolve_airfoil(&scene, dir) {
-            Ok(f) => f,
-            Err(e) => {
-                self.logs
-                    .push(format!("Scene {} has no resolvable airfoil: {e}", path.display()));
-                return;
-            }
+        // A VLM scene of an aircraft assembly names no section: the assembly
+        // carries the planform, not an airfoil file. Saying so and drawing NACA
+        // 0012 beats refusing to show a wing the scene does describe.
+        let (foil, foil_note) = match resolve_airfoil(&scene, dir) {
+            Ok(f) => (f, None),
+            Err(e) => match blackbird_core::Airfoil::naca4("0012", 65) {
+                Ok(f) => (
+                    f,
+                    Some(format!(
+                        "Scene names no airfoil section ({e}); the drawn section is NACA 0012.                          The planform, the ground and the light are the scene's own numbers."
+                    )),
+                ),
+                Err(e) => {
+                    self.logs.push(format!("Could not build a display section: {e}"));
+                    return;
+                }
+            },
         };
         self.run = None;
         self.matched_scene = None;
@@ -1204,7 +1214,7 @@ impl BlackbirdApp {
         self.snapshot = snap;
         self.scalar_range = range;
         self.geometry_is_demo = false;
-        for note in planform_note.into_iter().chain(terrain_note) {
+        for note in planform_note.into_iter().chain(terrain_note).chain(foil_note) {
             self.logs.push(note);
         }
         // Item 2: the ground under the wing is not decoration. Print the slope
@@ -2178,7 +2188,7 @@ impl eframe::App for BlackbirdApp {
         // The cloud pattern is carried by the scene's wind. Advancing the scene
         // clock every frame moves the shadow, so the sky is not frozen.
         if self.lighting.cloud_cover > 0.0 {
-            self.lighting.time_s += (self.last_frame_ms as f32 / 1000.0).min(0.1);
+            self.lighting.time_s += (self.last_frame_ms / 1000.0).min(0.1);
         }
         let ctx = ui.ctx().clone();
 
