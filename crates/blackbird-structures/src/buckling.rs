@@ -260,7 +260,16 @@ pub fn run_linear_buckling(
                     }
                 }
             }
-            _ => {}
+            other => {
+                // Linear buckling needs a geometric-stiffness matrix per
+                // element. A solid or shell family without one would
+                // silently report "no buckling modes", which is wrong: the
+                // structure may well buckle. Fail loudly instead.
+                return Err(BucklingError::Failed(format!(
+                    "linear buckling is not implemented for {other:?} elements; \
+                     only Beam2 and Tri3 carry a geometric stiffness matrix"
+                )));
+            }
         }
     }
 
