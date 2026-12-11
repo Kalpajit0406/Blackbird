@@ -181,7 +181,19 @@ pub fn solve_magnetostatics_2d(
         let (xk, yk) = (nodes[k][0], nodes[k][1]);
         let two_a = (xj - xi) * (yk - yi) - (xk - xi) * (yj - yi);
         let area = 0.5 * two_a.abs();
-        if area < 1e-16 {
+        // Degeneracy is a *relative* property: the threshold is a fraction of the
+        // element's own edge length squared, so it means "two vertices coincide or
+        // three are collinear to double precision" at any scale. The old absolute
+        // `area < 1e-16` called a perfectly valid 10 nm element (area 1e-16 m^2) a
+        // degenerate one, so a micro-scale device could not be meshed at all, while
+        // a sliver on a metre-scale mesh (area 1e-10) passed.
+        let edge_sq = (xj - xi) * (xj - xi)
+            + (yj - yi) * (yj - yi)
+            + (xk - xj) * (xk - xj)
+            + (yk - yj) * (yk - yj)
+            + (xi - xk) * (xi - xk)
+            + (yi - yk) * (yi - yk);
+        if area <= DEGENERATE_AREA_RELATIVE * edge_sq {
             return Err(EmagError::DegenerateElement(e));
         }
         areas[e] = area;
@@ -260,6 +272,16 @@ pub struct MaxwellForceTorque {
     pub torque_nm_per_m: f64,
 }
 
+/// A triangle is degenerate when its area is below this fraction of its summed
+/// squared edge lengths.
+///
+/// `area / sum(edge^2)` is `sin(theta) / 4` for the worst vertex, so doubling
+/// precision runs out at about `1e-16`; `1e-12` is four decades above round-off
+/// and still far below any element a mesh generator will emit on purpose. Being
+/// relative, it holds for a nanometre-scale device and a metre-scale machine
+/// alike -- unlike the absolute `1e-16 m^2` it replaces.
+const DEGENERATE_AREA_RELATIVE: f64 = 1.0e-12;
+
 /// Barycentric containment test used to sample the field on the contour.
 fn find_element(nodes: &[[f64; 2]], tris: &[[usize; 3]], p: [f64; 2]) -> Option<usize> {
     for (e, t) in tris.iter().enumerate() {
@@ -267,8 +289,17 @@ fn find_element(nodes: &[[f64; 2]], tris: &[[usize; 3]], p: [f64; 2]) -> Option<
         let (x1, y1) = (nodes[i][0], nodes[i][1]);
         let (x2, y2) = (nodes[j][0], nodes[j][1]);
         let (x3, y3) = (nodes[k][0], nodes[k][1]);
+        // `det` is twice the signed area, so the same relative test as the
+        // assembly loop: an element that cannot carry barycentric coordinates is
+        // skipped, a small but well-shaped one is not.
         let det = (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3);
-        if det.abs() < 1e-30 {
+        let edge_sq = (x2 - x1) * (x2 - x1)
+            + (y2 - y1) * (y2 - y1)
+            + (x3 - x2) * (x3 - x2)
+            + (y3 - y2) * (y3 - y2)
+            + (x1 - x3) * (x1 - x3)
+            + (y1 - y3) * (y1 - y3);
+        if det.abs() <= 2.0 * DEGENERATE_AREA_RELATIVE * edge_sq {
             continue;
         }
         let l1 = ((y2 - y3) * (p[0] - x3) + (x3 - x2) * (p[1] - y3)) / det;
