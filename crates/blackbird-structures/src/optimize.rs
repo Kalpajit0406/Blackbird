@@ -16,6 +16,20 @@ pub enum OptimizeError {
          the design has a mechanism — check the supports and the load path"
     )]
     SingularSystem,
+    #[error(
+        "the initial uniform design has compliance {compliance_j:.3e} J: with no strain energy there          is no reduction to report (check that the load vector is non-zero and the supports leave a \
+         load path)"
+    )]
+    NoInitialCompliance { compliance_j: f64 },
+    #[error(
+        "the sensitivity filter for element {element} has no neighbour weight (sum {sum}); \
+         the filter radius {r_min} must be large enough that at least the element itself is included"
+    )]
+    EmptyFilter {
+        element: usize,
+        sum: f64,
+        r_min: f64,
+    },
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -64,6 +78,18 @@ fn unit_q4_plane_stress_ke(e_pa: f64, nu: f64) -> [[f64; 8]; 8] {
     }
     ke
 }
+
+/// Void density in the SIMP interpolation. The interpolated stiffness is
+/// `E_min + rho^penal (E0 - E_min)`, so an exactly-zero density would leave only
+/// `E_min`; `1e-3` is the classic 88-line SIMP void value and keeps the
+/// stiffness matrix conditioned while reading as "no material".
+const SIMP_VOID_DENSITY: f64 = 1e-3;
+
+/// Bisection tolerance on the optimality-criteria multiplier, relative to the
+/// bracket width. `1e-4` is the value the published 88-line SIMP code uses and
+/// is far below the move limit, so the volume constraint is satisfied to
+/// `1e-4 * volume` before the update stops.
+const OC_BISECTION_RTOL: f64 = 1e-4;
 
 /// Runs 2D SIMP topology optimization on the classic MBB half-beam
 /// (left edge symmetry `ux=0`, bottom-right roller `uy=0`, top-left downward load).
@@ -217,7 +243,18 @@ pub fn run_simp_mbb_2d(
                 num += w * rho[nbr] * dc[nbr];
                 den += w;
             }
-            dcn[e] = num / (rho[e] * den.max(1e-12));
+            // The element itself is always a neighbour (distance 0, weight
+            // `r_min`), so `den >= r_min > 0`. The old `den.max(1e-12)` would
+            // have divided by 1e-12 and produced a 1e12-scaled sensitivity if
+            // that invariant ever broke; name it instead.
+            if den <= 0.0 || !den.is_finite() {
+                return Err(OptimizeError::EmptyFilter {
+                    element: e,
+                    sum: den,
+                    r_min,
+                });
+            }
+            dcn[e] = num / (rho[e] * den);
         }
 
         // Optimality Criteria (OC) update with bisection
@@ -225,16 +262,31 @@ pub fn run_simp_mbb_2d(
         let mut l2 = 1e9_f64;
         let move_lim = 0.2_f64;
         let mut rho_new = rho.clone();
-        while (l2 - l1) / (l1 + l2).max(1e-12) > 1e-4 {
+        loop {
+            // Relative bracket width. `l2` starts at 1e9 and is only ever
+            // replaced by a positive midpoint, so `l1 + l2 > 0`; the old
+            // `(l1 + l2).max(1e-12)` floor was dead code that would have hidden
+            // a broken bracket.
+            let rel_width = (l2 - l1) / (l1 + l2);
+            if !rel_width.is_finite() || rel_width <= OC_BISECTION_RTOL {
+                break;
+            }
             let lmid = 0.5 * (l1 + l2);
             let mut v_sum = 0.0;
             for e in 0..n_el {
-                let be = (-dcn[e] / lmid).max(1e-12).sqrt();
+                // `dcn <= 0` for minimum compliance (it is `-penal * rho^(p-1)
+                // * u'Ke u` under a non-negative filter), so the ratio is
+                // non-negative. An element with exactly zero strain energy has
+                // no optimality ratio: `be = 0` sends it to the void density,
+                // which is where the update would take it anyway. The old
+                // `.max(1e-12)` reached the same density through a floor.
+                let ratio = -dcn[e] / lmid;
+                let be = if ratio > 0.0 { ratio.sqrt() } else { 0.0 };
                 let cand = (rho[e] * be)
                     .min(rho[e] + move_lim)
                     .min(1.0)
                     .max(rho[e] - move_lim)
-                    .max(1e-3);
+                    .max(SIMP_VOID_DENSITY);
                 rho_new[e] = cand;
                 v_sum += cand;
             }
@@ -251,7 +303,14 @@ pub fn run_simp_mbb_2d(
     // happens after the last solve).
     let (_, final_compliance, _) = analyze(&rho)?;
     let vol_achieved = rho.iter().sum::<f64>() / (n_el as f64);
-    let reduction = (initial_compliance - final_compliance) / initial_compliance.max(1e-18);
+    // A uniform design with no strain energy has nothing to reduce: the old
+    // `initial_compliance.max(1e-18)` turned 0/0 into a reported 100 % gain.
+    if initial_compliance <= 0.0 || !initial_compliance.is_finite() {
+        return Err(OptimizeError::NoInitialCompliance {
+            compliance_j: initial_compliance,
+        });
+    }
+    let reduction = (initial_compliance - final_compliance) / initial_compliance;
     let results_hash = sha256_hex(&serde_json::to_vec(&rho)?);
     Ok(SimpTopologyResult {
         nx,
