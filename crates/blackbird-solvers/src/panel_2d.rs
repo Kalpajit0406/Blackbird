@@ -73,6 +73,22 @@ pub struct Panel2dConfig {
     pub n_crit: f64,
     pub max_viscous_iters: usize,
     pub relaxation: f64,
+    /// Forced transition station on the upper surface, `x/c`.
+    ///
+    /// `None` is free transition: the e^N transport decides where that surface
+    /// becomes turbulent. `Some(x)` trips it at that station, which is how a
+    /// wind-tunnel trip or a rough leading edge is stated. The trip fires where
+    /// the marcher first reaches the station, so a trip at the surface's own
+    /// natural onset reproduces the free answer bit for bit.
+    ///
+    /// The two surfaces carry separate trips because they transition at
+    /// different stations: one value applied to both puts the lower surface's
+    /// onset where the upper one was, which is not the same flow.
+    #[serde(default)]
+    pub trip_x_upper: Option<f64>,
+    /// Forced transition station on the lower surface, `x/c`.
+    #[serde(default)]
+    pub trip_x_lower: Option<f64>,
 }
 
 impl Default for Panel2dConfig {
@@ -83,6 +99,8 @@ impl Default for Panel2dConfig {
             n_crit: 9.0,
             max_viscous_iters: 15,
             relaxation: 0.35,
+            trip_x_upper: None,
+            trip_x_lower: None,
         }
     }
 }
@@ -224,7 +242,15 @@ pub fn solve_airfoil_2d(
 
     for iter in 0..cfg.max_viscous_iters {
         iters_done = iter + 1;
-        let ibl = solve_boundary_layers(pts, &s_arc, &u_edge, cfg.reynolds, cfg.n_crit)?;
+        let ibl = solve_boundary_layers(
+            pts,
+            &s_arc,
+            &u_edge,
+            cfg.reynolds,
+            cfg.n_crit,
+            cfg.trip_x_upper,
+            cfg.trip_x_lower,
+        )?;
 
         let ds_te_up = ibl.delta_star[0].clamp(0.0, TE_DECAMBER_DS_MAX);
         let ds_te_lo = ibl.delta_star[n_nodes - 1].clamp(0.0, TE_DECAMBER_DS_MAX);
@@ -645,6 +671,8 @@ fn solve_boundary_layers(
     gamma: &[f64],
     reynolds: f64,
     n_crit: f64,
+    trip_x_upper: Option<f64>,
+    trip_x_lower: Option<f64>,
 ) -> Result<BlSummary, Panel2dError> {
     let n = pts.len();
     // Locate stagnation point near LE where gamma changes sign
@@ -666,12 +694,30 @@ fn solve_boundary_layers(
     // `None` means the stagnation point landed on an end point, so there is no
     // surface left to march. Name the side and its point count here, where both
     // are known.
-    let up = march_one_side(pts, s_arc, gamma, &upper_idx, reynolds, n_crit, &mut delta_star)
+    let up = march_one_side(
+        pts,
+        s_arc,
+        gamma,
+        &upper_idx,
+        reynolds,
+        n_crit,
+        trip_x_upper,
+        &mut delta_star,
+    )
         .ok_or(Panel2dError::BoundaryLayerTooCoarse {
             side: "upper",
             points: upper_idx.len(),
         })?;
-    let lo = march_one_side(pts, s_arc, gamma, &lower_idx, reynolds, n_crit, &mut delta_star)
+    let lo = march_one_side(
+        pts,
+        s_arc,
+        gamma,
+        &lower_idx,
+        reynolds,
+        n_crit,
+        trip_x_lower,
+        &mut delta_star,
+    )
         .ok_or(Panel2dError::BoundaryLayerTooCoarse {
             side: "lower",
             points: lower_idx.len(),
@@ -713,6 +759,7 @@ fn march_one_side(
     indices: &[usize],
     reynolds: f64,
     n_crit: f64,
+    trip_x: Option<f64>,
     delta_star_out: &mut [f64],
 ) -> Option<SideBlResult> {
     let nu = 1.0 / reynolds;
@@ -793,7 +840,12 @@ fn march_one_side(
             }
             let sustained_sep = lambda <= -0.089 && prev_lambda <= -0.075 && re_theta > 180.0;
             prev_lambda = lambda;
-            if n_amp >= n_crit || sustained_sep {
+            // A trip fires at the first station at or past the requested x/c.
+            // Free transition is the e^N criterion. Both set `turbulent` at the
+            // same place in the march, so a trip at the natural onset leaves the
+            // downstream integration bit-identical.
+            let tripped = trip_x.is_some_and(|xt| pts[indices[k]][0] >= xt);
+            if !turbulent && (tripped || n_amp >= n_crit || sustained_sep) {
                 turbulent = true;
                 x_tr = pts[indices[k]][0];
                 h = 1.45;
@@ -873,6 +925,7 @@ mod tests {
             &[0, 1],
             1e6,
             9.0,
+            None,
             &mut ds,
         );
         assert!(
@@ -1046,5 +1099,84 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "transition mismatches:\n{}", failures.join("\n"));
+    }
+
+    /// Item 17 gate: a free-transition polar has a drag bucket, a trip moves it,
+    /// and a trip at the solver's own e^N onset reproduces the free answer bit
+    /// for bit (same transition station, same downstream march).
+    #[test]
+    fn a_trip_moves_the_bucket_and_at_the_natural_onset_changes_nothing() {
+        let foil = Airfoil::naca4("0012", 97).unwrap();
+        let free_cfg = Panel2dConfig {
+            reynolds: 6.0e5,
+            n_crit: 9.0,
+            ..Default::default()
+        };
+        let free = solve_airfoil_2d(&foil, 1.0, &free_cfg).unwrap();
+        println!(
+            "free: alpha 1.0 cl {:.5} cd {:.6} x_tr up {:.4} lo {:.4}",
+            free.cl, free.cd, free.x_tr_upper, free.x_tr_lower
+        );
+
+        // Trip at the measured natural onset: the same stations must be used, so
+        // the whole answer is unchanged, bit for bit.
+        let tripped_same = Panel2dConfig {
+            trip_x_upper: Some(free.x_tr_upper),
+            trip_x_lower: Some(free.x_tr_lower),
+            ..free_cfg.clone()
+        };
+        let same = solve_airfoil_2d(&foil, 1.0, &tripped_same).unwrap();
+        println!(
+            "trip at natural onset ({:.4}): cl {:.5} cd {:.6} x_tr up {:.4}",
+            free.x_tr_upper, same.cl, same.cd, same.x_tr_upper
+        );
+        assert_eq!(same.cd.to_bits(), free.cd.to_bits(), "a trip at the natural onset must not move cd");
+        assert_eq!(same.cl.to_bits(), free.cl.to_bits());
+        assert_eq!(same.x_tr_upper.to_bits(), free.x_tr_upper.to_bits());
+
+        // Trip at 5% chord: transition is forced forward, so the drag rises and
+        // the low-drag bucket narrows. Print both polars and the bucket bottom.
+        let early = Panel2dConfig {
+            trip_x_upper: Some(0.05),
+            trip_x_lower: Some(0.05),
+            ..free_cfg.clone()
+        };
+        let mut free_best = (f64::INFINITY, 0.0_f64);
+        let mut trip_best = (f64::INFINITY, 0.0_f64);
+        let mut clear_gain: Option<(f64, f64, f64)> = None;
+        for i in 0..7 {
+            let a = 0.5 * i as f64 - 0.5;
+            let f = solve_airfoil_2d(&foil, a, &free_cfg).unwrap();
+            let tr = solve_airfoil_2d(&foil, a, &early).unwrap();
+            println!(
+                "  alpha {a:+.1}: free cd {:.6} (x_tr {:.4}), trip cd {:.6} (x_tr {:.4})",
+                f.cd, f.x_tr_upper, tr.cd, tr.x_tr_upper
+            );
+            if f.cd < free_best.0 {
+                free_best = (f.cd, a);
+            }
+            if tr.cd < trip_best.0 {
+                trip_best = (tr.cd, a);
+            }
+            let gain = tr.cd - f.cd;
+            if clear_gain.map_or(true, |(g, _, _)| gain > g) {
+                clear_gain = Some((gain, a, f.cd));
+            }
+        }
+        let (gain, at_alpha, free_cd) = clear_gain.unwrap();
+        println!(
+            "bucket bottom: free {:.6} at alpha {:.1}, tripped {:.6} at alpha {:.1};              largest trip penalty {:+.6} at alpha {:.1} (free {:.6})",
+            free_best.0, free_best.1, trip_best.0, trip_best.1, gain, at_alpha, free_cd
+        );
+        assert!(
+            gain > 1e-4,
+            "a 5% trip must cost drag somewhere in the bucket, largest gain {gain:+.3e}"
+        );
+        assert!(
+            trip_best.0 > free_best.0,
+            "the tripped polar's minimum drag {:.6} must exceed the free {:.6}",
+            trip_best.0,
+            free_best.0
+        );
     }
 }
