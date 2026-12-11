@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::vlm::{VlmWingConfig, solve_vlm_wing};
+use crate::vlm::{VlmWingConfig, solve_vlm_wing, solve_vlm_wing_with_station_incidence};
 
 /// Smallest freestream this BEMT integrates with the axial-momentum form.
 ///
@@ -780,6 +780,144 @@ pub fn solve_propwash_vlm(
     })
 }
 
+/// One span station in the propeller's slipstream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PropwashStation {
+    /// Spanwise position of the station centre, metres from the wing centreline.
+    pub y_m: f64,
+    /// Distance from the jet axis over the jet radius.
+    pub eta: f64,
+    /// Jet profile at the station, `(1 - eta^2)` inside the jet and 0 outside.
+    pub profile: f64,
+    /// Axial speed at the station over the freestream. 1.0 is clean air.
+    pub axial_ratio: f64,
+    /// Incidence increment the station sees, radians.
+    pub incidence_increment_rad: f64,
+}
+
+/// A wing solved station by station under a tilted propeller slipstream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PropwashSweepResult {
+    /// Thrust-axis tilt from the freestream, degrees. 0 is an axial jet.
+    pub shaft_angle_deg: f64,
+    pub stations: Vec<PropwashStation>,
+    /// Fraction of the span inside the jet radius.
+    pub immersed_fraction: f64,
+    /// Clean-wing numbers, for the comparison.
+    pub clean_cl: f64,
+    pub clean_cdi: f64,
+    pub clean_lift_slope_per_rad: f64,
+    /// Numbers with the slipstream applied station by station.
+    pub cl: f64,
+    pub cdi: f64,
+    pub lift_slope_per_rad: f64,
+    /// What this model does not carry. Reported, not hidden.
+    pub limitation: String,
+}
+
+/// Feeds the propeller's slipstream into the lattice span station by span
+/// station, instead of scaling the wing's total lift by one ratio.
+///
+/// The lattice takes a per-station incidence, which is exactly what a tilted
+/// jet gives: the slipstream arrives at an angle to the freestream, so a station
+/// inside the jet flies at a different effective angle from one outside it. The
+/// radial profile is `1 - eta^2` inside the disk radius and zero outside.
+///
+/// A shaft angle of exactly 0 deg produces an all-zero incidence slice, and
+/// [`solve_vlm_wing_with_station_incidence`] documents that such a slice
+/// reproduces [`solve_vlm_wing`] bit for bit, so the flat case is the old
+/// answer, not a new one.
+///
+/// Limitation, stated because it is a model choice and not an oversight: the
+/// lattice scales lift by incidence only, so the dynamic-pressure rise inside
+/// the jet is not in `cl`. A wing immersed in a jet lifts more for the same
+/// angle; that part is available only from the whole-wing ratio in
+/// [`solve_propwash_vlm`]. The two numbers answer different questions and are
+/// kept apart.
+pub fn solve_propwash_sweep(
+    prop: &PropellerConfig,
+    wing: &VlmWingConfig,
+    shaft_angle_deg: f64,
+) -> Result<PropwashSweepResult, PropulsionError> {
+    if !shaft_angle_deg.is_finite() {
+        return Err(PropulsionError::invalid(
+            "shaft_angle_deg",
+            format!("the thrust-axis tilt {shaft_angle_deg} deg is not a number"),
+        ));
+    }
+    let bemt = solve_bemt_actuator_disk(prop)?;
+    let clean = solve_vlm_wing(wing)
+        .map_err(|e| PropulsionError::invalid("wing geometry", e.to_string()))?;
+    let v_inf = prop.freestream_m_s;
+    if v_inf <= 0.0 {
+        return Err(PropulsionError::invalid(
+            "freestream_m_s",
+            format!(
+                "a slipstream needs air moving over the wing; {v_inf} m/s is hover, where the \
+                 jet angle is undefined"
+            ),
+        ));
+    }
+    let theta = shaft_angle_deg.to_radians();
+    let r_j = prop.radius_m;
+    let dy = wing.span_m / wing.n_span as f64;
+    let v_jet_axial = v_inf + bemt.induced_velocity_at_disk_m_s;
+
+    let mut stations = Vec::with_capacity(wing.n_span);
+    let mut incidence = Vec::with_capacity(wing.n_span);
+    let mut immersed = 0usize;
+    for i in 0..wing.n_span {
+        let y = -0.5 * wing.span_m + (i as f64 + 0.5) * dy;
+        // The wing station is inside the jet when its centre is inside the
+        // disk radius measured from the propeller axis.
+        let eta = ((y - prop.y_center_m).abs() / r_j).min(1.0e9);
+        let profile = if eta <= 1.0 { 1.0 - eta * eta } else { 0.0 };
+        if profile > 0.0 {
+            immersed += 1;
+        }
+        let u_local = v_inf + profile * bemt.induced_velocity_at_disk_m_s;
+        let w_local = profile * v_jet_axial * theta.sin();
+        let d_alpha = w_local.atan2(u_local);
+        stations.push(PropwashStation {
+            y_m: y,
+            eta,
+            profile,
+            axial_ratio: u_local / v_inf,
+            incidence_increment_rad: d_alpha,
+        });
+        incidence.push(d_alpha);
+    }
+
+    let solved = solve_vlm_wing_with_station_incidence(wing, &incidence)
+        .map_err(|e| PropulsionError::invalid("station incidence", e.to_string()))?;
+    // The slope at the same station slice: one degree of extra pitch, same jet.
+    let mut alpha_plus = wing.clone();
+    alpha_plus.alpha_deg += 1.0;
+    let solved_plus = solve_vlm_wing_with_station_incidence(&alpha_plus, &incidence)
+        .map_err(|e| PropulsionError::invalid("station incidence", e.to_string()))?;
+    let slope = (solved_plus.cl - solved.cl) / 1.0_f64.to_radians().sin();
+
+    let mut clean_plus = wing.clone();
+    clean_plus.alpha_deg += 1.0;
+    let clean_slope = (solve_vlm_wing(&clean_plus).unwrap().cl - clean.cl)
+        / 1.0_f64.to_radians().sin();
+
+    Ok(PropwashSweepResult {
+        shaft_angle_deg,
+        immersed_fraction: immersed as f64 / wing.n_span as f64,
+        cl: solved.cl,
+        cdi: solved.cdi,
+        lift_slope_per_rad: slope,
+        clean_cl: clean.cl,
+        clean_cdi: clean.cdi,
+        clean_lift_slope_per_rad: clean_slope,
+        stations,
+        limitation: "station incidence only: the jet's dynamic-pressure rise is not a lattice \
+                     input, so it is not in cl"
+            .to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,5 +1255,64 @@ mod tests {
                 other => panic!("J = {j} did not converge, so the map must refuse it: {other:?}"),
             }
         }
+    }
+
+    /// Item 7 gate: a shaft angle of 0 deg gives the clean lattice bit for bit;
+    /// 20 deg changes the induced drag and the lift slope, both printed.
+    #[test]
+    fn propwash_on_the_sweep_is_station_aware_and_reduces_to_the_clean_wing() {
+        let prop = PropellerConfig::default();
+        let wing = VlmWingConfig {
+            span_m: 2.4,
+            root_chord_m: 0.35,
+            tip_chord_m: 0.35,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 4.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+
+        let axial = solve_propwash_sweep(&prop, &wing, 0.0).unwrap();
+        let clean = solve_vlm_wing(&wing).unwrap();
+        println!(
+            "shaft 0 deg: cl {:.9} cdi {:.9} (clean {:.9} / {:.9}), slope {:.6}, immersed {:.3}",
+            axial.cl, axial.cdi, clean.cl, clean.cdi, axial.lift_slope_per_rad, axial.immersed_fraction
+        );
+        assert_eq!(axial.cl.to_bits(), clean.cl.to_bits(), "0 deg must be the clean lattice");
+        assert_eq!(axial.cdi.to_bits(), clean.cdi.to_bits());
+        assert!(axial.stations.iter().all(|s| s.incidence_increment_rad == 0.0));
+
+        let tilted = solve_propwash_sweep(&prop, &wing, 20.0).unwrap();
+        println!(
+            "shaft 20 deg: cl {:.6} cdi {:.6}, slope {:.6} (clean {:.6}), immersed {:.3}",
+            tilted.cl,
+            tilted.cdi,
+            tilted.lift_slope_per_rad,
+            tilted.clean_lift_slope_per_rad,
+            tilted.immersed_fraction
+        );
+        for s in tilted.stations.iter().filter(|s| s.profile > 0.0).take(4) {
+            println!(
+                "  station y {:+.3} m: eta {:.3}, profile {:.3}, axial ratio {:.4}, d_alpha {:.4} deg",
+                s.y_m,
+                s.eta,
+                s.profile,
+                s.axial_ratio,
+                s.incidence_increment_rad.to_degrees()
+            );
+        }
+        // The jet must move both numbers: a station-aware solve that leaves
+        // cdi and the slope untouched has not fed anything into the lattice.
+        let d_cdi = (tilted.cdi - clean.cdi).abs();
+        let d_slope = (tilted.lift_slope_per_rad - tilted.clean_lift_slope_per_rad).abs();
+        println!("change from the clean wing: d_cdi {d_cdi:.3e}, d_slope {d_slope:.3e}");
+        assert!(d_cdi > 1e-9, "the tilted jet must change induced drag");
+        assert!(d_slope > 1e-9, "the tilted jet must change the lift slope");
+        assert!(
+            tilted.stations.iter().any(|s| s.profile > 0.0)
+                && tilted.stations.iter().any(|s| s.profile == 0.0),
+            "the jet must cover part of the span, not all or none of it"
+        );
     }
 }
