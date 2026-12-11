@@ -30,9 +30,9 @@ impl PoiseuilleLiveStepper {
             return 1.0;
         }
         let u_max = ux[ny / 2];
-        if u_max.abs() <= 1e-18 {
-            return 1.0;
-        }
+        // No early `return 1.0` for a zero profile: that reported a fabricated
+        // 100 % error for a field whose relative error is undefined. The guard
+        // below reports the undefined case as such.
         let mut err_sq = 0.0_f64;
         let mut ref_sq = 0.0_f64;
         for (j, &u) in ux.iter().enumerate().take(ny - 1).skip(1) {
@@ -41,7 +41,14 @@ impl PoiseuilleLiveStepper {
             err_sq += (u - u_exact).powi(2);
             ref_sq += u_exact.powi(2);
         }
-        (err_sq / ref_sq.max(1e-30)).sqrt()
+        if ref_sq <= 0.0 {
+            // The analytic reference is identically zero (the centre velocity is
+            // zero or underflowed), so there is nothing to be relative to. The
+            // old `ref_sq.max(1e-30)` would score an all-zero field as an *exact*
+            // match; an infinite error fails the gate loudly instead.
+            return f64::INFINITY;
+        }
+        (err_sq / ref_sq).sqrt()
     }
 }
 
