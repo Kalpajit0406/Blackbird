@@ -651,6 +651,82 @@ pub fn solve_bemt_actuator_disk(cfg: &PropellerConfig) -> Result<BemtResult, Pro
     bemt_integrate(cfg, hover)
 }
 
+/// One point on a propeller map: the performance at one advance ratio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BemtMapPoint {
+    /// `J = V / (n D)`.
+    pub advance_ratio: f64,
+    /// Thrust coefficient `T / (rho n^2 D^4)`.
+    pub ct: f64,
+    /// Power coefficient `P / (rho n^3 D^5)`.
+    pub cp: f64,
+    /// Propulsive efficiency `J C_T / C_P`.
+    pub eta: f64,
+    pub thrust_n: f64,
+    pub power_w: f64,
+    pub regime: String,
+}
+
+/// Solves the same blade-element rotor at a list of advance ratios.
+///
+/// `solve_bemt_actuator_disk` answers one condition. A map is what a design
+/// reads: `C_T`, `C_P` and `eta` against `J`. Each point is the ordinary solve
+/// with `V = J n D`, so `J = 0` is the hover branch by construction rather than
+/// by a fitted curve. A negative or non-finite `J` is refused, not
+/// extrapolated: the blade-element closure has no meaning in reversed flow.
+pub fn solve_bemt_map(
+    cfg: &PropellerConfig,
+    j_values: &[f64],
+) -> Result<Vec<BemtMapPoint>, PropulsionError> {
+    cfg.validate()?;
+    let n = cfg.rpm / 60.0;
+    let d = 2.0 * cfg.radius_m;
+    if !(n.is_finite() && n > 0.0 && d.is_finite() && d > 0.0) {
+        return Err(PropulsionError::invalid(
+            "rpm / radius",
+            format!("a map needs a positive rev rate and diameter, got n = {n} 1/s, D = {d} m"),
+        ));
+    }
+    if j_values.is_empty() {
+        return Err(PropulsionError::invalid(
+            "advance_ratio",
+            "the map needs at least one advance ratio".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(j_values.len());
+    for j in j_values {
+        if !j.is_finite() || *j < 0.0 {
+            return Err(PropulsionError::invalid(
+                "advance_ratio",
+                format!("J = {j} is not physical: the map covers J >= 0"),
+            ));
+        }
+        let mut c = cfg.clone();
+        c.freestream_m_s = j * n * d;
+        // Name the advance ratio on a failure: "the map did not converge" is
+        // not actionable, "J = 0.55 did not converge" is.
+        let r = solve_bemt_actuator_disk(&c).map_err(|e| {
+            PropulsionError::invalid(
+                "advance_ratio",
+                format!("the map point J = {j} failed: {e}"),
+            )
+        })?;
+        let ct = r.thrust_n / (cfg.rho_kg_m3 * n * n * d.powi(4));
+        let cp = r.power_w / (cfg.rho_kg_m3 * n * n * n * d.powi(5));
+        let eta = if cp > 0.0 { j * ct / cp } else { 0.0 };
+        out.push(BemtMapPoint {
+            advance_ratio: *j,
+            ct,
+            cp,
+            eta,
+            thrust_n: r.thrust_n,
+            power_w: r.power_w,
+            regime: r.regime,
+        });
+    }
+    Ok(out)
+}
+
 /// Superimposes the actuator-disk slipstream onto a 3D VLM wing.
 ///
 /// Returns an error instead of panicking when the wing config is invalid (this
@@ -961,5 +1037,85 @@ mod tests {
             "the ratio of two zero-lift coefficients is not an augmentation"
         );
         assert!(pw.propwash_cl.abs() < 1e-9);
+    }
+
+    /// Item 8 gate: `J = 0` is the hover solve exactly, the map covers the J
+    /// range the closure can converge over, and a negative `J` is refused by
+    /// name.
+    #[test]
+    fn a_propeller_map_starts_at_hover_and_refuses_a_negative_j() {
+        let cfg = PropellerConfig::default();
+        // Which J the default rotor's closure can actually converge at is a
+        // measurement, not an assumption: probe it first and print the range.
+        let mut ok_js = Vec::new();
+        let mut refused = Vec::new();
+        for i in 0..=14 {
+            let j = i as f64 * 0.05;
+            let mut c = cfg.clone();
+            c.freestream_m_s = j * (cfg.rpm / 60.0) * 2.0 * cfg.radius_m;
+            match solve_bemt_actuator_disk(&c) {
+                Ok(_) => ok_js.push(j),
+                Err(e) => refused.push((j, e.to_string())),
+            }
+        }
+        println!("map: converged at J = {ok_js:?}");
+        for (j, e) in &refused {
+            println!("map: refused J = {j:.2}: {e}");
+        }
+        assert!(ok_js.len() >= 3, "the map needs at least three converged points");
+
+        let map = solve_bemt_map(&cfg, &ok_js).unwrap_or_else(|e| panic!("map failed: {e}"));
+        // The hover branch carries the climb speed in `freestream_m_s`, so the
+        // comparison point is the hover solve of a zero-inflow config: that is
+        // what `J = 0` means, and it must be the same number, bit for bit.
+        let mut zero = cfg.clone();
+        zero.freestream_m_s = 0.0;
+        let hover = solve_hover_bemt(&zero).unwrap();
+        println!(
+            "J=0 point: T {:.9} P {:.9} (regime {}); hover at V=0: T {:.9} P {:.9}",
+            map[0].thrust_n, map[0].power_w, map[0].regime, hover.thrust_n, hover.power_w
+        );
+        assert_eq!(map[0].regime, "hover");
+        assert_eq!(map[0].thrust_n, hover.thrust_n, "J=0 must be the hover branch");
+        assert_eq!(map[0].power_w, hover.power_w);
+        for p in &map {
+            println!(
+                "  J {:.2}: Ct {:.4} Cp {:.4} eta {:.4} ({})",
+                p.advance_ratio, p.ct, p.cp, p.eta, p.regime
+            );
+        }
+        let peak = map
+            .iter()
+            .fold(None::<&BemtMapPoint>, |best, p| match best {
+                None => Some(p),
+                Some(b) if p.eta > b.eta => Some(p),
+                other => other,
+            })
+            .unwrap();
+        println!("peak efficiency {:.4} at J = {:.2}", peak.eta, peak.advance_ratio);
+        assert!(
+            peak.eta > 0.3 && peak.eta < 0.95,
+            "peak eta {} is outside the physical band",
+            peak.eta
+        );
+
+        match solve_bemt_map(&cfg, &[0.2, -0.1]) {
+            Err(PropulsionError::Invalid { field, .. }) => assert_eq!(field, "advance_ratio"),
+            other => panic!("a negative J must be refused by name, got {other:?}"),
+        }
+
+        // A non-converging point must name its own advance ratio.
+        if let Some((j, _)) = refused.first() {
+            match solve_bemt_map(&cfg, &[*j]) {
+                Err(PropulsionError::Invalid { field, message }) => {
+                    assert_eq!(field, "advance_ratio");
+                    assert!(
+                        message.contains(&format!("J = {j}")),
+                        "the refusal must name J = {j}, got: {message}"
+                    );
+                }
+                other => panic!("J = {j} did not converge, so the map must refuse it: {other:?}"),
+            }
+        }
     }
 }
