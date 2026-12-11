@@ -6,8 +6,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, ParameterUpdate,
-    StepOutput,
+    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, NamedMonitor,
+    ParameterUpdate, StepOutput,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,17 @@ pub struct AeroelasticConfig {
     pub e_ac_offset_m: f64,
     pub u_inf_m_s: f64,
     pub dt_s: f64,
+    /// Bending section modulus `W` of the spar at the elastic axis (m^3).
+    ///
+    /// Used only for the reported bending stress `sigma = M / W`. The default
+    /// (`6e-5 m^3`) is a 0.10 m x 0.06 m rectangular box spar:
+    /// `b h^2 / 6 = 0.10 * 0.06^2 / 6`. Set it from the real section.
+    #[serde(default = "default_section_modulus_m3")]
+    pub section_modulus_m3: f64,
+}
+
+pub fn default_section_modulus_m3() -> f64 {
+    6.0e-5
 }
 
 impl Default for AeroelasticConfig {
@@ -39,6 +50,7 @@ impl Default for AeroelasticConfig {
             e_ac_offset_m: 0.08,
             u_inf_m_s: 25.0,
             dt_s: 0.002,
+            section_modulus_m3: default_section_modulus_m3(),
         }
     }
 }
@@ -111,7 +123,12 @@ impl LiveStepper for TwoWayFsiStepper {
         let alpha_eff = self.alpha_rad + (self.h_dot / u) + 0.25 * self.cfg.chord_m * self.alpha_dot / u;
         let cl = 2.0 * std::f64::consts::PI * alpha_eff;
         let lift = q_dyn * s_ref * cl;
-        let moment = lift * self.cfg.e_ac_offset_m - 0.1 * q_dyn * s_ref * self.cfg.chord_m * (self.cfg.chord_m * self.alpha_dot / u);
+        // The 0.1 coefficient is the quasi-steady thin-airfoil pitch-damping moment:
+        //   -0.1 q S c (c alpha_dot / U) = -0.05 rho U c^3 span alpha_dot,
+        // against the textbook per-span result -pi/64 rho U c^3 alpha_dot = -0.0491 ...,
+        // i.e. the same term rounded to one decimal.
+        let moment = lift * self.cfg.e_ac_offset_m
+            - 0.1 * q_dyn * s_ref * self.cfg.chord_m * (self.cfg.chord_m * self.alpha_dot / u);
 
         // Structural restoring + light structural damping
         let rhs_h = -lift - self.cfg.k_h_n_m * self.h_m - 2.0 * self.h_dot;
@@ -130,6 +147,11 @@ impl LiveStepper for TwoWayFsiStepper {
         self.sim_time_s += dt;
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        // Bending stress from the actual section modulus, not a display multiplier.
+        let bending_pa = moment.abs() / self.cfg.section_modulus_m3.max(1e-12);
+        let tip_disp = (self.cfg.chord_m * self.alpha_rad.sin()).abs();
+        let max_disp = self.h_m.abs().max(tip_disp);
+
         Ok(StepOutput {
             step_index: self.step_index,
             sim_time_s: self.sim_time_s,
@@ -139,9 +161,13 @@ impl LiveStepper for TwoWayFsiStepper {
                 sim_time_s: self.sim_time_s,
                 primary_metric: self.alpha_rad.to_degrees(),
                 secondary_metric: self.h_m,
-                residual_or_error: lift,
+                residual_or_error: 0.0,
                 mass_or_energy: 0.5 * self.cfg.k_h_n_m * self.h_m * self.h_m
                     + 0.5 * self.cfg.k_alpha_nm_rad * self.alpha_rad * self.alpha_rad,
+                aux_metric: Some(NamedMonitor {
+                    name: "lift_n".to_string(),
+                    value: lift,
+                }),
                 wall_time_ms: wall_ms,
             },
             field: LiveFieldSnapshot::StructDisplaced {
@@ -150,9 +176,9 @@ impl LiveStepper for TwoWayFsiStepper {
                     [0.0, self.h_m, 0.0],
                     [self.cfg.chord_m, self.h_m - self.cfg.chord_m * self.alpha_rad.sin(), 0.0],
                 ],
-                element_von_mises_pa: vec![(moment.abs() * 1e5).max(1e3)],
-                max_disp_m: self.h_m.abs(),
-                max_vm_pa: (moment.abs() * 1e5).max(1e3),
+                element_von_mises_pa: vec![bending_pa],
+                max_disp_m: max_disp,
+                max_vm_pa: bending_pa,
             },
         })
     }
@@ -175,12 +201,22 @@ impl LiveStepper for TwoWayFsiStepper {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlutterSweepResult {
     pub speeds_m_s: Vec<f64>,
-    pub max_damping_ratio: Vec<f64>,
+    /// Logarithmic amplitude growth over the measurement window
+    /// (`0.5 * ln(E_end / E_0)`), dimensionless. Positive means the response is
+    /// growing, i.e. the speed is on the unstable side of the boundary. This is
+    /// not a damping ratio `zeta`.
+    pub log_amplitude_growth: Vec<f64>,
     pub flutter_or_divergence_speed_m_s: Option<f64>,
     pub analytic_divergence_speed_m_s: f64,
 }
 
 /// Sweeps airspeed to locate the aeroelastic flutter / divergence boundary.
+///
+/// For each speed the 2-DOF section is integrated for 400 steps; the structural
+/// energy at step 50 is compared with the energy at the end. The first speed
+/// whose log amplitude growth exceeds `0.05` is reported as the critical speed.
+/// That threshold is a detection tolerance for the sweep, not a measured
+/// damping ratio.
 pub fn solve_typical_section_flutter(cfg: &AeroelasticConfig, u_max: f64, n_speeds: usize) -> FlutterSweepResult {
     let base = TwoWayFsiStepper::new(cfg.clone(), 0.01);
     let u_div = base.divergence_speed_m_s();
@@ -212,7 +248,7 @@ pub fn solve_typical_section_flutter(cfg: &AeroelasticConfig, u_max: f64, n_spee
 
     FlutterSweepResult {
         speeds_m_s: speeds,
-        max_damping_ratio: growth,
+        log_amplitude_growth: growth,
         flutter_or_divergence_speed_m_s: crit_speed,
         analytic_divergence_speed_m_s: u_div,
     }
@@ -223,8 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_way_fsi_stable_below_divergence_and_unstable_above() {
-        let cfg = AeroelasticConfig::default();
+    fn two_way_fsi_stable_below_divergence_and_unstable_above() {        let cfg = AeroelasticConfig::default();
         let u_div = TwoWayFsiStepper::new(cfg.clone(), 0.01).divergence_speed_m_s();
         assert!(u_div > 40.0 && u_div < 120.0, "u_div={u_div}");
 
@@ -232,5 +267,41 @@ mod tests {
         assert!(sweep.flutter_or_divergence_speed_m_s.is_some());
         let crit = sweep.flutter_or_divergence_speed_m_s.unwrap();
         assert!(crit <= u_div * 1.25 && crit > 10.0, "crit={crit} vs u_div={u_div}");
+    }
+
+    #[test]
+    fn reported_bending_stress_is_moment_over_section_modulus() {
+        let cfg = AeroelasticConfig {
+            section_modulus_m3: 1.0e-4,
+            ..AeroelasticConfig::default()
+        };
+        let alpha0: f64 = 0.01;
+        let mut st = TwoWayFsiStepper::new(cfg.clone(), alpha0);
+        let out = st.step().unwrap();
+
+        // Independent recomputation from the config at step 1 (h_dot = alpha_dot = 0).
+        let q = 0.5 * cfg.rho_kg_m3 * cfg.u_inf_m_s.powi(2);
+        let s = cfg.chord_m * cfg.span_m;
+        let lift = q * s * 2.0 * std::f64::consts::PI * alpha0;
+        let moment = lift * cfg.e_ac_offset_m;
+        let sigma_expected = moment.abs() / cfg.section_modulus_m3;
+
+        let sigma = match &out.field {
+            LiveFieldSnapshot::StructDisplaced { max_vm_pa, .. } => *max_vm_pa,
+            other => panic!("expected StructDisplaced, got {other:?}"),
+        };
+        assert!(
+            (sigma - sigma_expected).abs() <= 1e-9 * sigma_expected.max(1.0),
+            "sigma={sigma} expected={sigma_expected}"
+        );
+        let max_disp = match &out.field {
+            LiveFieldSnapshot::StructDisplaced { max_disp_m, .. } => *max_disp_m,
+            other => panic!("expected StructDisplaced, got {other:?}"),
+        };
+        // The rotation moves the trailing edge, so tip displacement beats the plunge at step 1.
+        assert!(
+            max_disp > cfg.chord_m * (alpha0 * 0.99).sin(),
+            "max_disp={max_disp} must include the pitch contribution"
+        );
     }
 }
