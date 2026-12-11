@@ -70,7 +70,14 @@ pub fn verify_poiseuille_live_steps() -> LiveGateResult {
         if s == 1 {
             mass_0 = out.monitors.mass_or_energy;
         } else {
-            let drift = (out.monitors.mass_or_energy - mass_0).abs() / mass_0.max(1e-12);
+            // A zero starting mass is not a run to measure a drift against, and
+            // the old `.max(1e-12)` turned that case into a huge finite drift whose
+            // size was set by the constant. Report it as undefined-but-fatal.
+            let drift = if mass_0 == 0.0 {
+                f64::INFINITY
+            } else {
+                (out.monitors.mass_or_energy - mass_0).abs() / mass_0
+            };
             max_mass_drift = max_mass_drift.max(drift);
         }
         if s == 1_000 {
@@ -271,7 +278,18 @@ pub fn verify_uvlm_settled_matches_vlm() -> LiveGateResult {
     };
     let cl_err = (last_cl - steady.cl).abs() / steady.cl.abs();
     let cdi_ll = last_cl * last_cl / (std::f64::consts::PI * 6.0 * 0.98);
-    let cdi_err = (last_cdi - cdi_ll).abs() / cdi_ll.max(1e-6);
+    // Near zero lift the lifting-line induced drag is a vanishing denominator, so
+    // the comparison is made on the same absolute band the panel gate uses for a
+    // near-zero `Cl`: below `CDI_RELATIVE_FLOOR` the error is measured in drag
+    // counts, above it in relative terms, and the two meet at the threshold. The
+    // old `/ cdi_ll.max(1e-6)` made any small lift an automatic failure with an
+    // error whose size came from the constant.
+    const CDI_RELATIVE_FLOOR: f64 = 1.0e-4;
+    let cdi_err = if cdi_ll >= CDI_RELATIVE_FLOOR {
+        (last_cdi - cdi_ll).abs() / cdi_ll
+    } else {
+        (last_cdi - cdi_ll).abs() / CDI_RELATIVE_FLOOR
+    };
     let wall_per_step = total_wall_ms / 45.0;
 
     LiveGateResult {
