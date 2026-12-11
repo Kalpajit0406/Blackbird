@@ -1388,13 +1388,32 @@ enum EndCap {
 /// Every ring must have the same point count. Side faces join ring
 /// `i` to ring `i + 1`; the two end caps follow `start` and `end`.
 fn loft(rings: &[Vec<[f64; 3]>], start: EndCap, end: EndCap) -> RawMesh {
+    // The ring length comes from the first ring, and every ring is indexed by
+    // that same count. A ring of a different length therefore read the next
+    // ring's vertices instead of its own: the triangles stayed in range, so
+    // the validation could not see it, and the body came out skewed. Ring
+    // counts are constant within a builder, so a mismatch is a builder bug —
+    // returned as an empty mesh with the reason in `notes`, which validation
+    // reports as "zero vertices or triangles" plus that note.
+    let n = rings.first().map(|r| r.len()).unwrap_or(0);
+    for (i, ring) in rings.iter().enumerate() {
+        if ring.len() != n {
+            return RawMesh {
+                vertices: Vec::new(),
+                triangles: Vec::new(),
+                notes: vec![format!(
+                    "loft refused: ring {i} has {} points but ring 0 has {n}; every ring of a                      loft must share one section count",
+                    ring.len()
+                )],
+            };
+        }
+    }
     let mut vertices: Vec<[f64; 3]> = Vec::new();
     let mut ring_start: Vec<usize> = Vec::with_capacity(rings.len());
     for ring in rings {
         ring_start.push(vertices.len());
         vertices.extend_from_slice(ring);
     }
-    let n = rings.first().map(|r| r.len()).unwrap_or(0);
     let mut triangles: Vec<[usize; 3]> = Vec::new();
     for i in 0..rings.len().saturating_sub(1) {
         let (a0, b0) = (ring_start[i], ring_start[i + 1]);
@@ -1740,6 +1759,29 @@ fn compute_signed_volume_and_com(vertices: &[[f64; 3]], triangles: &[[usize; 3]]
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_loft_of_mismatched_rings_is_refused_instead_of_welded() {
+        // Two rings with different section counts cannot be lofted: the second
+        // is indexed by the first ring's length, so its "missing" points were
+        // read from the ring start that follows, and the resulting triangles
+        // were in range but connected the wrong vertices. The loft now returns
+        // an empty mesh with the reason, which validation refuses.
+        let ring_a = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let ring_b = vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        let raw = loft(&[ring_a.clone(), ring_b], EndCap::Fan, EndCap::Fan);
+        assert!(raw.vertices.is_empty(), "a mismatched loft must build nothing");
+        assert!(raw.triangles.is_empty());
+        assert_eq!(raw.notes.len(), 1, "{:?}", raw.notes);
+        assert!(raw.notes[0].contains("ring 1 has 3 points"), "{}", raw.notes[0]);
+        assert!(raw.notes[0].contains("ring 0 has 4"), "{}", raw.notes[0]);
+
+        // Equal rings still loft, and give 4 quad strips per gap plus the caps.
+        let raw = loft(&[ring_a.clone(), ring_a], EndCap::Fan, EndCap::Fan);
+        assert_eq!(raw.vertices.len(), 8);
+        assert_eq!(raw.triangles.len(), 4 * 2 + 2 + 2);
+    }
+
     use super::*;
     use std::fs::File;
     use stl_io::{Triangle, Vertex};
