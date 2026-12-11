@@ -28,22 +28,25 @@ use blackbird_solvers::{
     run_airfoil_gates, run_canonical_verification, run_demo_suite, run_scene_verification,
     DemoSuiteResult, ProgressEvent,
 };
-use blackbird_structures::{list_materials, run_structures_verification, MaterialRecord};
+use blackbird_structures::{
+    list_materials, run_structures_verification, MaterialRecord, StressStrainCurve,
+};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::gizmo::{
     GIZMO_PICK_RADIUS, GIZMO_SIZE, StandardView, apply_snap, pick_view, project_to_gizmo,
     projected_axis_ends,
 };
 use blackbird_ui::mesh_field::{
-    ColorMap, DisplaySnapshot, PickHit, PickQuantity, ScalarRange, build_display_snapshot,
-    build_live_snapshot, build_triangle_mesh_snapshot, pick_mesh,
+    ColorMap, DisplaySnapshot, PickHit, PickQuantity, ScalarRange, WingDisplay, build_display_snapshot,
+    DEFAULT_DISPLACEMENT_EXAGGERATION, build_live_snapshot, build_triangle_mesh_snapshot,
+    colour_bar_ticks, map_scalar, pick_mesh,
 };
 use blackbird_ui::measures::{MeasuredValue, rel_err};
 use blackbird_ui::run_file::{
     MatchedScene, SavedRun, case_tree_lines, find_scene_by_hash, load_run_file,
     resolve_airfoil, scene_lines,
 };
-use blackbird_ui::viewport::{ViewportCallback, ViewportRenderResources};
+use blackbird_ui::viewport::{Lighting, ViewportCallback, ViewportRenderResources};
 use eframe::egui;
 
 
@@ -212,6 +215,79 @@ fn xfoil_reference_for_run(
     None
 }
 
+/// Draw the 3D scalar field's colour bar: a vertical ramp with tick labels.
+///
+/// The view used to print `Scale [Cp]: -1.500 .. 1.000` from a fixed window,
+/// so the number beside the model had no relation to the colours on it. This
+/// paints the ramp the surface is actually coloured with, between the run's own
+/// minimum and maximum, and labels ticks (including zero when the range
+/// straddles it, because a diverging ramp's neutral value is Cp = 0).
+fn colour_bar(ui: &mut egui::Ui, cmap: ColorMap, range: &ScalarRange) {
+    const BAR_H: f32 = 132.0;
+    const BAR_W: f32 = 16.0;
+    const TEXT_W: f32 = 74.0;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(BAR_W + TEXT_W, BAR_H + 18.0),
+        egui::Sense::hover(),
+    );
+    let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 16.0), egui::vec2(BAR_W, BAR_H));
+    let painter = ui.painter();
+    let steps = 44;
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        let c = map_scalar(t0, cmap);
+        let colour = egui::Color32::from_rgb(
+            (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+        );
+        let y_lo = bar.bottom() - t0 * BAR_H;
+        let y_hi = bar.bottom() - t1 * BAR_H;
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(bar.left(), y_hi),
+                egui::pos2(bar.right(), y_lo),
+            ),
+            0.0,
+            colour,
+        );
+    }
+    painter.rect_stroke(
+        bar,
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        egui::pos2(bar.left(), rect.top()),
+        egui::Align2::LEFT_TOP,
+        &range.label,
+        egui::FontId::proportional(12.0),
+        egui::Color32::LIGHT_GRAY,
+    );
+    let span = range.max_val - range.min_val;
+    for v in colour_bar_ticks(range.min_val, range.max_val, 5) {
+        let t = if span.abs() < 1.0e-12 {
+            0.5
+        } else {
+            ((v - range.min_val) / span).clamp(0.0, 1.0)
+        };
+        let y = bar.bottom() - t * BAR_H;
+        painter.line_segment(
+            [egui::pos2(bar.right(), y), egui::pos2(bar.right() + 4.0, y)],
+            egui::Stroke::new(1.0, egui::Color32::from_gray(140)),
+        );
+        painter.text(
+            egui::pos2(bar.right() + 6.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("{v:.3}"),
+            egui::FontId::monospace(11.0),
+            egui::Color32::LIGHT_GRAY,
+        );
+    }
+}
+
 /// One-line stiffness summary for a material row: `E` for isotropic,
 /// `E1`/`E2` for orthotropic.
 fn material_stiffness_line(rec: &MaterialRecord) -> String {
@@ -271,22 +347,54 @@ fn first_flight_scene() -> CaseScene {
         .expect("first-flight template must parse")
 }
 
+/// Span and panel count for the 2D-to-3D wing display.
+///
+/// A panel or VLM run solves a section, and the view extrudes that section
+/// across a span so the pressure field can be seen in 3D. The span used to be
+/// a hardcoded 2 m over 12 panels whichever scene was open, which drew a wing
+/// that was not the model. When the scene carries an aircraft assembly, its
+/// wing numbers are used; a scene with no assembly says so in the view note.
+fn display_wing_size(scene: &CaseScene) -> (f32, usize) {
+    /// Panels for a span: one per `DISPLAY_SPAN_SEGMENT_M`, within the mesher's
+    /// range. A solver panel count is the wrong number here — the trainer's
+    /// 9 VLM panels across 10 m rendered as nine 1.1 m strips.
+    fn panels_for(span_m: f32) -> usize {
+        let n = (span_m / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round();
+        (n.max(4.0) as usize).clamp(4, blackbird_ui::mesh_field::MAX_DISPLAY_SPAN_PANELS)
+    }
+    if let Some(ac) = &scene.aircraft {
+        if let Some(wing) = ac.first_wing() {
+            if let blackbird_core::aircraft::ComponentParams::Wing { span_m, .. } = &wing.params
+            {
+                if span_m.is_finite() && *span_m > 0.0 {
+                    let span = *span_m as f32;
+                    return (span, panels_for(span));
+                }
+            }
+        }
+    }
+    // No assembly: a 2 m section is a display aid, labelled as one below.
+    (2.0, panels_for(2.0))
+}
+
 /// Builds the display mesh for the first-flight scene from its saved
-/// geometry. It shows no pressure colour (Cp = 0 everywhere). This
-/// path renders geometry only and writes no receipt.
-fn first_flight_snapshot() -> (Arc<DisplaySnapshot>, CaseScene) {
+/// geometry. The scene carries no solved pressure field, so the surface is
+/// drawn at the ramp's neutral colour and the returned range says so rather
+/// than quoting a made-up Cp window. This path renders geometry only and
+/// writes no receipt.
+fn first_flight_snapshot(colormap: ColorMap) -> (Arc<DisplaySnapshot>, CaseScene, ScalarRange) {
     let scene = first_flight_scene();
     let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
-    let snap = Arc::new(build_display_snapshot(
+    let (span_m, panels) = display_wing_size(&scene);
+    let (snap, range) = build_display_snapshot(
         1,
         &foil,
         &[],
         scene.operating_point.angle_of_attack_deg,
         0.0,
-        2.0,
-        12,
-    ));
-    (snap, scene)
+        WingDisplay::new(span_m, panels, colormap),
+    );
+    (Arc::new(snap), scene, range)
 }
 
 /// Which project dialog is open, if any. No file picker dependency:
@@ -489,28 +597,43 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
         VerifyGroup::Tier => match probe_gpu() {
             Ok(report) => {
                 let value = verify_tier(&report);
-                let passed = value["all_passed"].as_bool().unwrap_or(false);
                 let banner = value["banner"].as_str().unwrap_or("").to_string();
+                // A report with no boolean verdict is not "not all passed":
+                // it means the tier probe's own output stopped carrying
+                // `all_passed`, which is a different fault and is named.
+                match value["all_passed"].as_bool() {
+                    Some(true) => (TestStatus::Passed, format!("banner: {banner}")),
+                    Some(false) => (
+                        TestStatus::Failed,
+                        format!("banner: {banner} — a tier check failed"),
+                    ),
+                    None => (
+                        TestStatus::Failed,
+                        "the tier report carried no all_passed verdict".to_string(),
+                    ),
+                }
+            }
+            Err(e) => (TestStatus::Failed, format!("GPU probe failed: {e}")),
+        },
+        VerifyGroup::GpuLbmBench => match run_lbm_gpu_bench(32, 32, 32, 5) {
+            Ok(b) => {
+                // A throughput of zero is a bench that moved no data. The old
+                // `>= 0.0` marked it passed, so the one number that proves the
+                // bench did nothing was the number that let it through.
+                let passed = b.mlups.is_finite() && b.mlups > 0.0;
                 (
                     if passed {
                         TestStatus::Passed
                     } else {
                         TestStatus::Failed
                     },
-                    format!("banner: {banner}"),
+                    if passed {
+                        format!("MLUPS {:.1}", b.mlups)
+                    } else {
+                        format!("MLUPS {:.1} — the bench reported no throughput", b.mlups)
+                    },
                 )
             }
-            Err(e) => (TestStatus::Failed, format!("GPU probe failed: {e}")),
-        },
-        VerifyGroup::GpuLbmBench => match run_lbm_gpu_bench(32, 32, 32, 5) {
-            Ok(b) => (
-                if b.mlups.is_finite() && b.mlups >= 0.0 {
-                    TestStatus::Passed
-                } else {
-                    TestStatus::Failed
-                },
-                format!("MLUPS {:.1}", b.mlups),
-            ),
             Err(blackbird_gpu::GpuError::NoAdapter) => {
                 (TestStatus::Skipped, "skipped — no adapter".to_string())
             }
@@ -598,6 +721,11 @@ struct BlackbirdApp {
     flat_shading: bool,
     clip_enabled: bool,
     clip_z: f32,
+    /// Deflection exaggeration for the structural display. 1.0 is true scale;
+    /// the colour-bar label always prints the factor in force.
+    displacement_exaggeration: f32,
+    /// Sun and sky lighting for the 3D view (one state, one upload).
+    lighting: Lighting,
     colormap: ColorMap,
     scalar_range: ScalarRange,
     show_contour: bool,
@@ -725,7 +853,7 @@ impl BlackbirdApp {
             .join("project.blackbird.json")
             .display()
             .to_string();
-        let (snap, demo_scene) = first_flight_snapshot();
+        let (snap, demo_scene, demo_range) = first_flight_snapshot(colormap);
         let mut app = Self {
             run: None,
             matched_scene: None,
@@ -742,12 +870,10 @@ impl BlackbirdApp {
             flat_shading: false,
             clip_enabled: false,
             clip_z: 0.0,
+            displacement_exaggeration: DEFAULT_DISPLACEMENT_EXAGGERATION,
+            lighting: Lighting::default(),
             colormap,
-            scalar_range: ScalarRange {
-                label: "Cp".to_string(),
-                min_val: -1.5,
-                max_val: 1.0,
-            },
+            scalar_range: demo_range,
             show_contour: true,
             snapshot: snap,
             logs: vec!["Opened Blackbird viewport. No run file open; showing the first-flight scene (display mesh only, no solve).".to_string()],
@@ -890,17 +1016,19 @@ impl BlackbirdApp {
                 if let Ok(foil) = resolve_airfoil(&scene, path.parent().unwrap_or(Path::new("."))) {
                     self.snapshot_version += 1;
                     let alpha = scene.operating_point.angle_of_attack_deg;
-                    let snap = Arc::new(build_display_snapshot(
+                    let (span_m, panels) = display_wing_size(&scene);
+                    let (snap, range) = build_display_snapshot(
                         self.snapshot_version,
                         &foil,
                         &[],
                         alpha,
                         0.0,
-                        2.0,
-                        12,
-                    ));
+                        WingDisplay::new(span_m, panels, self.colormap),
+                    );
+                    let snap = Arc::new(snap);
                     self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
                     self.snapshot = snap;
+                    self.scalar_range = range;
                     self.geometry_is_demo = false;
                 }
                 self.apply_ui_state(&project.ui_state);
@@ -1075,6 +1203,40 @@ impl BlackbirdApp {
                         }
                         None => {
                             ui.label("S-N curve: none");
+                        }
+                    }
+                    ui.separator();
+                    // The engineering stress-strain curve, fitted with
+                    // Ramberg-Osgood from this record's own E, yield and
+                    // ultimate numbers. A material without an isotropic
+                    // strength block (the composite) has no single uniaxial
+                    // curve and says so instead of drawing a straight line.
+                    match StressStrainCurve::from_material(rec, 160) {
+                        Ok(curve) => {
+                            let cfg = blackbird_ui::styled_plot::StyledPlotConfig {
+                                height: 260.0,
+                                ..Default::default()
+                            };
+                            blackbird_ui::styled_plot::stress_strain_plot(
+                                ui,
+                                "materials_stress_strain",
+                                &curve,
+                                &rec.name,
+                                &cfg,
+                            );
+                            ui.label(format!(
+                                "Ramberg-Osgood fit: n = {:.4}, K = {} | model peak is \
+                                 {:.1e} relative from the catalogue ultimate",
+                                curve.n,
+                                blackbird_ui::styled_plot::format_si(curve.k_pa, "Pa"),
+                                curve.fit_residual.abs()
+                            ));
+                        }
+                        Err(err) => {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_YELLOW,
+                                format!("No uniaxial stress-strain curve: {err}"),
+                            );
                         }
                     }
                 }
@@ -1253,23 +1415,20 @@ impl BlackbirdApp {
                             run.cp_surface.iter().map(|p| (p.x, p.cp)).collect();
                         let alpha = run.alpha_deg.unwrap_or(0.0);
                         let cl = run.receipt.headline_coefficients.cl;
-                        let snap = Arc::new(build_display_snapshot(
+                        let (span_m, panels) = display_wing_size(&scene);
+                        let (snap, range) = build_display_snapshot(
                             self.snapshot_version,
                             &foil,
                             &cp_pairs,
                             alpha,
                             cl,
-                            2.0,
-                            12,
-                        ));
+                            WingDisplay::new(span_m, panels, self.colormap),
+                        );
+                        let snap = Arc::new(snap);
                         let n = run.cp_surface.len();
                         self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
                         self.snapshot = snap;
-                        self.scalar_range = ScalarRange {
-                            label: "Cp".to_string(),
-                            min_val: -1.5,
-                            max_val: 1.0,
-                        };
+                        self.scalar_range = range;
                         built_run_geometry = true;
                         if n > 0 {
                             format!(
@@ -1293,17 +1452,13 @@ impl BlackbirdApp {
             // geometry of an earlier run. The panel says in plain
             // words that this geometry is not part of this run.
             self.snapshot_version += 1;
-            let (mut snap, _) = first_flight_snapshot();
+            let (mut snap, _, range) = first_flight_snapshot(self.colormap);
             if let Some(s) = Arc::get_mut(&mut snap) {
                 s.version = self.snapshot_version;
             }
             self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
             self.snapshot = snap;
-            self.scalar_range = ScalarRange {
-                label: "Cp".to_string(),
-                min_val: -1.5,
-                max_val: 1.0,
-            };
+            self.scalar_range = range;
         }
         self.geometry_is_demo = !built_run_geometry;
         self.logs.push(geometry_note);
@@ -1926,7 +2081,12 @@ impl eframe::App for BlackbirdApp {
                 // run stops the live solver. So a live frame always
                 // owns the 3D view while it runs.
                 self.snapshot_version += 1;
-                let (snap, range) = build_live_snapshot(self.snapshot_version, &f, self.colormap);
+                let (snap, range) = build_live_snapshot(
+                    self.snapshot_version,
+                    &f,
+                    self.colormap,
+                    self.displacement_exaggeration,
+                );
                 if self.live_frame_needs_camera {
                     self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
                     self.live_frame_needs_camera = false;
@@ -2267,11 +2427,51 @@ impl eframe::App for BlackbirdApp {
             ui.checkbox(&mut self.show_streamlines, "Streamlines / Wake / Vectors");
             ui.checkbox(&mut self.show_slice, "Mid-span slice");
             ui.checkbox(&mut self.show_wireframe, "Wireframe");
+            if self.show_wireframe {
+                if let Some(note) = self.snapshot.wireframe_note() {
+                    // A truncated wireframe must say so: edges silently missing
+                    // make a coarse mesh look clean.
+                    ui.label(
+                        egui::RichText::new(note)
+                            .small()
+                            .color(egui::Color32::from_rgb(217, 184, 77)),
+                    );
+                }
+            }
             ui.checkbox(&mut self.flat_shading, "Flat shading");
             ui.checkbox(&mut self.clip_enabled, "Section clip (z > z_clip)");
             if self.clip_enabled {
                 ui.add(egui::Slider::new(&mut self.clip_z, -2.5..=2.5).text("z_clip (m)"));
             }
+            // Structural deflection is drawn at true scale unless the viewer
+            // asks otherwise; the label under the ramp states the factor.
+            ui.add(
+                egui::Slider::new(&mut self.displacement_exaggeration, 1.0..=500.0)
+                    .logarithmic(true)
+                    .text("Deflection exaggeration (x)"),
+            );
+            // One sun, one sky. The direction is a real azimuth/elevation pair
+            // rather than a vector literal, and the shadow frustum is fitted to
+            // the model in `viewport.rs`, so moving the light is instant.
+            ui.collapsing("Lighting", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.lighting.sun_azimuth_deg, 0.0..=360.0)
+                        .text("sun azimuth (deg)"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.lighting.sun_elevation_deg, -10.0..=90.0)
+                        .text("sun elevation (deg)"),
+                );
+                ui.add(egui::Slider::new(&mut self.lighting.sun_intensity, 0.0..=12.0).text("sun"));
+                ui.add(
+                    egui::Slider::new(&mut self.lighting.env_intensity, 0.0..=3.0).text("sky"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.lighting.shadow_strength, 0.0..=1.0)
+                        .text("shadow"),
+                );
+                ui.checkbox(&mut self.lighting.pbr_enabled, "Material shading (PBR)");
+            });
             egui::ComboBox::from_id_salt("colormap_combo")
                 .selected_text(self.colormap.name())
                 .show_ui(ui, |ui| {
@@ -2279,10 +2479,7 @@ impl eframe::App for BlackbirdApp {
                         ui.selectable_value(&mut self.colormap, cm, cm.name());
                     }
                 });
-            ui.label(format!(
-                "Scale [{}]: {:.3} .. {:.3}",
-                self.scalar_range.label, self.scalar_range.min_val, self.scalar_range.max_val
-            ));
+            colour_bar(ui, self.colormap, &self.scalar_range);
             ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
             if ui.button("Frame Model (F)").clicked() {
                 self.camera.frame_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
@@ -2294,31 +2491,66 @@ impl eframe::App for BlackbirdApp {
             }
         });
 
-        egui::Panel::bottom("results_panel").default_size(180.0).show(ui, |ui| {
+        egui::Panel::bottom("results_panel").default_size(260.0).show(ui, |ui| {
             ui.columns(2, |cols| {
                 cols[0].heading("Saved run: Cp");
                 if self.show_contour {
                     match &self.run {
                         Some(run) if !run.cp_surface.is_empty() => {
-                            let pts: Vec<(f64, f64)> =
-                                run.cp_surface.iter().map(|p| (p.x, p.cp)).collect();
-                            blackbird_ui::styled_plot::styled_line_plot(
+                            // Panel Cp is stored in Selig order, so one
+                            // polyline through it draws a hairpin. Split at
+                            // the leading edge and draw the two surfaces.
+                            let (upper, lower, split) =
+                                blackbird_ui::run_file::split_cp_surfaces(&run.cp_surface);
+                            let mut series = Vec::new();
+                            if split {
+                                series.push(blackbird_ui::styled_plot::StyledSeries::solid(
+                                    "upper surface",
+                                    upper,
+                                    blackbird_ui::styled_plot::STYLED_LINE,
+                                ));
+                                series.push(blackbird_ui::styled_plot::StyledSeries::solid(
+                                    "lower surface",
+                                    lower,
+                                    blackbird_ui::styled_plot::STYLED_SECOND,
+                                ));
+                            } else {
+                                series.push(blackbird_ui::styled_plot::StyledSeries::solid(
+                                    "Cp",
+                                    upper,
+                                    blackbird_ui::styled_plot::STYLED_LINE,
+                                ));
+                            }
+                            let mut cfg =
+                                blackbird_ui::styled_plot::StyledPlotConfig {
+                                    height: 210.0,
+                                    show_peak: false,
+                                    ..Default::default()
+                                };
+                            cfg.include_zero_y = false;
+                            blackbird_ui::styled_plot::styled_multi_line_plot(
                                 &mut cols[0],
                                 "cp_plot",
-                                "Cp",
-                                &pts,
-                                "x (m)",
+                                &series,
+                                "x/c from the leading edge (m)",
                                 "Cp (-)",
-                                &blackbird_ui::styled_plot::StyledPlotConfig { height: 135.0, ..Default::default() },
+                                &cfg,
                             );
                             // No Cp reference curve exists in any stored
                             // table (they hold Cl/Cd points only), so no
                             // reference curve is drawn here; Cl/Cd are
                             // checked against XFoil in Results.
-                            cols[0].label(format!(
-                                "Cp from saved run ({} points). No stored Cp reference curve exists — Cl/Cd are checked against XFoil in Results.",
-                                run.cp_surface.len()
-                            ));
+                            cols[0].label(if split {
+                                format!(
+                                    "Cp from saved run ({} points, upper and lower surface). No stored Cp reference curve exists — Cl/Cd are checked against XFoil in Results.",
+                                    run.cp_surface.len()
+                                )
+                            } else {
+                                format!(
+                                    "Cp from saved run ({} points; the two halves are indistinguishable, so one line is drawn). No stored Cp reference curve exists — Cl/Cd are checked against XFoil in Results.",
+                                    run.cp_surface.len()
+                                )
+                            });
                         }
                         Some(_) => {
                             cols[0].label("No saved surface data in this run (panel runs only).");
@@ -2407,6 +2639,7 @@ impl eframe::App for BlackbirdApp {
                     camera: self.camera,
                     aspect,
                     snapshot: self.snapshot.clone(),
+                    lighting: self.lighting,
                     show_streamlines: self.show_streamlines,
                     show_slice: self.show_slice,
                     show_wireframe: self.show_wireframe,
@@ -2671,7 +2904,7 @@ fn main() -> eframe::Result<()> {
 /// mode-exclusivity test.
 #[cfg(test)]
 fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> BlackbirdApp {
-    let (snap, demo_scene) = first_flight_snapshot();
+    let (snap, demo_scene, demo_range) = first_flight_snapshot(ColorMap::Viridis);
     let mut app = BlackbirdApp {
         run: None,
         matched_scene: None,
@@ -2688,12 +2921,10 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         flat_shading: false,
         clip_enabled: false,
         clip_z: 0.0,
+        displacement_exaggeration: DEFAULT_DISPLACEMENT_EXAGGERATION,
+        lighting: Lighting::default(),
         colormap: ColorMap::Viridis,
-        scalar_range: ScalarRange {
-            label: "Cp".to_string(),
-            min_val: -1.5,
-            max_val: 1.0,
-        },
+        scalar_range: demo_range,
         show_contour: true,
         snapshot: snap,
         logs: Vec::new(),
@@ -3078,6 +3309,95 @@ fn probe_log(
         });
     let parent = probe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     parent.join(format!("ui_{step}.png"))
+}
+
+#[cfg(test)]
+mod aircraft_geometry_tests {
+    use super::*;
+
+    fn scene_with(json: &str) -> CaseScene {
+        serde_json::from_str(json).expect("scene parses")
+    }
+
+    #[test]
+    fn the_display_wing_span_comes_from_the_scene_assembly() {
+        // No assembly: the documented 2 m display aid, tessellated by span.
+        let bare = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"bare",
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1e6}}"#,
+        );
+        let (span, panels) = display_wing_size(&bare);
+        assert!((span - 2.0).abs() < 1.0e-6, "span {span}");
+        assert_eq!(
+            panels,
+            (2.0_f32 / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round() as usize
+        );
+
+        // With an assembly the wing's own span is used, so the 3D view is the
+        // model rather than a fixed sheet.
+        let with_wing = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"wing",
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1e6},
+                "aircraft":{"name":"trainer","components":[
+                  {"name":"main_wing","kind":"wing","params":{
+                     "kind":"wing","span_m":16.0,"root_chord_m":1.5,"tip_chord_m":1.0,
+                     "thickness_ratio":0.12,"span_stations":18,"chord_points":24}}]}}"#,
+        );
+        let (span, panels) = display_wing_size(&with_wing);
+        assert!((span - 16.0).abs() < 1.0e-6, "span {span}");
+        assert_eq!(
+            panels,
+            (16.0_f32 / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round() as usize
+        );
+    }
+
+    #[test]
+    fn the_display_resolution_follows_the_span_not_the_solver_panel_count() {
+        // The trainer solves nine VLM panels across 10 m. Those panels are a
+        // solver count, and drawing them as the display's span segments gave
+        // nine 1.11 m strips — the faceted wing. The display now targets a
+        // segment length instead, so two wings with very different panel
+        // counts come out equally smooth and the same size comes out the same.
+        let make = |stations: usize, span_m: f64| {
+            let json = format!(
+                r#"{{"schema_version":"0.1.0","case_name":"w",
+                    "operating_point":{{"angle_of_attack_deg":4.0,"reynolds_number":1e6}},
+                    "aircraft":{{"name":"n","components":[
+                      {{"name":"main_wing","kind":"wing","params":{{
+                         "kind":"wing","span_m":{span_m},"root_chord_m":1.5,"tip_chord_m":1.0,
+                         "thickness_ratio":0.12,"span_stations":{stations},"chord_points":24}}}}]}}}}"#
+            );
+            display_wing_size(&scene_with(&json)).1
+        };
+        let coarse_panels = make(9, 10.0);
+        let fine_panels = make(80, 10.0);
+        assert_eq!(
+            coarse_panels, fine_panels,
+            "the display resolution must not follow the solver's panel count"
+        );
+        let segment = 10.0 / coarse_panels as f32;
+        assert!(
+            (segment - blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).abs() < 0.01,
+            "segment {segment} m"
+        );
+        // A 300 mm model gets about the same segment length, not 32 panels.
+        let tiny = make(9, 0.30);
+        assert!(tiny >= 4);
+    }
+
+    #[test]
+    fn an_absurd_span_is_capped_to_what_the_mesher_accepts() {
+        let scene = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"huge",
+                "operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1e6},
+                "aircraft":{"name":"huge","components":[
+                  {"name":"w","kind":"wing","params":{
+                     "kind":"wing","span_m":5000.0,"root_chord_m":1.0,"tip_chord_m":1.0,
+                     "thickness_ratio":0.12,"span_stations":9,"chord_points":12}}]}}"#,
+        );
+        let (_, panels) = display_wing_size(&scene);
+        assert_eq!(panels, blackbird_ui::mesh_field::MAX_DISPLAY_SPAN_PANELS);
+    }
 }
 
 #[cfg(test)]
