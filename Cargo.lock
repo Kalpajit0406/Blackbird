@@ -517,6 +517,7 @@ dependencies = [
  "egui-wgpu",
  "egui_plot",
  "glam 0.34.3",
+ "naga 31.0.1",
  "serde",
  "serde_json",
 ]
