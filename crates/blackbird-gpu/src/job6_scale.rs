@@ -15,17 +15,24 @@ use crate::{GpuError, probe_gpu};
 /// The budget `validate_lattice_budget` builds from the live probe.
 pub fn live_budget() -> VramBudget {
     match probe_gpu() {
-        Ok(rep) => match rep.chosen_tier {
-            HardwareTier::DiscreteGpu => VramBudget::default(),
-            HardwareTier::IntegratedGpu => {
-                VramBudget::for_integrated_gpu(rep.os_pool_mb, rep.max_storage_buffer_binding_size_bytes)
-            }
-            HardwareTier::SoftwareFallback => {
-                VramBudget::for_software_fallback(rep.max_storage_buffer_binding_size_bytes)
-            }
-            HardwareTier::CpuFallback => VramBudget::for_cpu_fallback(rep.os_pool_mb),
-        },
+        Ok(rep) => budget_from_report(&rep),
         Err(_) => VramBudget::default(),
+    }
+}
+
+/// Budget for an already-taken probe, so a caller that needs the adapter
+/// facts too does not enumerate adapters twice (and cannot pair a live budget
+/// with a different probe's adapter name).
+pub fn budget_from_report(rep: &crate::GpuAdapterReport) -> VramBudget {
+    match rep.chosen_tier {
+        HardwareTier::DiscreteGpu => VramBudget::default(),
+        HardwareTier::IntegratedGpu => {
+            VramBudget::for_integrated_gpu(rep.os_pool_mb, rep.max_storage_buffer_binding_size_bytes)
+        }
+        HardwareTier::SoftwareFallback => {
+            VramBudget::for_software_fallback(rep.max_storage_buffer_binding_size_bytes)
+        }
+        HardwareTier::CpuFallback => VramBudget::for_cpu_fallback(rep.os_pool_mb),
     }
 }
 
@@ -38,20 +45,22 @@ pub struct LiveBudgetInfo {
 }
 
 pub fn live_budget_info() -> LiveBudgetInfo {
-    let budget = live_budget();
     match probe_gpu() {
         Ok(rep) => LiveBudgetInfo {
             adapter_name: rep.name.clone(),
             tier: rep.chosen_tier,
             supports_f16: rep.supports_f16,
-            budget,
+            budget: budget_from_report(&rep),
         },
-        Err(_) => LiveBudgetInfo {
-            adapter_name: "none (default budget)".to_string(),
-            tier: budget.tier,
-            supports_f16: false,
-            budget,
-        },
+        Err(_) => {
+            let budget = VramBudget::default();
+            LiveBudgetInfo {
+                adapter_name: "none (default budget)".to_string(),
+                tier: budget.tier,
+                supports_f16: false,
+                budget,
+            }
+        }
     }
 }
 
@@ -132,12 +141,22 @@ mod tests {
     #[test]
     fn refusal_512_fp16_suggests_largest_cubic() {
         let (refused, suggested, _msg) = refusal_probe_512(55);
-        let expect = VramBudget::default().largest_fitting_cubic(55);
         // Live budget may be an iGPU/software budget on other machines;
         // the suggested dim must still match that budget's arithmetic.
         let live_expect = live_budget().largest_fitting_cubic(55);
         assert!(refused);
         assert_eq!(suggested, Some(live_expect));
-        let _ = expect;
+    }
+
+    /// The report and the arithmetic must come from the same probe: a budget
+    /// built for one adapter and labelled with another is a silent lie.
+    #[test]
+    fn budget_from_report_matches_live_budget() {
+        let info = live_budget_info();
+        if info.adapter_name.starts_with("none") {
+            assert!(matches!(info.tier, HardwareTier::DiscreteGpu));
+        }
+        assert_eq!(info.budget.tier, info.tier);
+        assert_eq!(info.budget.limit_bytes(), live_budget().limit_bytes());
     }
 }
