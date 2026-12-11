@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The systemd unit `deploy/systemd/blackbird-d.service` names this binary, so it
+# must exist. The build puts it at `target/release/blackbird-d`.
+[[bin]]
+name = "blackbird-d"
+path = "src/main.rs"
+
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
 blackbird-gpu = { path = "../blackbird-gpu" }
