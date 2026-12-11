@@ -2,73 +2,139 @@
 //! (rows 30-32), pure functions with no egui code. The Workbench
 //! window shows the report text and pushes meshes into the 3D view.
 //!
-//! Q window: builds a steady 2D channel field, computes Q, extracts
-//! the Q isosurface with marching cubes, and returns the mesh for the
-//! 3D view plus the counts. This closes row 29: a Q window exists,
-//! with the surface shown in the viewport.
+//! Q window: runs the live `Re = 100` cylinder LBM stepper (Phase L1) to
+//! shedding onset, takes the solved 2D velocity slice, uses its
+//! Q-criterion field, and extracts the iso-surface for the 3D view.
+//! The Q field is therefore the Q of an actual solved flow, not of an
+//! analytic sketch; the report names the grid, the step count and the
+//! adapter so the provenance is visible.
 //!
 //! Cluster window: multi-GPU slab run over the adapter inventory
-//! (row 31), the stats of the run (row 30 overlay data), and CGNS
-//! export text for a cell field (row 32). CGNS here is the ADF
-//! (ASCII) node form: a public, documented text layout, written and
-//! parsed back by this module. It is not the binary HDF5 CGNS.
+//! (row 31), the stats of the run (row 30 overlay data), and a text
+//! field dump for a cell field (row 32). That dump is the ADF-style
+//! ASCII node sketch documented on `export_cgns_adf`; it is not a
+//! conforming CGNS file.
 
 use blackbird_gpu::marching_cubes_mesh;
 use blackbird_gpu::run_lbm_case_checkpointed;
 use blackbird_gpu::LbmCase;
+use blackbird_live::cylinder::CylinderLiveStepper;
+use blackbird_live::{LiveFieldSnapshot, LiveStepper};
 
 /// Q window result: report text plus the iso mesh for the 3D view.
 pub type WindowAction =
     (String, Option<(Vec<[f64; 3]>, Vec<[usize; 3]>, Option<Vec<f64>>, String)>);
 
-/// Build a 2D shear-layer velocity field, compute Q, extract the
-/// isosurface, and return the report plus mesh.
+/// Grid, substep count and frame budget for the Q window's cylinder run.
+/// Smaller than the L1 verification grid so a UI click stays quick; the
+/// physics is the same stepper.
+const Q_NX: usize = 192;
+const Q_NY: usize = 128;
+const Q_SUBSTEPS: usize = 30;
+const Q_FRAMES: usize = 160;
+/// Iso level as a fraction of the peak Q in the solved field.
+const Q_ISO_FRACTION: f64 = 0.25;
+
+/// Run the live cylinder stepper, compute Q on the solved slice, extract
+/// the iso-surface, and return the report plus mesh.
+///
+/// Returns a report-only result (no mesh) when the stepper cannot start or
+/// when the solved field has no positive Q peak; nothing is invented to
+/// fill the gap.
 pub fn run_q_window() -> WindowAction {
-    let (nx, ny, nz) = (48usize, 32usize, 8usize);
-    // Steady field: Poiseuille-like ux with a vortex pair wake look:
-    // ux peaks mid-channel; uy from a streamfunction pulse.
-    let mut ux = vec![0.0_f64; nx * ny * nz];
-    let mut uy = vec![0.0_f64; nx * ny * nz];
-    for z in 0..nz {
-        for y in 0..ny {
-            for x in 0..nx {
-                let i = (z * ny + y) * nx + x;
-                let fy = y as f64 / ny as f64;
-                let base = 0.08 * fy * (1.0 - fy) * 4.0;
-                let wake = (x as f64 / nx as f64 * std::f64::consts::TAU * 2.0).sin()
-                    * 0.02 * (fy - 0.5).abs();
-                ux[i] = base + wake;
-                uy[i] = 0.01 * (x as f64 / nx as f64 * std::f64::consts::TAU * 2.0).cos()
-                    * (fy - 0.5);
+    let mut stepper = match CylinderLiveStepper::new(
+        Q_NX,
+        Q_NY,
+        1,
+        100.0,
+        0.05,
+        Q_SUBSTEPS,
+        0.01,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                format!("Q WINDOW\ncylinder stepper unavailable: {e}\nno field was computed"),
+                None,
+            );
+        }
+    };
+
+    let mut last: Option<LiveFieldSnapshot> = None;
+    let mut wall_ms = 0.0_f64;
+    for _ in 0..Q_FRAMES {
+        match stepper.step() {
+            Ok(out) => {
+                wall_ms += out.wall_time_ms;
+                last = Some(out.field);
+            }
+            Err(e) => {
+                return (format!("Q WINDOW\nstepper failed at frame: {e}"), None);
             }
         }
     }
-    // Q on the mid-z slice, then tile it through z for marching cubes.
-    let q_2d = blackbird_gpu::q_criterion_2d(nx, ny, &ux[..nx * ny], &uy[..nx * ny]);
-    let (cells, peak) = blackbird_gpu::q_isosurface_cells(&q_2d, 2.5e-5);
+    let label = stepper.fidelity_label();
+    let (nx, ny, q_2d) = match last {
+        Some(LiveFieldSnapshot::Flow2dSlice { nx, ny, q_crit, .. }) => (nx, ny, q_crit),
+        _ => {
+            return (
+                "Q WINDOW\nstepper returned no 2D flow slice".to_string(),
+                None,
+            );
+        }
+    };
+
+    let peak = q_2d.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+    if !peak.is_finite() || peak <= 0.0 {
+        return (
+            format!(
+                "Q WINDOW\nslice {nx}x{ny} over {Q_FRAMES} frames ({Q_SUBSTEPS} LBM steps each)\n\
+                 peak Q = {peak:.3e}: the flow has no rotation-dominated region yet, \
+                 so there is no iso-surface to show\n{label}"
+            ),
+            None,
+        );
+    }
+    let iso = Q_ISO_FRACTION * peak;
+    let (cells, _peak) = blackbird_gpu::q_isosurface_cells(&q_2d, iso);
+
+    // Tile the 2D slice through z so marching cubes sees a slab.
+    let nz = 8usize;
     let mut q3 = vec![0.0_f64; nx * ny * nz];
     for z in 0..nz {
         q3[z * nx * ny..(z + 1) * nx * ny].copy_from_slice(&q_2d);
     }
-    let (pos, _n) = marching_cubes_mesh(&q3, nx, ny, nz, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 2.5e-5);
+    let (pos, _n) = marching_cubes_mesh(
+        &q3,
+        nx,
+        ny,
+        nz,
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        iso,
+    );
     let mut tris: Vec<[usize; 3]> = Vec::with_capacity(pos.len() / 3);
-    for _t in pos.chunks_exact(3) {
+    for _t in pos.as_chunks::<3>().0 {
         let b = tris.len() * 3;
         tris.push([b, b + 1, b + 2]);
     }
     let report = format!(
-        "Q WINDOW (row 29)\n\
-         slice: {nx}x{ny}, Q peak: {peak:.3e}\n\
-         cells above iso 2.5e-5: {}\n\
+        "Q WINDOW\n\
+         solved cylinder Re=100 field: {nx}x{ny}, {Q_FRAMES} frames x {Q_SUBSTEPS} LBM steps \
+         ({:.2} s wall)\n\
+         Q peak: {peak:.3e}, iso at {:.0}% of peak ({iso:.3e})\n\
+         cells above iso: {}\n\
          iso triangles: {}\n\
-         shown in the 3D view",
+         {label}",
+        wall_ms / 1000.0,
+        Q_ISO_FRACTION * 100.0,
         cells.len(),
         tris.len()
     );
     let mesh = if pos.is_empty() {
         None
     } else {
-        Some((pos, tris, None, "Q isosurface (row 29)".to_string()))
+        Some((pos, tris, None, "Q isosurface of the solved cylinder field".to_string()))
     };
     (report, mesh)
 }
@@ -108,7 +174,13 @@ pub fn run_multi_gpu_window() -> WindowAction {
         let initial: Vec<f64> = (0..64)
             .map(|i| (2.0 * std::f64::consts::PI * i as f64 / 64.0).sin())
             .collect();
-        let r = blackbird_cluster::run_slab_diffusion(64, 40, 4, 0.2, &initial);
+        let r = match blackbird_cluster::run_slab_diffusion(64, 40, 4, 0.2, &initial) {
+            Ok(r) => r,
+            Err(e) => {
+                lines.push_str(&format!("adapter {a}: slab diffusion refused: {e}\n"));
+                continue;
+            }
+        };
         lines.push_str(&format!(
             "adapter {a}: slab max diff {:.3e}, energy {:.6}\n",
             r.max_abs_diff_vs_serial, r.distributed_energy
@@ -117,14 +189,29 @@ pub fn run_multi_gpu_window() -> WindowAction {
     (lines, None)
 }
 
-/// CGNS ADF (ASCII) export for a cell field (row 32). Writes the
-/// documented ADF node layout with a Zone of structured cell values,
-/// then parses the values back. Returns the file text and the
-/// round-trip error. This is the ASCII ADF form, not binary HDF5 CGNS.
+/// Blackbird ASCII field dump in an ADF-shaped tree (row 32).
+///
+/// This is **not** a conforming CGNS/ADF file. Real ADF is a fixed-block
+/// binary format (integers ASCII-hex encoded, data blocks tagged), and
+/// real CGNS/SIDS needs the ADF or HDF5 library. This writer produces a
+/// human-readable text sketch only, so the round-trip test below checks
+/// this writer against itself, not against the CGNS standard. Use an
+/// external CGNS writer for a standards-compliant file. `blackbird-cli`
+/// writes real ASCII CGNS for solver output; this function is for the
+/// UI's quick text report.
 pub fn export_cgns_adf(nx: usize, ny: usize, nz: usize, field: &[f64]) -> (String, f64) {
-    assert_eq!(field.len(), nx * ny * nz);
+    if field.len() != nx * ny * nz {
+        let note = format!(
+            "# Blackbird ASCII field dump - NOT a conforming CGNS/ADF file.\n\
+             # refused: field has {} values, expected {nx}*{ny}*{nz} = {}\nEnd\n",
+            field.len(),
+            nx * ny * nz
+        );
+        return (note, f64::NAN);
+    }
     let mut out = String::new();
-    out.push_str("CGNS ADF (ASCII) - Blackbird export\n");
+    out.push_str("# Blackbird ASCII field dump - NOT a conforming CGNS/ADF file.\n");
+    out.push_str("# (Real ADF is binary; real CGNS needs the ADF or HDF5 library.)\n");
     out.push_str("Base\n");
     out.push_str("  Family                        = UserDefined\n");
     out.push_str("Zone  Zone-1\n");
@@ -178,9 +265,10 @@ pub fn parse_cgns_adf_values(text: &str) -> Vec<f64> {
     vals
 }
 
-/// Cluster window action (rows 30-32): stats overlay, multi-GPU slab
-/// report, and CGNS export of a small field to `cluster_field.cgns`.
-pub fn run_cluster_window() -> WindowAction {
+/// Cluster window action content (rows 30-32): stats overlay, multi-GPU
+/// slab report, and a small synthetic field exported as the ADF-shaped
+/// text dump. Pure: returns `(report, field_dump_text)` and never writes.
+pub fn build_cluster_window() -> (String, String) {
     let stats = stats_overlay_text();
     let (mgpu, _) = run_multi_gpu_window();
     let (tx, ty, tz) = (16usize, 12usize, 6usize);
@@ -194,15 +282,28 @@ pub fn run_cluster_window() -> WindowAction {
         }
     }
     let (cgns, err) = export_cgns_adf(tx, ty, tz, &field);
-    let note = match std::fs::write("cluster_field.cgns", &cgns) {
-        Ok(()) => "wrote cluster_field.cgns (CGNS ADF ASCII, not binary HDF5)".to_string(),
-        Err(e) => format!("CGNS write error: {e}"),
-    };
     let report = format!(
-        "CLUSTER WINDOW (rows 30-32) - stats overlay:\n{stats}\n{mgpu}CGNS round-trip max err: {err:.3e} over {} values\n{note}",
+        "CLUSTER WINDOW (rows 30-32) - stats overlay:\n{stats}\n{mgpu}\
+         field: synthetic sin(x), {tx}x{ty}x{tz} cells\n\
+         Field-dump round-trip max err: {err:.3e} over {} values",
         field.len()
     );
-    (report, None)
+    (report, cgns)
+}
+
+/// Cluster window action (rows 30-32): the report plus a field dump written
+/// into `out_dir` (never the process working directory).
+pub fn run_cluster_window(out_dir: &std::path::Path) -> WindowAction {
+    let (report, cgns) = build_cluster_window();
+    let path = out_dir.join("cluster_field.cgns");
+    let note = match std::fs::write(&path, &cgns) {
+        Ok(()) => format!(
+            "wrote {} (Blackbird text dump, not conforming CGNS)",
+            path.display()
+        ),
+        Err(e) => format!("CGNS write error at {}: {e}", path.display()),
+    };
+    (format!("{report}\n{note}"), None)
 }
 
 #[cfg(test)]
@@ -210,20 +311,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn q_window_builds_surface_or_reports_zero() {
+    fn q_window_uses_the_solved_field_and_a_relative_iso_level() {
         let (report, mesh) = run_q_window();
         assert!(report.contains("Q WINDOW"), "report:\n{report}");
-        if let Some((pos, tris, _, _)) = mesh {
+        // Either the stepper ran and reported a solved field, or it reported
+        // the exact reason it could not. It must never invent a field.
+        let ran = report.contains("solved cylinder Re=100 field");
+        let refused = report.contains("unavailable")
+            || report.contains("stepper failed")
+            || report.contains("no 2D flow slice")
+            || report.contains("no rotation-dominated region");
+        assert!(ran || refused, "report:\n{report}");
+        if ran {
+            assert!(report.contains("iso at"), "iso level must be reported:\n{report}");
+            assert!(!report.contains("Q peak: -"), "peak must not be negative");
+        }
+        if let Some((pos, tris, _, label)) = mesh {
             assert_eq!(tris.len(), pos.len() / 3);
             assert!(!pos.is_empty());
+            assert!(label.contains("solved cylinder"));
         }
+    }
+
+    #[test]
+    fn field_dump_refuses_a_mismatched_length() {
+        // 5 values in a 3x2x1 zone: refused with a reason, no panic.
+        let (text, err) = export_cgns_adf(3, 2, 1, &[1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!(text.contains("refused"), "text:\n{text}");
+        assert!(err.is_nan());
     }
 
     #[test]
     fn cgns_adf_round_trip_is_close() {
         let field = vec![0.1_f64, -2.5, 3.75, 1.0e-6, 0.0, 42.0];
         let (text, err) = export_cgns_adf(3, 2, 1, &field);
-        assert!(text.contains("CGNS ADF"), "text:\n{text}");
+        assert!(text.contains("NOT a conforming CGNS"), "text:\n{text}");
         assert!(err < 1e-9, "err {err}");
         let back = parse_cgns_adf_values(&text);
         assert_eq!(back.len(), 6);
@@ -231,10 +353,11 @@ mod tests {
 
     #[test]
     fn cluster_window_reports_all_parts() {
-        let (report, mesh) = run_cluster_window();
-        assert!(mesh.is_none());
+        let (report, dump) = build_cluster_window();
         assert!(report.contains("LBM LIVE"), "report:\n{report}");
         assert!(report.contains("MULTI-GPU"), "report:\n{report}");
-        assert!(report.contains("CGNS round-trip"), "report:\n{report}");
+        assert!(report.contains("Field-dump round-trip"), "report:\n{report}");
+        assert!(report.contains("synthetic"), "the field must be labelled");
+        assert!(dump.contains("NOT a conforming CGNS/ADF file"), "dump:\n{dump}");
     }
 }
