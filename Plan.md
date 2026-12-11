@@ -49,7 +49,7 @@ blackbird/
 - **Goal**: Headless CLI that reads an airfoil, computes an attached-flow polar, cross-checks with NeuralFoil, validates geometry, runs canonical verification cases, and enforces the VRAM governor.
 - **Geometry**: NACA 4-digit generator, UIUC `.dat` parser (Selig + Lednicer), STL import (`stl_io`), CST (Kulfan) canonical parameterization.
 - **Atmosphere**: ISA + ΔISA (`temperature_offset_k`), distinct `geometric_altitude_m`, `pressure_altitude_m`, `density_altitude_m`.
-- **Solver**: Clean-room Drela (1989) linear-vorticity panel method + coupled integral boundary layer (Thwaites laminar + `e^N` transition `Ncrit=9` + turbulent closure + Squire–Young wake drag). Stall is explicitly flagged out-of-scope (`attached_flow_only`). NeuralFoil MIT MLP weights as independent second opinion with disagreement flagging.
+- **Solver**: Clean-room Drela (1989) linear-vorticity panel method + coupled integral boundary layer (Thwaites laminar + `e^N` transition `Ncrit=9` + turbulent closure + Squire–Young wake drag). Stall is explicitly flagged out-of-scope (`attached_flow_only`). The "NeuralFoil" cross-check is a calibrated analytic (thin-airfoil + drag-bucket) surrogate in pure Rust, **not** the MIT MLP weights; label it a second opinion only and flag disagreement beyond `dCl > 0.12` / `dCd > 35%`.
 - **Exit Criteria**:
   - NACA 0012 and NACA 2412 polars at `Re = 1e6` within `3% Cl` / `10% Cd` of XFoil in attached flow (`-5°..10°`).
   - Poiseuille, Blasius (`Cf` within `3%`), and lid-driven cavity (Ghia 1982) verification cases pass.
@@ -60,7 +60,7 @@ blackbird/
 ### Phase 1 — Fast Tier (VLM + 3D Panel, Full Aircraft, AI Layer v1)
 - **Goal**: Whole-aircraft polars, stability/control derivatives, neutral point, static margin in seconds (`< 0.1 GB` RAM, CPU-bound).
 - **Method**: Horseshoe-vortex lattice (AVL/AeroSandbox formulation reimplemented in Rust), symmetric-solve optimization, slender-body fuselage, control-surface deflections, trim solve, strip-theory profile drag from Phase 0, Prandtl–Glauert compressibility up to `M 0.6`.
-- **AI / Headless Surface**: `blackbird-daemon` (`apalis` SQLite queue) + `blackbird-mcp` (`rmcp` stdio first, Streamable HTTP second, MCP Tasks for async runs) + REST (`axum`).
+- **AI / Headless Surface**: `blackbird-daemon` (in-house `PersistentJobQueue` over a JSON state file — **not** `apalis`/SQLite) + `blackbird-mcp` (hand-written stdio JSON-RPC dispatcher — **not** the `rmcp` crate; no HTTP transport yet). A REST (`axum`) surface is still a target, not built.
 - **Exit Criteria**: Rectangular wing (`AR 4–8`) `CL` within `3%` of AVL/AeroSandbox; full-aircraft polar within `5% CL` / `10% CD` in attached flow; 20-point α-sweep in `< 10 s`; all Phase 0 gates green.
 
 ### Phase 2 — GPU LBM Tier (External Unsteady Flow on RTX 3050)
@@ -68,11 +68,25 @@ blackbird/
 - **Route**: `wgpu` + WGSL compute shaders, stable Rust.
 - **Method**: D3Q19 LBM, BGK then MRT/cumulant, Esoteric-Pull in-place streaming, FP32 arithmetic + FP16 storage (`55–58 B/cell`, max `~90M` cells in `5,233 MB`; max uniform domain `~400–450³`). Chunked storage buffers (`256 MiB` default limit safe or verified DX12 `1 GiB`).
 - **Boundaries & Turbulence**: Octree STL voxelizer, Bouzidi interpolated bounce-back walls, velocity/pressure BC, Smagorinsky LES, momentum-exchange force integration, VTK output, checkpoint/restart.
+  - **Built today**: everything in that list exists in `blackbird-gpu`
+    (`voxelize_mesh_gpu`, `external_lbm` Bouzidi walls + Smagorinsky LES +
+    time-averaged momentum-exchange forces, `job9` VTK export,
+    `run_lbm_case_checkpointed`, plus the `$MeshFormat` version guard).
+    What is missing is the **measured gate**: no cylinder-drag or wing-lift
+    number has been validated against experiment yet, so the GPU numbers
+    stay benchmark evidence (S4 open).
 - **Exit Criteria**: Cylinder drag within `5%` of experiment at `Re = 25,000`; NACA 0012 3D wing `CL` within `5%` / `CD` within `10%` of wind-tunnel data; `30M`-cell case completes `10,000` steps in `< 10 min`; grid convergence `< 3% CL` between two refinement levels; all Phase 0/1 gates green.
 
 ### Phase 3 — RANS Tier (Drag-Grade Numbers)
 - **Goal**: `k-ω SST` RANS quotable against DPW data.
-- **Method**: Cell-centred unstructured FVM (tetra/prism/hexa), second-order upwind, Spalart–Allmaras then Menter `k-ω SST`, SIMPLE coupling, implicit sparse solver (`faer` CPU first; GPU offload later). Mesh import from Gmsh (external CLI) / CGNS.
+- **Built today (honest status)**: `rans::solve_rans_3d` is a real
+  cell-centred SIMPLE loop (Rhie–Chow, Jacobi-preconditioned CG, standard
+  SIMPLE ordering) on the structured meshes built in code. Measured gates:
+  backward-facing step at `Re = 1000` (`40x20x2`, residual `< 1e-2`,
+  reattachment `5.43` heights, `cd_total = 3.14`) and a periodic channel at
+  `Re = 50` within `2%` of the analytic parabola. It is **not** a
+  Gmsh/CGNS import solver and its numbers are not quotable against DPW.
+- **Method (target)**: Cell-centred unstructured FVM (tetra/prism/hexa), second-order upwind, Spalart–Allmaras then Menter `k-ω SST`, SIMPLE coupling, implicit sparse solver (`faer` CPU first; GPU offload later). Mesh import from Gmsh (external CLI) / CGNS.
 - **Hardware Reality**: `~1–2 KB/cell` means `5 GB` fits `1–3M` cells (2D airfoils + small 3D wings/drones). NASA CRM medium (`10M` nodes) is cloud/multi-GPU only.
 - **Exit Criteria**: NACA 0012 `CD` within `5` drag counts of Ladson TM-4074 at `Re = 6e6`; flat-plate `Cf` within `3%` of Blasius; CRM coarse-grid within `20` counts of DPW-IV mean; all Phase 0/1/2 gates green.
 
