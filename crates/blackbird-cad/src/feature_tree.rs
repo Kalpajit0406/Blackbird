@@ -118,7 +118,24 @@ impl FeatureTree {
     /// Evaluates active (non-suppressed, up to `rollback_index`) features into a
     /// watertight triangle mesh plus an equivalent external `freecadcmd` script.
     pub fn evaluate(&self) -> Result<EvaluatedBody, FeatureTreeError> {
-        let limit = self.rollback_index.unwrap_or(self.features.len()).min(self.features.len());
+        // A rollback index past the end used to be silently clamped by
+        // `.min(self.features.len())`, so a tree of ten features with
+        // `rollback_index = 100` evaluated all ten and reported success: the
+        // caller's number was replaced with the solver's. Rolling back to the
+        // end *is* the same as no rollback, but a caller that wrote 100 meant
+        // something, and answering with 10 hides the mistake.
+        let limit = match self.rollback_index {
+            None => self.features.len(),
+            Some(i) if i <= self.features.len() => i,
+            Some(i) => {
+                return Err(FeatureTreeError::InvalidParam(format!(
+                    "rollback_index = {i} is past the end of the tree, which has {} feature(s); \
+                     remove the rollback, or set it to {} or less",
+                    self.features.len(),
+                    self.features.len()
+                )))
+            }
+        };
         let active: Vec<&FeatureNode> = self.features[..limit]
             .iter()
             .filter(|f| !f.suppressed)
@@ -1005,7 +1022,14 @@ fn edge_cut_mesh(positions: &[V3], triangles: &[[usize; 3]], radius: Option<f64>
             let dy = sub(out_pos[y], origin);
             let ax = dot(dx, basis_v).atan2(dot(dx, basis_u));
             let ay = dot(dy, basis_v).atan2(dot(dy, basis_u));
-            ax.partial_cmp(&ay).unwrap_or(std::cmp::Ordering::Equal)
+            // `partial_cmp` answers `None` for a NaN angle, and the old
+            // `unwrap_or(Ordering::Equal)` then told the sort that two unrelated
+            // points were interchangeable: the fan could come out with a
+            // self-intersecting boundary, and the sort stopped being a total
+            // order (undefined behaviour for subsequent comparisons in some
+            // implementations). `total_cmp` is a real total order, so a NaN
+            // sorts to a fixed end and the ordering stays consistent.
+            ax.total_cmp(&ay)
         });
         // Fan with outward orientation (normal along axis).
         let p0 = out_pos[pts[0]];
@@ -1176,6 +1200,43 @@ mod tests {
             }
         }
         counts.values().all(|&c| c == 2)
+    }
+
+    /// `rollback_index` used to be silently clamped:
+    /// `unwrap_or(len).min(len)`. A tree of three features with
+    /// `rollback_index = 99` evaluated all three and reported success, so the
+    /// caller's number was replaced by the solver's.
+    #[test]
+    fn a_rollback_past_the_end_is_refused_not_clamped() {
+        let tree = |rollback_index: Option<usize>| FeatureTree {
+            features: vec![
+                FeatureNode {
+                    id: "base".into(),
+                    suppressed: false,
+                    op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 },
+                },
+                FeatureNode {
+                    id: "fillet".into(),
+                    suppressed: false,
+                    op: FeatureOp::Fillet { radius_m: 0.02, segments: 4 },
+                },
+            ],
+            rollback_index,
+        };
+
+        // The end of the tree is a real rollback request and still works.
+        let at_end = tree(Some(2)).evaluate().expect("rollback to the end is valid");
+        assert_eq!(at_end.active_feature_count, 2);
+        let before_end = tree(Some(1)).evaluate().expect("rollback to one feature");
+        assert_eq!(before_end.active_feature_count, 1);
+
+        let err = tree(Some(99))
+            .evaluate()
+            .expect_err("a rollback index of 99 on a two-feature tree");
+        let msg = err.to_string();
+        assert!(msg.contains("rollback_index"), "{msg}");
+        assert!(msg.contains("99"), "the message must carry the value: {msg}");
+        assert!(msg.contains("2"), "the message must carry the tree size: {msg}");
     }
 
     #[test]
