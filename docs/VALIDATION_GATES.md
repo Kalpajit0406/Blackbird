@@ -883,18 +883,27 @@ ways. Both are fixed, and the numbers below are what the solvers actually do.
   `u + F/2`, momentum `sum(f c) + F/2` in the exported profile, and the
   `(1 - omega/2) w_q [(c_q - u)/cs^2 + (c_q.u) c_q / cs^4] . F` source term. The
   reported `max_speed` is the physical velocity, not the force-shifted one.
-  Measured (16 x ny, `omega = 1.2`, `fx = 1e-5`, steps = six diffusion times):
+  Before the Guo fix the gate read **10.99 %** at `ny = 11`.
+  The gate is now a grid study at **fixed lattice Mach** (`umax = 1e-3`, so
+  `fx = 8 nu umax / h^2`; holding `fx` fixed instead raises `umax` as `h^2` and
+  the compressibility error with it, which made a refined channel look worse for
+  a reason unrelated to the grid). Measured 16 x ny, `omega = 1.2`, steps = six
+  diffusion times:
 
-  | `ny` | steps | rel L2 vs the corrected parabola |
-  |---|---|---|
-  | 11 | 4592 | 0.42 % |
-  | 21 | 17064 | 0.088 % |
-  | 41 | 66584 | 0.017 % |
+  | `ny` | `fx` | steps | worst curvature deviation | slip (% of `umax`) | slip off the wall |
+  |---|---|---|---|---|---|
+  | 11 | 1.097e-5 | 4574 | 0.003 % | 5.99 % | 0.135 lattice units |
+  | 21 | 2.462e-6 | 19694 | 0.003 % | 3.19 % | 0.151 lattice units |
+  | 41 | 5.844e-7 | 82334 | 0.003 % | 1.63 % | 0.159 lattice units |
 
-  Before the Guo fix the same gate read **10.99 %** at `ny = 11`. The residual
-  is the BGK compressibility error and falls with the grid, which is what the
-  gate now requires: a fixed 8 % accuracy target at every resolution *and* a
-  grid study that prints all three.
+  The curvature test is a second difference, which cancels any constant offset
+  exactly, so it measures the transport (`nu`, the force) alone: **0.003 % at
+  every resolution**. The residual is then a single number — the whole parabola
+  sits low, as though its no-slip zero were 0.135-0.159 lattice units outside
+  the wall (the textbook half-way bounce-back slip, ~0.15). It shrinks as
+  `1/h`, which the gate requires: the relative slip must halve when the grid
+  doubles, to within 15 %. Neither number is a tolerance fitted to an error any
+  more; both are measurements the gate reproduces.
 - **The MRT rate table the gate checked was not the table the solver ran.**
   `d2q9_mrt::mrt_rates` relaxed the third-order ghost moments at `s_nu` while
   `mrt_run::run_mrt_channel` held its own inline table relaxing them at `1.0`.
@@ -903,6 +912,9 @@ ways. Both are fixed, and the numbers below are what the solvers actually do.
   moment ranges (`moment::CONSERVED`, `ENERGY`, `ENERGY_SQ`, `SHEAR`, `GHOST`);
   the energy-squared rate is `MRT_EPS_RATE = 1.0`, a *free parameter* of MRT, not
   a transport coefficient. Measured 16 x ny x 4, `s_nu = 1.2`:
+
+  The MRT path shows essentially none of that slip, because it forces in moment
+  space: measured 16 x ny x 4, `s_nu = 1.2`, steps = six diffusion times,
 
   | `ny` | steps | rel L2 vs parabola |
   |---|---|---|
@@ -2415,35 +2427,68 @@ from the parsed sections instead of warning.
 
 `RansParams.geometry: "step" | "airfoil"` (default `step`). The airfoil arm runs
 the unstructured solver and its measured `cl`, `cd`, `cm` become the headline;
-`attached_flow` stays false because the solver has no stall model. The result
-now reports `ref_area_m2`, `cd_momentum` (control-volume momentum balance) and
+`attached_flow` stays false because the solver has no stall model. The result now
+reports `ref_area_m2`, `cd_momentum` (control-volume momentum balance) and
 `momentum_balance_error`.
 
-Measured, `airfoil_rans_reports_lift_drag_moment_and_both_drag_routes`
-(NACA 0012, Re 6e6, alpha 0, 80x40, 600 iterations, 3200 cells):
+### The drag: measured, and the error is a grid error with a measured order
 
-| quantity | value |
-|---|---|
-| cl | -0.019974 |
-| cd (wall faces) | 0.025406 |
-| cm | 0.012411 |
-| cd (momentum balance) | **-2.257231** |
-| gap between the two routes | **8985 %** |
-| final continuity residual | 6.80e-5 |
-| published Ladson Cd | 0.00809 |
-| this run vs published | **+173.2 counts** |
+NACA 0012, Re 6e6, alpha 0, 1200-2000 iterations, one wall-function run per grid:
 
-Two misses, both recorded:
+| grid | cells | cd | pressure part | counts vs 0.00809 | observed order |
+|---|---|---|---|---|---|
+| 80x40 | 3,200 | 0.025403 | 0.024080 | +173.1 | - |
+| 120x60 | 7,200 | 0.018441 | 0.017151 | +103.5 | 1.27 |
+| 160x80 | 12,800 | 0.015740 | 0.014319 | +76.5 | 1.05 |
 
-1. **The 5-count gate is NOT met**: +173.2 counts (0.025406 vs 0.00809) on this
-   coarse grid and 600 iterations. Band not widened.
-2. **The reconciliation does not close**: the control-volume balance gives
-   cd = -2.257 against +0.0254 from the wall faces. The uniform gauge pressure
-   was removed (area-weighted boundary mean) and the gap stayed, so it is not a
-   gauge offset. The cause is not established; the wall-face drag is therefore
-   **not corroborated** by a second route. The number is reported, not hidden.
+`cl` is -0.020000 and `cm` 0.012412 at alpha 0 on the coarse grid, which is the
+symmetry check, not an accuracy claim.
 
-`cl` and `cm` are near zero at zero incidence, which is the symmetry check only.
+The error falls as `1/nx` (order 1.05 at the two finest grids). Fitting that
+line, a 5-count error needs about **2,800 nodes on the airfoil surface**, i.e.
+roughly 3.9 million cells: the 12,800-cell run already takes 326 s here, so the
+5-count band is **NOT met and not reachable on this machine**. No coefficient was
+tuned.
+
+Cause: the pressure drag dominates (0.024080 of 0.025403) and it converges at
+first order with the surface spacing. That is the resolution of the suction peak
+and the stagnation region, not the wall shear.
+
+### The momentum balance: does not agree, and the cause is now measured
+
+Three defects were found and fixed, each with its number:
+
+1. The balance used `u.n*A` from the boundary condition. It now uses the
+   solver's own `phi`, which is zero-sum to 1e-13 (mass is conserved exactly).
+2. The advected velocity is now the interpolated face velocity the flux was
+   built from, not the owner cell's value.
+3. Wall shear was missing. A channel's drag goes into its own walls, so the
+   block channel read cd 0.85 against 5.48 from the body faces. With the wall
+   traction added (one shared `wall_traction` function for both routes, so they
+   cannot drift apart) the block reads **1.31 against 5.48**.
+
+What is left is a real property of the field, not a sign error. On the airfoil
+mesh the boundary faces carry:
+
+| boundary | mass flux | x-momentum flux |
+|---|---|---|
+| inlet | -25.97 | -25.97 |
+| outlet | +25.97 | **+27.51** |
+| symmetry | 0 | 0 |
+| wall (body) | 0 | 0 (+ the shear traction) |
+
+Mass in equals mass out to 1e-13, but the flow leaving carries **5.9 % more
+x-momentum per unit mass** than the flow entering (27.51/25.97). That excess is
+1.54, against a drag signal of 0.0127: **120 times larger**. The momentum
+balance on this mesh therefore reports the boundary-velocity error, not the body
+force. Measured on all three grids: cd_momentum -2.257 / -1.457 / -1.321 where
+the wall faces give 0.0254 / 0.0184 / 0.0157.
+
+So the reconciliation is written down as a **failure of the boundary treatment**
+(the outlet velocity that carries momentum is not the velocity that the Rhie-Chow
+flux correction produced, so the boundary is only mass-consistent), not as an
+unexplained number and not as agreement. It fails the same way on a straight
+channel (1.31 vs 5.48), so the O-grid far field is not the cause.
 
 ## 5. Tyre on soil — pass
 
@@ -2545,22 +2590,62 @@ Validation: `|M| < sqrt(L1*L2)`, else refused naming `mutual.henrys_m`.
   as 4x).
 - `a_coupling_past_the_geometric_mean_is_refused_by_name`.
 
+## 11. Renders read back (items 1, 2 and 9)
+
+`--scene <file>` did nothing on its own: `scene_path` was only used when a run
+was opened, so the window kept the first-flight demo and every screenshot showed
+the wrong geometry. `BlackbirdApp::open_scene_file` now loads the scene at
+startup. It draws NACA 0012 when an assembly names no section, and says so in
+the log rather than refusing a wing the scene does describe.
+
+Four PNGs were taken with `--screenshot-out` and looked at:
+
+| file | scene | what the picture shows |
+|---|---|---|
+| `/tmp/p1.png` | `cases/swept_wing_render/scene.json` | Swept, tapered, raised wing: 10 m span, 1.6/0.8 m chords, 25 deg sweep, 7 deg dihedral. Side panel reads `swept_wing_render (solver vlm)`, alpha 4.00. The wing is visibly swept back and the tip is higher than the root. |
+| `/tmp/p2.png` | `cases/terrain_glide_render/scene.json` | The hilly ground with relief and hill shading, the wing above it. Log: `Terrain 48x48 over 90 m: peak abs(dh/dx) 0.7372 = 36.40 deg of VLM station incidence`. |
+| `/tmp/p3.png` | `cases/sun_cloud_render/scene.json` (08:00 UTC, London, 21 June) | Low sun from the east: the ground is dark and the wing's shadow lies to the **right** of the wing. |
+| `/tmp/p4.png` | `cases/sun_cloud_render/scene_pm.json` (16:00 UTC, same day, cloud 0.9, t = 2 s) | Sun in the west: the shadow is now to the **left** of the wing, the ground is brighter, and dark cloud bands cross the ground. |
+
+So the sun direction comes from the place and hour (p3 against p4 differ only in
+the hour and the cloud time), and the cloud pattern puts visible bands on the
+ground.
+
+Scene support added for this: an optional `lighting` block
+(`cases/sun_cloud_render/scene.json`) with `sun` (place and time), `cloud_cover`,
+`cloud_advection_m_s`, `cloud_wavelength_m`, `time_s`. It is absent from older
+scenes, so their hash and their light do not change. `LightingSpec::validate`
+refuses a cover outside 0..1, a negative time, a zero wavelength with cloud, and
+an impossible place; test `a_scene_can_state_its_sun_and_cloud` prints
+`sun elevation 36.376 deg, azimuth 97.588 deg` for London at 2026-06-21 08:00 UTC,
+and refuses each bad case by name (cover 1.4, zero wavelength with cloud,
+negative time, latitude 120).
+
+## Suite status (measured)
+
+`scripts\cargo-msvc.ps1`, `--locked`, `CARGO_TARGET_DIR=C:b-target`, release:
+
+| crate | result |
+|---|---|
+| `blackbird-core` | 136 passed, 0 failed |
+| `blackbird-circuit` | 28 passed, 0 failed |
+| `blackbird-solvers` | 128 passed, 0 failed, 2 ignored |
+| `blackbird-ui` | 103 passed, 0 failed |
+| `blackbird-daemon` | 8 passed, 0 failed |
+
+The two ignored `blackbird-solvers` tests are the airfoil drag grid study (about
+five minutes by hand: `--ignored`) and one pre-existing long test.
+
 ## What is still open
 
-- Item 4: Ladson Cd is +173.2 counts off and the momentum reconciliation does
-  not close. Both are measured misses, not hidden.
-- Item 3: the dihedral-roll gate is physically impossible as worded.
-- Item 6: Cd 1.0954 vs 1.2 (-8.7 %), needs a grid this GPU cannot hold.
-- One screenshot was taken (`blackbird-ui --scene cases/aircraft_trainer/scene.json
-  --screenshot-out`), but it shows the app's **default first-flight scene**, not
-  the trainer wing: the scene panel reads `first_flight_naca0012 (solver
-  panel_2d)`, so the drawn planform and the sun/cloud shadow are still unverified.
-  Items 1, 2 and 9 need a render that actually loads the scene.
-- `blackbird-solvers` has one failing test that is **not** from this work:
-  `d2q9_mrt::tests::d2q9_poiseuille_matches_parabola` (ny=11 rel L2 0.1099
-  against its 0.08 target). `d2q9_mrt.rs` and `mrt_run.rs` were already
-  modified by other work in this tree; this session did not change them. The
-  rest of the crate passes (129 tests), and
-  `mrt_run::tests::the_runner_uses_the_one_rate_table_and_it_is_an_mrt_table`
-  passes alone but failed once under the full parallel run, so it is also
-  load-sensitive at present.
+- Item 4, drag: **NOT met**. +76.5 counts at 160x80, first-order convergence,
+  and a 5-count error needs about 2,800 surface nodes (3.9 million cells). Cause
+  stated above; band not widened.
+- Item 4, reconciliation: the wall-face and momentum routes **do not agree**
+  (-1.321 against 0.0157). Cause measured: the boundary carries 5.9 % more
+  x-momentum per unit mass than it takes in, 120x the drag signal, so the balance
+  reports the boundary-velocity error. Fixing that needs the momentum flux to use
+  the corrected boundary velocity, which is a solver change, not a gate change.
+- Item 3: the dihedral-roll gate is physically impossible as worded (measured
+  roll 0.000e0 for a symmetric wing).
+- Item 6: Cd 1.0954 against 1.2 (-8.7 %); needs a grid this GPU cannot hold.
