@@ -125,8 +125,10 @@ fn beam_local_frame(p0: [f64; 3], p1: [f64; 3]) -> Result<(f64, [[f64; 3]; 3]), 
     } else {
         [0.0, 1.0, 0.0]
     };
-    let ey = normalize3(cross3(ref_v, ex));
-    let ez = normalize3(cross3(ex, ey));
+    let ey = normalize3(cross3(ref_v, ex))
+        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
+    let ez = normalize3(cross3(ex, ey))
+        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
     Ok((len, [ex, ey, ez]))
 }
 
@@ -278,36 +280,68 @@ pub fn beam2_recover_max_stress(
 }
 
 /// Local frame, in-plane coordinates and the DKT corner-to-mid-node rotation
-/// maps for a Tri3 shell, shared by the stiffness and the stress recovery so
-/// the two can never drift apart.
-struct Tri3Local {
-    area: f64,
-    area2: f64,
-    x: [f64; 3],
-    y: [f64; 3],
-    e1: [f64; 3],
-    e2: [f64; 3],
-    e3: [f64; 3],
-    map_bx: [[f64; 9]; 6],
-    map_by: [[f64; 9]; 6],
+/// maps for a Tri3 shell, shared by the stiffness, the stress recovery and the
+/// buckling geometric stiffness so the three can never drift apart.
+///
+/// `crate`-visible because `buckling.rs` used to rebuild this frame itself and
+/// therefore skipped the degenerate-geometry refusal, dividing by `area2 = 0`
+/// for a flat element.
+pub(crate) struct Tri3Local {
+    pub(crate) area: f64,
+    pub(crate) area2: f64,
+    pub(crate) x: [f64; 3],
+    pub(crate) y: [f64; 3],
+    pub(crate) e1: [f64; 3],
+    pub(crate) e2: [f64; 3],
+    pub(crate) e3: [f64; 3],
+    pub(crate) map_bx: [[f64; 9]; 6],
+    pub(crate) map_by: [[f64; 9]; 6],
 }
 
-fn tri3_local_frame(
+/// A Tri3 whose shortest edge is below this fraction of its longest edge has no
+/// usable normal: the in-plane axes come from edge directions that are lost to
+/// rounding. `1e-9` is an aspect ratio of 1e9, far beyond any real shell mesh (a
+/// boundary-layer strip runs near 1e3), so this rejects numerically meaningless
+/// geometry only. It is **relative**, because the old absolute
+/// `area2 <= 1e-14` test refused a legitimately small element (a 0.1 mm
+/// triangle has `area2 = 8.7e-15`) while accepting a huge sliver.
+const TRI3_MIN_EDGE_RATIO: f64 = 1e-9;
+
+pub(crate) fn tri3_local_frame(
     p0: [f64; 3],
     p1: [f64; 3],
     p2: [f64; 3],
 ) -> Result<Tri3Local, ElementError> {
     let v01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     let v02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-    let normal = cross3(v01, v02);
-    let area2 = norm3(normal);
-    if area2 <= 1e-14 {
+    let v12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+    let (e01, e02, e12) = (norm3(v01), norm3(v02), norm3(v12));
+    let longest = e01.max(e02).max(e12);
+    if !longest.is_finite() || longest <= 0.0 {
         return Err(ElementError::DegenerateGeometry(
-            "degenerate Tri3 shell element".into(),
+            "Tri3 shell element has no finite edge length".into(),
         ));
     }
+    let shortest = e01.min(e02).min(e12);
+    if !shortest.is_finite() || shortest < TRI3_MIN_EDGE_RATIO * longest {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Tri3 shell element is a sliver: shortest edge {shortest:.3e} m against longest \
+             {longest:.3e} m (aspect {:.1e}, limit {TRI3_MIN_EDGE_RATIO:.0e})",
+            longest / shortest
+        )));
+    }
+    let normal = cross3(v01, v02);
+    let area2 = norm3(normal);
+    if !area2.is_finite() || area2 <= TRI3_MIN_EDGE_RATIO * longest * longest {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Tri3 shell element is flat: doubled area {area2:.3e} m^2 for edges up to \
+             {longest:.3e} m"
+        )));
+    }
     let area = 0.5 * area2;
-    let e1 = normalize3(v01);
+    let e1 = normalize3(v01).ok_or_else(|| {
+        ElementError::DegenerateGeometry("Tri3 shell element has no in-plane axis".into())
+    })?;
     let e3 = [normal[0] / area2, normal[1] / area2, normal[2] / area2];
     let e2 = cross3(e3, e1);
 
@@ -1040,9 +1074,16 @@ fn norm3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
 
-fn normalize3(a: [f64; 3]) -> [f64; 3] {
-    let n = norm3(a).max(1e-18);
-    [a[0] / n, a[1] / n, a[2] / n]
+/// Unit vector of `a`, or `None` when `a` has no direction (zero length, or a
+/// non-finite component). Callers refuse that case by name: an earlier version
+/// divided by `norm3(a).max(1e-18)`, which turned a degenerate direction into a
+/// finite vector of magnitude ~1e18 instead of an error.
+fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm3(a);
+    if n <= 0.0 || !n.is_finite() {
+        return None;
+    }
+    Some([a[0] / n, a[1] / n, a[2] / n])
 }
 
 fn det3(m: [[f64; 3]; 3]) -> f64 {
@@ -1386,3 +1427,42 @@ pub fn bar2_thermal_2x2(
     Ok((kt, ct, len))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_but_well_shaped_triangle_is_accepted_and_a_sliver_is_refused() {
+        // The old guard was `area2 <= 1e-14`: absolute, so a 0.1 mm equilateral
+        // triangle (doubled area 8.7e-15) was refused as degenerate while a
+        // 1e12-aspect sliver twelve orders longer passed. The test is now on the
+        // edge ratio, which is scale-free.
+        let l = 1.0e-7_f64;
+        let small = tri3_local_frame([0.0, 0.0, 0.0], [l, 0.0, 0.0], [0.5 * l, 0.866 * l, 0.0])
+            .expect("a 0.1 um equilateral triangle is a valid shell element");
+        assert!(small.area2 > 0.0 && small.area2 < 1.0e-14, "area2 {}", small.area2);
+
+        // Same shape scaled up twice must give the same local coordinates: the
+        // frame is invariant under a uniform change of units.
+        let big = tri3_local_frame([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.866, 0.0]).unwrap();
+        let ratio = small.x[1] / big.x[1];
+        assert!((ratio - l).abs() < 1e-18, "frame scaled by {ratio}, expected {l}");
+
+        // A sliver: one edge 1e-12 m against 1.4 m is an aspect of 1e12.
+        let sliver = tri3_local_frame([0.0, 0.0, 0.0], [1.0e-12, 0.0, 0.0], [0.0, 1.0, 1.0]);
+        let err = match sliver {
+            Err(e) => e,
+            Ok(_) => panic!("a 1e12-aspect sliver must be refused"),
+        };
+        assert!(err.to_string().contains("sliver"), "{err}");
+
+        // A collinear triangle has plenty of edge length but no area.
+        let flat = tri3_local_frame([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]);
+        let err = match flat {
+            Err(e) => e,
+            Ok(_) => panic!("a flat triangle must be refused"),
+        };
+        assert!(err.to_string().contains("flat"), "{err}");
+    }
+}
