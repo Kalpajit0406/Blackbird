@@ -10,4 +10,5 @@ pub mod q_window;
 pub mod run_file;
 pub mod styled_plot;
 pub mod viewport;
+pub mod vtu;
 pub mod workbench;
