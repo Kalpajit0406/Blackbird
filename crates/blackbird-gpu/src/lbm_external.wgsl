@@ -1,5 +1,10 @@
 // Clean-room D3Q19 External-Flow LBM compute shader with Smagorinsky LES
-// and momentum-exchange force accumulation per boundary cell.
+// and Bouzidi interpolated bounce-back.
+//
+// `forces` accumulates `-(f_incident + f_reflected) * c_q` over wall links so
+// the host can report a time-averaged momentum-exchange force over a window
+// instead of a single phase-dependent snapshot. The host zeroes the buffer at
+// the start of the averaging window and divides by the window length.
 
 struct ExtLbmParams {
     nx: u32,
@@ -50,7 +55,7 @@ fn main(
         for (var q: u32 = 0u; q < 19u; q = q + 1u) {
             f_out[q * n_cells + idx] = W[q];
         }
-        forces[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        forces[idx] = forces[idx] + vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -60,7 +65,7 @@ fn main(
             let cu = f32(CX[q]) * params.u_inlet;
             f_out[q * n_cells + idx] = W[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu);
         }
-        forces[idx] = vec4<f32>(0.0, 0.0, 0.0, params.u_inlet);
+        forces[idx] = forces[idx] + vec4<f32>(0.0, 0.0, 0.0, params.u_inlet);
         return;
     }
 
@@ -88,7 +93,7 @@ fn main(
             let cu = f32(CX[q]) * vx + f32(CY[q]) * vy + f32(CZ[q]) * vz;
             f_out[q * n_cells + idx] = W[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu_o);
         }
-        forces[idx] = vec4<f32>(0.0, 0.0, 0.0, sqrt(vx * vx + vy * vy + vz * vz));
+        forces[idx] = forces[idx] + vec4<f32>(0.0, 0.0, 0.0, sqrt(vx * vx + vy * vy + vz * vz));
         return;
     }
     var f_loc: array<f32, 19>;
@@ -177,5 +182,5 @@ fn main(
     for (var q: u32 = 0u; q < 19u; q = q + 1u) {
         f_out[q * n_cells + idx] = f_loc[q] - omega_eff * (f_loc[q] - feq_arr[q]);
     }
-    forces[idx] = vec4<f32>(fx_acc, fy_acc, fz_acc, sqrt(ux * ux + uy * uy + uz * uz));
+    forces[idx] = forces[idx] + vec4<f32>(fx_acc, fy_acc, fz_acc, sqrt(ux * ux + uy * uy + uz * uz));
 }
