@@ -1,6 +1,7 @@
 //! Phase 4: Composite laminates — Classical Laminate Theory (CLT), ABD matrices,
-//! ply stresses, and failure criteria (Max Stress, Max Strain, Tsai-Wu, Hashin,
-//! and simplified Puck IFF; delamination flagged via matrix/interlaminar index).
+//! ply stresses, and in-plane failure criteria (Max Stress, Max Strain,
+//! Tsai-Wu, Hashin 2D). Puck IFF and interlaminar/delamination criteria are
+//! not implemented; `delamination_risk` is a matrix-mode proxy only.
 
 use std::path::Path;
 
@@ -160,6 +161,27 @@ pub fn analyze_clt_laminate(
     if plies.is_empty() {
         return Err(CompositeError::InvalidLaminate("laminate must have >= 1 ply".into()));
     }
+    for (i, p) in plies.iter().enumerate() {
+        if !p.thickness_m.is_finite() || p.thickness_m <= 0.0 {
+            return Err(CompositeError::InvalidLaminate(format!(
+                "ply {i} thickness must be positive and finite, got {}",
+                p.thickness_m
+            )));
+        }
+        if !p.angle_deg.is_finite() {
+            return Err(CompositeError::InvalidLaminate(format!(
+                "ply {i} angle must be finite, got {}",
+                p.angle_deg
+            )));
+        }
+    }
+    for v in n_resultant.iter().chain(m_resultant.iter()) {
+        if !v.is_finite() {
+            return Err(CompositeError::InvalidLaminate(format!(
+                "resultants must be finite, got {v}"
+            )));
+        }
+    }
     let mat = load_material(material_name, materials_dir)?;
     let el = mat.require_orthotropic_elastic()?;
     let st = mat.require_orthotropic_strength()?;
@@ -203,6 +225,14 @@ pub fn analyze_clt_laminate(
     let sol = a_mat.partial_piv_lu().solve(&rhs);
     let eps0 = [sol[(0, 0)], sol[(1, 0)], sol[(2, 0)]];
     let kappa = [sol[(3, 0)], sol[(4, 0)], sol[(5, 0)]];
+    // A singular ABD matrix would come back as `nan` midplane strains and be
+    // printed as a result. Refuse it instead.
+    if eps0.iter().chain(kappa.iter()).any(|v| !v.is_finite()) {
+        return Err(CompositeError::InvalidLaminate(
+            "the 6x6 ABD matrix is singular: no finite strain solution exists for these resultants"
+                .into(),
+        ));
+    }
 
     let mut ply_results = Vec::with_capacity(plies.len());
     let mut max_fi = 0.0_f64;
@@ -230,7 +260,10 @@ pub fn analyze_clt_laminate(
             q[2][2] * eps_12[2],
         ];
         let (ms, me, tw, hf, hm) = ply_failure_indices(s_12, el, st);
-        let dominant = ms.max(hf).max(hm);
+        // First-ply failure load factor must consider every implemented
+        // criterion, not a subset. Missing max-strain or Tsai-Wu here would
+        // over-predict the failure load.
+        let dominant = ms.max(me).max(tw).max(hf).max(hm);
         max_fi = max_fi.max(dominant);
         ply_results.push(PlyResult {
             ply_index: idx,
@@ -241,6 +274,8 @@ pub fn analyze_clt_laminate(
             tsai_wu_fi: tw,
             hashin_fiber_fi: hf,
             hashin_matrix_fi: hm,
+            // Proxy only: matrix-mode Hashin failure. No interlaminar stress
+            // is computed here, so this is not a true delamination criterion.
             delamination_risk: hm >= 1.0,
         });
     }
@@ -265,4 +300,161 @@ pub fn analyze_clt_laminate(
         ],
         results_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn materials_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("materials")
+    }
+
+    fn properties() -> (OrthotropicElastic, OrthotropicStrength) {
+        let mat = load_material("CFRP Unidirectional", Some(&materials_dir())).unwrap();
+        (
+            mat.require_orthotropic_elastic().unwrap(),
+            mat.require_orthotropic_strength().unwrap(),
+        )
+    }
+
+    #[test]
+    fn transformed_reduced_stiffness_matches_closed_form() {
+        // Qbar_11 = Q11 c^4 + 2 (Q12 + 2 Q66) s^2 c^2 + Q22 s^4
+        // Qbar_66 = (Q11 + Q22 - 2 Q12 - 2 Q66) s^2 c^2 + Q66 (c^4 + s^4)
+        // Qbar_16 = (Q11 - Q12 - 2 Q66) c^3 s - (Q22 - Q12 - 2 Q66) c s^3
+        let (el, _st) = properties();
+        let q = reduced_q(el);
+        for angle in [0.0_f64, 30.0, 45.0, 60.0, 90.0, -45.0] {
+            let qb = transform_q_bar(q, angle);
+            let th = angle.to_radians();
+            let (c, s) = (th.cos(), th.sin());
+            let (c2, s2) = (c * c, s * s);
+            let expect_11 = q[0][0] * c2 * c2
+                + 2.0 * (q[0][1] + 2.0 * q[2][2]) * s2 * c2
+                + q[1][1] * s2 * s2;
+            let expect_22 = q[0][0] * s2 * s2
+                + 2.0 * (q[0][1] + 2.0 * q[2][2]) * s2 * c2
+                + q[1][1] * c2 * c2;
+            let expect_66 = (q[0][0] + q[1][1] - 2.0 * q[0][1] - 2.0 * q[2][2]) * s2 * c2
+                + q[2][2] * (c2 * c2 + s2 * s2);
+            let expect_16 = (q[0][0] - q[0][1] - 2.0 * q[2][2]) * c2 * c * s
+                - (q[1][1] - q[0][1] - 2.0 * q[2][2]) * c * s2 * s;
+            let expect_12 = (q[0][0] + q[1][1] - 4.0 * q[2][2]) * s2 * c2 + q[0][1] * (c2 * c2 + s2 * s2);
+            for (got, want, name) in [
+                (qb[0][0], expect_11, "Qbar_11"),
+                (qb[1][1], expect_22, "Qbar_22"),
+                (qb[2][2], expect_66, "Qbar_66"),
+                (qb[0][2], expect_16, "Qbar_16"),
+                (qb[0][1], expect_12, "Qbar_12"),
+            ] {
+                let rel = (got - want).abs() / want.abs().max(1.0);
+                assert!(
+                    rel < 1e-12,
+                    "{name} at {angle} deg: got {got:.6e}, closed form {want:.6e}"
+                );
+            }
+            // A rotated ply must stay a valid symmetric stiffness.
+            let tol = 1e-10 * qb[0][0];
+            assert!((qb[1][0] - qb[0][1]).abs() < tol, "Qbar not symmetric at {angle} deg");
+            assert!((qb[2][0] - qb[0][2]).abs() < tol, "Qbar not symmetric at {angle} deg");
+            assert!(qb[0][0] > 0.0 && qb[1][1] > 0.0 && qb[2][2] > 0.0);
+        }
+    }
+
+    #[test]
+    fn angle_ply_rotated_by_90_swaps_the_axes() {
+        let (el, _st) = properties();
+        let q = reduced_q(el);
+        let q90 = transform_q_bar(q, 90.0);
+        assert!((q90[0][0] - q[1][1]).abs() / q[1][1] < 1e-12);
+        assert!((q90[1][1] - q[0][0]).abs() / q[0][0] < 1e-12);
+        assert!(q90[0][2].abs() < 1e-6, "a 90 deg ply has no shear coupling");
+    }
+
+    #[test]
+    fn quasisotropic_laminate_is_isotropic_in_plane() {
+        // [0/45/-45/90]s. The in-plane compliance must be isotropic:
+        // S11 = S22, and S66 = 2 (S11 - S12). A shear resultant must produce
+        // pure shear strain (A16 = A26 = 0).
+        let t = 1.25e-4;
+        let plies: Vec<PlySpec> = [0.0, 45.0, -45.0, 90.0, 90.0, -45.0, 45.0, 0.0]
+            .iter()
+            .map(|&angle_deg| PlySpec {
+                angle_deg,
+                thickness_m: t,
+            })
+            .collect();
+        let solve = |n: [f64; 3]| {
+            analyze_clt_laminate(
+                "quasisotropic",
+                "CFRP Unidirectional",
+                &plies,
+                n,
+                [0.0; 3],
+                Some(&materials_dir()),
+            )
+            .unwrap()
+        };
+        let axial = solve([1.0e5, 0.0, 0.0]);
+        let transverse = solve([0.0, 1.0e5, 0.0]);
+        let shear = solve([0.0, 0.0, 1.0e5]);
+
+        let s11 = axial.midplane_strain[0] / 1.0e5;
+        let s12 = axial.midplane_strain[1] / 1.0e5;
+        let s22 = transverse.midplane_strain[1] / 1.0e5;
+        let s66 = shear.midplane_strain[2] / 1.0e5;
+
+        let rel = (s11 - s22).abs() / s11;
+        assert!(rel < 1e-9, "S11 {s11:.6e} vs S22 {s22:.6e} ({rel:.2e} relative)");
+        let rel66 = (s66 - 2.0 * (s11 - s12)).abs() / s66;
+        assert!(
+            rel66 < 1e-9,
+            "S66 {s66:.6e} vs 2(S11-S12) {:.6e} ({rel66:.2e} relative)",
+            2.0 * (s11 - s12)
+        );
+        // Poisson coupling must be the same for both load directions.
+        let nu_a = -axial.midplane_strain[1] / axial.midplane_strain[0];
+        let nu_t = -transverse.midplane_strain[0] / transverse.midplane_strain[1];
+        assert!((nu_a - nu_t).abs() < 1e-9, "nu {nu_a:.6} vs {nu_t:.6}");
+        // Isotropy also means no extension-shear coupling.
+        assert!(
+            shear.midplane_strain[0].abs() < 1e-14 && shear.midplane_strain[1].abs() < 1e-14,
+            "shear load produced normal strains {:?}",
+            &shear.midplane_strain[..2]
+        );
+        // Symmetric stacking: zero bending-extension coupling, so a pure
+        // in-plane load leaves the laminate flat.
+        assert!(axial.curvature.iter().all(|k| k.abs() < 1e-12));
+    }
+
+    #[test]
+    fn laminate_rejects_non_physical_inputs() {
+        let t = 1.25e-4;
+        let good = [PlySpec { angle_deg: 0.0, thickness_m: t }];
+        let err = analyze_clt_laminate(
+            "bad",
+            "CFRP Unidirectional",
+            &[PlySpec { angle_deg: 0.0, thickness_m: 0.0 }],
+            [1.0, 0.0, 0.0],
+            [0.0; 3],
+            Some(&materials_dir()),
+        )
+        .expect_err("a zero-thickness ply must be refused");
+        assert!(err.to_string().contains("thickness"), "unexpected: {err}");
+
+        let err = analyze_clt_laminate(
+            "bad",
+            "CFRP Unidirectional",
+            &good,
+            [f64::NAN, 0.0, 0.0],
+            [0.0; 3],
+            Some(&materials_dir()),
+        )
+        .expect_err("a non-finite resultant must be refused");
+        assert!(err.to_string().contains("finite"), "unexpected: {err}");
+    }
 }
