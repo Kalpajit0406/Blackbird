@@ -1,14 +1,103 @@
 //! Structures preflight checker: stops invalid meshes, unknown materials,
-//! missing sections, or unconstrained rigid-body modes before any solve runs.
+//! missing sections, unsupported elements, contradictory boundary conditions,
+//! or unconstrained rigid-body modes before any solve runs.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use blackbird_core::{PreflightIssue, PreflightReport};
 
-use crate::assemble::{expand_constraint_presets, mesh_dof_per_node};
+use crate::assemble::{ConstraintPreset, expand_constraint_presets, mesh_dof_per_node};
 use crate::material::load_material;
 use crate::mesh::ElementKind;
 use crate::recover::StructScene;
+
+/// Rank tolerance for the rigid-body-mode matrix (columns are normalised to a
+/// peak of 1 first, so this is a relative tolerance).
+const RANK_TOL: f64 = 1e-9;
+
+/// Rank of a `rows x 6` matrix by Gaussian elimination with partial pivoting.
+fn rigid_mode_rank(rows: &[[f64; 6]]) -> usize {
+    let mut m: Vec<[f64; 6]> = rows.to_vec();
+    let n_rows = m.len();
+    let mut rank = 0;
+    for col in 0..6 {
+        if rank >= n_rows {
+            break;
+        }
+        let (pivot, best) = (rank..n_rows)
+            .map(|r| (r, m[r][col].abs()))
+            .fold((rank, 0.0_f64), |acc, item| if item.1 > acc.1 { item } else { acc });
+        if best <= RANK_TOL {
+            continue;
+        }
+        m.swap(rank, pivot);
+        let pv = m[rank][col];
+        let pivot_row = m[rank];
+        for row in m.iter_mut().skip(rank + 1) {
+            let f = row[col] / pv;
+            if f != 0.0 {
+                for (dst, src) in row.iter_mut().zip(pivot_row.iter()).skip(col) {
+                    *dst -= f * src;
+                }
+            }
+        }
+        rank += 1;
+    }
+    rank
+}
+
+/// Nodal values of the six rigid-body modes (three translations, then rotations
+/// about x, y and z) about the mesh centroid. A row is one nodal DOF; a column
+/// is one rigid-body mode. Collinear or planar meshes make some columns zero,
+/// so the number of *representable* rigid modes is `rigid_mode_rank(all_rows)`,
+/// not always 6.
+fn rigid_mode_matrix(nodes: &[[f64; 3]], dof_per_node: usize) -> Vec<[f64; 6]> {
+    let n = nodes.len().max(1) as f64;
+    let c = [
+        nodes.iter().map(|p| p[0]).sum::<f64>() / n,
+        nodes.iter().map(|p| p[1]).sum::<f64>() / n,
+        nodes.iter().map(|p| p[2]).sum::<f64>() / n,
+    ];
+    let mut a = vec![[0.0_f64; 6]; nodes.len() * dof_per_node];
+    for (i, node) in nodes.iter().enumerate() {
+        let r = [node[0] - c[0], node[1] - c[1], node[2] - c[2]];
+        for d in 0..dof_per_node {
+            let row = i * dof_per_node + d;
+            if d < 3 {
+                a[row][d] = 1.0;
+                // Rotation about x: e_x x r = (0, -r_z, r_y); about y: (r_z, 0, -r_x);
+                // about z: (-r_y, r_x, 0). Column 3+k is rotation about axis k.
+                match d {
+                    0 => {
+                        a[row][4] = r[2];
+                        a[row][5] = -r[1];
+                    }
+                    1 => {
+                        a[row][3] = -r[2];
+                        a[row][5] = r[0];
+                    }
+                    _ => {
+                        a[row][3] = r[1];
+                        a[row][4] = -r[0];
+                    }
+                }
+            } else if d < 6 {
+                a[row][d] = 1.0;
+            }
+        }
+    }
+    // Normalise each mode so the rank test is independent of mesh size.
+    for k in 0..6 {
+        let peak = a.iter().map(|row| row[k].abs()).fold(0.0_f64, f64::max);
+        if peak > 0.0 {
+            for row in &mut a {
+                row[k] /= peak;
+            }
+        }
+    }
+    a
+}
 
 pub fn preflight_struct_scene(
     scene: &StructScene,
@@ -46,19 +135,136 @@ pub fn preflight_struct_scene(
     }
 
     let dof_per_node = mesh_dof_per_node(&scene.mesh);
+
+    if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Quad4) {
+        blockers.push(PreflightIssue {
+            code: "unsupported_element".to_string(),
+            message: "Quad4 elements are not assembled; use Tri3 shells, Tet4 or Hex8 solids"
+                .to_string(),
+        });
+    }
+
+    // Boundary-condition indices and preset axes must make sense before assembly.
+    for (idx, bc) in scene.dirichlet_bcs.iter().enumerate() {
+        if bc.node >= scene.mesh.nodes.len() {
+            blockers.push(PreflightIssue {
+                code: "bc_node_out_of_range".to_string(),
+                message: format!(
+                    "dirichlet_bcs[{idx}] references node {} but the mesh has {} nodes; fix the node index",
+                    bc.node,
+                    scene.mesh.nodes.len()
+                ),
+            });
+        } else if bc.dof >= dof_per_node {
+            blockers.push(PreflightIssue {
+                code: "bc_dof_out_of_range".to_string(),
+                message: format!(
+                    "dirichlet_bcs[{idx}] uses local DOF {} but this mesh has {dof_per_node} DOFs per node; use 0..={}",
+                    bc.dof,
+                    dof_per_node - 1
+                ),
+            });
+        }
+        if !bc.value.is_finite() {
+            blockers.push(PreflightIssue {
+                code: "bc_value_not_finite".to_string(),
+                message: format!("dirichlet_bcs[{idx}].value = {} is not finite", bc.value),
+            });
+        }
+    }
+    for (idx, preset) in scene.constraint_presets.iter().enumerate() {
+        if let ConstraintPreset::Symmetry { nodes, axis } = preset {
+            if *axis > 2 {
+                blockers.push(PreflightIssue {
+                    code: "bad_symmetry_axis".to_string(),
+                    message: format!(
+                        "constraint_presets[{idx}] symmetry axis = {axis}; use 0 (x), 1 (y) or 2 (z)"
+                    ),
+                });
+            }
+            if let Some(&bad) = nodes.iter().find(|&&n| n >= scene.mesh.nodes.len()) {
+                blockers.push(PreflightIssue {
+                    code: "bc_node_out_of_range".to_string(),
+                    message: format!(
+                        "constraint_presets[{idx}] references node {bad} but the mesh has {} nodes",
+                        scene.mesh.nodes.len()
+                    ),
+                });
+            }
+        } else if let ConstraintPreset::Fixed { nodes } | ConstraintPreset::Pinned { nodes } = preset
+        {
+            if let Some(&bad) = nodes.iter().find(|&&n| n >= scene.mesh.nodes.len()) {
+                blockers.push(PreflightIssue {
+                    code: "bc_node_out_of_range".to_string(),
+                    message: format!(
+                        "constraint_presets[{idx}] references node {bad} but the mesh has {} nodes",
+                        scene.mesh.nodes.len()
+                    ),
+                });
+            }
+        }
+    }
+
     let mut all_bcs = scene.dirichlet_bcs.clone();
     all_bcs.extend(expand_constraint_presets(&scene.constraint_presets, dof_per_node));
+
+    // Two conditions on the same (node, DOF) with different values are
+    // contradictory; the solver would apply them in arbitrary order.
+    let mut prescribed: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut conflict = None;
+    for bc in &all_bcs {
+        if bc.node >= scene.mesh.nodes.len() || bc.dof >= dof_per_node {
+            continue;
+        }
+        match prescribed.get(&(bc.node, bc.dof)) {
+            Some(&prev) if prev != bc.value => {
+                conflict = Some((bc.node, bc.dof, prev, bc.value));
+                break;
+            }
+            Some(_) => {}
+            None => {
+                prescribed.insert((bc.node, bc.dof), bc.value);
+            }
+        }
+    }
+    if let Some((node, dof, first, second)) = conflict {
+        blockers.push(PreflightIssue {
+            code: "conflicting_bc".to_string(),
+            message: format!(
+                "node {node} DOF {dof} is prescribed both {first} and {second}; keep one value"
+            ),
+        });
+    }
 
     if all_bcs.is_empty() {
         blockers.push(PreflightIssue {
             code: "unconstrained_structure".to_string(),
             message: "no Dirichlet boundary conditions or constraint presets specified; constrain rigid-body modes before solving".to_string(),
         });
-    } else if all_bcs.len() < 3 {
-        blockers.push(PreflightIssue {
-            code: "insufficient_constraints".to_string(),
-            message: "fewer than 3 constrained DOFs leaves rigid-body motion unconstrained; add fixed/pinned/symmetry BCs".to_string(),
-        });
+    } else {
+        // Rigid-body check: build the six rigid-body mode shapes on the mesh
+        // DOFs, project them onto the constrained DOFs, and compare ranks.
+        // rank(constrained) == rank(all) means every rigid-body motion the
+        // mesh can represent is restrained; a lower constrained rank leaves a
+        // free mode.
+        let modes = rigid_mode_matrix(&scene.mesh.nodes, dof_per_node);
+        let rank_all = rigid_mode_rank(&modes);
+        let constrained_rows: Vec<[f64; 6]> = all_bcs
+            .iter()
+            .filter(|bc| bc.node < scene.mesh.nodes.len() && bc.dof < dof_per_node)
+            .map(|bc| modes[bc.node * dof_per_node + bc.dof])
+            .collect();
+        let rank_constrained = rigid_mode_rank(&constrained_rows);
+        if rank_constrained < rank_all {
+            blockers.push(PreflightIssue {
+                code: "insufficient_constraints".to_string(),
+                message: format!(
+                    "the constraints restrain {rank_constrained} of the {rank_all} rigid-body \
+                     modes this mesh can represent, so a rigid-body motion is still free; \
+                     add supports (fixed/pinned) until every translation and rotation is held"
+                ),
+            });
+        }
     }
 
     let has_loads = !scene.point_loads.is_empty()
@@ -118,5 +324,209 @@ pub fn preflight_struct_scene(
         blockers,
         warnings,
         summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assemble::{ConstraintPreset, DirichletBc, SectionConfig};
+    use crate::mesh::{ElementRecord, StructMesh};
+
+    fn materials_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("materials")
+    }
+
+    fn scene_with(
+        nodes: Vec<[f64; 3]>,
+        elements: Vec<ElementRecord>,
+        bcs: Vec<DirichletBc>,
+        presets: Vec<ConstraintPreset>,
+        sections: SectionConfig,
+    ) -> StructScene {
+        StructScene {
+            schema_version: blackbird_core::scene::CURRENT_SCHEMA_VERSION.to_string(),
+            case_name: "preflight_test".to_string(),
+            seed: 0,
+            analysis: crate::recover::StructAnalysisKind::LinearStatic,
+            material: "Steel 4340".to_string(),
+            bar_area_m2: 1.0e-4,
+            sections,
+            mesh: StructMesh {
+                nodes,
+                elements,
+                node_sets: HashMap::new(),
+                element_sets: HashMap::new(),
+            },
+            dirichlet_bcs: bcs,
+            constraint_presets: presets,
+            point_loads: vec![crate::assemble::PointLoad {
+                node: 1,
+                force: [0.0, -1.0, 0.0],
+                moment: [0.0; 3],
+            }],
+            beam_loads: Vec::new(),
+            face_pressures: Vec::new(),
+            aero_field: None,
+            gravity_mps2: None,
+            centrifugal: None,
+        }
+    }
+
+    fn beam_mesh(n: usize) -> (Vec<[f64; 3]>, Vec<ElementRecord>) {
+        let nodes = (0..=n).map(|i| [i as f64 / n as f64, 0.0, 0.0]).collect();
+        let elements = (0..n)
+            .map(|i| ElementRecord {
+                id: i,
+                kind: ElementKind::Beam2,
+                nodes: vec![i, i + 1],
+                physical_tag: None,
+            })
+            .collect();
+        (nodes, elements)
+    }
+
+    fn beam_sections() -> SectionConfig {
+        SectionConfig {
+            bar_area_m2: None,
+            beam_section: Some(crate::element::BeamSection::rectangular(0.1, 0.1)),
+            shell_thickness_m: None,
+        }
+    }
+
+    fn codes(report: &PreflightReport) -> Vec<&str> {
+        report.blockers.iter().map(|b| b.code.as_str()).collect()
+    }
+
+    #[test]
+    fn full_fix_is_accepted_and_a_single_node_fix_is_rejected() {
+        let (nodes, elements) = beam_mesh(4);
+        let fixed = scene_with(
+            nodes.clone(),
+            elements.clone(),
+            (0..6).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect(),
+            Vec::new(),
+            beam_sections(),
+        );
+        let report = preflight_struct_scene(&fixed, Some(&materials_dir()));
+        assert!(report.ok, "fully fixed cantilever blocked: {:?}", codes(&report));
+
+        // Constraining only one node's three translations leaves free rotations.
+        let pinned = scene_with(
+            nodes,
+            elements,
+            (0..3).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect(),
+            Vec::new(),
+            beam_sections(),
+        );
+        let report = preflight_struct_scene(&pinned, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"insufficient_constraints"), "{:?}", codes(&report));
+    }
+
+    #[test]
+    fn a_collinear_bar_needs_five_not_six_constraints() {
+        // Rotation about the bar axis produces no nodal displacement, so it is
+        // not a representable rigid-body mode and must not be demanded.
+        let nodes = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let elements = vec![ElementRecord {
+            id: 0,
+            kind: ElementKind::Bar2,
+            nodes: vec![0, 1],
+            physical_tag: None,
+        }];
+        let bcs = vec![
+            DirichletBc { node: 0, dof: 0, value: 0.0 },
+            DirichletBc { node: 0, dof: 1, value: 0.0 },
+            DirichletBc { node: 0, dof: 2, value: 0.0 },
+            DirichletBc { node: 1, dof: 1, value: 0.0 },
+            DirichletBc { node: 1, dof: 2, value: 0.0 },
+        ];
+        let scene = scene_with(nodes, elements, bcs, Vec::new(), SectionConfig::default());
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(report.ok, "free bar blocked: {:?}", codes(&report));
+    }
+
+    #[test]
+    fn conflicting_and_out_of_range_bcs_are_blocked() {
+        let (nodes, elements) = beam_mesh(2);
+        let conflicting = scene_with(
+            nodes.clone(),
+            elements.clone(),
+            vec![
+                DirichletBc { node: 0, dof: 0, value: 0.0 },
+                DirichletBc { node: 0, dof: 0, value: 1e-3 },
+                DirichletBc { node: 0, dof: 1, value: 0.0 },
+                DirichletBc { node: 0, dof: 2, value: 0.0 },
+                DirichletBc { node: 0, dof: 3, value: 0.0 },
+                DirichletBc { node: 0, dof: 4, value: 0.0 },
+                DirichletBc { node: 0, dof: 5, value: 0.0 },
+            ],
+            Vec::new(),
+            beam_sections(),
+        );
+        let report = preflight_struct_scene(&conflicting, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"conflicting_bc"), "{:?}", codes(&report));
+
+        let oob = scene_with(
+            nodes,
+            elements,
+            vec![DirichletBc { node: 99, dof: 0, value: 0.0 }],
+            Vec::new(),
+            beam_sections(),
+        );
+        let report = preflight_struct_scene(&oob, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"bc_node_out_of_range"), "{:?}", codes(&report));
+    }
+
+    #[test]
+    fn symmetry_axis_and_quad4_are_blocked() {
+        let (nodes, elements) = beam_mesh(2);
+        let bad_axis = scene_with(
+            nodes.clone(),
+            elements.clone(),
+            Vec::new(),
+            vec![ConstraintPreset::Symmetry { nodes: vec![0], axis: 7 }],
+            beam_sections(),
+        );
+        let report = preflight_struct_scene(&bad_axis, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"bad_symmetry_axis"), "{:?}", codes(&report));
+
+        let quad = scene_with(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Quad4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            Vec::new(),
+            Vec::new(),
+            SectionConfig::default(),
+        );
+        let report = preflight_struct_scene(&quad, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"unsupported_element"), "{:?}", codes(&report));
+    }
+
+    #[test]
+    fn rank_check_counts_distinct_dofs_not_bc_entries() {
+        // Three entries all prescribing the same (node, DOF) restrain one mode,
+        // not three; the old entry-count heuristic accepted this.
+        let (nodes, elements) = beam_mesh(2);
+        let scene = scene_with(
+            nodes,
+            elements,
+            vec![
+                DirichletBc { node: 0, dof: 0, value: 0.0 },
+                DirichletBc { node: 0, dof: 0, value: 0.0 },
+                DirichletBc { node: 0, dof: 0, value: 0.0 },
+            ],
+            Vec::new(),
+            beam_sections(),
+        );
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"insufficient_constraints"), "{:?}", codes(&report));
     }
 }
