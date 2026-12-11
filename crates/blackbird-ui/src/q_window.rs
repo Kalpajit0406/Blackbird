@@ -450,20 +450,18 @@ pub fn parse_cgns_adf_binary(bytes: &[u8]) -> Option<((usize, usize, usize), Vec
 pub fn build_cluster_window() -> (String, String) {
     let stats = stats_overlay_text();
     let (mgpu, _) = run_multi_gpu_window();
-    let (tx, ty, tz) = (16usize, 12usize, 6usize);
-    let mut field = vec![0.0_f64; tx * ty * tz];
-    for z in 0..tz {
-        for y in 0..ty {
-            for x in 0..tx {
-                field[(z * ty + y) * tx + x] =
-                    1.0 + 0.05 * (x as f64 / tx as f64 * std::f64::consts::TAU).sin();
-            }
-        }
-    }
+    // A solved lattice, not a synthetic sin: the same field job 9 exports as
+    // `.vtu`, here carried through the ADF-shaped dump for the cluster window.
+    let solved = match crate::lbm_panel::real_slab_field() {
+        Ok(f) => f,
+        Err(e) => return (format!("CLUSTER WINDOW refused: {e}"), String::new()),
+    };
+    let [tx, ty, tz] = solved.dims;
+    let field: Vec<f64> = solved.density.clone();
     let (cgns, err) = export_cgns_adf(tx, ty, tz, &field);
     let report = format!(
         "CLUSTER WINDOW (rows 30-32) - stats overlay:\n{stats}\n{mgpu}\
-         field: synthetic sin(x), {tx}x{ty}x{tz} cells\n\
+         field: solved LBM Poiseuille density, {tx}x{ty}x{tz} cells\n\
          Field-dump round-trip max err: {err:.3e} over {} values",
         field.len()
     );
@@ -566,7 +564,10 @@ mod tests {
         assert!(report.contains("LBM LIVE"), "report:\n{report}");
         assert!(report.contains("MULTI-GPU"), "report:\n{report}");
         assert!(report.contains("Field-dump round-trip"), "report:\n{report}");
-        assert!(report.contains("synthetic"), "the field must be labelled");
+        assert!(
+            report.contains("solved LBM Poiseuille density"),
+            "the field must say where it came from: {report}"
+        );
         assert!(dump.contains("NOT a conforming CGNS/ADF file"), "dump:\n{dump}");
     }
 }
