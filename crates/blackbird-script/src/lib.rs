@@ -4,7 +4,19 @@
 //! - Scripts drive `blackbird-core`, `blackbird-solvers`, and `blackbird-data` through a vetted
 //!   `rune::Module` surface (`scene`, `run`, `sweep`, `data`, `log`, `math`).
 //! - No `std::fs`, `std::process`, `std::net`, env, or raw GPU/WGSL access is exposed.
-//! - Instruction budgets and wall-clock timeouts are enforced by the host.
+//! - `std::io::print` / `println` / `dbg` are not installed either: the host is built with
+//!   `Context::with_config(false)`, so a script cannot write to stdout behind the JSON contract.
+//!   Use `log::info` / `log::warn`, which are captured in `ScriptOutcome.logs`.
+//! - Instruction budget, Rune-heap memory limit, and wall-clock timeout are enforced by the host.
+//!
+//! # Sandbox limits, stated plainly
+//!
+//! Rust cannot kill a running thread. When the wall-clock timeout fires, `run_script` returns
+//! `ScriptError::Timeout` and drops the host handle, but the worker thread keeps running until its
+//! next VM instruction budget check (which is bounded by `instruction_budget`) or until it returns.
+//! A timed-out script therefore cannot corrupt state or block the caller, but it can consume CPU
+//! briefly after the timeout. Native functions that call long solves also cannot be interrupted
+//! mid-call; the deadline is only checked between them.
 
 pub mod host;
 pub mod module;
@@ -14,7 +26,6 @@ use std::time::{Duration, Instant};
 
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{CaseScene, JournalEntry};
-use rune::runtime::budget;
 use rune::termcolor::{ColorChoice, StandardStream};
 use rune::{Context, Diagnostics, Source, Sources, Vm};
 use serde::{Deserialize, Serialize};
@@ -41,7 +52,9 @@ pub struct ScriptOutcome {
 }
 
 fn build_context(host: host::SharedHost) -> Result<Context, ScriptError> {
-    let mut context = Context::with_default_modules()
+    // `false` = do not install `std::io::print/println/dbg`. Results go to stdout as JSON only,
+    // and scripts log through `log::info` / `log::warn` instead.
+    let mut context = Context::with_config(false)
         .map_err(|e| ScriptError::Runtime(format!("failed to create Rune context: {e}")))?;
     let modules = module::build_blackbird_modules(host)
         .map_err(|e| ScriptError::Runtime(format!("failed to build Blackbird Rune modules: {e}")))?;
@@ -161,12 +174,19 @@ pub fn run_script(
     );
     let unit = Arc::new(unit);
     let budget_limit = cfg.instruction_budget;
+    let memory_limit = cfg.memory_limit_bytes;
     let timeout_ms = cfg.wall_clock_timeout_ms;
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<serde_json::Value, ScriptError>>();
     std::thread::spawn(move || {
         let mut vm = Vm::new(runtime, unit);
-        let call_res = budget::with(budget_limit, || vm.call(["main"], ())).call();
+        // Two independent Rune limits: per-instruction budget and the Rune-heap memory cap.
+        // Both are real VM-level wrappers, not host bookkeeping.
+        let call_res = rune::runtime::budget::with(
+            budget_limit,
+            rune::alloc::limit::with(memory_limit, || vm.call(["main"], ())),
+        )
+        .call();
         let mapped = match call_res {
             Ok(val) => Ok(serde_json::to_value(&val).unwrap_or(serde_json::Value::Null)),
             Err(vm_err) => {
@@ -175,6 +195,11 @@ pub fn run_script(
                     Err(ScriptError::BudgetExceeded {
                         limit_kind: "instruction_budget".to_string(),
                         limit: budget_limit.to_string(),
+                    })
+                } else if msg.contains("memory") || msg.contains("allocat") {
+                    Err(ScriptError::BudgetExceeded {
+                        limit_kind: "memory_limit_bytes".to_string(),
+                        limit: memory_limit.to_string(),
                     })
                 } else if msg.contains("wall-clock timeout") {
                     Err(ScriptError::Timeout { timeout_ms })
