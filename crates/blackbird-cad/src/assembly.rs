@@ -29,6 +29,13 @@ pub struct AircraftComponentReport {
     /// Present only for propeller engines: the thin actuator-disk mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actuator_disk: Option<ActuatorDiskReport>,
+    /// Placement the assembly declared for this component, when it declared
+    /// one (engines do). The written mesh is in the component's own local
+    /// frame, so this is the transform that puts it in the assembly frame.
+    /// `None` for wing/fuselage/nacelle, which are also written in local
+    /// frame but carry no declared placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_m: Option<[f64; 3]>,
 }
 
 /// Report for the actuator-disk mesh of a propeller engine.
@@ -109,7 +116,30 @@ fn write_mesh_and_validation(mesh: &ValidatedMesh, mesh_path: &Path) -> Result<(
 }
 
 /// Build the flat actuator-disk mesh for a propeller engine.
-fn build_actuator_disk(radius_m: f64, position: [f64; 3]) -> Result<ValidatedMesh, CadError> {
+///
+/// This is a display/geometry proxy for the swept area of the propeller, not a
+/// blade mesh: a solid disc of `thickness_m` 0.02 m whose radius is the
+/// propeller radius. The run path takes its propwash numbers from the BEMT
+/// solver, never from this mesh.
+///
+/// The disc is built in the housing's own local frame (axis `x`, inlet plane at
+/// `x = 0`), because the housing mesh is written there too; an earlier version
+/// put the disc at the assembly's absolute engine `position`, so the two files
+/// of one component sat metres apart. The declared placement is reported as
+/// `position_m` for whoever assembles the parts.
+fn build_actuator_disk(radius_m: f64, axial_center_m: f64) -> Result<ValidatedMesh, CadError> {
+    if !radius_m.is_finite() || radius_m <= 0.0 {
+        return Err(CadError::InvalidBody(format!(
+            "propeller.radius_m ({radius_m}) must be positive and finite; the actuator disk has \
+             no area to sweep otherwise"
+        )));
+    }
+    if !axial_center_m.is_finite() {
+        return Err(CadError::InvalidBody(format!(
+            "actuator disk axial centre ({axial_center_m}) must be finite"
+        )));
+    }
+    let position = [axial_center_m, 0.0, 0.0];
     let thickness_m = 0.02;
     let half_thickness_m = thickness_m / 2.0;
     let ring_points = 24usize;
@@ -221,6 +251,9 @@ pub fn build_aircraft(
         let built: ValidatedMesh;
         let representation: String;
         let mut disk_mesh: Option<ValidatedMesh> = None;
+        // Only an engine declares a placement; every other part is written in
+        // its own local frame, as before.
+        let mut declared_position: Option<[f64; 3]> = None;
 
         match component.kind.as_str() {
             "wing" => {
@@ -275,6 +308,13 @@ pub fn build_aircraft(
                 let position = params.position;
                 let propeller = params.propeller;
                 let _ = params.jet;
+                if !position.iter().all(|c| c.is_finite()) {
+                    return Err(CadError::InvalidBody(format!(
+                        "component '{}': engine position {position:?} must be finite",
+                        component.name
+                    )));
+                }
+                declared_position = Some(position);
                 built = build_nacelle(&housing).map_err(|e| {
                     CadError::InvalidBody(format!("component '{}': {}", component.name, e))
                 })?;
@@ -286,8 +326,19 @@ pub fn build_aircraft(
                                 component.name
                             ))
                         })?;
+                        if propeller.radius_m > housing.outer_radius_m {
+                            return Err(CadError::InvalidBody(format!(
+                                "component '{}': propeller.radius_m ({}) sweeps a larger disc than \
+                                 the housing outer_radius_m ({}); shrink the propeller or widen the \
+                                 housing, the two cannot both be true",
+                                component.name, propeller.radius_m, housing.outer_radius_m
+                            )));
+                        }
+                        // The disc sits on the housing's inlet plane in the
+                        // housing's own frame, so the pair of written meshes
+                        // line up.
                         disk_mesh = Some(
-                            build_actuator_disk(propeller.radius_m, position).map_err(|e| {
+                            build_actuator_disk(propeller.radius_m, 0.0).map_err(|e| {
                                 CadError::InvalidBody(format!(
                                     "component '{}': {}",
                                     component.name, e
@@ -343,6 +394,7 @@ pub fn build_aircraft(
             volume_m3: built.report.volume_m3,
             representation,
             actuator_disk,
+            position_m: declared_position,
         });
     }
 
@@ -500,12 +552,77 @@ mod tests {
             .unwrap();
         assert!(jet_engine.actuator_disk.is_none());
         assert_eq!(jet_engine.representation, "housing");
+        assert_eq!(jet_engine.position_m, Some([0.5, 2.5, 0.0]));
+        assert_eq!(propeller_engine.position_m, Some([0.5, -2.5, 0.0]));
+        assert!(report.components[0].position_m.is_none(), "a wing has no declared placement");
 
         let build_path = dir.join("aircraft.build.json");
         assert!(build_path.exists());
         let build_text = std::fs::read_to_string(build_path).unwrap();
         let build_value: serde_json::Value = serde_json::from_str(&build_text).unwrap();
         assert_eq!(build_value["assembly"].as_str(), Some("trainer"));
+    }
+
+    /// The disc and its housing are two files of one component, so they must
+    /// share a frame: the disc sits on the housing's inlet plane and reaches
+    /// the declared propeller radius. An earlier version built the disc at the
+    /// assembly's absolute engine `position` while the housing stayed at the
+    /// origin, putting the two files metres apart.
+    #[test]
+    fn actuator_disk_sits_in_the_housing_frame() {
+        let housing = NacelleParams {
+            length_m: 2.0,
+            outer_radius_m: 0.6,
+            inner_radius_m: 0.45,
+            axial_stations: 6,
+            radial_points: 24,
+        };
+        let nacelle = build_nacelle(&housing).expect("housing");
+        let disk = build_actuator_disk(0.45, 0.0).expect("disk");
+        let extent = |mesh: &ValidatedMesh| {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &mesh.vertices_m {
+                for a in 0..3 {
+                    lo[a] = lo[a].min(p[a]);
+                    hi[a] = hi[a].max(p[a]);
+                }
+            }
+            (lo, hi)
+        };
+        let (disk_lo, disk_hi) = extent(&disk);
+        let (hous_lo, hous_hi) = extent(&nacelle);
+        // The disc straddles the housing inlet (x = 0) and is thin.
+        assert!(disk_lo[0] < 0.0 && disk_hi[0] > 0.0, "disc x {disk_lo:?}..{disk_hi:?}");
+        assert!(
+            disk_hi[0] - disk_lo[0] < 0.05,
+            "disc thickness {} m is not thin",
+            disk_hi[0] - disk_lo[0]
+        );
+        assert!(
+            disk_lo[0] >= hous_lo[0] - 1e-9 && disk_hi[0] <= hous_hi[0] + 1e-9,
+            "disc x {}..{} is outside housing x {}..{}",
+            disk_lo[0],
+            disk_hi[0],
+            hous_lo[0],
+            hous_hi[0]
+        );
+        // Radially it fills the housing throat: propeller radius 0.45 m
+        // against inner radius 0.45 m.
+        let disk_radius = disk_hi[1].max(disk_hi[2]).max(-disk_lo[1]).max(-disk_lo[2]);
+        assert!(
+            (disk_radius - 0.45).abs() < 1e-9,
+            "disc radius {disk_radius} vs propeller radius 0.45"
+        );
+        assert!(
+            disk_radius <= housing.outer_radius_m + 1e-9,
+            "disc radius {disk_radius} exceeds the housing outer radius"
+        );
+        // Impossible radii are refused, not built as a degenerate fan.
+        let err = build_actuator_disk(0.0, 0.0).unwrap_err();
+        assert!(err.to_string().contains("radius_m"), "{err}");
+        let err = build_actuator_disk(-0.2, 0.0).unwrap_err();
+        assert!(err.to_string().contains("radius_m"), "{err}");
     }
 
     #[test]
