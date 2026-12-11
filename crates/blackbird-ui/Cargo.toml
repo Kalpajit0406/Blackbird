@@ -26,3 +26,9 @@ egui_plot = "0.39.0"
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# Parses and validates `src/shaders.wgsl` in a unit test. The renderer only
+# compiles the shader when a GPU device exists, so a WGSL typo would otherwise
+# reach the user as a blank viewport with no failing test anywhere.
+naga = { workspace = true }
