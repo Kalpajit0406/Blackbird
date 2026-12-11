@@ -53,7 +53,8 @@ pub struct GpuVoxelResult {
 }
 
 /// Voxelize a closed triangle mesh on the GPU (Job 7 fast path).
-/// Same flags/wall_q contract as `voxelize_mesh_to_grid`.
+/// Same flags/wall_q contract as `voxelize_mesh_to_grid`, including the same
+/// input validation (`validate_voxel_inputs`).
 pub fn voxelize_mesh_gpu(
     positions: &[[f64; 3]],
     triangles: &[[usize; 3]],
@@ -63,10 +64,13 @@ pub fn voxelize_mesh_gpu(
     ny: usize,
     nz: usize,
 ) -> Result<GpuVoxelResult, GpuError> {
+    crate::external_lbm::validate_voxel_inputs(
+        positions, triangles, domain_min, domain_max, nx, ny, nz,
+    )?;
     let report = probe_gpu()?;
-    let dx = (domain_max[0] - domain_min[0]) / (nx.max(2) - 1) as f64;
-    let dy = (domain_max[1] - domain_min[1]) / (ny.max(2) - 1) as f64;
-    let dz = (domain_max[2] - domain_min[2]) / (nz.max(2) - 1) as f64;
+    let dx = (domain_max[0] - domain_min[0]) / (nx - 1) as f64;
+    let dy = (domain_max[1] - domain_min[1]) / (ny - 1) as f64;
+    let dz = (domain_max[2] - domain_min[2]) / (nz - 1) as f64;
 
     // Triangle-soup vertex buffer: a, b, c per triangle (w unused).
     let mut soup: Vec<f32> = Vec::with_capacity(triangles.len() * 12);
@@ -520,7 +524,7 @@ pub fn marching_cubes_mesh(
 /// V = sum over triangles of dot(a, cross(b, c)) / 6).
 pub fn mesh_signed_volume(positions: &[[f64; 3]]) -> f64 {
     let mut v = 0.0_f64;
-    for tri in positions.chunks_exact(3) {
+    for tri in positions.as_chunks::<3>().0 {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
         let cx = b[1] * c[2] - b[2] * c[1];
         let cy = b[2] * c[0] - b[0] * c[2];
@@ -533,7 +537,7 @@ pub fn mesh_signed_volume(positions: &[[f64; 3]]) -> f64 {
 /// Total triangle area of triangle soup.
 pub fn mesh_total_area(positions: &[[f64; 3]]) -> f64 {
     let mut a = 0.0_f64;
-    for tri in positions.chunks_exact(3) {
+    for tri in positions.as_chunks::<3>().0 {
         let (p, q, r) = (tri[0], tri[1], tri[2]);
         let u = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
         let w = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
@@ -553,11 +557,12 @@ mod tests {
 
     #[test]
     fn gpu_voxelizer_matches_cpu_on_sphere() {
-        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 12, 16);
+        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 12, 16).expect("analytic sphere");
         let (nx, ny, nz) = (48usize, 40usize, 40usize);
         let dmin = [0.0, 0.0, 0.0];
         let dmax = [1.2, 1.0, 1.0];
-        let cpu = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz);
+        let cpu = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz)
+            .expect("valid voxel inputs");
         let Ok(gpu) = voxelize_mesh_gpu(&pos, &tris, dmin, dmax, nx, ny, nz) else {
             return; // no adapter in this environment: CPU gate still runs elsewhere
         };
