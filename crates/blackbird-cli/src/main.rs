@@ -707,6 +707,9 @@ struct PolarOutput {
     airfoil: String,
     reynolds: f64,
     mach: f64,
+    /// The step the sweep actually used, in degrees. Reported so a caller can
+    /// see the grid instead of inferring it from consecutive points.
+    alpha_step_deg: f64,
     results_hash: String,
     elapsed_ms: u128,
     points: Vec<PolarPoint>,
@@ -890,11 +893,36 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
         report["rising_sphere"] = serde_json::json!({
             "ut_stokes_lbm": ut,
             "vy_measured_lbm": run.final_vel[1],
-            "rel_err_vs_stokes": (run.final_vel[1].abs() - ut.abs()).abs() / ut.abs().max(1e-30),
+            "rel_err_vs_stokes": relative_gap(run.final_vel[1].abs(), ut.abs()),
             "momentum_residual": run.momentum_residual,
         });
     }
     Ok(report)
+}
+
+/// `||a - b|| / ||b||` style relative difference, or `None` when the reference
+/// squared norm is exactly zero.
+///
+/// A floored denominator (`ref_sq.max(1e-30)`) reports a perfect 0.0 relative
+/// error for a reference field that does not exist, which reads as agreement
+/// between two quantities when only one of them was measured.
+fn relative_l2(err_sq: f64, ref_sq: f64) -> Option<f64> {
+    if ref_sq > 0.0 && ref_sq.is_finite() && err_sq.is_finite() {
+        Some((err_sq / ref_sq).sqrt())
+    } else {
+        None
+    }
+}
+
+/// `|measured - reference| / |reference|`, or `None` when the reference is zero
+/// (same reason as [`relative_l2`]).
+fn relative_gap(measured: f64, reference: f64) -> Option<f64> {
+    let r = reference.abs();
+    if r > 0.0 && r.is_finite() && measured.is_finite() {
+        Some((measured - reference).abs() / r)
+    } else {
+        None
+    }
 }
 
 /// Job 6 (scale): governor arithmetic on the live GPU budget. The
@@ -1344,7 +1372,7 @@ fn lbm_cases_report() -> Result<serde_json::Value> {
             err_sq += (u - ue) * (u - ue);
             ref_sq += ue * ue;
         }
-        let rel_l2 = (err_sq / ref_sq.max(1e-30)).sqrt();
+        let rel_l2 = relative_l2(err_sq, ref_sq);
         report[format!("pipe_{name}_fp32")] = serde_json::json!({
             "umax_measured": umax_meas,
             "umax_theory_first_half_force": umax_theory,
@@ -1378,7 +1406,7 @@ fn lbm_cases_report() -> Result<serde_json::Value> {
         diff_sq += d * d;
         ref_sq += (*b as f64) * (*b as f64);
     }
-    let f_rel = (diff_sq / ref_sq.max(1e-30)).sqrt();
+    let f_rel = relative_l2(diff_sq, ref_sq);
     // ux profile difference too (more meaningful than raw f).
     let mut u_err = 0.0_f64;
     let mut u_ref = 0.0_f64;
@@ -1388,7 +1416,7 @@ fn lbm_cases_report() -> Result<serde_json::Value> {
     }
     report["fp16_vs_fp32"] = serde_json::json!({
         "f_field_rel_l2": f_rel,
-        "ux_profile_rel_l2": (u_err / u_ref.max(1e-30)).sqrt(),
+        "ux_profile_rel_l2": relative_l2(u_err, u_ref),
         "fp16_use_f16": r16.use_f16,
         "fp16_scheme": r16.fp16_scheme,
         "fp32_scheme": r32.fp16_scheme,
@@ -1535,6 +1563,17 @@ fn main() -> Result<()> {
             action: CadCommands::Sketch { leg_a, leg_b },
         } => {
             use blackbird_cad::sketch::{Sketch2d, SketchConstraint, SketchPoint};
+            // A leg length is the user's number. The old `leg_a.max(0.1)`
+            // solved a 0.1 m leg whatever was typed, so `--leg-a 0.01` reported
+            // a clean solve of geometry the user never asked for.
+            for (flag, value) in [("--leg-a", leg_a), ("--leg-b", leg_b)] {
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(anyhow::anyhow!(
+                        "{flag} must be finite and positive, got {value}; the sketch distance \
+                         constraint is solved with the value given"
+                    ));
+                }
+            }
             let mut sk = Sketch2d {
                 points: vec![
                     SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
@@ -1544,8 +1583,8 @@ fn main() -> Result<()> {
                 constraints: vec![
                     SketchConstraint::Horizontal { a: 0, b: 1 },
                     SketchConstraint::Vertical { a: 0, b: 2 },
-                    SketchConstraint::Distance { a: 0, b: 1, dist: leg_a.max(0.1) },
-                    SketchConstraint::Distance { a: 0, b: 2, dist: leg_b.max(0.1) },
+                    SketchConstraint::Distance { a: 0, b: 1, dist: leg_a },
+                    SketchConstraint::Distance { a: 0, b: 2, dist: leg_b },
                 ],
             };
             let rep = sk.solve(40, 1e-9).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1559,6 +1598,19 @@ fn main() -> Result<()> {
             action: CadCommands::FeatureTree { pattern_count, pitch, stl_out },
         } => {
             use blackbird_cad::feature_tree::{FeatureNode, FeatureOp, FeatureTree};
+            // The pattern count and pitch are the user's numbers and they reach
+            // the feature tree as given: the old `pattern_count.max(1)` /
+            // `pitch.max(0.01)` built a pattern the flags did not describe.
+            if pattern_count == 0 {
+                return Err(anyhow::anyhow!(
+                    "--pattern-count must be at least 1; a zero-count linear pattern has no instances"
+                ));
+            }
+            if !pitch.is_finite() || pitch <= 0.0 {
+                return Err(anyhow::anyhow!(
+                    "--pitch must be finite and positive, got {pitch}"
+                ));
+            }
             let mut tree = FeatureTree::default();
             tree.features.push(FeatureNode {
                 id: "BaseExtrude".into(),
@@ -1568,7 +1620,7 @@ fn main() -> Result<()> {
             tree.features.push(FeatureNode {
                 id: "RibPattern".into(),
                 suppressed: false,
-                op: FeatureOp::LinearPattern { count: pattern_count.max(1), spacing_x_m: pitch.max(0.01) },
+                op: FeatureOp::LinearPattern { count: pattern_count, spacing_x_m: pitch },
             });
             let body = tree.evaluate().map_err(|e| anyhow::anyhow!("{e}"))?;
             if let Some(out) = stl_out {
@@ -1929,6 +1981,10 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     ref_chord: 1.0,
                     iterations: iters,
                     moment_ref_m: [0.0; 3],
+                    inlet_pressure_pa: None,
+                    target_mass_flow: None,
+                    use_wall_function: false,
+            use_second_order_convection: false,
                 },
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2072,7 +2128,8 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
         }
         MultiphysicsCommands::Fsi { velocity, steps } => {
             use blackbird_live::fsi::{AeroelasticConfig, solve_typical_section_flutter};
-            let res = solve_typical_section_flutter(&AeroelasticConfig::default(), velocity, steps);
+            let res = solve_typical_section_flutter(&AeroelasticConfig::default(), velocity, steps)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -2126,7 +2183,15 @@ fn cmd_live_cylinder(frames: usize) -> Result<()> {
     let mut stepper = CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01)
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("creating live cylinder stepper")?;
-    let frames = frames.clamp(1, 10);
+    // The frame count is the caller's number. A silent `clamp(1, 10)` turned
+    // `--frames 200` into a 10-frame run and `--frames 0` into a 1-frame run,
+    // each reported as if it had been asked for.
+    if !(1..=LIVE_CYLINDER_MAX_FRAMES).contains(&frames) {
+        anyhow::bail!(
+            "--frames must be between 1 and {LIVE_CYLINDER_MAX_FRAMES}, got {frames}; \
+             this command prints one JSON row per frame, so a large count is a large stdout"
+        );
+    }
     for _ in 0..frames {
         let out = stepper
             .step()
@@ -2241,6 +2306,31 @@ fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64, progres
     Ok(())
 }
 
+/// Validates a polar sweep request and returns the positive step to sweep with.
+///
+/// The step is a resolution, not a hint. This used to be
+/// `alpha_step.abs().max(0.1)`, which turned `--alpha-step 0.05` into a 0.1
+/// sweep, turned a NaN into 0.1, and turned a reversed range into an empty
+/// polar that still exited 0. A legitimate fine step is now honoured exactly;
+/// anything that cannot produce a sweep is refused before the first solve.
+fn polar_sweep_step(alpha_start: f64, alpha_end: f64, alpha_step: f64) -> Result<f64> {
+    if !alpha_step.is_finite() || alpha_step == 0.0 {
+        anyhow::bail!("--alpha-step must be finite and non-zero; got {alpha_step}");
+    }
+    if !alpha_start.is_finite() || !alpha_end.is_finite() {
+        anyhow::bail!(
+            "--alpha-start and --alpha-end must be finite; got {alpha_start} and {alpha_end}"
+        );
+    }
+    if alpha_start > alpha_end {
+        anyhow::bail!(
+            "--alpha-start {alpha_start} is above --alpha-end {alpha_end}; the sweep would \
+             contain no points"
+        );
+    }
+    Ok(alpha_step.abs())
+}
+
 fn cmd_polar(
     airfoil_spec: &str,
     re: f64,
@@ -2259,8 +2349,8 @@ fn cmd_polar(
         ..Default::default()
     };
     let nf_model = NeuralFoilSurrogate::default();
+    let step = polar_sweep_step(alpha_start, alpha_end, alpha_step)?;
     let mut points = Vec::new();
-    let step = alpha_step.abs().max(0.1);
     let mut alpha = alpha_start;
     while alpha <= alpha_end + 1e-9 {
         let panel = solve_airfoil_2d(&foil, alpha, &cfg)?;
@@ -2275,6 +2365,7 @@ fn cmd_polar(
         "airfoil": foil.name,
         "reynolds": re,
         "mach": mach,
+        "alpha_step_deg": step,
         "points": points,
     });
     let results_hash = sha256_hex(&serde_json::to_vec(&canonical_polar)?);
@@ -2282,6 +2373,7 @@ fn cmd_polar(
         airfoil: foil.name,
         reynolds: re,
         mach,
+        alpha_step_deg: step,
         results_hash,
         elapsed_ms: t0.elapsed().as_millis(),
         points,
@@ -3055,6 +3147,7 @@ fn cmd_demo(progress: bool) -> Result<()> {
         "adapter": report.name,
         "banner": banner,
         "governor_limit_mb": report.governor_limit_mb,
+        "vram_source": report.vram_source,
         "gpu_note": gpu_note,
         "all_passed": suite.all_passed,
         "total_wall_ms": suite.total_wall_ms,
@@ -3083,6 +3176,7 @@ fn cmd_tier() -> Result<()> {
         "supports_f16": report.supports_f16,
         "governor_limit_mb": report.governor_limit_mb,
         "os_pool_mb": report.os_pool_mb,
+        "vram_source": report.vram_source,
         "banner": banner,
         "demo_eligible_solvers": blackbird_core::scene::SolverChoice::demo_eligible_solver_names(),
     });
@@ -3512,6 +3606,10 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         ref_chord: 1.0,
         iterations: 20,
         moment_ref_m: [0.0; 3],
+        inlet_pressure_pa: None,
+        target_mass_flow: None,
+        use_wall_function: false,
+            use_second_order_convection: false,
     })
     .map(|r| r.passed)
     .unwrap_or(false);
@@ -3525,6 +3623,10 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         ref_chord: 1.0,
         iterations: 20,
         moment_ref_m: [0.0; 3],
+        inlet_pressure_pa: None,
+        target_mass_flow: None,
+        use_wall_function: false,
+            use_second_order_convection: false,
     });
     let block_ok = block_study.as_ref().map(|r| r.passed).unwrap_or(false);
     if let Ok(study) = &block_study {
@@ -3922,6 +4024,12 @@ const DRONE_GUST_STEPS: usize = 400;
 const PAD_HEEL_LIMIT_RAD: f64 = 0.5;
 /// Datum search either side of the terrain surface [m].
 const PAD_HEIGHT_SEARCH_M: f64 = 1.0;
+
+/// Largest `blackbird live cylinder --frames` value accepted.
+///
+/// The command prints one JSON row per frame, so the limit protects stdout
+/// from a mistyped count. A value outside `1..=this` is refused, not clamped.
+const LIVE_CYLINDER_MAX_FRAMES: usize = 10;
 /// Bisection iterations for each equilibrium unknown.
 const PAD_SOLVE_ITERATIONS: usize = 40;
 
@@ -3984,10 +4092,17 @@ fn pad_equilibrium(
     track_m: f64,
     target_normal_n: f64,
     applied_roll_moment_nm: f64,
-) -> PadEquilibrium {
+) -> Result<PadEquilibrium> {
     use blackbird_core::evaluate_contact;
-    let half_track = 0.5 * track_m.max(1e-6);
-    let pad_normals = |z0: f64, heel: f64| -> (f64, f64) {
+    // `track_m` is the drone's Y bounding-box extent, and `vehicle_extents`
+    // refuses a build whose box has a non-positive side, so it is positive
+    // here. The old `track_m.max(1e-6)` would have placed the pads 1 um apart
+    // for a zero-width body and reported a plausible roll balance.
+    let half_track = 0.5 * track_m;
+    // The contact law now returns `Result` (a bad material or patch is named
+    // instead of floored), so the pad normals are computed once per query and
+    // the first refusal is propagated out of the bisection.
+    let pad_normals = |z0: f64, heel: f64| -> Result<(f64, f64)> {
         let lift = half_track * heel.sin();
         let plus = evaluate_contact(
             terrain,
@@ -3999,7 +4114,8 @@ fn pad_equilibrium(
             DRONE_PAD_L_M,
             0.0,
             0.0,
-        );
+        )
+        .map_err(|e| anyhow::anyhow!("drone pad +y contact: {e}"))?;
         let minus = evaluate_contact(
             terrain,
             ground,
@@ -4010,43 +4126,44 @@ fn pad_equilibrium(
             DRONE_PAD_L_M,
             0.0,
             0.0,
-        );
-        (plus.normal_n, minus.normal_n)
+        )
+        .map_err(|e| anyhow::anyhow!("drone pad -y contact: {e}"))?;
+        Ok((plus.normal_n, minus.normal_n))
     };
     // Couple the pads apply about the body axis: (track / 2) * (N_plus - N_minus).
-    let couple = |z0: f64, heel: f64| -> f64 {
-        let (plus, minus) = pad_normals(z0, heel);
-        half_track * (plus - minus)
+    let couple = |z0: f64, heel: f64| -> Result<f64> {
+        let (plus, minus) = pad_normals(z0, heel)?;
+        Ok(half_track * (plus - minus))
     };
-    let heel_for = |z0: f64| -> (f64, bool) {
-        let at_lo = couple(z0, -PAD_HEEL_LIMIT_RAD);
-        let at_hi = couple(z0, PAD_HEEL_LIMIT_RAD);
+    let heel_for = |z0: f64| -> Result<(f64, bool)> {
+        let at_lo = couple(z0, -PAD_HEEL_LIMIT_RAD)?;
+        let at_hi = couple(z0, PAD_HEEL_LIMIT_RAD)?;
         if applied_roll_moment_nm >= at_lo {
-            return (-PAD_HEEL_LIMIT_RAD, true);
+            return Ok((-PAD_HEEL_LIMIT_RAD, true));
         }
         if applied_roll_moment_nm <= at_hi {
-            return (PAD_HEEL_LIMIT_RAD, true);
+            return Ok((PAD_HEEL_LIMIT_RAD, true));
         }
         let (mut lo, mut hi) = (-PAD_HEEL_LIMIT_RAD, PAD_HEEL_LIMIT_RAD);
         for _ in 0..PAD_SOLVE_ITERATIONS {
             let mid = 0.5 * (lo + hi);
             // The couple falls as the +y pad rises, so a couple above the
             // target needs a smaller heel angle.
-            if couple(z0, mid) > applied_roll_moment_nm {
+            if couple(z0, mid)? > applied_roll_moment_nm {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        (0.5 * (lo + hi), false)
+        Ok((0.5 * (lo + hi), false))
     };
     let datum = terrain
         .height_at(x_m, half_track)
         .max(terrain.height_at(x_m, -half_track));
-    let total_at = |z0: f64| -> f64 {
-        let (heel, _) = heel_for(z0);
-        let (plus, minus) = pad_normals(z0, heel);
-        plus + minus
+    let total_at = |z0: f64| -> Result<f64> {
+        let (heel, _) = heel_for(z0)?;
+        let (plus, minus) = pad_normals(z0, heel)?;
+        Ok(plus + minus)
     };
     let (z_lo, z_hi) = (datum - PAD_HEIGHT_SEARCH_M, datum + PAD_HEIGHT_SEARCH_M);
     // `total_at` decreases with datum height: the pads carry nothing when they
@@ -4054,14 +4171,14 @@ fn pad_equilibrium(
     let (z0_m, liftoff) = if target_normal_n <= 0.0 {
         // Net upward load: there is nothing for the pads to carry.
         (z_hi, true)
-    } else if total_at(z_lo) < target_normal_n {
+    } else if total_at(z_lo)? < target_normal_n {
         // Even fully sunk the pads cannot carry this much.
         (z_lo, true)
     } else {
         let (mut lo, mut hi) = (z_lo, z_hi);
         for _ in 0..PAD_SOLVE_ITERATIONS {
             let mid = 0.5 * (lo + hi);
-            if total_at(mid) > target_normal_n {
+            if total_at(mid)? > target_normal_n {
                 lo = mid;
             } else {
                 hi = mid;
@@ -4070,25 +4187,25 @@ fn pad_equilibrium(
         (0.5 * (lo + hi), false)
     };
     if liftoff {
-        return PadEquilibrium {
+        return Ok(PadEquilibrium {
             z0_m,
             heel_rad: 0.0,
             pad_plus_y_normal_n: 0.0,
             pad_minus_y_normal_n: 0.0,
             heel_saturated: false,
             liftoff: true,
-        };
+        });
     }
-    let (heel_rad, heel_saturated) = heel_for(z0_m);
-    let (pad_plus_y_normal_n, pad_minus_y_normal_n) = pad_normals(z0_m, heel_rad);
-    PadEquilibrium {
+    let (heel_rad, heel_saturated) = heel_for(z0_m)?;
+    let (pad_plus_y_normal_n, pad_minus_y_normal_n) = pad_normals(z0_m, heel_rad)?;
+    Ok(PadEquilibrium {
         z0_m,
         heel_rad,
         pad_plus_y_normal_n,
         pad_minus_y_normal_n,
         heel_saturated,
         liftoff,
-    }
+    })
 }
 
 /// Write the terrain triangulation as ASCII STL, so the scenario carries its
@@ -4111,12 +4228,19 @@ fn write_terrain_stl(
             e1[2] * e2[0] - e1[0] * e2[2],
             e1[0] * e2[1] - e1[1] * e2[0],
         ];
-        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-30);
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        // STL reads a zero normal as "use the facet's winding". A degenerate
+        // facet therefore gets (0, 0, 0) rather than a unit vector built from a
+        // floored length, which would point in a direction the triangle does
+        // not have.
+        let unit = if nl > 0.0 && nl.is_finite() {
+            [n[0] / nl, n[1] / nl, n[2] / nl]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
         stl.push_str(&format!(
             " facet normal {} {} {}\n  outer loop\n",
-            n[0] / nl,
-            n[1] / nl,
-            n[2] / nl
+            unit[0], unit[1], unit[2]
         ));
         for p in [p1, p2, p3] {
             stl.push_str(&format!("   vertex {} {} {}\n", p[0], p[1], p[2]));
@@ -4178,7 +4302,7 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
     // the airframe's own height above the pad, not at an arbitrary rotor floor.
     let wind_height_m = ext[2];
 
-    let terrain = Terrain::analytic(40.0, 41, 41, 0.15, 12.0, seed);
+    let terrain = Terrain::analytic(40.0, 41, 41, 0.15, 12.0, seed)?;
     write_terrain_stl(out_dir, &terrain, "terrain")?;
     let ground = GroundMaterial::loam_default();
     let wind_cfg = WindConfig {
@@ -4191,7 +4315,8 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
         seed,
         ..Default::default()
     };
-    let mut wind = WindField::new(wind_cfg.clone());
+    let mut wind = WindField::new(wind_cfg.clone())
+        .map_err(|e| anyhow::anyhow!("drone gust wind config: {e}"))?;
 
     let mut rows: Vec<Vec<f64>> = Vec::new();
     let mut normal_residual_n: f64 = 0.0;
@@ -4205,7 +4330,9 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
     let mut datum_max_m = f64::NEG_INFINITY;
     for k in 0..=DRONE_GUST_STEPS {
         let t = k as f64 * DRONE_GUST_DT_S;
-        let w = wind.sample(wind_height_m, DRONE_GUST_DT_S);
+        let w = wind
+            .sample(wind_height_m, DRONE_GUST_DT_S)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let (v_y, v_z) = (w[1], w[2]);
         let f_y = signed_drag_n(rho_kg_m3, v_y, DRONE_SIDE_DRAG_CD, side_area_m2);
         let f_z = signed_drag_n(rho_kg_m3, v_z, DRONE_PLAN_DRAG_CD, plan_area_m2);
@@ -4221,7 +4348,7 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
             track_m,
             target_normal_n,
             applied_roll_nm,
-        );
+        )?;
         let pad_couple_nm = 0.5 * track_m * (eq.pad_plus_y_normal_n - eq.pad_minus_y_normal_n);
         normal_residual_n = normal_residual_n.max(
             (eq.pad_plus_y_normal_n + eq.pad_minus_y_normal_n - target_normal_n).abs(),
@@ -4452,7 +4579,8 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
         seed: seed.wrapping_add(1),
         ..Default::default()
     };
-    let mut wind = WindField::new(wind_cfg.clone());
+    let mut wind = WindField::new(wind_cfg.clone())
+        .map_err(|e| anyhow::anyhow!("taxi wind config: {e}"))?;
     // Half-car gear model: the body mass is split by the CG arms, and each
     // corner spring is sized for the same ride frequency.
     let corner = |sprung_share_kg: f64| -> QuarterCarParams {
@@ -4476,7 +4604,7 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
     };
     let mut state = HalfCarState::at_rest(&params)?;
 
-    let terrain = Terrain::analytic(300.0, 61, 61, 0.4, 60.0, seed);
+    let terrain = Terrain::analytic(300.0, 61, 61, 0.4, 60.0, seed)?;
     write_terrain_stl(out_dir, &terrain, "runway")?;
     // The half-car model is linearised about a zero road datum, so the road
     // profile is taken relative to each axle's own starting contact height.
@@ -4495,7 +4623,9 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
         let t = k as f64 * TAXI_DT_S;
         let distance_m = TAXI_SPEED_M_S * t;
         let x_nose = x_nose_start - distance_m;
-        let w = wind.sample(wind_height_m, TAXI_DT_S);
+        let w = wind
+            .sample(wind_height_m, TAXI_DT_S)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let road_front = terrain.height_at(x_nose, 0.0) - road0_front;
         let road_rear = terrain.height_at(x_nose + params.wheelbase_m, 0.0) - road0_rear;
         let tyres = half_car_step(&params, &mut state, road_front, road_rear, TAXI_DT_S)
@@ -4655,12 +4785,24 @@ fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64) -> Result<()> {
     };
     let (rows, peak_dev_m, settle) = simulate(BUMP_DT_S)?;
     let (_, peak_dev_fine_m, _) = simulate(0.5 * BUMP_DT_S)?;
-    let refinement_rel = (peak_dev_m - peak_dev_fine_m).abs() / peak_dev_fine_m.max(1e-12);
+    // The refinement metric is relative to the fine-step peak. When that peak is
+    // exactly zero there is no relative change to quote: the old
+    // `/ peak_dev_fine_m.max(1e-12)` reported a perfect 0.0 change for a null
+    // response. Report `None` and judge the two step sizes for exact agreement.
+    let refinement_rel = if peak_dev_fine_m > 0.0 {
+        Some((peak_dev_m - peak_dev_fine_m).abs() / peak_dev_fine_m)
+    } else {
+        None
+    };
+    let peak_converged = match refinement_rel {
+        Some(rel) => rel < BUMP_REFINEMENT_TOL,
+        None => peak_dev_m == 0.0,
+    };
     let sag_m = params.static_sag_m();
     let fn_hz = params.natural_frequency_hz();
     let gates = serde_json::json!({
         "settles_back_to_rest": (settle - rest_disp).abs() < 0.005 * (1.0 + rest_disp.abs()),
-        "peak_response_converged": refinement_rel < BUMP_REFINEMENT_TOL,
+        "peak_response_converged": peak_converged,
         "finite": rows.iter().all(|r| r.iter().all(|v| v.is_finite())),
         "static_sag_m": sag_m,
         "natural_frequency_hz": fn_hz,
@@ -4690,9 +4832,12 @@ fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64) -> Result<()> {
         ),
         format!(
             "peak body deviation over a {:.0} cm bump: {peak_dev_m:.4} m (half-step \
-             {peak_dev_fine_m:.4} m, {:.2}% change)",
+             {peak_dev_fine_m:.4} m, {})",
             BUMP_HEIGHT_M * 100.0,
-            refinement_rel * 100.0
+            match refinement_rel {
+                Some(rel) => format!("{:.2}% change", rel * 100.0),
+                None => "no response at either step, so no relative change".to_string(),
+            }
         ),
         "comfort note: body deviation is the comfort proxy; seat acceleration needs a seat \
          model (not modelled)."
@@ -4771,7 +4916,9 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let on = level > 5.0;
         let voltage = if on { ESC_BUS_V } else { 0.0 };
-        motor.step(&mut ms, voltage, 0.0, dt);
+        motor
+            .step(&mut ms, voltage, 0.0, dt)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         rows.push(vec![t, voltage, ms.current_a, ms.omega_rad_s, motor.thrust_n(&ms)]);
     }
     let w_final = rows.last().map(|r| r[3]).unwrap_or(0.0);
@@ -4779,15 +4926,29 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
         let n = rows.len().min(5000);
         rows[rows.len() - n..].iter().map(|r| r[1]).sum::<f64>() / n as f64
     };
-    let w_analytic = motor.steady_speed(v_final_avg);
-    let speed_rel = (w_final - w_analytic).abs() / w_analytic.max(1e-12);
-    let ok_speed = speed_rel < ESC_SPEED_TOL;
+    let w_analytic = motor
+        .steady_speed(v_final_avg)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // `steady_speed` is signed, so compare against the magnitude and keep the
+    // sign check separate: a scenario that drove the motor backwards would
+    // otherwise pass a magnitude-only comparison. A locked rotor has an
+    // analytic speed of exactly zero, where the relative gap is undefined; the
+    // old `/ w_analytic.abs().max(1e-12)` turned that into a huge number that
+    // only accidentally failed the gate. Report `None` and require rest.
+    let (speed_rel, ok_speed) = if w_analytic.abs() > 0.0 {
+        let rel = (w_final - w_analytic).abs() / w_analytic.abs();
+        (Some(rel), rel < ESC_SPEED_TOL)
+    } else {
+        (None, w_final == 0.0)
+    };
+    let speed_sign_matches = (w_final >= 0.0) == (w_analytic >= 0.0);
     let gates = serde_json::json!({
         "stl_reload_watertight_all": report.stl_reload_watertight.iter().all(|r| r.1),
         "missing_density_empty": report.missing_density.is_empty(),
         "omega_final_rad_s": w_final,
         "omega_analytic_rad_s": w_analytic,
-        "speed_matches_analytic": ok_speed,
+        "speed_matches_analytic": ok_speed && speed_sign_matches,
+        "speed_sign_matches": speed_sign_matches,
         "speed_relative_gap": speed_rel,
         "speed_tolerance": ESC_SPEED_TOL,
         "thrust_final_n": motor.thrust_n(&ms),
@@ -4834,6 +4995,36 @@ fn cmd_scenario(name: &str, out_dir: &Path, seed: u64) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn a_polar_step_is_honoured_or_refused_never_rounded_up() {
+        // `--alpha-step 0.05` swept at 0.1, and a NaN swept at 0.1, because the
+        // step went through `abs().max(0.1)`. A resolution is not a hint.
+        assert_eq!(polar_sweep_step(0.0, 4.0, 0.05).unwrap(), 0.05);
+        assert_eq!(polar_sweep_step(0.0, 4.0, 0.25).unwrap(), 0.25);
+        assert_eq!(polar_sweep_step(0.0, 4.0, 2.0).unwrap(), 2.0);
+        // A downward step is a direction, not a magnitude: it still walks the
+        // range forward, which is what the sweep can do.
+        assert_eq!(polar_sweep_step(0.0, 4.0, -0.5).unwrap(), 0.5);
+
+        // A zero step cannot advance, so it is refused by name.
+        let err = polar_sweep_step(0.0, 4.0, 0.0).unwrap_err().to_string();
+        assert!(err.contains("alpha-step"), "{err}");
+        assert!(err.contains("non-zero"), "{err}");
+        // As are a NaN step, a NaN bound and a reversed range.
+        let err = polar_sweep_step(0.0, 4.0, f64::NAN).unwrap_err().to_string();
+        assert!(err.contains("alpha-step"), "{err}");
+        let err = polar_sweep_step(f64::NAN, 4.0, 1.0).unwrap_err().to_string();
+        assert!(err.contains("must be finite"), "{err}");
+        let err = polar_sweep_step(8.0, 0.0, 2.0).unwrap_err().to_string();
+        assert!(err.contains("above --alpha-end"), "{err}");
+
+        // And the step the CLI reports is the one it sweeps: 0.05 over 0..0.2
+        // gives five points, not three.
+        let step = polar_sweep_step(0.0, 0.2, 0.05).unwrap();
+        let count = (0..).map(|i| i as f64 * step).take_while(|a| *a <= 0.2 + 1e-9).count();
+        assert_eq!(count, 5);
+    }
 
     #[test]
     fn aircraft_build_report_labels_solid_volume_mass() {
