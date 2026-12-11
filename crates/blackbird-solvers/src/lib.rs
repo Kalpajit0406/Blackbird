@@ -31,7 +31,7 @@ pub use avl::{
     avl_to_vlm_config, emit_avl, parse_avl,
 };
 pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
-pub use gust::{DrydenConfig, DrydenGustFilter};
+pub use gust::{DrydenConfig, DrydenGustFilter, GustError, MIN_DRYDEN_AIRSPEED_M_S};
 pub use d2q9_mrt::{
     d2q9_weights, mrt_rates, mrt_viscosity, poiseuille_profile, poiseuille_umax,
     run_d2q9_channel,
@@ -40,7 +40,10 @@ pub use lbm::{LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille
 pub use mrt_run::run_mrt_channel;
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
-pub use propulsion::{BemtResult, PropellerConfig, PropwashWingResult, solve_bemt_actuator_disk, solve_propwash_vlm};
+pub use propulsion::{
+    BemtResult, MIN_FREESTREAM_M_S, PropellerConfig, PropulsionError, PropwashWingResult,
+    solve_bemt_actuator_disk, solve_propwash_vlm,
+};
 pub use scene_run::{
     ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
     run_scene, run_scene_with_events,
