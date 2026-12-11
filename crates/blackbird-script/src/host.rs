@@ -138,6 +138,12 @@ impl ScriptHostState {
         let raw = std::fs::read_to_string(&full_path)
             .map_err(|e| format!("failed to read scene '{}': {e}", full_path.display()))?;
         let mut scene = CaseScene::from_json_str(&raw).map_err(|e| e.to_string())?;
+        // A script-level seed replaces the scene's, as `blackbird run --seed`
+        // does. The scene's own value is what a reader needs to see the
+        // substitution, so it goes into the journal entry rather than being
+        // lost to the override.
+        let scene_seed_requested = scene.seed;
+        let seed_overridden = self.config.seed != 0 && self.config.seed != scene.seed;
         if self.config.seed != 0 {
             scene.seed = self.config.seed;
         }
@@ -146,7 +152,12 @@ impl ScriptHostState {
         self.journal.push(JournalEntry {
             actor: format!("rune:{}", &self.script_sha256[..12]),
             operation: "scene.load".to_string(),
-            parameters: serde_json::json!({ "path": rel_path }),
+            parameters: serde_json::json!({
+   "path": rel_path,
+   "scene_seed_requested": scene_seed_requested,
+   "seed_applied": scene.seed,
+   "seed_overridden_by_script_config": seed_overridden,
+            }),
             resulting_scene_hash: hash,
         });
         Ok(scene)
@@ -249,6 +260,12 @@ impl ScriptHostState {
             ));
         }
         let mut scene: CaseScene = serde_json::from_value(scene_val).map_err(|e| e.to_string())?;
+        // The seed was applied by `scene::load`, which records the value the
+        // scene asked for; a scene built inline in the script reaches here with
+        // its own seed. Either way the receipt reports the seed actually used,
+        // and this applies the script's override if the scene did not come
+        // through `load`.
+        let seed_before_submit = scene.seed;
         if self.config.seed != 0 {
             scene.seed = self.config.seed;
         }
@@ -268,7 +285,11 @@ impl ScriptHostState {
         let run_id = format!("run-{}-{}", &scene_hash[..10], self.run_counter);
         let mut receipt = out.receipt;
         receipt.run_id = run_id.clone();
-        receipt.host_gpu = "script-host-cpu".to_string();
+        let seed_used = receipt.seed;
+        // `run_scene` reports `"cpu"` because a solver cannot probe `wgpu`.
+        // This used to overwrite it with `"script-host-cpu"`, which reads like
+        // an adapter name for a run that had none. Say CPU and which queue.
+  receipt.host_gpu = "cpu: script host".to_string();
 
         self.last_results_hash = Some(results_hash.clone());
         self.runs.insert(
@@ -284,7 +305,12 @@ impl ScriptHostState {
         self.journal.push(JournalEntry {
             actor: format!("rune:{}", &self.script_sha256[..12]),
             operation: "run.submit".to_string(),
-            parameters: serde_json::json!({ "run_id": run_id, "results_hash": results_hash }),
+            parameters: serde_json::json!({
+   "run_id": run_id,
+   "results_hash": results_hash,
+   "seed_submitted": seed_before_submit,
+   "seed_used": seed_used,
+            }),
             resulting_scene_hash: scene_hash,
         });
         Ok(run_id)
@@ -337,11 +363,31 @@ impl ScriptHostState {
         };
         let nf_model = NeuralFoilSurrogate::default();
 
+        // A sweep that cannot run must not report success. A reversed range used
+        // to leave `cl_max` at `NEG_INFINITY` and `cd_min` at `INFINITY`, which
+        // `serde_json` writes as `null`, so the call returned `Ok` with null
+        // coefficients. A step of 0.05 was also silently rounded up to 0.1.
+        if !step.is_finite() || step == 0.0 {
+            return Err(format!(
+   "sweep::polar step must be finite and non-zero; got {step}"
+            ));
+        }
+        if !aoa_start.is_finite() || !aoa_end.is_finite() {
+            return Err(format!(
+   "sweep::polar bounds must be finite; got {aoa_start}..{aoa_end}"
+            ));
+        }
+        if aoa_start > aoa_end {
+            return Err(format!(
+   "sweep::polar aoa_start {aoa_start} is above aoa_end {aoa_end}; the sweep \
+  would contain no points"
+            ));
+        }
         let mut points = Vec::new();
         let mut cl_max = f64::NEG_INFINITY;
         let mut alpha_at_cl_max = aoa_start;
         let mut cd_min = f64::INFINITY;
-        let step_pos = step.abs().max(0.1);
+        let step_pos = step.abs();
         let mut alpha = aoa_start;
         while alpha <= aoa_end + 1e-9 {
             self.check_deadline()?;
@@ -390,9 +436,21 @@ impl ScriptHostState {
             resulting_scene_hash: scene_hash,
         });
 
+        // The loop above cannot leave the extrema unset: the range was checked,
+        // so at least one point was solved. Assert the shape rather than
+        // serialising an infinity as `null`.
+        if points.is_empty() || !cl_max.is_finite() || !cd_min.is_finite() {
+            return Err(format!(
+   "sweep::polar produced {} points with cl_max {cl_max} and cd_min {cd_min}; \
+  the sweep did not run",
+                points.len()
+            ));
+        }
+
         Ok(serde_json::json!({
             "airfoil": foil.name,
             "results_hash": results_hash,
+   "alpha_step_deg": step_pos,
             "cl_max": cl_max,
             "alpha_at_cl_max": alpha_at_cl_max,
             "cd_min": cd_min,
@@ -426,9 +484,29 @@ impl ScriptHostState {
         }
         match blackbird_data::import_open_meteo(lat, lon) {
             Ok(imported) => {
-                let _ = blackbird_data::freeze_weather_to_dir(&data_dir, &imported);
+                // The freeze is what makes the next run offline-capable. This
+                // used to be `let _ = freeze_...`, so a failed write left the
+                // caller holding data it could not obtain again offline, with
+                // nothing in the answer saying so.
+                let frozen = blackbird_data::freeze_weather_to_dir(&data_dir, &imported);
                 let mut val = serde_json::to_value(&imported).map_err(|e| e.to_string())?;
                 val["requested_time_iso"] = serde_json::Value::String(time_iso.to_string());
+                match frozen {
+                    Ok(path) => {
+  val["frozen_path"] =
+                            serde_json::Value::String(path.display().to_string());
+  val["frozen_note"] = serde_json::Value::String(
+   "saved: the next run resolves this request from the frozen file without a network call"
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+  val["frozen_path"] = serde_json::Value::Null;
+  val["frozen_note"] = serde_json::Value::String(format!(
+   "NOT saved ({e}): these numbers are live and will not be reusable offline. Run `blackbird weather --lat {lat} --lon {lon} --out-dir data` to freeze them."
+                        ));
+                    }
+                }
                 Ok(val)
             }
             // No invented numbers. A script that needs weather without network access must be
