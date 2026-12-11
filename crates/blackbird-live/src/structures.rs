@@ -60,6 +60,44 @@ impl NewmarkCantileverStepper {
         damping_ratio: f64,
         dt_s: f64,
     ) -> Result<Self, LiveError> {
+        // These were unchecked: `e_pa = 0` gave a zero stiffness matrix, the
+        // factorization produced NaN, and the stepper streamed NaN displacement
+        // as a live result. Everything divided by is checked once here.
+        for (field, value) in [
+            ("length_m", length_m),
+            ("width_y_m", width_y_m),
+            ("height_z_m", height_z_m),
+            ("e_pa", e_pa),
+            ("rho_kg_m3", rho_kg_m3),
+            ("dt_s", dt_s),
+        ] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(LiveError::Solver(format!(
+                    "NewmarkCantileverStepper.{field} must be finite and positive, got {value}"
+                )));
+            }
+        }
+        if !(nu.is_finite() && (0.0..0.5).contains(&nu)) {
+            return Err(LiveError::Solver(format!(
+                "NewmarkCantileverStepper.nu must be in [0, 0.5), got {nu}"
+            )));
+        }
+        if !(damping_ratio.is_finite() && damping_ratio >= 0.0) {
+            return Err(LiveError::Solver(format!(
+                "NewmarkCantileverStepper.damping_ratio must be finite and non-negative, \
+                 got {damping_ratio}"
+            )));
+        }
+        if !tip_load_n.is_finite() {
+            return Err(LiveError::Solver(format!(
+                "NewmarkCantileverStepper.tip_load_n must be finite, got {tip_load_n}"
+            )));
+        }
+        if n_el == 0 {
+            return Err(LiveError::Solver(
+                "NewmarkCantileverStepper.n_el must be at least 1".to_string(),
+            ));
+        }
         let n_nodes = n_el + 1;
         let nodes: Vec<[f64; 3]> = (0..n_nodes)
             .map(|i| [length_m * (i as f64) / (n_el as f64), 0.0, 0.0])
@@ -97,8 +135,12 @@ impl NewmarkCantileverStepper {
         // Estimate 1st cantilever bending omega_1 for Rayleigh damping C = alpha*M + beta*K
         let w1 = (1.8751_f64.powi(2) / (length_m * length_m))
             * (e_pa * section.iz_m4 / (rho_kg_m3 * section.area_m2)).sqrt();
+        // `w1` cannot be zero: `e_pa`, `rho_kg_m3` and the section are all positive
+        // by the checks above. The old `w1.max(1e-6)` turned a zero frequency into a
+        // Rayleigh stiffness damping of `damping_ratio * 1e6`, a value no material
+        // has, and reported the resulting over-damped trace as a structure.
         let alpha_r = damping_ratio * w1;
-        let beta_r = damping_ratio / w1.max(1e-6);
+        let beta_r = damping_ratio / w1;
         let c_ff = Mat::<f64>::from_fn(nf, nf, |i, j| alpha_r * m_ff[(i, j)] + beta_r * k_ff[(i, j)]);
 
         // Constant average acceleration Newmark-beta (beta=0.25, gamma=0.5)
@@ -118,6 +160,20 @@ impl NewmarkCantileverStepper {
             k_ff[(i, j)] + a0 * m_ff[(i, j)] + a1 * c_ff[(i, j)]
         });
         let k_eff_lu = k_eff.partial_piv_lu();
+        // `partial_piv_lu` does not report singularity; it divides by zero pivots
+        // and the first solve returns NaN. Probe the factorization once here so a
+        // singular structure is refused where it is built, not in the first frame
+        // with a NaN displacement that looks like a diverged solve.
+        let probe_rhs = Mat::<f64>::from_fn(nf, 1, |_, _| 1.0);
+        let probe = k_eff_lu.solve(&probe_rhs);
+        if (0..nf).any(|i| !probe[(i, 0)].is_finite()) {
+            return Err(LiveError::Solver(format!(
+                "the Newmark effective stiffness is singular for this {n_el}-element \
+                 cantilever (E = {e_pa} Pa, section {} x {} m); it has no static \
+                 deflection to start from",
+                width_y_m, height_z_m
+            )));
+        }
 
         Ok(Self {
             length_m,
@@ -345,4 +401,76 @@ pub fn hertz_two_spheres_step(
     // same number, so a sign or exponent slip in either branch shows up.
     let sigma_zz = 3.0 * force / (2.0 * std::f64::consts::PI * a * a);
     Ok((a, sigma_zz, force))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(
+        e_pa: f64,
+        rho: f64,
+        nu: f64,
+        damping: f64,
+        n_el: usize,
+        dt: f64,
+    ) -> Result<NewmarkCantileverStepper, LiveError> {
+        NewmarkCantileverStepper::new(1.0, 0.05, 0.1, e_pa, nu, rho, 0.0, n_el, damping, dt)
+    }
+
+    /// `new` used to accept a zero modulus or density: the stiffness (or mass)
+    /// matrix came out zero, `partial_piv_lu` divided by zero pivots, and the
+    /// stepper streamed `NaN` displacement as a live result. Every input is checked
+    /// by name now, and a singular effective stiffness is refused where it is built.
+    #[test]
+    fn a_cantilever_that_cannot_be_integrated_is_refused_by_name() {
+        for (field, res) in [
+            ("e_pa", build(0.0, 7850.0, 0.29, 0.15, 10, 0.001)),
+            ("rho_kg_m3", build(200e9, 0.0, 0.29, 0.15, 10, 0.001)),
+            ("dt_s", build(200e9, 7850.0, 0.29, 0.15, 10, 0.0)),
+            ("nu", build(200e9, 7850.0, 0.5, 0.15, 10, 0.001)),
+            ("damping_ratio", build(200e9, 7850.0, 0.29, f64::NAN, 10, 0.001)),
+            ("n_el", build(200e9, 7850.0, 0.29, 0.15, 0, 0.001)),
+        ] {
+            let msg = match res {
+                Ok(_) => panic!("{field}: an impossible cantilever was accepted"),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(field), "{field} not named in: {msg}");
+        }
+
+        // The physical cantilever still builds and its first step is finite.
+        let mut st = build(200e9, 7850.0, 0.29, 0.15, 10, 0.001).unwrap();
+        st.apply_parameter_update(&ParameterUpdate::TipLoad(-1000.0)).unwrap();
+        for _ in 0..5 {
+            let out = st.step().unwrap();
+            assert!(out.monitors.primary_metric.is_finite());
+        }
+    }
+
+    /// The Rayleigh stiffness coefficient is `damping_ratio / w1`. The old
+    /// `w1.max(1e-6)` turned a zero first frequency into a damping coefficient of
+    /// `1e6 * damping_ratio` and presented the over-damped trace as a structure.
+    /// With the inputs validated, `w1` is the real first cantilever frequency.
+    #[test]
+    fn the_rayleigh_damping_uses_the_real_first_frequency() {
+        let st = build(200e9, 7850.0, 0.29, 0.15, 10, 0.001).unwrap();
+        // omega_1 = 1.8751^2 * sqrt(E I / (rho A)) / L^2 for the first bending mode.
+        // `build` uses a 0.05 m x 0.1 m section and rho = 7850 kg/m^3.
+        let sec = BeamSection::rectangular(0.05, 0.1);
+        let w1 = (1.8751_f64.powi(2) / (st.length_m * st.length_m))
+            * (st.e_pa * sec.iz_m4 / (7850.0 * sec.area_m2)).sqrt();
+        assert!(w1.is_finite() && w1 > 1.0, "w1 = {w1} rad/s is not a real beam mode");
+        let expected_beta = 0.15 / w1;
+        // c_ff = alpha*M + beta*K, so for a diagonal stiffness entry the ratio of the
+        // damping to the stiffness contribution is the Rayleigh coefficient.
+        let (i, j) = (0_usize, 0_usize);
+        let alpha = 0.15 * w1;
+        let expect = alpha * st.m_ff[(i, j)] + expected_beta * st.k_ff[(i, j)];
+        assert!(
+            (st.c_ff[(i, j)] - expect).abs() <= 1e-9 * expect.abs().max(1.0),
+            "c_ff = {}, expected {expect}",
+            st.c_ff[(i, j)]
+        );
+    }
 }
