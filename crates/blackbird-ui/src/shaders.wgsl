@@ -159,6 +159,18 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     }
     let albedo0 = in.color.rgb;
     let alpha = in.color.a;
+    // Data surfaces (Cp, von Mises, temperature) must show the field colour
+    // unmodified. Procedural wear, dirt, the GGX specular lobe and the Reinhard
+    // curve all distort a contour: a +/-15% noise term and a white highlight
+    // turn a measured field into decoration. Only a neutral light-to-shade
+    // multiplier is applied, so the surface still reads as a 3D shape while the
+    // hue is exactly the colour the bar maps to.
+    if in.pbr.w > 0.5 {
+        let key = normalize(u.sun_dir.xyz);
+        let nl = max(dot(n, key), 0.0);
+        let shade = 0.55 + 0.45 * nl;
+        return vec4<f32>(clamp(albedo0 * shade, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+    }
     if u.pbr_mode.x < 0.5 {
         // Legacy Lambert path (colormap / slice modes keep their data look).
         let key_dir = normalize(u.sun_dir.xyz);
@@ -204,7 +216,6 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let hemi = mix(vec3<f32>(0.30, 0.28, 0.25), vec3<f32>(0.55, 0.65, 0.85), n.y * 0.5 + 0.5);
     let env_diff = hemi * albedo * (1.0 - metallic) * u.pbr_mode.z;
     col += env_spec + env_diff * 0.55;
-    col += albedo * in.pbr.w;
     col = col / (col + vec3<f32>(0.85));
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }
