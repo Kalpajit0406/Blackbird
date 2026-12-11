@@ -108,6 +108,12 @@ pub enum RansError {
     // freestream value, so it is refused rather than floored.
     BadFreestream(f64),
     SingularPressureSystem,
+    /// The mesh's own reference area is not a positive, finite number.
+    ///
+    /// `cd = force / (0.5 rho U^2 A)` needs `A > 0`. A zero-height step is a
+    /// mesh the solver cannot report a coefficient for, and it says so instead
+    /// of dividing by a floor.
+    DegenerateReferenceArea(f64),
 }
 
 impl std::fmt::Display for RansError {
@@ -124,6 +130,11 @@ impl std::fmt::Display for RansError {
             RansError::SingularPressureSystem => {
                 write!(f, "pressure-correction system is singular")
             }
+            RansError::DegenerateReferenceArea(a) => write!(
+                f,
+                "the obstacle's reference (frontal) area is {a} m^2; a drag \
+                 coefficient needs a positive area, so the mesh is degenerate"
+            ),
         }
     }
 }
@@ -757,6 +768,49 @@ const FREESTREAM_EDDY_VISCOSITY_RATIO: f64 = 10.0;
 /// Spalart-Allmaras freestream `nu_tilde / nu`.
 const SA_FREESTREAM_NU_TILDE_RATIO: f64 = 3.0;
 
+/// Floor on the Spalart-Allmaras strain-rate magnitude `Sbar`, in 1/s.
+///
+/// `Sbar` is a *rate*, and it appears in the denominator of `r = nu_tilde /
+/// (Sbar kappa^2 d^2)`. In a cell that is both irrotational and laminar the true
+/// value is exactly zero, and the model's `r -> inf` limit is what the `r <= 10`
+/// clamp below expresses — but computed directly it is a `0/0`. This floor is
+/// the smallest rate at which `r` is still evaluated rather than taken as its
+/// limit; it is a division guard on a genuinely unbounded quotient, not a bound
+/// on any physical velocity. (SA has one more such guard, `fv1`'s `chi^3 + 7.1^3`,
+/// which is bounded away from zero by construction.)
+const SA_SBAR_FLOOR_1_S: f64 = 1.0e-10;
+
+/// The gauge term that pins the level of an all-Neumann pressure system.
+///
+/// Returns `Err(SingularPressureSystem)` when there is no positive diagonal to
+/// scale against — that is the case the caller's own singularity check exists
+/// to catch, and it must reach that check. The term used to be
+/// `1e-6 * max_diag.max(1e-30)`: on a matrix of zeros the floor produced `1e-36`
+/// per diagonal, so `diag.iter().all(|d| *d <= 0.0)` was **false**, the check was
+/// unreachable, and a zero matrix went to the CG solver looking like a
+/// well-posed system. A floor in front of a guard is the same fault as a floor
+/// in front of a division.
+fn periodic_gauge(diag: &[f64]) -> Result<f64, RansError> {
+    // `f64::max` silently drops a NaN operand, so NaN is checked first: a
+    // diagonal of NaN is not a diagonal, and a fold that ignored it would report
+    // the largest finite value and call the system well posed.
+    if diag.iter().any(|d| d.is_nan()) {
+        return Err(RansError::SingularPressureSystem);
+    }
+    let scale = diag.iter().cloned().fold(0.0f64, f64::max);
+    if scale <= 0.0 || !scale.is_finite() {
+        return Err(RansError::SingularPressureSystem);
+    }
+    Ok(SINGULAR_GAUGE_REL * scale)
+}
+
+/// Relative size of the pressure gauge added on a fully periodic domain.
+///
+/// An all-Neumann pressure system is singular up to an additive constant, so one
+/// small term per fluid diagonal pins the level. `1e-6` of the largest diagonal
+/// is far below any physical coefficient and far above round-off.
+const SINGULAR_GAUGE_REL: f64 = 1.0e-6;
+
 /// Wall `omega` from `6 nu / (beta* (dy/2)^2)`. The band only keeps the value
 /// finite on a mesh so fine or so coarse that the formula leaves double range
 /// on one side; it is not a wall-function calibration.
@@ -916,7 +970,11 @@ fn solve_rans_core(
     }
 
     let inlet_area = mesh.dy * mesh.dz * mesh.nz as f64;
-    let ref_flux = (u_ref * inlet_area).max(1e-30);
+    // No floor: `u_ref` was refused above unless it is finite and positive, and
+    // `inlet_area` is a product of checked-positive mesh spacings, so this
+    // product is positive by construction. A `1e-30` here could only ever hide a
+    // zero that the checks above are supposed to make impossible.
+    let ref_flux = u_ref * inlet_area;
     let pc_tol = 1e-10;
     let momentum_sweeps = 2;
     let turbulence_sweeps = 2;
@@ -1028,7 +1086,10 @@ fn solve_rans_core(
                 continue;
             }
             bu[idx] += mesh.body_force_x * mesh.cells[idx].volume;
-            let a = ap[idx].max(1e-30);
+            // Named, not a bare literal: the same guard the linear solvers use,
+            // and for the same reason (an isolated cell with no face
+            // contribution). Every assembled diagonal here is positive.
+            let a = ap[idx].max(SOLVER_DIAGONAL_MIN);
             d_cell[idx] = mesh.cells[idx].volume / (a / ALPHA_U);
             let relax = (1.0 - ALPHA_U) / ALPHA_U;
             bu[idx] += relax * a * u[idx];
@@ -1111,10 +1172,10 @@ fn solve_rans_core(
             .iter()
             .any(|f| f.neighbor.is_none() && f.bc == FaceBc::Outlet);
         if !has_outlet {
-            let scale = diag.iter().cloned().fold(0.0f64, f64::max).max(1e-30);
+            let gauge = periodic_gauge(&diag)?;
             for (idx, d) in diag.iter_mut().enumerate() {
                 if !mesh.solid[idx] {
-                    *d += 1e-6 * scale;
+                    *d += gauge;
                 }
             }
         }
@@ -1238,7 +1299,20 @@ fn solve_rans_core(
     let _ = fy_p;
     let _ = fy_v;
 
-    let area_ref = mesh.obstacle.map_or(1.0, |o| o.frontal_area()).max(1e-9);
+    // `q_ref` divides both drag coefficients, so a zero reference area would
+    // give an infinite drag. The old `.max(1e-9)` turned a degenerate obstacle
+    // (a step whose `y0 == y1`) into a 1e-9 m^2 plate and reported drag
+    // coefficients of order 1e9 — a finite-looking number with no meaning. The
+    // reference area is a property of the mesh, so it is refused by name.
+    let area_ref = match mesh.obstacle {
+        Some(o) => o.frontal_area(),
+        // A channel with no obstacle: the walls are the reference area, so there
+        // is no drag coefficient to normalise.
+        None => 1.0,
+    };
+    if area_ref <= 0.0 || !area_ref.is_finite() {
+        return Err(RansError::DegenerateReferenceArea(area_ref));
+    }
     let q_ref = 0.5 * u_ref * u_ref * area_ref;
     let cd_pressure = fx_p / q_ref;
     let cd_friction = fx_v / q_ref;
@@ -1366,7 +1440,7 @@ fn solve_pressure_cg(
             z[i] = r[i] / d;
             rz_new += r[i] * z[i];
         }
-        let beta = rz_new / rz.max(1e-300);
+        let beta = rz_new / rz.max(1e-300); // floor: CG beta at an exactly-converged residual; the guard only stops 0/0, and rz == 0 ends the loop
         for i in 0..n {
             p[i] = z[i] + beta * p[i];
         }
@@ -1470,8 +1544,8 @@ fn advance_turbulence(
                 let fv1 = chi3 / (chi3 + 7.1f64.powi(3));
                 let fv2 = 1.0 - chi / (1.0 + chi * fv1);
                 let (_, vort) = strain_vorticity(u, v, w, mesh, i, j, k);
-                let sbar =
-                    (vort + nu_tilde[idx] * fv2 / (KAPPA * KAPPA * d * d)).max(1e-10);
+                let sbar = (vort + nu_tilde[idx] * fv2 / (KAPPA * KAPPA * d * d))
+                    .max(SA_SBAR_FLOOR_1_S);
                 let r = (nu_tilde[idx] / (sbar * KAPPA * KAPPA * d * d)).min(10.0);
                 let g = r + 0.3 * (r.powi(6) - r);
                 let fw = g
@@ -1903,6 +1977,81 @@ mod tests {
             sa.cd_total,
             sst.cd_total
         );
+    }
+
+    /// The pressure gauge on an all-Neumann domain must not paper over a
+    /// singular matrix.
+    ///
+    /// The gauge term used to be `1e-6 * max_diag.max(1e-30)`. On a mesh whose
+    /// fluid diagonals are all zero — the case the `SingularPressureSystem`
+    /// check exists to catch — that produced `1e-36` on each diagonal, which made
+    /// `diag.iter().all(|d| *d <= 0.0)` false. The check became unreachable and a
+    /// matrix of zeros was handed to the CG solver, which returned a pressure
+    /// field and a "converged" residual. The floor's only job was to avoid
+    /// dividing by it, and it defeated the guard two lines below.
+    #[test]
+    fn a_singular_pressure_system_is_refused_and_the_gauge_cannot_hide_it() {
+        // A diagonal with no contribution at all: the all-zero case the caller's
+        // singularity check is there for. `periodic_gauge` must refuse it rather
+        // than return a tiny gauge that makes the check pass.
+        for diag in [vec![0.0; 6], vec![-1.0, 0.0, -2.0]] {
+            let err = periodic_gauge(&diag)
+                .expect_err("a non-positive diagonal has no gauge to pin");
+            assert!(
+                matches!(err, RansError::SingularPressureSystem),
+                "got {err:?}"
+            );
+        }
+        // A NaN diagonal is refused too: `f64::max` ignores NaN, so a fold that
+        // started from 0.0 would report "all zero" for an all-NaN matrix.
+        assert!(periodic_gauge(&[f64::NAN, 0.0]).is_err());
+        // `f64::INFINITY` is not a diagonal either.
+        assert!(periodic_gauge(&[f64::INFINITY, 1.0]).is_err());
+
+        // With a real diagonal the gauge is a small fraction of it, so it pins
+        // the level (which is all an all-Neumann system fixes) without moving any
+        // physical coefficient. And the term it adds is what makes every fluid
+        // row non-zero, so the singularity test below can no longer be fooled by
+        // a gauge of exactly zero.
+        let gauge = periodic_gauge(&[2.0, 8.0, 4.0]).expect("a positive diagonal");
+        assert!((gauge - 8.0 * SINGULAR_GAUGE_REL).abs() < 1.0e-18);
+        assert!(gauge > 0.0 && gauge < 1.0e-3, "gauge {gauge}");
+        // The gauge is a fraction of the *largest* diagonal, so it is below every
+        // physical coefficient in the system and cannot move an answer.
+        assert!(gauge < 2.0, "the gauge must stay below the smallest diagonal");
+        let accurate = 8.0_f64;
+        assert!(
+            (gauge / accurate - SINGULAR_GAUGE_REL).abs() < 1.0e-15,
+            "the gauge is {SINGULAR_GAUGE_REL} of the largest diagonal, got {}",
+            gauge / accurate
+        );
+    }
+
+    /// A degenerate reference area is refused by name instead of being floored
+    /// into a drag coefficient of order `1e9`.
+    #[test]
+    fn a_zero_reference_area_is_an_error_not_a_floored_division() {
+        let mut mesh = RansMesh::backward_facing_step(12, 6, 2);
+        // A step with no height: the frontal area the coefficients divide by is
+        // zero, so no drag number can be reported for it.
+        mesh.obstacle = Some(StepObstacle {
+            x0: 0.4,
+            x1: 0.8,
+            y0: 0.5,
+            y1: 0.5,
+        });
+        let cfg = RansConfig {
+            model: RansModel::SpalartAllmaras,
+            reynolds: 1_000.0,
+            freestream_u: 1.0,
+            iterations: 5,
+        };
+        let err = solve_rans_on_mesh(&mesh, &cfg)
+            .expect_err("a zero-height step has no reference area");
+        match err {
+            RansError::DegenerateReferenceArea(a) => assert!(a == 0.0, "area {a}"),
+            other => panic!("got {other:?}"),
+        }
     }
 
     #[test]
