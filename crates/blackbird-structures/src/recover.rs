@@ -15,7 +15,7 @@ use crate::assemble::{
 };
 use crate::element::{
     ElementError, bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress,
-    stress_invariants, tet4_recover_stress,
+    stress_invariants, tet4_recover_stress, tri3_shell_recover_stress,
 };
 use crate::material::{MaterialError, load_material};
 use crate::mesh::{ElementKind, MeshError, StructMesh};
@@ -319,26 +319,47 @@ pub fn run_struct_scene(
                     voigt_stress_pa: voigt,
                 });
             }
-            ElementKind::Tri3 | ElementKind::Quad4 => {
-                // Surface displacement magnitude proxy for shell element stress entry
-                let mut max_u = 0.0_f64;
-                for &nid in &elem.nodes {
-                    let u = nodal_displacements_m[nid];
-                    max_u = max_u.max((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+            ElementKind::Tri3 => {
+                let thickness = sec
+                    .shell_thickness_m
+                    .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+                let n0 = elem.nodes[0];
+                let n1 = elem.nodes[1];
+                let n2 = elem.nodes[2];
+                let mut u18 = [0.0_f64; 18];
+                for (a, nid) in [n0, n1, n2].iter().enumerate() {
+                    for d in 0..6 {
+                        u18[a * 6 + d] = sol.displacements[nid * dof_per_node + d];
+                    }
                 }
-                let approx = el.e_pa * max_u * 1e-3;
-                let voigt = [approx, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let (voigt, eps_axial) = tri3_shell_recover_stress(
+                    scene.mesh.nodes[n0],
+                    scene.mesh.nodes[n1],
+                    scene.mesh.nodes[n2],
+                    u18,
+                    el.e_pa,
+                    el.nu,
+                    thickness,
+                )?;
                 let (vm, prin, tresca) = stress_invariants(voigt);
+                max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
                 max_von_mises_pa = max_von_mises_pa.max(vm);
                 element_stresses.push(ElementStressResult {
                     element_id: elem.id,
-                    axial_strain: max_u * 1e-3,
-                    axial_stress_pa: approx,
+                    axial_strain: eps_axial,
+                    axial_stress_pa: voigt[0],
                     von_mises_pa: vm,
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
                 });
+            }
+            ElementKind::Quad4 => {
+                // Quad4 is rejected by the assembler; recovering a stress for an
+                // element that was never assembled would be a fabricated number.
+                return Err(RecoverError::Assemble(AssembleError::UnsupportedElement(
+                    ElementKind::Quad4,
+                )));
             }
         }
     }
