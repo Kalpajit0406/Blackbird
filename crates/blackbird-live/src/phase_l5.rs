@@ -218,8 +218,27 @@ impl MinerFatigueStepper {
         }
     }
 
+    /// Basquin cycles to failure at a stress amplitude.
+    ///
+    /// There is deliberately **no** floor on the stress ratio. The old
+    /// `.max(1e-6)` turned a part that is not being cycled at all into a finite
+    /// life of `n_ref * 1e6^b` (about 1e27 cycles at `b = 4.5`), which is a
+    /// number, and `step` then accumulated a real damage fraction against it.
+    /// Zero amplitude is an infinite life: `ratio.powf(-b)` is `+inf` for a zero
+    /// base and `step` adds exactly zero damage, which is the correct answer.
+    /// A negative amplitude is not a physical amplitude at all, so it is
+    /// reported as infinite life rather than raised to a fractional power and
+    /// returned as `NaN` (`(-x)^-4.5` is `NaN`, and a `NaN` damage would poison
+    /// every later step).
+    ///
+    /// The infinite value propagates: `secondary_metric` in the monitor sample
+    /// carries `nf`, and `serde_json` writes a non-finite float as `null`, which
+    /// a consumer reads as "no finite life at this amplitude".
     pub fn cycles_to_failure(&self, stress_pa: f64) -> f64 {
-        let ratio = (stress_pa / self.sn_sigma_ref_pa).max(1e-6);
+        if !stress_pa.is_finite() || stress_pa <= 0.0 {
+            return f64::INFINITY;
+        }
+        let ratio = stress_pa / self.sn_sigma_ref_pa;
         self.sn_n_ref * ratio.powf(-self.basquin_b)
     }
 }
@@ -276,8 +295,20 @@ impl LiveStepper for MinerFatigueStepper {
 
     fn apply_parameter_update(&mut self, upd: &ParameterUpdate) -> Result<Vec<BcChangeEvent>, LiveError> {
         if let ParameterUpdate::TipLoad(new_s_pa) = *upd {
+            // `abs()` keeps the magnitude, which is what a fatigue amplitude is.
+            // The old `.max(1.0)` also turned a caller's 0 Pa (a part held at a
+            // steady load, so no cycles at all) into 1 Pa, and the stepper then
+            // reported fatigue damage the user never asked for. A zero magnitude
+            // is a legitimate steady state: it now yields infinite life and zero
+            // damage. Only a non-finite amplitude is refused.
+            if !new_s_pa.is_finite() {
+                return Err(LiveError::UnsupportedParameter(format!(
+                    "stress_amp_pa = {new_s_pa} is not a finite amplitude; pass a real stress \
+                     in Pa (0 Pa means unloaded, which is an infinite life)"
+                )));
+            }
             let old = self.stress_amp_pa;
-            self.stress_amp_pa = new_s_pa.abs().max(1.0);
+            self.stress_amp_pa = new_s_pa.abs();
             return Ok(vec![BcChangeEvent {
                 sim_time_s: self.sim_time_s,
                 parameter: "stress_amp_pa".to_string(),
@@ -410,5 +441,68 @@ impl PodRomPreview {
             verified: inside_hull,
             label,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn miner(stress_amp_pa: f64) -> MinerFatigueStepper {
+        MinerFatigueStepper::new(
+            stress_amp_pa,
+            250.0e6,
+            1.0e6,
+            4.5,
+            1.0,
+            1.0e-3,
+        )
+    }
+
+    /// Zero amplitude means the part is not being cycled, so the life is
+    /// infinite and the damage rate is exactly zero. The old max(1e-6) on the
+    /// stress ratio invented a finite life and accumulated real damage.
+    #[test]
+    fn a_zero_amplitude_is_an_infinite_life_not_a_floor() {
+        let mut st = miner(0.0);
+        let nf = st.cycles_to_failure(0.0);
+        assert!(nf.is_infinite(), "life at zero amplitude must be infinite, got {nf}");
+        for _ in 0..100 {
+            let out = st.step().expect("a zero-amplitude step is valid");
+            assert_eq!(
+                out.monitors.primary_metric, 0.0,
+                "no cycles means no damage, but damage reached {}",
+                out.monitors.primary_metric
+            );
+        }
+        assert_eq!(st.damage, 0.0);
+    }
+
+    /// The 1 Pa floor on the parameter update is gone: a caller's 0 Pa stays 0.
+    #[test]
+    fn a_zero_load_update_is_kept_as_zero_and_a_non_finite_one_is_refused() {
+        let mut st = miner(120.0e6);
+        let events = st
+            .apply_parameter_update(&ParameterUpdate::TipLoad(0.0))
+            .expect("0 Pa is a legitimate steady load");
+        assert_eq!(st.stress_amp_pa, 0.0, "the 1 Pa floor is back");
+        assert_eq!(events[0].new_value, 0.0);
+
+        let bad = st.apply_parameter_update(&ParameterUpdate::TipLoad(f64::NAN));
+        let msg = bad.expect_err("a NaN amplitude must be refused").to_string();
+        assert!(msg.contains("stress_amp_pa"), "{msg}");
+        assert_eq!(st.stress_amp_pa, 0.0, "a refused update must not mutate state");
+    }
+
+    /// A finite positive amplitude still follows Basquin, so the floor removal
+    /// did not change the ordinary path.
+    #[test]
+    fn a_normal_amplitude_follows_the_basquin_curve() {
+        let st = miner(250.0e6);
+        let nf = st.cycles_to_failure(250.0e6);
+        assert!((nf - 1.0e6).abs() < 1.0, "at the reference stress nf must be n_ref: {nf}");
+        let half = st.cycles_to_failure(125.0e6);
+        assert!(half > nf, "a lower stress must give a longer life: {half} vs {nf}");
+        assert!(half.is_finite());
     }
 }
