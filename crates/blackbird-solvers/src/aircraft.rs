@@ -31,6 +31,11 @@ pub enum AircraftSolverError {
     JetEngine { assembly: String, engine: String },
     #[error("propeller engine '{engine}' in assembly '{assembly}' has no propeller numbers")]
     MissingPropellerNumbers { assembly: String, engine: String },
+    #[error(
+        "mean aerodynamic chord {0} m is not a positive, finite length, so the freestream \
+         Re*nu/MAC has no physical value; fix the wing root/tip chord in the assembly"
+    )]
+    BadMeanChord(f64),
 }
 
 /// Mean aerodynamic chord (MAC) of the assembly's first wing, or `None`
@@ -80,12 +85,22 @@ pub fn mean_aerodynamic_chord_m(root_chord_m: f64, tip_chord_m: f64) -> f64 {
 /// assembly carries no freestream speed of its own, and the scene
 /// carries no freestream field, so this is the one honest derivation
 /// from the numbers that exist.
+///
+/// The MAC is the denominator: a zero or non-positive chord used to give an
+/// infinite freestream that then failed later as an implausible propeller
+/// inflow, naming the wrong field. It is refused here by name.
 pub fn assembly_freestream_m_s(
     reynolds_number: f64,
     kinematic_viscosity_m2_s: f64,
     mean_chord_m: f64,
-) -> f64 {
-    reynolds_number * kinematic_viscosity_m2_s / mean_chord_m
+) -> Result<f64, AircraftSolverError> {
+    if !(mean_chord_m.is_finite() && mean_chord_m > 0.0) {
+        return Err(AircraftSolverError::BadMeanChord(mean_chord_m));
+    }
+    if !(reynolds_number.is_finite() && reynolds_number > 0.0) {
+        return Err(AircraftSolverError::BadMeanChord(mean_chord_m));
+    }
+    Ok(reynolds_number * kinematic_viscosity_m2_s / mean_chord_m)
 }
 
 /// Builds the VLM wing config from the assembly's FIRST wing
@@ -328,8 +343,20 @@ mod tests {
     #[test]
     fn freestream_derivation_is_re_times_nu_over_mac() {
         // Trainer at Re 1e6, sea-level nu, MAC 1.25 m.
-        let v = assembly_freestream_m_s(1_000_000.0, 1.4607e-5, 1.25);
+        let v = assembly_freestream_m_s(1_000_000.0, 1.4607e-5, 1.25).expect("MAC is a length");
         assert!((v - 11.6856).abs() < 1e-3, "V = {v}");
+        // A zero MAC is a division by nothing: it used to return an infinite
+        // freestream that surfaced later as an implausible propeller inflow,
+        // naming the wrong field.
+        for bad in [0.0_f64, -0.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    assembly_freestream_m_s(1_000_000.0, 1.4607e-5, bad),
+                    Err(AircraftSolverError::BadMeanChord(_))
+                ),
+                "MAC {bad} must be refused by name"
+            );
+        }
         // Trainer wing: root 1.5 m, tip 1.0 m, so lambda = 2/3 and the
         // spanwise MAC is (2/3)*1.5*(1 + 2/3 + 4/9)/(5/3) = 1.266667 m.
         // The mean geometric chord, (1.5+1.0)/2 = 1.25 m, is a different
