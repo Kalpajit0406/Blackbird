@@ -152,6 +152,14 @@ pub struct WorkbenchState {
 /// solve a different geometry from the one the field showed.
 pub const SKETCH_LEG_MIN_M: f64 = 0.1;
 pub const SKETCH_LEG_MAX_M: f64 = 50.0;
+/// Smallest sketch fit span, in sketch units.
+///
+/// A sketch whose every point coincides still has to map into the unit square,
+/// and `SketchFit::to_unit` divides by this span. A nanometre keeps that divide
+/// finite and the canvas empty instead of producing NaN - it is a display
+/// scale, not a physical length, and it is not a claim that the sketch has
+/// extent.
+pub const SKETCH_SPAN_MIN_M: f64 = 1.0e-9;
 pub const EXTRUDE_DEPTH_MIN_M: f64 = 0.001;
 pub const EXTRUDE_DEPTH_MAX_M: f64 = 100.0;
 pub const PATTERN_COUNT_MIN: usize = 1;
@@ -223,6 +231,17 @@ fn bounded(label: &str, value: f64, lo: f64, hi: f64) -> (f64, Option<String>) {
         );
     }
     (value, None)
+}
+
+/// Prepend "value moved" notes to whichever report they belong to.
+///
+/// One function so the CAD tab and the assembly tab cannot drift: a substituted
+/// input must appear above the result it produced, in the same words, in both.
+fn prepend_notes(report: &mut String, notes: &[String]) {
+    if notes.is_empty() {
+        return;
+    }
+    *report = format!("Input adjusted:\n{}\n\n{report}", notes.join("\n"));
 }
 
 /// Integer form of [`bounded`] for counts and grid sizes.
@@ -351,7 +370,9 @@ impl SketchFit {
         min[1] = min[1].min(0.0);
         max[0] = max[0].max(0.0);
         max[1] = max[1].max(0.0);
-        let span = (max[0] - min[0]).max(max[1] - min[1]).max(1.0e-9);
+        let span = (max[0] - min[0])
+            .max(max[1] - min[1])
+            .max(SKETCH_SPAN_MIN_M);
         Some(Self {
             centre: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
             span,
@@ -536,14 +557,10 @@ impl WorkbenchState {
     /// points are deliberately off the solution so the Newton-Raphson
     /// sketcher has work to do; the constraints, not the seed, fix the
     /// geometry. The extrusion dimensions come from the solved profile, so
-    /// Prepends any "value moved" notes to a report so a substituted input is
-    /// visible next to the result it produced.
+    /// Prepends any "value moved" notes to the CAD report so a substituted
+    /// input is visible next to the result it produced.
     fn note_adjusted_inputs(&mut self, notes: &[String]) {
-        if notes.is_empty() {
-            return;
-        }
-        let block = notes.join("\n");
-        self.cad_report = format!("Input adjusted:\n{block}\n\n{}", self.cad_report);
+        prepend_notes(&mut self.cad_report, notes);
     }
 
     /// the body follows the sketch instead of a hard-coded box.
@@ -593,8 +610,26 @@ impl WorkbenchState {
             min_y = min_y.min(p.y);
             max_y = max_y.max(p.y);
         }
-        let profile_w = (max_x - min_x).max(1e-3);
-        let profile_h = (max_y - min_y).max(1e-3);
+        // The solved extents, with no floor. A sketch that collapses to a point
+        // or a line has no profile to extrude; the old `.max(1e-3)` produced a
+        // 1 mm cube and a report line claiming it came from "solved sketch
+        // profile 0.001 x 0.001 m", so the panel showed geometry the sketch did
+        // not describe and credited it to the sketcher.
+        let profile_w = max_x - min_x;
+        let profile_h = max_y - min_y;
+        if !profile_w.is_finite()
+            || profile_w <= 0.0
+            || !profile_h.is_finite()
+            || profile_h <= 0.0
+        {
+            self.cad_report = format!(
+                "{sk_rep}\nFeatureTree: not built — the solved sketch profile has no extent \
+                 ({profile_w:.3e} x {profile_h:.3e} m), so there is nothing to extrude. \
+                 Check the sketch constraints."
+            );
+            self.note_adjusted_inputs(&notes);
+            return;
+        }
         let (depth, n) = bounded(
             "extrude depth",
             self.extrude_depth_m,
@@ -672,9 +707,16 @@ impl WorkbenchState {
     /// inputs; the report names that they are sketch dimensions, not a
     /// loaded model.
     pub fn run_assembly_and_sheet_metal(&mut self) {
-        let spar_len = self.spar_length_m.clamp(0.01, 200.0);
-        let sec = self.spar_section_m.clamp(0.001, 10.0);
-        let rib = self.rib_size_m.clamp(0.001, 10.0);
+        // `bounded`, not `.clamp`: a typed 0.4 m spar length used to become
+        // 0.01 m with nothing said, so the report described a spar the panel did
+        // not show. Every substitution is now named beside the result.
+        let mut notes = Vec::new();
+        let (spar_len, n) = bounded("spar length", self.spar_length_m, 0.01, 200.0);
+        notes.extend(n);
+        let (sec, n) = bounded("spar section", self.spar_section_m, 0.001, 10.0);
+        notes.extend(n);
+        let (rib, n) = bounded("rib size", self.rib_size_m, 0.001, 10.0);
+        notes.extend(n);
         let half = spar_len * 0.5;
         let mut parts = vec![
             PartInstance {
@@ -775,6 +817,7 @@ impl WorkbenchState {
             self.sheet_k_factor,
             svg.len()
         );
+        prepend_notes(&mut self.assembly_report, &notes);
     }
 
     /// Runs CHT, FWH + Helmholtz Acoustics, and 2D Maxwell-FEM Electromagnetics,
