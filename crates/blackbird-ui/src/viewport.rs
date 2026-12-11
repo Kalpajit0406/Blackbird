@@ -20,8 +20,11 @@ struct Uniforms {
     sun_dir: [f32; 4],
     light_vp: [[f32; 4]; 4],
     pbr_mode: [f32; 4], // x = pbr on, y = sun intensity, z = env intensity, w = shadow strength
-    output: [f32; 4],   // x = apply the sRGB OETF (1) or not (0)
-    tex: [f32; 4],      // x = coarse frequency (cycles/m), y = fine frequency, z = model extent (m), w = reserved
+    output: [f32; 4],   // x = apply the sRGB OETF (1) or not (0), y = env fine frequency
+    tex: [f32; 4],      // x = model coarse freq, y = model fine freq, z = model extent, w = env coarse freq
+    cloud: [f32; 4],    // x = cover, y = advection m/s, z = wavelength m, w = time s
+    /// Inverse of `view_proj`, for the sky background's unprojection.
+    inv_view_proj: [[f32; 4]; 4],
 }
 
 /// Whether the render target applies the sRGB transfer function itself.
@@ -222,6 +225,7 @@ struct OffscreenTargets {
 
 pub struct ViewportRenderResources {
     target_format: wgpu::TextureFormat,
+    sky_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     ribbon_pipeline: wgpu::RenderPipeline,
     slice_pipeline: wgpu::RenderPipeline,
@@ -347,6 +351,8 @@ impl ViewportRenderResources {
                 pbr_mode: Lighting::default().uniform_pbr_mode(),
                 output: [srgb_encode_flag(target_format), 0.0, 0.0, 0.0],
                 tex: tex_uniform(1.0, 1.0),
+                cloud: Lighting::default().uniform_cloud(),
+                inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -416,6 +422,41 @@ impl ViewportRenderResources {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
+        });
+
+        // The sky background: a full-screen triangle drawn first. It writes no
+        // depth (`Always` + `depth_write_enabled: false`), so it fills whatever
+        // the geometry later leaves empty without occluding anything.
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blackbird_sky_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: msaa_state,
+            multiview_mask: None,
+            cache: None,
         });
 
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -572,6 +613,7 @@ impl ViewportRenderResources {
 
         Self {
             target_format,
+            sky_pipeline,
             mesh_pipeline,
             ribbon_pipeline,
             slice_pipeline,
@@ -801,17 +843,27 @@ impl Lighting {
         (self.sun_azimuth_deg, self.sun_elevation_deg)
     }
 
-    /// Sunlight scale after the moving cloud shadow at a point, metres.
+    /// Shortest cloud pattern the model will draw, metres.
+    ///
+    /// The phase is `2*pi*x/lambda`, so a zero wavelength has no pattern at all
+    /// and a sub-metre one is finer than any fragment. This is a domain guard on
+    /// a construct (a wave needs a wavelength), not a floor on a measurement, and
+    /// the CPU pattern and the shader's uniform read it from the same place.
+    pub const CLOUD_WAVELENGTH_MIN_M: f32 = 1.0;
+
+    /// Sunlight scale after the moving cloud shadow at a point, in metres.
     ///
     /// The pattern is a unit-mean modulation, so cloud does not change the
-    /// average irradiance, only where it lands. The phase moves at
-    /// `cloud_advection_m_s`, which is the wind field's own advection speed.
+    /// average irradiance, only where it lands. The phase advances at
+    /// `cloud_advection_m_s`. It is the CPU twin of the shader's
+    /// `cloud_shadow_at`, and this is the copy the tests measure: the shader is
+    /// the one that shades the picture, at each fragment's own position.
     pub fn cloud_shadow(&self, x_m: f32, z_m: f32) -> f32 {
         let cover = self.cloud_cover.clamp(0.0, 1.0);
         if cover <= 0.0 {
             1.0
         } else {
-            let k = std::f32::consts::TAU / self.cloud_wavelength_m.max(1.0);
+            let k = std::f32::consts::TAU / self.cloud_wavelength_m.max(Self::CLOUD_WAVELENGTH_MIN_M);
             let omega = k * self.cloud_advection_m_s;
             let phase = k * x_m + 0.5 * k * z_m - omega * self.time_s;
             let raw = 1.0 - cover * (0.5 + 0.5 * phase.sin());
@@ -820,10 +872,13 @@ impl Lighting {
         }
     }
 
-    /// Sun intensity with the cloud shadow at the model's centre applied.
-    pub fn sun_intensity_now(&self) -> f32 {
-        self.sun_intensity * self.cloud_shadow(0.0, 0.0)
-    }
+    // `sun_intensity_now()` used to live here: the sun scale multiplied by the
+    // cloud pattern sampled once, at the model centre. It is deliberately gone.
+    // Nothing shades from it any more - the shader evaluates `cloud_shadow_at`
+    // per fragment - and as a public helper it was a standing invitation to
+    // fold a single centre sample back into the light, which dims every pixel
+    // equally and never draws a shadow anywhere. The uniform carries the raw
+    // `sun_intensity`; see `uniform_pbr_mode`.
 
     /// Unit vector pointing from the surface toward the sun.
     pub fn sun_direction(&self) -> glam::Vec3 {
@@ -843,12 +898,35 @@ impl Lighting {
         [d.x, d.y, d.z, 0.0]
     }
 
+    /// The `pbr_mode` uniform: BRDF on/off, **raw** sun intensity, ambient
+    /// scale, shadow strength.
+    ///
+    /// The intensity is deliberately the un-modulated `sun_intensity`. This slot
+    /// used to hold `sun_intensity_now()`, which evaluates the cloud pattern
+    /// once, at the model centre: the whole picture dimmed and brightened
+    /// together, and nothing on screen showed *where* a cloud was. The shader now
+    /// calls `cloud_shadow_at` per fragment, so folding the pattern in here as
+    /// well would apply it twice — and the second time as a global gain.
     fn uniform_pbr_mode(&self) -> [f32; 4] {
         [
             if self.pbr_enabled { 1.0 } else { 0.0 },
-            self.sun_intensity_now(),
+            self.sun_intensity,
             self.env_intensity,
             self.shadow_strength,
+        ]
+    }
+
+    /// The `cloud` uniform: cover, advection m/s, wavelength m, time s.
+    ///
+    /// The pattern's parameters, not the pattern: the shader needs them to
+    /// evaluate the shadow at each fragment, which is what turns the old global
+    /// dimmer into a shadow that lands on the ground.
+    fn uniform_cloud(&self) -> [f32; 4] {
+        [
+            self.cloud_cover.clamp(0.0, 1.0),
+            self.cloud_advection_m_s,
+            self.cloud_wavelength_m.max(Self::CLOUD_WAVELENGTH_MIN_M),
+            self.time_s,
         ]
     }
 }
@@ -926,6 +1004,8 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                 0.0,
             ],
             tex: tex_uniform(extent, env_extent),
+            cloud: self.lighting.uniform_cloud(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -989,6 +1069,10 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             });
 
             pass.set_bind_group(0, &res.uniform_bg, &[]);
+
+            // Before the grid and the geometry, so the grid is drawn over sky.
+            pass.set_pipeline(&res.sky_pipeline);
+            pass.draw(0..3, 0..1);
 
             if self.show_grid {
                 if let Some(vb) = &res.grid_vbuf {
@@ -1200,6 +1284,56 @@ mod tests {
         assert_eq!(dir[3], 0.0);
         assert!((dir[0].powi(2) + dir[1].powi(2) + dir[2].powi(2) - 1.0).abs() < 1.0e-6);
     }
+
+    /// The cloud pattern must reach the shader as *parameters*, and the sun
+    /// intensity must reach it un-modulated.
+    ///
+    /// The pattern used to be evaluated once at the model centre and folded into
+    /// `pbr_mode.y`. That dimmed every pixel by the same amount, so an overcast
+    /// sky washed the whole picture out and no shadow was ever drawn anywhere;
+    /// it also meant `cloud_shadow` could only ever be a scalar, whatever the
+    /// scene looked like. The shader now evaluates it per fragment, which is only
+    /// correct if this uniform stops carrying it.
+    #[test]
+    fn the_cloud_pattern_reaches_the_shader_as_parameters_not_a_global_gain() {
+        use crate::viewport::Lighting;
+
+        let mut l = Lighting {
+            sun_intensity: 3.0,
+            cloud_cover: 1.0,
+            cloud_advection_m_s: 12.5,
+            cloud_wavelength_m: 400.0,
+            time_s: 7.25,
+            ..Lighting::default()
+        };
+        // Full overcast, and the sunlight the shader is told about is still the
+        // un-modulated 3.0. Anything else applies the shadow twice.
+        assert_eq!(l.uniform_pbr_mode()[1], 3.0);
+        assert_eq!(
+            l.uniform_cloud(),
+            [1.0, 12.5, 400.0, 7.25],
+            "the pattern parameters must reach the shader unchanged"
+        );
+
+        // A cloud has to have a wavelength; the guard is shared with the CPU
+        // pattern, so the picture and `cloud_shadow` cannot disagree about it.
+        l.cloud_wavelength_m = 0.0;
+        let guarded = l.uniform_cloud()[2];
+        assert_eq!(guarded, Lighting::CLOUD_WAVELENGTH_MIN_M);
+        // The uniform and the CPU pattern must use the same guard: the two
+        // values are compared here rather than only against the constant, so a
+        // future edit that changes one call site fails this test.
+        l.cloud_wavelength_m = 0.1;
+        assert_eq!(l.uniform_cloud()[2], guarded);
+        // A real wavelength is passed through untouched.
+        l.cloud_wavelength_m = 250.0;
+        assert_eq!(l.uniform_cloud()[2], 250.0);
+        // A cover outside 0..1 is clamped in the uniform, not passed through.
+        l.cloud_cover = 4.0;
+        assert_eq!(l.uniform_cloud()[0], 1.0);
+        l.cloud_cover = -2.0;
+        assert_eq!(l.uniform_cloud()[0], 0.0);
+    }
 }
 
 #[cfg(test)]
@@ -1240,6 +1374,8 @@ mod shader_tests {
             ("vs_shadow", naga::ShaderStage::Vertex),
             ("vs_blit", naga::ShaderStage::Vertex),
             ("fs_blit", naga::ShaderStage::Fragment),
+            ("vs_sky", naga::ShaderStage::Vertex),
+            ("fs_sky", naga::ShaderStage::Fragment),
         ];
         for (name, stage) in want {
             assert!(
@@ -1272,6 +1408,45 @@ mod shader_tests {
             !SHADER_SOURCE.contains("geom_smith(nv, nh"),
             "the half-vector argument is back; Smith shadowing needs N.L"
         );
+    }
+
+    /// The sky pipeline must be bound and drawn **before** the grid and the
+    /// geometry, and it must unproject with the inverse view-projection.
+    ///
+    /// A pipeline that is created but never bound passes every shader gate:
+    /// `fs_sky` validates, the entry points exist, and the background stays the
+    /// flat clear colour — which is the state this change set out to fix. Draw
+    /// order matters as much: the sky writes no depth, so anything drawn after
+    /// it covers it, and anything drawn before it would be painted over.
+    #[test]
+    fn the_sky_is_drawn_behind_the_grid_and_the_geometry() {
+        let src = include_str!("viewport.rs");
+        let sky = src
+            .find("set_pipeline(&res.sky_pipeline)")
+            .expect("the sky pipeline is never bound, so the background stays a clear colour");
+        let grid = src
+            .find("set_pipeline(&res.ribbon_pipeline)")
+            .expect("the grid pipeline is never bound");
+        let mesh = src
+            .find("set_pipeline(&res.mesh_pipeline)")
+            .expect("the mesh pipeline is never bound");
+        assert!(
+            sky < grid,
+            "the grid is drawn before the sky, so the sky would cover it"
+        );
+        assert!(
+            sky < mesh,
+            "the geometry is drawn before the sky, so the sky would cover the model"
+        );
+        // The unprojection has to be the inverse of the projection the geometry
+        // used, or the horizon drifts off the ground plane as the camera moves.
+        assert!(
+            SHADER_SOURCE.contains("u.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0)"),
+            "the sky must unproject the far plane with `inv_view_proj`"
+        );
+        // And it must go through the same transfer function as the geometry, or
+        // the background is encoded once and the model twice.
+        assert!(SHADER_SOURCE.contains("present(sky_env(ray), in.clip_pos.xy)"));
     }
 
     /// The offscreen target inherits egui's swapchain format, which is a plain
@@ -1563,6 +1738,35 @@ mod shader_tests {
 
     /// The cloud shadow must not dim the scene on average, and it must move at
     /// the wind field's advection speed. Both are measured on the pattern.
+    /// The shader must call the per-fragment cloud field on both lit paths.
+    ///
+    /// A WGSL function nothing calls is the failure mode here: it compiles, the
+    /// naga gate passes, and the picture is exactly the old global dimmer. One
+    /// call in the BRDF path covers the body and the ground; one in the field
+    /// path covers a contour drawn on either.
+    #[test]
+    fn the_shader_applies_the_cloud_field_per_fragment() {
+        assert!(
+            SHADER_SOURCE.contains("fn cloud_shadow_at(p: vec3<f32>) -> f32"),
+            "the shader must define the cloud field"
+        );
+        let calls = SHADER_SOURCE
+            .matches("cloud_shadow_at(in.world_pos)")
+            .count();
+        assert_eq!(
+            calls, 2,
+            "the BRDF path and the data-field path must both apply the cloud \
+             shadow at the fragment's own position; found {calls} call(s)"
+        );
+        // The uniform it reads must exist, or the shader compiles to zero cover
+        // and the shadow silently never appears.
+        assert!(SHADER_SOURCE.contains("cloud: vec4<f32>"));
+        assert!(SHADER_SOURCE.contains("u.cloud.x"));
+        // The mean-preserving normalisation is what stops cloud changing the
+        // total light. Deleting it would make an overcast sky brighter.
+        assert!(SHADER_SOURCE.contains("raw / (1.0 - 0.5 * cover)"));
+    }
+
     #[test]
     fn the_cloud_shadow_preserves_mean_light_and_moves_with_the_wind() {
         let l = crate::viewport::Lighting {
