@@ -315,18 +315,30 @@ mod tests {
 
         // Conserved moments 0..=3 relax at zero, or the density and momentum
         // would decay and the solve would not conserve mass.
-        for i in moment::CONSERVED.0..=moment::CONSERVED.1 {
-            assert_eq!(rates[i], 0.0, "moment {i} must be conserved");
+        for (offset, &rate) in rates[moment::CONSERVED.0..=moment::CONSERVED.1]
+            .iter()
+            .enumerate()
+        {
+            let i = moment::CONSERVED.0 + offset;
+            assert_eq!(rate, 0.0, "moment {i} must be conserved");
         }
         assert_eq!(rates[moment::ENERGY], s_bulk);
         // The second-order stresses are the shear viscosity: all of them, or the
         // recovered `nu` is not `mrt_viscosity(s_nu)`.
-        for i in moment::SHEAR.0..=moment::SHEAR.1 {
-            assert_eq!(rates[i], s_nu, "shear moment {i} must relax at s_nu");
+        for (offset, &rate) in rates[moment::SHEAR.0..=moment::SHEAR.1]
+            .iter()
+            .enumerate()
+        {
+            let i = moment::SHEAR.0 + offset;
+            assert_eq!(rate, s_nu, "shear moment {i} must relax at s_nu");
         }
         // Ghosts are fully relaxed, which is the whole point of the MRT basis.
-        for i in moment::GHOST.0..=moment::GHOST.1 {
-            assert_eq!(rates[i], 1.0, "ghost moment {i} must be fully relaxed");
+        for (offset, &rate) in rates[moment::GHOST.0..=moment::GHOST.1]
+            .iter()
+            .enumerate()
+        {
+            let i = moment::GHOST.0 + offset;
+            assert_eq!(rate, 1.0, "ghost moment {i} must be fully relaxed");
         }
 
         // A run at this shear rate must recover this viscosity: take the centre
@@ -393,7 +405,11 @@ mod tests {
                 err += (prof[y] - exact[y]).powi(2);
                 norm += exact[y].powi(2);
             }
-            let rel = (err / norm.max(1e-30)).sqrt();
+            // A reference norm of zero is not a perfect score: it means the
+        // comparison has no scale, and the old `.max(1e-30)` would have passed any
+        // all-zero field as an exact match.
+        assert!(norm > 0.0, "the analytic reference has zero norm; nothing to compare");
+        let rel = (err / norm).sqrt();
             println!("MRT ny={ny}: rel L2 {:.3}% (umax {umax:.4e})", rel * 100.0);
             assert!(
                 rel < 0.08,
