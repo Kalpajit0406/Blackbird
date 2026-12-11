@@ -11,6 +11,11 @@ use thiserror::Error;
 pub enum OptimizeError {
     #[error("invalid optimization parameter: {0}")]
     InvalidParam(String),
+    #[error(
+        "the SIMP stiffness solve returned a non-finite displacement; \
+         the design has a mechanism — check the supports and the load path"
+    )]
+    SingularSystem,
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -75,6 +80,21 @@ pub fn run_simp_mbb_2d(
             "require nx >= 4, ny >= 2, 0 < vol_frac < 1".into(),
         ));
     }
+    if !penal.is_finite() || penal <= 0.0 {
+        return Err(OptimizeError::InvalidParam(
+            "require a finite penal > 0 (the SIMP exponent, typically 3)".into(),
+        ));
+    }
+    if !r_min.is_finite() || r_min <= 0.0 {
+        return Err(OptimizeError::InvalidParam(
+            "require a finite r_min > 0 (the sensitivity filter radius, in elements)".into(),
+        ));
+    }
+    if max_iter == 0 {
+        return Err(OptimizeError::InvalidParam(
+            "require max_iter >= 1 so at least one density update happens".into(),
+        ));
+    }
     let e0 = 1.0_f64;
     let e_min = 1e-6_f64;
     let nu = 0.3_f64;
@@ -99,7 +119,6 @@ pub fn run_simp_mbb_2d(
 
     let mut rho = vec![vol_frac; n_el];
     let mut initial_compliance = 0.0_f64;
-    let mut final_compliance = 0.0_f64;
 
     // Precompute sensitivity filter weights
     let mut filter_nbrs: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_el];
@@ -122,7 +141,10 @@ pub fn run_simp_mbb_2d(
         }
     }
 
-    for iter in 0..max_iter {
+    // Assemble, solve and score one design. Used by every optimality-criteria
+    // iteration and once more after the loop, so the reported compliance
+    // belongs to the densities that are actually returned.
+    let analyze = |rho: &[f64]| -> Result<(Vec<f64>, f64, Vec<f64>), OptimizeError> {
         let mut k_glob = vec![0.0_f64; n_dof * n_dof];
         let mut elem_maps = Vec::with_capacity(n_el);
         for i in 0..nx {
@@ -132,7 +154,7 @@ pub fn run_simp_mbb_2d(
                 let n_br = (i + 1) * (ny + 1) + j;
                 let n_tr = (i + 1) * (ny + 1) + (j + 1);
                 let n_tl = i * (ny + 1) + (j + 1);
-                // Counter-clockwise Q4: tl, tr, br, bl or bl, br, tr, tl
+                // Counter-clockwise Q4: bl, br, tr, tl
                 let map = [
                     2 * n_bl, 2 * n_bl + 1,
                     2 * n_br, 2 * n_br + 1,
@@ -154,7 +176,11 @@ pub fn run_simp_mbb_2d(
         let u_f = k_ff.partial_piv_lu().solve(&rhs);
         let mut u = vec![0.0_f64; n_dof];
         for (idx_f, &gd) in free_dofs.iter().enumerate() {
-            u[gd] = u_f[(idx_f, 0)];
+            let value = u_f[(idx_f, 0)];
+            if !value.is_finite() {
+                return Err(OptimizeError::SingularSystem);
+            }
+            u[gd] = value;
         }
 
         let mut compliance = 0.0_f64;
@@ -170,10 +196,17 @@ pub fn run_simp_mbb_2d(
             compliance += e_eff * ue_k_ue;
             dc[e] = -penal * rho[e].powf(penal - 1.0) * (e0 - e_min) * ue_k_ue;
         }
+        if !compliance.is_finite() {
+            return Err(OptimizeError::SingularSystem);
+        }
+        Ok((u, compliance, dc))
+    };
+
+    for iter in 0..max_iter {
+        let (_, compliance, dc) = analyze(&rho)?;
         if iter == 0 {
             initial_compliance = compliance;
         }
-        final_compliance = compliance;
 
         // Sensitivity filter
         let mut dcn = vec![0.0_f64; n_el];
@@ -214,6 +247,9 @@ pub fn run_simp_mbb_2d(
         rho = rho_new;
     }
 
+    // Score the design that is actually returned (the loop's last update
+    // happens after the last solve).
+    let (_, final_compliance, _) = analyze(&rho)?;
     let vol_achieved = rho.iter().sum::<f64>() / (n_el as f64);
     let reduction = (initial_compliance - final_compliance) / initial_compliance.max(1e-18);
     let results_hash = sha256_hex(&serde_json::to_vec(&rho)?);
@@ -238,11 +274,27 @@ pub struct SizingOptResult {
     pub final_tip_deflection_m: f64,
     pub optimized_width_m: f64,
     pub optimized_height_m: f64,
+    /// True when the manufacturing minimum `b_min_m` (not the deflection
+    /// limit) set the width, so `final_tip_deflection_m < delta_max_m`.
+    pub width_limited_by_b_min: bool,
     pub results_hash: String,
 }
 
-/// Optimizes rectangular cantilever cross-section `(b, h)` to minimize mass
-/// subject to tip deflection `delta <= delta_max` (`b >= b_min`, `h = 2*b`).
+fn require_positive(name: &str, value: f64) -> Result<(), OptimizeError> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(OptimizeError::InvalidParam(format!(
+            "{name} must be a positive finite number, got {value}"
+        )))
+    }
+}
+
+/// Optimizes rectangular cantilever cross-section `(b, h = 2 b)` to minimize
+/// mass subject to tip deflection `delta <= delta_max`. The width is held at
+/// or above the manufacturing minimum `b_min_m`; when that minimum governs,
+/// the reported deflection is below `delta_max` and the mass is recomputed
+/// from the actual section.
 pub fn optimize_cantilever_sizing(
     length_m: f64,
     e_pa: f64,
@@ -250,25 +302,159 @@ pub fn optimize_cantilever_sizing(
     tip_load_n: f64,
     delta_max_m: f64,
     b_init_m: f64,
+    b_min_m: f64,
 ) -> Result<SizingOptResult, OptimizeError> {
-    if length_m <= 0.0 || delta_max_m <= 0.0 || b_init_m <= 0.0 {
-        return Err(OptimizeError::InvalidParam("positive sizing inputs required".into()));
+    require_positive("length_m", length_m)?;
+    require_positive("e_pa", e_pa)?;
+    require_positive("rho_kg_m3", rho_kg_m3)?;
+    require_positive("delta_max_m", delta_max_m)?;
+    require_positive("b_init_m", b_init_m)?;
+    if !tip_load_n.is_finite() {
+        return Err(OptimizeError::InvalidParam(format!(
+            "tip_load_n must be finite, got {tip_load_n}"
+        )));
+    }
+    if !b_min_m.is_finite() || b_min_m < 0.0 {
+        return Err(OptimizeError::InvalidParam(format!(
+            "b_min_m must be finite and >= 0 (0 disables the minimum), got {b_min_m}"
+        )));
     }
     // With h = 2*b, I = b*(2b)^3 / 12 = (2/3) b^4, A = 2 b^2.
     // delta = P L^3 / (3 E I) <= delta_max -> b_opt = (P L^3 / (2 E delta_max))^(1/4)
-    let b_opt = (tip_load_n.abs() * length_m.powi(3) / (2.0 * e_pa * delta_max_m)).powf(0.25);
-    let h_opt = 2.0 * b_opt;
+    let load = tip_load_n.abs();
+    let b_opt = (load * length_m.powi(3) / (2.0 * e_pa * delta_max_m)).powf(0.25);
+    let b = b_opt.max(b_min_m);
+    let h = 2.0 * b;
     let initial_mass = rho_kg_m3 * (2.0 * b_init_m * b_init_m) * length_m;
-    let opt_mass = rho_kg_m3 * (b_opt * h_opt) * length_m;
-    let i_opt = b_opt * h_opt.powi(3) / 12.0;
-    let final_delta = tip_load_n.abs() * length_m.powi(3) / (3.0 * e_pa * i_opt);
-    let results_hash = sha256_hex(&serde_json::to_vec(&(b_opt, opt_mass))?);
+    let opt_mass = rho_kg_m3 * (b * h) * length_m;
+    let i_opt = b * h.powi(3) / 12.0;
+    let final_delta = if i_opt > 0.0 {
+        load * length_m.powi(3) / (3.0 * e_pa * i_opt)
+    } else {
+        0.0
+    };
+    let results_hash = sha256_hex(&serde_json::to_vec(&(b, opt_mass))?);
     Ok(SizingOptResult {
         initial_mass_kg: initial_mass,
         optimized_mass_kg: opt_mass,
         final_tip_deflection_m: final_delta,
-        optimized_width_m: b_opt,
-        optimized_height_m: h_opt,
+        optimized_width_m: b,
+        optimized_height_m: h,
+        width_limited_by_b_min: b > b_opt,
         results_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simp_reduces_compliance_and_holds_the_volume_target() {
+        let res = run_simp_mbb_2d(18, 6, 0.5, 3.0, 1.5, 25).unwrap();
+        assert!(
+            res.final_compliance_j < res.initial_compliance_j,
+            "C {:.3} -> {:.3}",
+            res.initial_compliance_j,
+            res.final_compliance_j
+        );
+        assert!(
+            res.compliance_reduction_fraction >= 0.30,
+            "reduction {:.3}",
+            res.compliance_reduction_fraction
+        );
+        let vol_err = (res.volume_fraction_achieved - 0.5).abs();
+        assert!(vol_err <= 0.01, "volume error {vol_err}");
+        assert_eq!(res.densities.len(), 18 * 6);
+        assert!(res.densities.iter().all(|d| (1e-3..=1.0).contains(d)));
+    }
+
+    #[test]
+    fn simp_is_deterministic() {
+        let a = run_simp_mbb_2d(10, 4, 0.5, 3.0, 1.2, 6).unwrap();
+        let b = run_simp_mbb_2d(10, 4, 0.5, 3.0, 1.2, 6).unwrap();
+        assert_eq!(a.results_hash, b.results_hash);
+        assert_eq!(a.densities, b.densities);
+    }
+
+    #[test]
+    fn simp_rejects_non_physical_settings() {
+        for (nx, ny, vol, penal, r_min, iters, needle) in [
+            (2_usize, 4_usize, 0.5, 3.0, 1.5, 5_usize, "nx >= 4"),
+            (10, 1, 0.5, 3.0, 1.5, 5, "ny >= 2"),
+            (10, 4, 0.0, 3.0, 1.5, 5, "vol_frac"),
+            (10, 4, 1.0, 3.0, 1.5, 5, "vol_frac"),
+            (10, 4, 0.5, 0.0, 1.5, 5, "penal"),
+            (10, 4, 0.5, 3.0, 0.0, 5, "r_min"),
+            (10, 4, 0.5, 3.0, 1.5, 0, "max_iter"),
+        ] {
+            let err = run_simp_mbb_2d(nx, ny, vol, penal, r_min, iters).unwrap_err();
+            assert!(
+                matches!(err, OptimizeError::InvalidParam(_)),
+                "{err}"
+            );
+            assert!(err.to_string().contains(needle), "{err} vs {needle}");
+        }
+    }
+
+    #[test]
+    fn sizing_hits_the_deflection_limit_and_lightens_the_section() {
+        let opt = optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1, 0.0).unwrap();
+        assert!(opt.optimized_mass_kg < opt.initial_mass_kg);
+        assert!(!opt.width_limited_by_b_min);
+        let rel = (opt.final_tip_deflection_m - 0.001).abs() / 0.001;
+        assert!(rel < 1e-6, "deflection {:.6e} (rel {rel:.2e})", opt.final_tip_deflection_m);
+        // Mass from the closed-form section.
+        let (b, h) = (opt.optimized_width_m, opt.optimized_height_m);
+        assert!((h - 2.0 * b).abs() < 1e-15);
+        let mass = 7850.0 * b * h * 1.0;
+        assert!((opt.optimized_mass_kg - mass).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sizing_honours_the_manufacturing_minimum() {
+        let unconstrained =
+            optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1, 0.0).unwrap();
+        let b_min = 2.0 * unconstrained.optimized_width_m;
+        let limited =
+            optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1, b_min).unwrap();
+        assert!(limited.width_limited_by_b_min);
+        assert!((limited.optimized_width_m - b_min).abs() < 1e-15);
+        assert!(
+            limited.final_tip_deflection_m < 0.001,
+            "a thicker section must deflect less, got {}",
+            limited.final_tip_deflection_m
+        );
+        assert!(limited.optimized_mass_kg > unconstrained.optimized_mass_kg);
+    }
+
+    #[test]
+    fn sizing_rejects_non_physical_inputs() {
+        let base = (1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1, 0.0);
+        for (idx, value, needle) in [
+            (0_usize, 0.0_f64, "length_m"),
+            (1, -1.0, "e_pa"),
+            (2, 0.0, "rho_kg_m3"),
+            (4, 0.0, "delta_max_m"),
+            (5, 0.0, "b_init_m"),
+            (6, -1.0, "b_min_m"),
+        ] {
+            let mut args = base;
+            match idx {
+                0 => args.0 = value,
+                1 => args.1 = value,
+                2 => args.2 = value,
+                4 => args.4 = value,
+                5 => args.5 = value,
+                _ => args.6 = value,
+            }
+            let err =
+                optimize_cantilever_sizing(args.0, args.1, args.2, args.3, args.4, args.5, args.6)
+                    .unwrap_err();
+            assert!(err.to_string().contains(needle), "{err} vs {needle}");
+        }
+        let err = optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, f64::NAN, 0.001, 0.1, 0.0)
+            .unwrap_err();
+        assert!(err.to_string().contains("tip_load_n"), "{err}");
+    }
 }
