@@ -1,8 +1,10 @@
 //! CPU `rayon` D3Q19 LBM reference & live-stepping solver (matching `lbm_d3q19.wgsl`).
 
+use std::path::Path;
 use std::sync::Once;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 static RAYON_INIT: Once = Once::new();
 
@@ -53,6 +55,8 @@ pub enum LbmError {
         /// Highest fluid-cell speed found.
         max_speed: f64,
     },
+    #[error("checkpoint refused: {0}")]
+    BadCheckpoint(String),
 }
 
 /// Stateful D3Q19 Poiseuille LBM solver supporting single-step `step()` execution.
@@ -109,6 +113,140 @@ impl LatticeField {
             .filter(|(_, f)| **f)
             .fold((0.0, 0usize), |(s, n), (v, _)| (s + v, n + 1));
         if n == 0 { 0.0 } else { sum / n as f64 }
+    }
+}
+
+/// Schema tag of a serialized lattice checkpoint. A checkpoint written by
+/// another schema is refused, not reinterpreted.
+pub const LBM_CHECKPOINT_SCHEMA: &str = "blackbird-lbm-checkpoint/1";
+
+/// A complete lattice state: everything `step()` reads and nothing else.
+///
+/// A step is a pure function of `populations`, `flags`, `omega` and
+/// `body_fx`, so a state that carries those and the step index resumes with no
+/// warm-up. `f_out` and the scratch buffer are not saved: they are overwritten
+/// before they are read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LbmCheckpoint {
+    /// Schema tag; see [`LBM_CHECKPOINT_SCHEMA`].
+    pub schema: String,
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub omega: f64,
+    pub body_fx: f64,
+    /// Steps already taken. A resumed run reports the same index as one that
+    /// never stopped.
+    pub step_index: usize,
+    pub min_rho: f64,
+    pub max_speed: f64,
+    /// D3Q19 populations, direction-major (`q * n_cells + cell`).
+    pub populations: Vec<f64>,
+    /// Cell flags: 0 fluid, 1 solid wall.
+    pub flags: Vec<u8>,
+}
+
+impl LbmPoiseuilleStepper {
+    /// Captures the state the solver would resume from.
+    pub fn checkpoint(&self) -> LbmCheckpoint {
+        LbmCheckpoint {
+            schema: LBM_CHECKPOINT_SCHEMA.to_string(),
+            nx: self.nx,
+            ny: self.ny,
+            nz: self.nz,
+            omega: self.omega,
+            body_fx: self.body_fx,
+            step_index: self.step_index,
+            min_rho: self.min_rho,
+            max_speed: self.max_speed,
+            populations: self.f_in.clone(),
+            flags: self.flags.clone(),
+        }
+    }
+
+    /// Rebuilds a solver from a checkpoint.
+    ///
+    /// Every disagreement is named: a foreign schema, a population or flag
+    /// array whose length does not match the declared cells, a non-finite
+    /// population, or a flag that is neither fluid nor wall. A silently
+    /// truncated field would resume a different flow and look like a result.
+    pub fn from_checkpoint(cp: &LbmCheckpoint) -> Result<Self, LbmError> {
+        if cp.schema != LBM_CHECKPOINT_SCHEMA {
+            return Err(LbmError::BadCheckpoint(format!(
+                "schema {:?} is not {LBM_CHECKPOINT_SCHEMA:?}",
+                cp.schema
+            )));
+        }
+        if cp.nx == 0 || cp.ny == 0 || cp.nz == 0 {
+            return Err(LbmError::BadCheckpoint(format!(
+                "grid {}x{}x{} has an empty dimension",
+                cp.nx, cp.ny, cp.nz
+            )));
+        }
+        let n_cells = cp.nx * cp.ny * cp.nz;
+        if cp.populations.len() != 19 * n_cells {
+            return Err(LbmError::BadCheckpoint(format!(
+                "{} populations for {n_cells} cells; a D3Q19 state needs {}",
+                cp.populations.len(),
+                19 * n_cells
+            )));
+        }
+        if cp.flags.len() != n_cells {
+            return Err(LbmError::BadCheckpoint(format!(
+                "{} flags for {n_cells} cells",
+                cp.flags.len()
+            )));
+        }
+        if let Some((i, v)) = cp.populations.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(LbmError::BadCheckpoint(format!(
+                "population {i} is {v}; a non-finite state cannot be resumed"
+            )));
+        }
+        if let Some((i, f)) = cp.flags.iter().enumerate().find(|(_, f)| **f > 1) {
+            return Err(LbmError::BadCheckpoint(format!(
+                "flag {i} is {f}; only 0 (fluid) and 1 (wall) exist"
+            )));
+        }
+        if !(cp.omega.is_finite() && cp.omega > 0.0 && cp.omega < 2.0) {
+            return Err(LbmError::BadCheckpoint(format!(
+                "relaxation {} is outside (0, 2)",
+                cp.omega
+            )));
+        }
+        Ok(Self {
+            nx: cp.nx,
+            ny: cp.ny,
+            nz: cp.nz,
+            omega: cp.omega,
+            body_fx: cp.body_fx,
+            step_index: cp.step_index,
+            min_rho: cp.min_rho,
+            max_speed: cp.max_speed,
+            f_in: cp.populations.clone(),
+            f_out: vec![0.0_f64; 19 * n_cells],
+            flags: cp.flags.clone(),
+            next_vals: vec![[0.0_f64; 19]; n_cells],
+        })
+    }
+
+    /// Writes the checkpoint to `path` as JSON.
+    ///
+    /// JSON keeps every `f64` exact through `serde_json`'s shortest round-trip
+    /// representation, so a resumed run is bit-identical rather than close.
+    pub fn save_checkpoint(&self, path: &Path) -> Result<(), LbmError> {
+        let json = serde_json::to_string(&self.checkpoint())
+            .map_err(|e| LbmError::BadCheckpoint(format!("serialize failed: {e}")))?;
+        std::fs::write(path, json)
+            .map_err(|e| LbmError::BadCheckpoint(format!("cannot write {}: {e}", path.display())))
+    }
+
+    /// Reads a checkpoint from `path`.
+    pub fn load_checkpoint(path: &Path) -> Result<Self, LbmError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| LbmError::BadCheckpoint(format!("cannot read {}: {e}", path.display())))?;
+        let cp: LbmCheckpoint = serde_json::from_str(&text)
+            .map_err(|e| LbmError::BadCheckpoint(format!("{}: {e}", path.display())))?;
+        Self::from_checkpoint(&cp)
     }
 }
 
@@ -395,5 +533,68 @@ mod tests {
         }
         let rel_l2 = (err_sq / ref_sq).sqrt();
         assert!(rel_l2 < 0.03, "LBM Poiseuille rel_L2 = {rel_l2:.4}");
+    }
+
+    /// Item 18 gate: a 50-step run, a checkpoint, and 50 more steps give the
+    /// same field as 100 steps in one go, to 1e-12 or better. A truncated
+    /// checkpoint is refused by name.
+    #[test]
+    fn a_checkpoint_resumes_the_step_exactly() {
+        let mut a = LbmPoiseuilleStepper::new(8, 21, 4, 1.0, 1.0e-5);
+        for _ in 0..50 {
+            a.step();
+        }
+        let cp = a.checkpoint();
+        let json = serde_json::to_string(&cp).unwrap();
+        let mut resumed = LbmPoiseuilleStepper::from_checkpoint(&cp).unwrap();
+        assert_eq!(resumed.step_index, 50);
+        for _ in 0..50 {
+            resumed.step();
+        }
+        let mut direct = LbmPoiseuilleStepper::new(8, 21, 4, 1.0, 1.0e-5);
+        for _ in 0..100 {
+            direct.step();
+        }
+
+        let fa = direct.field();
+        let fb = resumed.field();
+        let mut worst = 0.0_f64;
+        for i in 0..fa.rho.len() {
+            for (x, y) in [
+                (fa.rho[i], fb.rho[i]),
+                (fa.ux[i], fb.ux[i]),
+                (fa.uy[i], fb.uy[i]),
+                (fa.uz[i], fb.uz[i]),
+            ] {
+                worst = worst.max((x - y).abs());
+            }
+        }
+        println!(
+            "checkpoint: 50+50 vs 100 steps, json {} bytes, worst field difference {worst:.3e}",
+            json.len()
+        );
+        assert_eq!(resumed.step_index, direct.step_index);
+        assert!(
+            worst <= 1e-12,
+            "resumed field differs from the direct run by {worst:.3e}"
+        );
+
+        // A checkpoint with one population missing is refused, not padded.
+        let mut short = cp.clone();
+        short.populations.pop();
+        match LbmPoiseuilleStepper::from_checkpoint(&short) {
+            Err(LbmError::BadCheckpoint(m)) => {
+                println!("truncated checkpoint refused: {m}");
+                assert!(m.contains("populations"));
+            }
+            _ => panic!("a truncated checkpoint must be refused"),
+        }
+        // A foreign schema is refused rather than reinterpreted.
+        let mut other = cp.clone();
+        other.schema = "something-else/9".to_string();
+        assert!(matches!(
+            LbmPoiseuilleStepper::from_checkpoint(&other),
+            Err(LbmError::BadCheckpoint(_))
+        ));
     }
 }
