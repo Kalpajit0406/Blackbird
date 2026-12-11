@@ -45,10 +45,12 @@ pub use reference_data::{
 };
 pub use scene::{sha256_hex, AirfoilSource};
 pub use scene::{
-    CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup, MeshSizeField,
+    CaseScene, GateNote, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup,
+    MeshSizeField,
     LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry, RansModelChoice,
     RansParams, RunReceipt,
-    SceneError, SolverChoice, TerrainSpec, UnsteadyParams, WingConfig,
+    SceneError, SolverChoice, TerrainSpec, UnsteadyParams, WindSpec, WingConfig,
+    WIND_MAX_TURBULENCE_INTENSITY, ATTACHED_FLOW_BAND_DEG,
 };
 pub use verify_groups::VerifyGroup;
 pub use wind::{ShearLaw, Spectrum, WindConfig, WindField};
@@ -57,6 +59,6 @@ pub use suspension::{
     OleoState, QuarterCarParams, QuarterCarState, SuspensionError, STANDARD_GRAVITY_M_S2,
 };
 pub use ground::{
-    bekker_pressure, evaluate_contact, janosi_traction, sinkage_for_load, ContactResult,
-    GroundMaterial, Terrain,
+    bekker_pressure, evaluate_contact, janosi_traction, orographic_incidence_rad,
+    orographic_slope_decay, sinkage_for_load, ContactResult, GroundMaterial, Terrain,
 };
