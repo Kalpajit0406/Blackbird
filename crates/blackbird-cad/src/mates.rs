@@ -21,6 +21,11 @@ pub enum AssemblyMate {
     DistanceZ { fixed_part: usize, moving_part: usize, dist_m: f64 },
 }
 
+/// One axis-aligned bounding-box (AABB) interference hit between two parts.
+///
+/// This is a bounding-box test, not a triangle-level material overlap: two
+/// parts whose boxes overlap but whose surfaces do not can be reported here.
+/// `overlap_volume_m3` is the volume of the intersection of the two boxes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterferencePair {
     pub part_a: String,
@@ -29,6 +34,10 @@ pub struct InterferencePair {
 }
 
 /// Applies rigid assembly mates and detects AABB interference between parts.
+///
+/// `PartInstance` carries only a local bounding box, so interference is a
+/// box-vs-box overlap test. It is a fast pre-screen, not a proof that the
+/// machined surfaces actually clash.
 pub fn solve_mates_and_check_interference(
     parts: &mut [PartInstance],
     mates: &[AssemblyMate],
@@ -100,10 +109,47 @@ pub fn sheet_metal_flat_length(
     leg1_m + leg2_m + ba
 }
 
+/// Horizontal gap (metres) between the front view and the top view on the drawing sheet.
+pub const DRAWING_TOP_VIEW_SHIFT_M: f64 = 3.5;
+
 /// Projects 3D mesh edges into a 2D Front (X-Y) & Top (X-Z) orthographic engineering drawing SVG.
+///
+/// The `viewBox` is computed from the projected geometry, so a part that is
+/// larger or smaller than a millimetre-scale demo is drawn at the right size
+/// instead of being clipped by a fixed sheet.
 pub fn project_orthographic_svg(positions: &[[f64; 3]], triangles: &[[usize; 3]], title: &str) -> String {
+    // Bounds of both views in drawing coordinates (sheet X right, sheet Y down).
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in positions {
+        for (x, y) in [(p[0], -p[1]), (p[0] + DRAWING_TOP_VIEW_SHIFT_M, -p[2])] {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    // An empty mesh still yields a valid, if empty, sheet.
+    if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
+        min_x = -1.0;
+        max_x = 1.0;
+        min_y = -1.0;
+        max_y = 1.0;
+    }
+    let span = (max_x - min_x).max(max_y - min_y).max(1e-6);
+    let pad = 0.02 * span;
+    let (vb_x, vb_y) = (min_x - pad, min_y - pad);
+    let (vb_w, vb_h) = ((max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad);
+    // Line weight is a fraction of the sheet, so it stays visible at every scale.
+    let stroke_w = 0.004 * span;
+
     let mut svg = String::new();
-    let _ = writeln!(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"400\" viewBox=\"-2 -2 8 4\">");
+    let _ = writeln!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"400\" viewBox=\"{vb_x:.4} {vb_y:.4} {vb_w:.4} {vb_h:.4}\">"
+    );
     let _ = writeln!(svg, "<!-- Blackbird 2D Drawing: {title} -->");
     for t in triangles {
         for k in 0..3 {
@@ -112,14 +158,14 @@ pub fn project_orthographic_svg(positions: &[[f64; 3]], triangles: &[[usize; 3]]
             // Front view (X, -Y)
             let _ = writeln!(
                 svg,
-                "<line x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" stroke=\"#1e293b\" stroke-width=\"0.01\"/>",
+                "<line x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" stroke=\"#1e293b\" stroke-width=\"{stroke_w:.4}\"/>",
                 a[0], -a[1], b[0], -b[1]
             );
-            // Top view shifted +3.5 in X (X+3.5, -Z)
+            // Top view shifted right by DRAWING_TOP_VIEW_SHIFT_M (X+shift, -Z)
             let _ = writeln!(
                 svg,
-                "<line x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" stroke=\"#0f172a\" stroke-width=\"0.01\"/>",
-                a[0] + 3.5, -a[2], b[0] + 3.5, -b[2]
+                "<line x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" stroke=\"#0f172a\" stroke-width=\"{stroke_w:.4}\"/>",
+                a[0] + DRAWING_TOP_VIEW_SHIFT_M, -a[2], b[0] + DRAWING_TOP_VIEW_SHIFT_M, -b[2]
             );
         }
     }
@@ -160,5 +206,39 @@ mod tests {
 
         let svg = project_orthographic_svg(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[[0, 1, 2]], "rib");
         assert!(svg.contains("<svg") && svg.contains("<line"));
+        assert!(svg.contains("#0f172a"), "top view must be drawn");
+    }
+
+    #[test]
+    fn drawing_viewbox_covers_the_geometry_it_draws() {
+        // A 40 m long part must not be clipped by a fixed sheet.
+        let big = [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let svg = project_orthographic_svg(&big, &[[0, 1, 2]], "big");
+        let viewbox = svg
+            .split("viewBox=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("viewBox attribute");
+        let nums: Vec<f64> = viewbox
+            .split_whitespace()
+            .map(|t| t.parse::<f64>().expect("viewBox number"))
+            .collect();
+        assert_eq!(nums.len(), 4);
+        let (x0, y0, w, h) = (nums[0], nums[1], nums[2], nums[3]);
+        // The front view spans x 0..40 and the top view starts at x=3.5, so the
+        // union spans 0..40; the box must cover it with room to spare.
+        assert!(x0 <= 0.0, "x0 {x0} must start at or before 0");
+        assert!(x0 + w >= 40.0, "box right edge {} must reach 40", x0 + w);
+        assert!(y0 <= -2.0, "y0 {y0} must cover the tallest point");
+        assert!(y0 + h >= 0.0, "box bottom {} must reach 0", y0 + h);
+        assert!(w > 39.0 && h > 1.9, "box {w}x{h} must scale to the part");
+    }
+
+    #[test]
+    fn empty_drawing_still_emits_a_valid_sheet() {
+        let svg = project_orthographic_svg(&[], &[], "empty");
+        assert!(svg.starts_with("<svg"));
+        assert!(!svg.contains("inf"), "degenerate bounds must not leak into the sheet");
+        assert!(!svg.contains("NaN"));
     }
 }
