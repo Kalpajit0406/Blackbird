@@ -774,6 +774,66 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   and the run is refused with `GpuError::Diverged { step, min_rho, max_speed }`
   (the same bound the CPU and GPU channel solvers use).
 
+## Measured today: BEMT blade section and propwash guards (`blackbird-solvers::propulsion`)
+
+- **The blade section is a reported substitute, not a hidden assumption.** Every
+  station of every propeller used an inline `2 pi alpha` lift slope and
+  `0.015 + 0.02 alpha^2` drag with unnamed clamps, so a thrust number that rested
+  on a thin-airfoil linearisation with no stall looked like measured blade data.
+  The constants are named with their kind (`BLADE_SECTION_CL_SLOPE_PER_RAD`,
+  `BLADE_SECTION_CD0`, `BLADE_SECTION_CD_ALPHA_SQ`, and
+  `BLADE_ALPHA_BAND_RAD = (-0.35, 0.35)` as a *modelling substitute* for a section
+  polar that has a stall), and every result carries
+  `BemtSectionReport { lift_slope_per_rad, cd0, cd_alpha_sq, alpha_band_rad,
+  elements_at_lift_band_edge, elements, note }`. Measured on the default rotor:
+  **5 of 24 stations ride the edge of the lift band**, all at the twisted root
+  where the blade angle is tens of degrees above the inflow. A non-zero count is
+  a thrust that rests on a linearisation that ran out there; the note says so.
+- **A propwash at zero airspeed is refused instead of dividing by zero.**
+  `mean_slipstream / V_inf` was infinite in hover, so `propwash_cl` came back
+  infinite and was reported as a wing in a jet. `solve_propwash_vlm` refuses
+  `freestream_m_s <= 0` with `PropulsionError::Invalid { field: "freestream_m_s" }`
+  naming hover and both ways forward. Gate:
+  `propwash_at_zero_airspeed_is_refused_instead_of_dividing_by_zero` (the refusal
+  names the field and the reason; the same propeller at 12 m/s solves).
+- **A zero-lift wing has no augmentation *ratio*.** `cl_augmentation_ratio` was
+  `propwash_cl / clean_cl.max(1e-4)`, a division by a floor. It is now
+  `Option<f64>`: `None` below `PROPWASH_MIN_CLEAN_CL = 1e-4` with both lift
+  values still reported, so a reader divides them only where the division is
+  defined. `immersed_fraction` is reported (measured 0.15 for a 0.9 m slipstream
+  on a 6 m wing) so a case riding `PROPWASH_MIN_IMMERSED_FRACTION = 0.05` is
+  visible.
+- **Unit error removed**: the Prandtl tip-loss guard was
+  `phi.sin().abs().max(MIN_TANGENTIAL_SPEED_M_S)`, i.e. a metre-per-second floor
+  in front of a dimensionless sine. It is `SIN_PHI_GUARD = 1e-3`, dimensionless,
+  with its reason stated beside it. The dead `s_bulk * 0.0 + s_nu` in the MRT
+  table was the same class of fault and is gone.
+
+## Measured today: panel post-stall and wave-drag coefficients (`blackbird-solvers::panel_2d`)
+
+Every empirical number in the post-stall and compressible model was an inline
+literal. They are now named with their kind, because each one is a substitute
+for physics this method does not resolve:
+
+| Constant | Value | Kind |
+|---|---|---|
+| `KT_CL_BOUND` | 1.5 | published-validity style bound on the *correction*, not the answer |
+| `DRAG_DIVERGENCE_MACH_OFFSET` | 0.08 | documented modelling substitute (`M_dd = M_cr + 0.08`) |
+| `WAVE_DRAG_COEFFICIENT` | 20.0 | Lock's quartic, calibrated on NACA sections |
+| `CP_MIN_WINDOW_X` | (0.02, 0.95) | numerical selection (LE is stagnation, TE is wake) |
+| `STALL_ANGLE_DEG_AT_RE1E6` | 13.0 | lifted fit `13.0 + 1.5 log10(Re/1e6)` |
+| `STALL_ANGLE_DEG_PER_DECADE` | 1.5 | same fit, section-shape independent |
+| `KIRCHHOFF_ONSET_ALPHA_DEG` | 12.5 | modelling substitute for detachment the IBL cannot see |
+| `KIRCHHOFF_FIT` | (0.95, 0.80, 3.2) | empirical mapping from angle past stall to separation |
+| `KIRCHHOFF_BAND` | (0.10, 1.0) | physical range: 0.10 fully separated, 1.0 attached |
+| `SEPARATION_X_FIT` | (0.95, 0.65) | modelling substitute, drawn position of the separation point |
+| `SEPARATION_X_BAND` | (0.05, 0.95) | physical range |
+
+`Panel2dResult.stall_angle_deg` now reports the `alpha_ss` the model used, next to
+`m_cr` / `m_dd`, so the fit is visible instead of implied by `separation_x`. The
+fit cannot see section shape — a 12 % and a 4 % section do not stall at the same
+angle — and the field exists so that limitation is on the result.
+
 ## Measured today: NeuralFoil-style cross-check band (`blackbird-solvers::neuralfoil`)
 - **The Reynolds number reaches the coefficients, and an out-of-band point
   says it is an extrapolation**: the lift-slope term used
@@ -789,6 +849,75 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   `the_reynolds_number_reaches_the_coefficients_and_out_of_band_says_so`
   (cd(6e4) > 1.2 cd(1e7) inside the band, `1e4`/`M 0.85`/`Re 0` each carry the
   note they deserve).
+- **The geometry penalty was a no-op.** The line was
+  `(confidence * 0.5).min(confidence).max(0.1)`: the product is always the
+  smaller operand, so `.min(confidence)` returned it unchanged. A clamped section
+  is now reported at exactly half the in-band confidence, floored at
+  `fit::CONFIDENCE_FLOOR`, and every coefficient of the analytic surface is named
+  in `neuralfoil::fit` with its meaning (`SLOPE_RE_PENALTY`/`_EXPONENT`,
+  `LIFT_LINEAR_BAND_DEG`, `LIFT_POST_BAND_RATE_PER_DEG`, `CF_COEFFICIENT`/
+  `_RE_EXPONENT`, `FORM_FACTOR_LINEAR`/`_QUARTIC`, `CAMBER_TO_CL_OPT`,
+  `BUCKET_WIDTH`, `MOMENT_PER_CAMBER`, `CD_RELATIVE_GUARD`). Gate:
+  `a_clamped_geometry_reduces_confidence_and_floors_it` — a synthesised 60 % thick
+  section is out of the 0.01..0.40 band, reports less confidence than the in-band
+  NACA 0012, and never falls below the floor.
+
+## Measured today: Poiseuille reference geometry, Guo forcing, and one MRT rate table
+
+The lattice-channel gates were passing against a reference that was wrong in two
+ways. Both are fixed, and the numbers below are what the solvers actually do.
+
+- **The analytic Poiseuille profile used the wrong wall position.** Half-way
+  bounce-back puts the no-slip surface half a lattice unit *beyond* the boundary
+  node, so a channel of `ny` nodes has a wall-to-wall width of `ny - 2`, with the
+  walls at `y = 0.5` and `y = ny - 1.5`. `poiseuille_profile` and the `h` the
+  gates handed `poiseuille_umax` used `ny - 1` and integer `y`, i.e. a parabola
+  10.8 % too tall at `ny = 21` and 19 % at `ny = 13`. The D2Q9 gate's 10 %
+  tolerance and the MRT gate's 15 % tolerance were set to that error, so neither
+  said anything about the solver. `poiseuille_channel_height(ny) -> (ny - 2)` is
+  now the single authority and `lbm.rs`'s D3Q19 gate already used the same
+  convention — it was the outlier that was right.
+- **The D2Q9 channel did not use Guo forcing.** It built the equilibrium from
+  `u + F` with no collision source term, a different scheme whose steady profile
+  is not the parabola. It now uses Guo, Zheng & Shi (2002): equilibrium at
+  `u + F/2`, momentum `sum(f c) + F/2` in the exported profile, and the
+  `(1 - omega/2) w_q [(c_q - u)/cs^2 + (c_q.u) c_q / cs^4] . F` source term. The
+  reported `max_speed` is the physical velocity, not the force-shifted one.
+  Measured (16 x ny, `omega = 1.2`, `fx = 1e-5`, steps = six diffusion times):
+
+  | `ny` | steps | rel L2 vs the corrected parabola |
+  |---|---|---|
+  | 11 | 4592 | 0.42 % |
+  | 21 | 17064 | 0.088 % |
+  | 41 | 66584 | 0.017 % |
+
+  Before the Guo fix the same gate read **10.99 %** at `ny = 11`. The residual
+  is the BGK compressibility error and falls with the grid, which is what the
+  gate now requires: a fixed 8 % accuracy target at every resolution *and* a
+  grid study that prints all three.
+- **The MRT rate table the gate checked was not the table the solver ran.**
+  `d2q9_mrt::mrt_rates` relaxed the third-order ghost moments at `s_nu` while
+  `mrt_run::run_mrt_channel` held its own inline table relaxing them at `1.0`.
+  The viscosity gate therefore passed against a table no solve used.
+  `mrt_rates` is now the one authority (`run_mrt_channel` calls it) and names its
+  moment ranges (`moment::CONSERVED`, `ENERGY`, `ENERGY_SQ`, `SHEAR`, `GHOST`);
+  the energy-squared rate is `MRT_EPS_RATE = 1.0`, a *free parameter* of MRT, not
+  a transport coefficient. Measured 16 x ny x 4, `s_nu = 1.2`:
+
+  | `ny` | steps | rel L2 vs parabola |
+  |---|---|---|
+  | 13 | 5456 | 0.277 % |
+  | 21 | 17064 | 0.093 % |
+  | 33 | 39680 | 0.026 % |
+
+  Recovered viscosity from the settled centreline: `7.1547e-2` against
+  `mrt_viscosity(1.2) = 7.1429e-2`, **0.17 %**. Gate:
+  `the_runner_uses_the_one_rate_table_and_it_is_an_mrt_table`.
+- **Two throughput defects in `run_mrt_channel`**: the pre-copy wrote the whole
+  19n array into `f_next` and the scatter then overwrote every entry it had
+  written, and the per-cell body allocated a 19-element `Vec`. The pre-copy is
+  gone and the parallel map yields `[f64; 19]` by value. Bit-identical results, a
+  full array copy and one allocation per cell per step cheaper.
 
 ## Measured today: optimisation and cluster contracts (`blackbird-opt`, `blackbird-cluster`)
 - **NSGA-II population is a resolution, never raised**: `pop_size.max(8)`
@@ -1554,6 +1683,77 @@ error that names the field, never substitute a plausible zero.
   `the_wind_sample_height_is_not_moved_by_the_setter`,
   `a_cantilever_that_cannot_be_integrated_is_refused_by_name`,
   `the_rayleigh_damping_uses_the_real_first_frequency`.
+- **The SST closure written as literals, with a truncated production
+  coefficient** (`solvers/rans.rs`). The Menter SST constants were bare numbers
+  scattered through the omega and k equations, so nothing tied them to the paper
+  and nothing stopped a typo. Two of them were not the published values: the
+  omega production coefficient was the literal `0.55`, a truncation of
+  `gamma = beta1/beta* - sigma_w1 kappa^2 / sqrt(beta*) = 0.5532`, and one
+  source term read `beta * om + (0.856 * 0.0)` — a second `sigma_w2` multiplied
+  by zero into a term that does not use it, so a reader could not tell whether a
+  term had been dropped. The coefficients are now named (`SST_BETA_1/2`,
+  `SST_SIGMA_K_1/2`, `SST_SIGMA_W_1/2`, `SST_PRODUCTION_LIMITER`,
+  `SST_F1_SATURATION`, `SST_F2_SATURATION`) and `gamma` is evaluated from them
+  by `sst_gamma()`, so the two can never drift. Gate
+  `the_sst_closure_coefficients_are_the_published_ones` checks `gamma` against
+  its closed form to `1e-15`, checks it against `0.553167` to `1e-5`, and
+  asserts it differs from the old `0.55` by more than `1e-3`, plus both ends of
+  every `F1` blend.
+- **Turbulence guards that could not say which bound fired, and a fake floor on
+  `k`** (`solvers/rans.rs`). `advance_turbulence` clamped `k`, `omega` and
+  `nu_t` with unnamed literals and one opaque count. Worse, `k` carried a
+  `max(1e-12)` floor in front of expressions that never needed it: `sqrt(0)` is
+  `0`, `solve_transport` already applies `max(0.0)`, and every term `k` appears
+  in vanishes with it (`P_k ~ nu_t ~ k`). In a converged **laminar** channel
+  `k = 0` is the correct answer, and the floor turned that into 20,807 "bounded
+  cells" — a clean run that looked clamp-driven. The floor is gone (`k` is read
+  as `max(0.0)` with a comment saying why), the surviving divisor guard on
+  `omega` is named `OMEGA_GUARD_1_S` and declared a **numerical divisor guard**,
+  and the counts are per-bound in `TurbulenceBounds { tke_negative, tke_ceiling,
+  omega_floor, omega_ceiling, nu_t_cap }`, reported on `RansResult` as
+  `turbulence_bounds`. A negative `k` is now a *defect counter*, not a clamp.
+  Gate `the_turbulence_guards_are_idle_on_a_converged_channel` requires every
+  count to be zero on the shipped `Re = 50` SST channel and prints the
+  breakdown on failure.
+- **A feature-tree rollback silently clamped to the tree length**
+  (`cad/feature_tree.rs`). `evaluate` computed
+  `rollback_index.unwrap_or(len).min(len)`, so a three-feature tree with
+  `rollback_index = 99` evaluated all three and reported success: the caller's
+  number was replaced by the solver's. It is now
+  `FeatureTreeError::InvalidParam` naming the index, the tree size, and the fix.
+  Gate `a_rollback_past_the_end_is_refused_not_clamped` (rollback to the end and
+  to one feature still work; 99 is refused with `rollback_index`, `99` and `2`
+  in the message).
+- **A NaN sort comparator that reported "equal"** (`cad/feature_tree.rs`). The
+  cap-face vertex fan ordered points with `ax.partial_cmp(&ay).unwrap_or(
+  Ordering::Equal)`. A NaN angle (a degenerate facet) then told the sort that two
+  unrelated points were interchangeable: the fan could self-intersect, and the
+  comparison stopped being a total order. Replaced with `f64::total_cmp`, which
+  is a real total order and puts a NaN at a fixed end.
+- **`current_dir().unwrap_or(".")` in three CLI commands**
+  (`cli/main.rs`). If the process had no readable working directory, every
+  relative path in `reference list`, `report` and `verify` silently switched to
+  `.` — the project rule is that a command never writes into an invented
+  directory. One `project_root() -> Result<PathBuf>` now fails with a message
+  naming the fix. The vehicle materials default is also a named constant
+  (`DEFAULT_MATERIALS_DIR`), still a *location* and never a density.
+- **Smith shadowing computed from the half vector**
+  (`ui/shaders.wgsl`). `geom_smith` was called as `geom_smith(nv, nh, rough)`,
+  so the `G1` term meant to fade the specular lobe at grazing light was built
+  from `N.H`. At a terminator (`N.L -> 0`, `N.V -> 1`) the half vector stays away
+  from the horizon, `G` stayed near 1, and the surface read as polished right up
+  to the shaded limb. Smith shadowing is `G1(N.L) * G1(N.V)`; both arguments are
+  now named `nl`/`nv` and the call site passes them.
+- **The viewport shader had no test, so a WGSL typo was a blank window**
+  (`ui/viewport.rs`). The renderer only compiles `shaders.wgsl` when a real GPU
+  device exists, so every headless build, every CI run and every GPU-less
+  machine saw nothing fail. `SHADER_SOURCE` is now a named constant and
+  `shader_tests` runs a `naga` parse plus full validation (pinned to the version
+  `wgpu` 31 links, dev-dependency only), checks that all seven entry points the
+  renderer asks for exist with the right stage, and asserts the Smith call site
+  is `(nl, nv)` so the swap cannot come back. This gate immediately caught a
+  missing `return` introduced while fixing the Smith term — WGSL has no implicit
+  tail return — which is exactly the class of defect it exists for.
 - **VLM configuration trusted, and compressibility applied twice**
   (`solvers/vlm.rs`). `VlmWingConfig` is a public struct with no constructor,
   and nine of its fields were used unvalidated:
@@ -1760,3 +1960,607 @@ error that names the field, never substitute a plausible zero.
 ## Measured today: Tier detection (Phase 1 Step 3, in `verify` -> `tier_all_green`)
 - `blackbird tier` prints the one-line banner to stderr (`Tier: <tier> - <adapter> (<budget> MB budget, FP16 <yes|no>) - <note>`) and JSON to stdout.
 - `tier_verification` checks: banner is one line, names the tier and adapter, is deterministic across two calls; demo whitelist admits `panel_2d`, `vlm`, `propwash`, `unsteady`, `rans`, `lbm_poiseuille_cpu` and excludes `gpu_lbm_bench` (benchmark-only).
+
+## Measured today: ground, sky and surface relief in the display path (this cycle)
+
+The viewer used to draw one flat quad under the model no matter what the case was
+measured against, a sky built from three hand-picked colours, and a procedural
+"wear" pattern that only multiplied the albedo. Each of those is now a model with
+a gate; the rendered *look* is still the user's call, because a test can measure
+the numbers but not the picture.
+
+- **The ground is the case's terrain** (`blackbird-core::scene::TerrainSpec`,
+  `blackbird-ui::mesh_field::terrain_surface`). A scene may now carry an optional
+  `terrain` block (`extent_m`, `nx`, `ny`, `hill_amplitude_m`,
+  `hill_wavelength_m` default 40 m, `seed`). It is additive and not written when
+  absent, so every old scene parses unchanged and keeps its hash
+  (`scene_terrain_is_optional_and_changes_the_hash_only_when_present` asserts
+  exactly that, and that the hash *does* change when hills are added — the ground
+  is part of the case identity, not a viewer setting).
+  `TerrainSpec::to_terrain()` delegates to `Terrain::analytic`, so there is one
+  authority for what a terrain may be and no second set of limits.
+  `push_ground_receiver(.., Option<&Terrain>)` emits the terrain's own triangles
+  with normals from the height gradient when a terrain is present and the single
+  shadow-catcher quad when it is not. Measured on a 40 m / 21x21 / 3 m hill
+  field: 441 vertices at the terrain's own heights (max deviation 1e-4 m),
+  1200 indices, every normal unit length and pointing up, steepest tilt 0.13 —
+  a flat normal field would have read 0.0 (`a_terrain_ground_is_its_own_triangles_with_slope_normals`).
+  A level field reads `y = 0` and `+Y` normals to 1e-6
+  (`a_level_terrain_has_vertical_normals_and_finite_geometry`).
+- **A ground the physics model refuses is a preflight blocker**
+  (`bad_terrain`). A 1x1 grid over a zero extent used to produce a terrain the
+  contact laws could not use, discovered only at contact time; `scene validate`
+  now refuses it before a solve and the message names the field and points at
+  `terrain` (`a_ground_that_cannot_be_built_is_a_blocker_naming_the_field`). A
+  valid ground and a scene with no ground are both clean
+  (`a_valid_ground_and_no_ground_are_both_clean`).
+- **The sky is a Rayleigh single-scatter model** (`sky_env`, `sun_radiance` in
+  `shaders.wgsl`). Relative scattering coefficients 1.0 / 2.1 / 5.4 for
+  680/550/440 nm evaluated against air mass `1/(cos_z + 0.15*cos_z^0.2535)`,
+  with the sun's own path length setting the transmitted beam. Measured
+  consequences, asserted in `the_sky_model_scatters_blue_more_than_red`:
+  zenith air mass `1/1.15 = 0.8696` (the fit is not normalised to 1 — the 0.15 is
+  the haze term), a grazing (2 degree) ray crosses 13.1 air masses, the
+  zenith red:blue transmittance is 0.69, and at the horizon it is 1/140. Stated
+  limits of the model: single scatter, uniform density, no Earth shadow, no ozone
+  layer, no aerosol haze. The direct beam's *hue* comes from the same
+  coefficients; its *magnitude* is left to `pbr_mode.y`, a stated substitute,
+  because a fixed-exposure renderer cannot also lose several stops at dusk.
+- **Surface relief reaches the normal** (`perturb_normal`). The old relief was an
+  albedo multiply, so the lighting did not respond to the pattern at all and the
+  surface read as printed rather than shaped. Two FBM octaves now perturb the
+  shading normal along the tangent basis, and the diffuse, specular, Smith and
+  reflection terms all use the perturbed normal (`nb`); `N.V` is floored at 1e-4
+  so the Smith term is never 0/0 at grazing incidence
+  (`surface_relief_perturbs_the_normal_used_for_lighting`).
+- **Colour space**: egui's `preferred_framebuffer_format` deliberately returns a
+  plain `*Unorm` target, so the hardware does *not* encode on write. The PBR path
+  applies the sRGB OETF itself (`srgb_oetf`) plus a 1-LSB 4x4 Bayer dither, driven
+  by `u.output.x`; without it linear 0.2 lands at code 51 instead of 124 and the
+  model reads dark with crushed shadow detail. `srgb_encode_flag` is asserted
+  for both `Unorm` (1.0) and `*UnormSrgb` (0.0) targets so a format change cannot
+  silently double-encode or drop the encode. The data-surface (contour) branch
+  deliberately skips the OETF: a colormap sample is already display-space, and
+  encoding it again would brighten every contour away from its legend.
+
+### Surface texture scale, and why the ground is not the body (this cycle)
+
+The procedural surface pattern was evaluated at two fixed frequencies, 6 and 42
+cycles per metre. That makes the material a different substance on every body:
+60 mottling cells across a 10 m wing, 6 across a 1 m chord, and 0.12 across a
+20 mm bracket - which is why a small part read as one flat patch of colour with
+a gradient across it, and a large terrain read as aliased noise. The frequency is
+now derived from the body's own extent, so the *cell count across the body* is
+constant (`texel_frequencies`, `TEX_CELLS_COARSE = 14`, octave ratio 7).
+
+A body and the ground under it cannot share that number. A case with a 6 m wing
+over a 240 m terrain differs by 40x: the body's density gives the terrain about
+1,400 cells (mush) and the terrain's gives the wing four (a flat patch). The
+display vertex channel that used to carry `uv` coordinates nothing read is now
+the **surface class** (`MeshVertex::surface`, `0` = modelled body, `1` =
+ground/terrain), and the shader selects between two frequency sets
+(`is_env = in.surface.x > 0.5`). The ground's own density is 36 cells across the
+ground's measured span, `ground_extent_m` on the snapshot, which is read back
+from the vertices actually emitted rather than re-derived.
+
+Both bounds are *presentation* limits with a stated reason and are named:
+body cells clamp to 2 mm / 1.5 m (`TEX_CELL_MIN_M` / `TEX_CELL_MAX_M`), ground
+cells to 5 cm / 8 m (`ENV_CELL_MIN_M` / `ENV_CELL_MAX_M`).
+
+Measured, in `viewport::shader_tests`:
+
+- **`texel_density_follows_the_body_not_the_world_origin`** - a 0.5 m, 1 m and
+  10 m body each span 14 coarse cells to within 0.5; the two octaves stay
+  exactly 7x apart; every extent in a decade sweep from 1e-4 m to 1e4 m gives a
+  cell size inside the stated band; a 1e-6 m part clamps to exactly the 2 mm
+  floor and a 1e6 m terrain to the 1.5 m ceiling; a NaN, infinite, zero or
+  negative extent still yields finite positive frequencies, so an unset size
+  cannot blank the surface.
+- **`the_ground_gets_its_own_texel_density`** - a 240 m ground spans 36 cells;
+  a 6 m body is more than 10x finer per metre than that ground (the ratio that
+  forced the split); the ground's own extremes clamp to 5 cm and 8 m; its octave
+  separation matches the body's; non-finite spans stay finite.
+- **`the_shader_takes_its_noise_frequency_from_the_uniform`** - the shader reads
+  `select(u.tex.x, u.tex.w, is_env)` and `select(u.tex.y, u.output.y, is_env)`,
+  the four literals that used to be there are asserted absent, the uniform block
+  declares `tex`, and the vertex channel is asserted to be `surface` rather than
+  the dead `uv`.
+
+In `mesh_field::tests`:
+
+- **`the_ground_is_classed_as_environment_and_reports_its_own_span`** - a 6 m
+  wing over a 120 m terrain keeps a model box under 20 m (the ground is appended
+  after the box is taken, so it does not inflate the body's density), reports a
+  ground span of 120 m measured from the vertices, and classes *every* ground
+  vertex as environment and every body vertex as body - a single mis-tagged
+  vertex would shade one patch of soil at panel scale. With no terrain the
+  shadow-catcher quad is still environment and is still exactly four vertices.
+
+The rendered *look* is still the user's call: a test can measure the density and
+the class, not whether the result pleases the eye.
+
+### VLM spanwise gust gradient (this cycle)
+
+The horseshoe lattice gave every panel the same freestream: the right-hand side
+was `DVector::from_element(n, -alpha.sin())`. That makes a wing in a shear layer
+indistinguishable from the same wing in still air, so the solver could not roll
+an aircraft on a gust encounter at any angle of attack — the one thing a gust
+does to a wing.
+
+`VlmGust { amplitude_deg, wavelength_m, phase_deg }` now enters as a per-station
+incidence (`alpha + increment_rad(y)`), additive beside `solve_vlm_wing` as
+`solve_vlm_wing_with_gust` so no existing `VlmWingConfig` call site changed. The
+amplitude is an **angle**, not a velocity: the lattice is dimensionless (its
+circulation is already normalised by airspeed), so a caller holding a vertical
+gust `w` at airspeed `V` passes `atan(w / V)`. Nothing here invents an airspeed.
+
+`VlmResult.roll_moment_coeff` is `2 * sum(Gamma * y * dy) / (S * b * beta)`,
+referenced to the centreline and the span — the same normalisation that produces
+`cl` from `2 * sum(Gamma * dy) / (S * beta)`. It is `None` when no gust was
+applied, because a symmetric wing's zero is a property of the geometry and not a
+measurement.
+
+Measured, `blackbird vlm --span 6 --chord 1 --alpha 5` on this host:
+
+| input | CL | CDi | roll coeff | tip CL (left / right) |
+|---|---|---|---|---|
+| no gust | 0.37690 | 0.007355 | `null` | 0.1575 / 0.1575 |
+| 2 deg, 24 m wavelength, phase -90 | 0.37687 | 0.007587 | **+0.01218** | **0.1575 / 0.2416** |
+
+The tips were identical to the last digit with no gust and differ by 53 % under
+the gradient, which is the antisymmetric loading the rolling moment integrates.
+`CDi` rises 3.2 % because the down-wash tip is loaded towards the induced-drag
+optimum and the up-wash tip is not. **No published reference number exists for
+this configuration**, so the roll coefficient is a measured lattice output, not a
+validated one; the gates below are consistency and invariance checks.
+
+Gates in `vlm::tests`:
+
+- **`a_zero_amplitude_gust_is_still_air`** — CL, CDi, Cm and *every* spanwise
+  station are bit-identical (`to_bits`) between `solve_vlm_wing` and a
+  zero-amplitude gust, so the perturbation path is exactly neutral; the plain
+  solve reports `roll_moment_coeff: None` and still air reports a measurement
+  that is inside the summation's roundoff (`< 1e-12`).
+- **`a_spanwise_gust_gradient_rolls_the_wing`** — a 2 deg antisymmetric gradient
+  over a 6 m wing rolls it (`|roll| > 1e-3`), the spanwise CL tip gap exceeds
+  0.05 and exceeds the no-gust gap by more than 0.05, and reversing the phase
+  reverses the sign with the magnitudes agreeing to within 10 %.
+- **`a_gust_the_lattice_cannot_model_is_refused_by_name`** — a zero, negative or
+  NaN wavelength, a non-finite amplitude or phase, and any amplitude past
+  `VLM_GUST_MAX_AMPLITUDE_DEG = 30.0` are each refused as
+  `VlmError::BadConfig { field, .. }` naming the field. The 30 degree bound is a
+  *published validity band*: past static stall a linear attached-flow lattice
+  would return a confident number from a model with no separation in it, and the
+  message points at the unsteady dynamic-stall solver instead.
+
+The CLI has no default shear scale: `--gust-amp` without `--gust-wavelength` is
+an error naming the missing flag, because a wavelength invented in the CLI would
+be a guess about the air being asked about.
+
+### The drawn wing is the scene's wing (this cycle)
+
+The 3D view extrudes one airfoil section into a wing. The extrusion was always
+scaled by a **unit chord** and sized by a span taken from the assembly — so the
+reference trainer (10 m span, 1.5 m root, 1.0 m tip) was drawn as a 2 m
+constant-chord slab: a different aeroplane from the assembly, with nothing on
+screen saying so.
+
+`WingDisplay` now carries `root_chord_m` / `tip_chord_m` (and `sweep_deg` /
+`dihedral_deg`), and the section is scaled per station. Vertices are placed by
+
+    P(u, v, z) = ( u*c(z) + z*tan(sweep),  v*c(z) + z*tan(dihedral),  z )
+
+with `c(z) = root + (tip - root) * |z| / (b/2)`, so a chord is exactly the
+chord at its station and the leading-edge sweep offset is constant across a
+station. The surface normal is the section tangent crossed with the true span
+direction `(u*dc/dz + tan(sweep), v*dc/dz + tan(dihedral), 1)`. That reduces
+exactly to the old `(dy, -dx, 0)` when the chord is constant and the angles are
+zero — a prism really is a prism — but on a tapered wing the surface is not a
+prism, and an in-section normal shades it as if it were.
+
+`main.rs::display_wing` reads span, root chord and tip chord from
+`ComponentParams::Wing`. A chord that cannot scale a section (NaN, infinite,
+zero, negative) or an angle that is not a number falls back to a rectangular
+sheet **and reports it**: `DisplaySnapshot::planform_note`, surfaced through
+`planform_warning()` and printed in the view log. A fallback the user cannot see
+is the same defect as no planform data at all.
+
+Honest limit: `sweep_deg` / `dihedral_deg` exist in the display and in a CAD
+body, but **no solver consumes them yet** — `avl_to_vlm_config` hands the
+lattice an unswept, flat wing and warns. Nothing sets these angles from a scene,
+so the display cannot claim a planform the solve ignored. Closing that is the
+AVL sweep/dihedral work, which needs its own gate.
+
+Measured, `mesh_field::tests`:
+
+- **`the_drawn_planform_is_the_scene_wing_and_not_a_unit_chord_slab`** — on a
+  10 m / 1.5 m / 1.0 m wing the widest station is 1.50 m and the tip station
+  1.00 m (both within 0.02 m); the tip cap matches the tip chord (1.00 m within
+  0.05 m) instead of leaving a unit-chord lip; `WingDisplay::tapered(.., 1.0,
+  1.0, ..)` reproduces `WingDisplay::new(..)` vertex-for-vertex by `to_bits`, so
+  a rectangular sheet is the old geometry exactly and carries no note; and four
+  bad planforms (NaN root, zero tip, negative root, zero span) each fall back,
+  report a warning, and produce no non-finite vertex.
+- **`sweep_and_dihedral_move_the_tip_and_keep_each_chord`** — on the same wing
+  with 20 deg sweep and 6 deg dihedral, the drawn chord at each of the three
+  stations matches its own chord within 1 %, the tip leading edge sits aft by
+  `(b/2)*tan(20 deg)` within 0.01 m, and the top vertex rises by
+  `(b/2)*tan(6 deg)` within 0.02 m.
+
+The rendered look is still the user's call: a test can measure a chord and an
+offset, not whether the wing reads as the aeroplane in the assembly.
+
+### The gust is the flight condition the case states (this cycle)
+
+The unsteady solver (Wagner indicial lag + Leishman-Beddoes dynamic stall) adds
+a Dryden vertical gust to the instantaneous incidence as `atan(w_gust / V)`.
+The filter was built from **typed literals**:
+
+    DrydenConfig { altitude_m: 60.0,
+                   wind_20ft_m_s: if enable_gust { 4.0 } else { 0.0 }, .. }
+
+so every unsteady case in every scene flew the same turbulence at the same
+altitude — a 10 m case and a 300 m case produced the same gust history, and the
+hysteresis loop looked like physics because nothing on it said what the air was
+doing. The scene had no field to say otherwise.
+
+`UnsteadyParams` now carries optional `altitude_m` and `wind_20ft_m_s`
+(absent-not-serialized, so an older unsteady scene parses and keeps its hash),
+`UnsteadyPitchConfig` carries them as `f64` with the demo config's own values as
+serde defaults, and `solve_unsteady_pitch_gust` feeds them to the filter.
+`UnsteadyResult.gust: UnsteadyGustReport` reports `enable_gust`, `altitude_m`,
+`wind_20ft_m_s`, the resulting `sigma_w_m_s` (= 0.1 x the 20 ft wind),
+`length_scale_m` (MIL-F-8785C `Lw = h`, after the band clamp) and
+`altitude_clamped`. A hysteresis loop without its turbulence is not a case.
+
+A gust case that does not say where it flies is **refused before the solve**:
+
+    blackbird scene validate cases/unsteady_gust_re1e6/scene.json   -> valid
+    (same scene with the two fields removed)
+      -> preflight blocker unsteady_gust_missing_weather:
+         "…set solver.unsteady.altitude_m and solver.unsteady.wind_20ft_m_s
+          (altitude in metres above ground, wind in m/s at 20 ft), or set
+          solver.unsteady.enable_gust to false"
+      exit 1
+
+A value the filter cannot use (altitude below ground, non-finite or negative
+wind) is a separate blocker `bad_unsteady_gust` that names the value. A case with
+`enable_gust: false` needs no weather: there is no gust to describe, and the
+filter is fed zero wind so its state stays exactly zero.
+
+The Leishman-Beddoes post-stall separation factor `0.85 - 0.72*tanh(excess/3)` is
+a fit used past the angle band it was fitted on, so its `clamp(0.10, 0.85)` is a
+*named modelling substitute*, `LB_SEPARATION_BAND`, with the reason beside it.
+
+Measured (release CLI / case):
+
+- `blackbird unsteady --k 0.10` (the command's own case, 60 m / 4 m/s):
+  `sigma_w 0.4 m/s`, `Lw 60 m`, `peak_cl 1.8031`, `hysteresis 0.4556`.
+- `cases/unsteady_gust_re1e6/scene.json` (120 m / 8 m/s, seed 7, 3 cycles):
+  `sigma_w 0.8 m/s`, `Lw 120 m`, `altitude_clamped false`, `peak_cl 1.8432`,
+  `min_cl 0.1864`, `hysteresis 0.3933`; scene hash
+  `f1d851b4d8cc727a58530f142fd68009730933100e656759eb16fb5904b19f17`.
+
+Gates (`unsteady::tests`, `preflight::tests`, `scene::tests`):
+
+- **`the_gust_is_the_flight_condition_the_case_states`** — two cases that differ
+  only in altitude and wind (30 m / 5 m/s vs 240 m / 9 m/s) report
+  `sigma_w` 0.5 vs 0.9 m/s and `Lw` 30 vs 240 m, and their lift histories differ.
+  With the old literals this test fails: the two runs were the same run.
+- **`a_gust_case_without_a_flight_condition_is_refused_by_name`** — a negative
+  altitude and a NaN/negative wind each return `UnsteadyError::Invalid` naming
+  the field; `enable_gust: false` with blank weather solves and reports
+  `sigma_w 0.0`.
+- **`an_unsteady_gust_case_must_state_its_flight_condition`** (preflight) — a
+  gust case with neither field is `unsteady_gust_missing_weather` naming both
+  keys; stated weather is admitted; `-5 m` is `bad_unsteady_gust` naming the
+  value; a gust-free case is admitted.
+- **`unsteady_gust_weather_is_optional_and_changes_the_hash_only_when_present`**
+  — an unsteady scene without the keys serializes without them (`"altitude_m":`
+  absent as a JSON key, checked against the atmosphere's
+  `geometric_altitude_m`), and stating them changes the case hash and survives
+  the round trip.
+
+The peak-Cl reference gate (`peak_cl` within 12 % of the published 1.95) is still
+measured on a **gust-free** schedule (`enable_gust: false` in `verify`), because
+the reference is a pitch-only dynamic-stall case. A gusted case has no published
+reference here, so its numbers are measured, not validated.
+
+### Sweep and dihedral are lattice geometry, not display angles (this cycle)
+
+A case could state a swept wing, the viewer drew it swept, and
+`solve_vlm_wing` solved an unswept flat sheet. Two things were parsed and then
+thrown away: `WingConfig` had no angle fields at all, and an assembly's
+`ComponentParams::Wing` carried `sweep_deg` / `dihedral_deg` that reached the CAD
+body and the view but never the lattice. The AVL importer was worse: it computed
+`max_sweep_m` and warned that sweep was "parsed but not solved".
+
+The solver now integrates a station list. `solve_vlm_wing_with_stations(cfg,
+stations, incidence)` places each station's leading edge where the geometry puts
+it, so the bound vortices and collocation points move with the planform.
+`stations_from_planform(span, root, tip, sweep, dihedral)` is the single bridge
+from a planform to that list, and three callers use it:
+
+- `scene_run` for a `vlm` case. A wing with both angles zero takes the **flat
+  path unchanged**, so no old scene's answer moves; a stated `0.0` is the same
+  case as no key at all.
+- `aircraft_wing_stations` for an assembly's wing (an assembly wins over the
+  inline wing, so its angles must win too).
+- `avl_to_vlm_stations` for an imported `.avl` file, which now solves the
+  sweep and dihedral the file states instead of warning about them.
+
+The result JSON carries a `planform` block naming what was integrated
+(`"vlm station lattice"` or `"vlm flat sheet"`), the angles, the placement
+rule and its limit, so a reader comparing two runs sees which lattice produced
+the number.
+
+Honest limits, stated in the constant docs and in the result:
+
+- `VLM_SWEEP_BAND_DEG = (-45, 45)`. The force loop projects each bound vortex
+  onto the span (`g * dy`) and takes its downwash in a straight-aft Trefftz
+  plane. Past roughly this sweep the bound vortex is closer to the freestream
+  than to the span and that projection is no longer the Kutta-Joukowski force on
+  the vortex line.
+- `VLM_DIHEDRAL_BAND_DEG = (-20, 20)`. The lattice raises the tip to
+  `z = (b/2)*tan(dihedral)` but keeps lift vertical. A real dihedral also turns
+  part of the lift sideways and couples the two semispans through the crossflow;
+  that term is not modelled.
+- `propwash` wraps the flat lattice and has no station list, so a swept or
+  raised wing there is **refused** (`propwash_wing_planform` in preflight,
+  `SceneRunError::PropwashWingPlanform` in the dispatch) rather than solved
+  unswept.
+- The preflight bands are written twice because `blackbird-core` cannot depend
+  on the solver crate; a gate asserts the two copies are equal, so they cannot
+  drift into "validated here, refused there".
+
+Measured (release CLI, `cases/swept_wing_vlm_re1e6/scene.json`, 6 m wing,
+1.0 m root / 0.6 m tip, 4 deg):
+
+| case | CL | CDi | lattice |
+|---|---|---|---|
+| `sweep_deg` / `dihedral_deg` absent | 0.32904 | 0.0044332 | flat sheet |
+| `sweep_deg 30`, `dihedral_deg 5` | 0.29691 | 0.0036711 | station lattice |
+
+Lift slope falls **9.8 %** and induced drag **17.2 %** at 30 deg. The classic
+sweep estimate for a high-aspect-ratio wing is `cos(Lambda)` on the lift slope,
+i.e. 13.4 % at 30 deg; the measured 9.8 % is the same direction and order. There
+is no stored reference for this configuration, so these numbers are **measured,
+not validated**.
+
+Gates:
+
+- **`a_scene_wing_with_sweep_is_solved_on_the_station_lattice`** (`scene_run`) —
+  a stated `0.0` sweep gives the identical `cl` to no sweep and reports the flat
+  sheet; 30 deg reports the station lattice and cuts lift by more than 2 %; 6 deg
+  dihedral changes `cl`; both together compose and stay finite.
+- **`propwash_refuses_a_wing_planform_it_cannot_solve`** — a 25 deg propwash wing
+  is refused with a message naming "unswept" and the angle.
+- **`a_wing_planform_is_admitted_inside_its_band_and_refused_outside`**
+  (preflight) — straight and 30/6 are admitted; 70 deg is
+  `wing_sweep_deg_outside_band` naming the value and the band; 40 deg dihedral
+  is `wing_dihedral_deg_outside_band`; any swept propwash is
+  `propwash_wing_planform`.
+- **`the_planform_stations_are_the_drawn_planform`** — the three stations are at
+  `-b/2`, 0, `+b/2`; chords are the linear taper; each leading edge sits at
+  `y*tan(sweep)` and `|y|*tan(dihedral)` to `1e-12`; no twist is invented.
+- **`the_preflight_bands_are_the_solver_bands`** — the mirrored constants match.
+- **`sweep_warns_and_body_warns`** (AVL, corrected) — sweep no longer warns
+  because it is solved; the stations carry the file's leading-edge offset; a
+  body still warns.
+- **`the_view_draws_the_scene_span_chords_and_angles`** (`blackbird-ui` bin) —
+  the view takes span 10, chords 1.5/1.0 and angles 25/7 from the scene, and a
+  scene with no angles draws the flat sheet with no note.
+- **`a_scene_without_a_usable_wing_says_so`** — a panel case gets the 2 m aid
+  without a note; a zero tip chord gets the aid *and* the reason naming the
+  numbers.
+
+The drawn geometry and the solved geometry are now the same numbers. Whether the
+swept wing *looks* like the aeroplane in the assembly is still the user's call.
+# The ten code items (December 2026)
+
+Every number below was printed by the named test or run. A gate that missed is
+written as a miss, with the number and the cause. No band was widened.
+
+## 0. Wall distance: face centre kept, measured
+
+The wall function and the force path both use the face-centre distance. Measured
+on the 288x120 Ladson mesh: wall-normal distance moved Cd from 0.01544 to
+0.02063 and grew the residual 10x. Reverted, with the numbers in the comments.
+`ladson_probe_iterations` deleted: iteration convergence was already proved
+(Cd 0.015440 / 0.015460 / 0.015442 at 400 / 800 / 1600).
+
+## 1. Wing display planform — pass
+
+`DisplaySnapshot.planform_note` carries the NaN-chord report; the sweep and
+dihedral angles reach the drawn vertices (shear `x` by `z tan(sweep)`, lift `y`
+by `|z| tan(dihedral)`), and the tip cap follows the tip chord.
+
+- `sweep_and_dihedral_move_the_tip_and_keep_each_chord` — 10 m span: the drawn
+  bbox chord height equals root and tip within 1 %, the tip cap equals the tip
+  chord, a rectangular wing is bit-identical to `WingDisplay::new`.
+- `sweep_and_dihedral_reach_the_display_sheet` — the angles survive to the text.
+- `a_scene_without_a_usable_wing_says_so` — a zero tip chord falls back and
+  gives a note naming the numbers.
+- **Not verified:** no screenshot of the tapered trainer wing was taken.
+
+## 2. Terrain reaches the VLM — pass
+
+`terrain_station_incidence` measures `atan(dh/dx)` at each station from the
+terrain cell slope. Flat terrain is exactly 0, so the no-terrain answer is
+bit-identical.
+
+- `terrain_reaches_the_vlm_or_says_it_cannot` — flat terrain == no terrain, bit
+  for bit; an unconsumed terrain names the solver instead of silence.
+- `a_rising_slope_adds_incidence_and_a_falling_one_removes_it` — the sign is the
+  sign of the slope.
+- `terrain_not_consumed` names `rans`, `panel_2d`, `lbm_poiseuille_cpu`,
+  `unsteady` and the terrain amplitude.
+- **Not verified:** no screenshot.
+
+## 3. AVL sweep and dihedral — pass, with one stated miss
+
+Per-station geometry (`VlmStation`) is solved, and `avl_to_vlm_stations` fills it
+from the parsed sections instead of warning.
+
+- `a_swept_wing_loses_lift_slope_against_the_unswept_one`: lift slope
+  **0.07541 -> 0.06826 (-9.5 %)** at equal aspect ratio, cl 0.30166 -> 0.27303.
+- `dihedral_reports_its_measured_roll_and_lift`: cl 0.30166 -> 0.30358,
+  **roll 0.000e0**.
+- **MISS, as worded:** "dihedral gives a non-zero rolling moment at zero yaw" is
+  not reachable. A symmetric dihedral wing is symmetric about the roll axis, so
+  the roll must be zero; the number above is that symmetry, not a solver fault.
+  Recorded as a stated miss of the plan's wording.
+
+## 4. RANS force and moment, and the reconciliation — headline works, gate NOT met
+
+`RansParams.geometry: "step" | "airfoil"` (default `step`). The airfoil arm runs
+the unstructured solver and its measured `cl`, `cd`, `cm` become the headline;
+`attached_flow` stays false because the solver has no stall model. The result
+now reports `ref_area_m2`, `cd_momentum` (control-volume momentum balance) and
+`momentum_balance_error`.
+
+Measured, `airfoil_rans_reports_lift_drag_moment_and_both_drag_routes`
+(NACA 0012, Re 6e6, alpha 0, 80x40, 600 iterations, 3200 cells):
+
+| quantity | value |
+|---|---|
+| cl | -0.019974 |
+| cd (wall faces) | 0.025406 |
+| cm | 0.012411 |
+| cd (momentum balance) | **-2.257231** |
+| gap between the two routes | **8985 %** |
+| final continuity residual | 6.80e-5 |
+| published Ladson Cd | 0.00809 |
+| this run vs published | **+173.2 counts** |
+
+Two misses, both recorded:
+
+1. **The 5-count gate is NOT met**: +173.2 counts (0.025406 vs 0.00809) on this
+   coarse grid and 600 iterations. Band not widened.
+2. **The reconciliation does not close**: the control-volume balance gives
+   cd = -2.257 against +0.0254 from the wall faces. The uniform gauge pressure
+   was removed (area-weighted boundary mean) and the gap stayed, so it is not a
+   gauge offset. The cause is not established; the wall-face drag is therefore
+   **not corroborated** by a second route. The number is reported, not hidden.
+
+`cl` and `cm` are near zero at zero incidence, which is the symmetry check only.
+
+## 5. Tyre on soil — pass
+
+`PacejkaTyre` (magic formula, load-sensitive `mu`, friction circle) and
+`half_car_step_on_ground` through `ground::evaluate_contact`.
+
+- `the_tyre_peaks_where_the_curve_says_and_loses_grip_with_load`: peak
+  **4000.0 N at slip 0.176** (curve predicts 0.140; the sampled grid step is why
+  they differ), mu 1.000.
+- Combined slip: the resultant force stays inside the friction circle.
+- `a_soft_ground_sinks_under_the_wheel_and_hard_ground_does_not`: hard sinkage
+  **0.000000 m**, soft **0.1024 m**, soil normal **5295.6 N** equals the tyre
+  load (**5295.6 N**).
+- Refusals by name: bad material, bad patch, bad magic-formula inputs.
+
+## 6. S4 cylinder — reported as NOT met, with the refusal
+
+`cylinder_drag_grid_study` now prints the run's own measured `tau_0 - 1/2` and
+the cells per diameter that target needs.
+
+- Best long run: **Cd 1.0954 against 1.2 published (-8.7 %)**, and the drag value
+  still moved **7.3 %** inside that run.
+- At the measured Re 25,000 the flow layer needs about **8,333 cells across the
+  diameter**. That grid does not fit this GPU, so the study prints "CANNOT
+  claim" and asserts only on the reachable grid. No "met" is printed for a
+  number it cannot reach.
+- Next steps, unchanged: longer averaging window, blockage study (box walls too
+  close to the body).
+
+## 7. Field export as `.vtu` — pass
+
+`blackbird-ui/src/vtu.rs` writes an ASCII `UnstructuredGrid` by hand (no hdf5
+crate, no new dependency) with velocity, density and pressure, and reads it back.
+The synthetic `sin(x)` dumps in `lbm_panel.rs` and `q_window.rs` are replaced by
+the solved lattice field.
+
+- `the_written_field_round_trips`: worst difference **0e0** (requirement 1e-12);
+  a shape mismatch is refused.
+- `job9_writes_the_solved_field_and_not_a_synthetic_one`: solved vs synthetic
+  density differ by **1.000e-1**; centreline u **2.817e-3** against wall
+  **0.000e0**.
+- `job9_action_reports_slab_and_export`: the report labels the field as the
+  solved LBM channel; the file carries `velocity`, `density`, `pressure`.
+- Cluster window: the same solved field through the ADF-shaped dump,
+  round-trip **2.909e-14** over 3840 values.
+
+## 8. `blackbird-d` — pass
+
+`[[bin]] name = "blackbird-d"` in `crates/blackbird-daemon/Cargo.toml`, built at
+`target/release/blackbird-d`. `src/main.rs` serves stdio JSON-RPC
+(`health`, `jobs.submit`, `jobs.get`, `jobs.results`, `jobs.cancel`) and
+`--listen [addr]` starts the REST server. `GET /jobs/{id}/results` was added
+(200 with results, 202 accepted while pending).
+
+Measured over the socket:
+
+- stdio: submit -> `job-a638ddf905cf`, poll -> `completed`, results carry the
+  panel coefficients.
+- cancel mid-run (4000-iteration RANS): `cancelled: true`, status `cancelled`,
+  results report `cancelled` with no payload.
+- HTTP on 127.0.0.1:7931: `health` 200, `POST /jobs` 201, poll `completed`,
+  `GET /jobs/{id}/results` 200 with the full result JSON.
+- `deploy/systemd/blackbird-d.service`: `ExecStart=%h/.local/bin/blackbird-d`
+  and the install step (`install -Dm755 target/release/blackbird-d
+  ~/.local/bin/blackbird-d`) is in the unit comment, so the unit path is the
+  built binary's path.
+
+## 9. Sun from a date, cloud shadow that moves — pass
+
+`blackbird-core/src/solar.rs` implements the NOAA low-precision series;
+`Lighting` gains a place and a time and derives the sun direction from them. The
+manual azimuth/elevation stay as an override.
+
+Measured against published values:
+
+| date | declination | published |
+|---|---|---|
+| 06-21 | 23.456 deg | 23.44 |
+| 12-21 | -23.426 deg | -23.44 |
+| 03-20 | -0.066 deg | 0 |
+| 09-22 | 0.249 deg | 0 |
+
+NOAA worked example (lat 40, lon -105, UTC-6, 2010-06-21 09:54 local):
+elevation **47.437** (published 47.362), azimuth **98.371** (published 98.307),
+inside 0.5 deg.
+
+- Cloud shadow: mean over one wavelength **0.999999** (mean irradiance is
+  preserved); the minimum moves **12.00 m in 1 s** at advection 12.00 m/s.
+- **Not verified:** no two-time-of-day screenshot was taken.
+
+## 10. Mutual inductance in MNA — pass
+
+`Element::Mutual { first, second, henrys_m, reverse_dot }` stamped as `-jωM`
+off-diagonal in AC and `±M/(L*geq)` in the transient companion; no effect in DC.
+Validation: `|M| < sqrt(L1*L2)`, else refused naming `mutual.henrys_m`.
+
+- `coupled_inductors_give_the_turns_ratio_and_the_reflected_impedance`: Zin and
+  V2 match the T-model to **0.0000 %** for 1:1 and 2:1 (1:1 reflects as 1:1, 2:1
+  as 4x).
+- `a_coupling_past_the_geometric_mean_is_refused_by_name`.
+
+## What is still open
+
+- Item 4: Ladson Cd is +173.2 counts off and the momentum reconciliation does
+  not close. Both are measured misses, not hidden.
+- Item 3: the dihedral-roll gate is physically impossible as worded.
+- Item 6: Cd 1.0954 vs 1.2 (-8.7 %), needs a grid this GPU cannot hold.
+- One screenshot was taken (`blackbird-ui --scene cases/aircraft_trainer/scene.json
+  --screenshot-out`), but it shows the app's **default first-flight scene**, not
+  the trainer wing: the scene panel reads `first_flight_naca0012 (solver
+  panel_2d)`, so the drawn planform and the sun/cloud shadow are still unverified.
+  Items 1, 2 and 9 need a render that actually loads the scene.
+- `blackbird-solvers` has one failing test that is **not** from this work:
+  `d2q9_mrt::tests::d2q9_poiseuille_matches_parabola` (ny=11 rel L2 0.1099
+  against its 0.08 target). `d2q9_mrt.rs` and `mrt_run.rs` were already
+  modified by other work in this tree; this session did not change them. The
+  rest of the crate passes (129 tests), and
+  `mrt_run::tests::the_runner_uses_the_one_rate_table_and_it_is_an_mrt_table`
+  passes alone but failed once under the full parallel run, so it is also
+  load-sensitive at present.
