@@ -1,0 +1,25 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "unsteady_gust_re1e6",
+  "seed": 7,
+  "operating_point": {
+    "angle_of_attack_deg": 10.0,
+    "reynolds_number": 1000000.0
+  },
+  "solver": {
+    "kind": "unsteady",
+    "unsteady": {
+      "chord_m": 1.0,
+      "freestream_m_s": 30.0,
+      "mean_alpha_deg": 10.0,
+      "amp_alpha_deg": 10.0,
+      "reduced_freq_k": 0.1,
+      "static_stall_deg": 13.5,
+      "steps_per_cycle": 180,
+      "cycles": 3,
+      "enable_gust": true,
+      "altitude_m": 120.0,
+      "wind_20ft_m_s": 8.0
+    }
+  }
+}
