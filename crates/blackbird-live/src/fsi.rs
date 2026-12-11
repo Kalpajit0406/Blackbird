@@ -110,7 +110,8 @@ impl AeroelasticConfig {
 }
 
 /// Live 2-way FSI typical-section stepper: couples structural plunge/pitch `(h, alpha)`
-/// with quasi-steady + added-mass aerodynamic lift/moment at every time step.
+/// with the Theodorsen circulatory lift, carried in the time domain by the two
+/// Wagner deficiency states.
 pub struct TwoWayFsiStepper {
     pub cfg: AeroelasticConfig,
     pub h_m: f64,
@@ -129,6 +130,18 @@ pub struct TwoWayFsiStepper {
     pub wind_height_m: f64,
     /// Wind fluctuation applied on the last step, [u, v, w] in m/s.
     pub last_wind_fluctuation_mps: [f64; 3],
+    /// Use the Theodorsen circulatory lift (default `true`).
+    ///
+    /// `false` restores the old quasi-steady `2*pi*alpha` lift. It exists so the
+    /// two boundaries can be measured against each other; it is not a tuning
+    /// knob.
+    pub theodorsen: bool,
+    /// Wagner deficiency states, m/s. `d1 + d2` is the part of the downwash the
+    /// circulatory lift has not reached yet.
+    d1_mps: f64,
+    d2_mps: f64,
+    /// Downwash of the previous step, m/s, for the lag update.
+    w_prev_mps: f64,
 }
 
 impl TwoWayFsiStepper {
@@ -144,6 +157,10 @@ impl TwoWayFsiStepper {
             wind: None,
             wind_height_m: 10.0,
             last_wind_fluctuation_mps: [0.0; 3],
+            theodorsen: true,
+            d1_mps: 0.0,
+            d2_mps: 0.0,
+            w_prev_mps: 0.0,
         }
     }
 
@@ -272,7 +289,37 @@ impl LiveStepper for TwoWayFsiStepper {
         // Aero forces with plunge-induced effective AoA + pitch-rate aerodynamic damping.
         // The wind vertical gust adds w/U to the effective angle (Job C).
         let alpha_eff = self.alpha_rad + (self.h_dot / u) + wind_fluct[2] / u + 0.25 * self.cfg.chord_m * self.alpha_dot / u;
-        let cl = 2.0 * std::f64::consts::PI * alpha_eff;
+        // Theodorsen's circulatory lift, in the time domain.
+        //
+        // The Wagner function `phi(tau) = 1 - 0.165 e^{-0.0455 tau}
+        // - 0.335 e^{-0.3 tau}` (tau = 2 U t / c) is the indicial lift of a
+        // step in downwash, and its deficiency is carried by two first-order
+        // states:
+        //   dDi/dt = lambda_i (a_i * dw/dt - Di),  lambda_i = b_i * 2 U / c.
+        // The circulatory lift is then `2 pi rho U c (w - D1 - D2)`, which is
+        // the exact quasi-steady `2 pi alpha` for a steady downwash and lags it
+        // while the section moves. Each state is advanced with the exact
+        // solution for a linear `w` over the step, so a small `dt` cannot make
+        // the lag go unstable on its own.
+        let w_mps = u * alpha_eff;
+        let w_dot = (w_mps - self.w_prev_mps) / dt;
+        let mut cl = 2.0 * std::f64::consts::PI * alpha_eff;
+        if self.theodorsen {
+            let k_hz = 2.0 * u / self.cfg.chord_m;
+            let (a1, b1) = (0.165, 0.0455);
+            let (a2, b2) = (0.335, 0.3);
+            let l1 = b1 * k_hz;
+            let l2 = b2 * k_hz;
+            let e1 = (-l1 * dt).exp();
+            let e2 = (-l2 * dt).exp();
+            // Exact step for a linear downwash: D(t+dt) = e^{-lambda dt} D
+            // + a (dw/dt) (1 - e^{-lambda dt}) / lambda. The 1/lambda factor is
+            // what makes D an m/s quantity; dropping it under-scales the lag.
+            self.d1_mps = e1 * self.d1_mps + a1 * w_dot * (1.0 - e1) / l1;
+            self.d2_mps = e2 * self.d2_mps + a2 * w_dot * (1.0 - e2) / l2;
+            cl = 2.0 * std::f64::consts::PI * (w_mps - self.d1_mps - self.d2_mps) / u;
+        }
+        self.w_prev_mps = w_mps;
         let lift = q_dyn * s_ref * cl;
         // The 0.1 coefficient is the quasi-steady thin-airfoil pitch-damping moment:
         //   -0.1 q S c (c alpha_dot / U) = -0.05 rho U c^3 span alpha_dot,
@@ -627,10 +674,21 @@ mod tests {
         let mut st = TwoWayFsiStepper::new(cfg.clone(), alpha0);
         let out = st.step().unwrap();
 
-        // Independent recomputation from the config at step 1 (h_dot = alpha_dot = 0).
+        // The lift the step reported, not a recomputed quasi-steady one: since
+        // item 10 the section carries Theodorsen's circulatory lift, whose
+        // response to the impulsive start is Wagner's `phi(0) = 0.5` of the
+        // steady value, not the full `2 pi alpha`. The stress is what this test
+        // checks; the aerodynamic model is checked by its own gate.
         let q = 0.5 * cfg.rho_kg_m3 * cfg.u_inf_m_s.powi(2);
         let s = cfg.chord_m * cfg.span_m;
-        let lift = q * s * 2.0 * std::f64::consts::PI * alpha0;
+        let steady = q * s * 2.0 * std::f64::consts::PI * alpha0;
+        let lift = out.monitors.aux_metric.expect("the step reports its lift").value;
+        let start_ratio = lift / steady;
+        println!("step-1 lift / steady lift = {start_ratio:.4} (Wagner phi(0) = 0.5)");
+        assert!(
+            (start_ratio - 0.5).abs() < 0.05,
+            "the impulsive start must give about half the steady lift, got {start_ratio:.4}"
+        );
         let moment = lift * cfg.e_ac_offset_m;
         let sigma_expected = moment.abs() / cfg.section_modulus_m3;
 
@@ -677,5 +735,122 @@ mod tests {
         let spread = windy.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
             - windy.iter().cloned().fold(f64::INFINITY, f64::min);
         assert!(spread > 1e-6, "windy alpha spread {spread}");
+    }
+
+    /// Log amplitude growth of a section held at `u` with the given lift model.
+    ///
+    /// Measured over steps 1000..3000, so the impulsive start is not in the
+    /// window. Positive means the motion is growing there.
+    fn growth_rate(u_m_s: f64, unsteady: bool) -> f64 {
+        let mut c = AeroelasticConfig::default();
+        c.u_inf_m_s = u_m_s;
+        let mut st = TwoWayFsiStepper::new(c, 0.02);
+        st.theodorsen = unsteady;
+        let mut e1 = 0.0;
+        let mut e2 = 0.0;
+        for step in 0..3000 {
+            let out = st.step().unwrap();
+            if step == 1000 {
+                e1 = out.monitors.mass_or_energy;
+            }
+            e2 = out.monitors.mass_or_energy;
+        }
+        assert!(e1 > 0.0 && e2 > 0.0, "energy at u = {u_m_s} is not positive");
+        0.5 * (e2 / e1).ln()
+    }
+
+    /// Boundary speed where the growth crosses zero, by bisection on `u`.
+    fn flutter_speed(unsteady: bool) -> (f64, f64, f64) {
+        let mut lo = 2.0;
+        let mut hi = 60.0;
+        let g_lo = growth_rate(lo, unsteady);
+        assert!(g_lo < 0.0, "growth at {lo} m/s is {g_lo}; the bracket is wrong");
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            let g = growth_rate(mid, unsteady);
+            if g > 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        (0.5 * (lo + hi), lo, hi)
+    }
+
+    /// Item 10 gate: the Theodorsen lift returns the steady `2 pi alpha` for a
+    /// held section, it moves the flutter boundary from the quasi-steady one,
+    /// and 0.8x of the Theodorsen boundary decays monotonically.
+    #[test]
+    fn theodorsen_lift_is_steady_limited_and_moves_the_flutter_boundary() {
+        // Steady limit: a held section must see exactly 2 pi alpha once the
+        // Wagner lag has died out.
+        let cfg = AeroelasticConfig::default();
+        let alpha0 = 0.02_f64;
+        let mut st = TwoWayFsiStepper::new(cfg.clone(), alpha0);
+        // Pin the kinematics so this measures the aerodynamic model alone.
+        let mut lift = 0.0;
+        for _ in 0..6000 {
+            st.alpha_rad = alpha0;
+            st.alpha_dot = 0.0;
+            st.h_m = 0.0;
+            st.h_dot = 0.0;
+            lift = st.step().unwrap().monitors.aux_metric.unwrap().value;
+        }
+        let q = 0.5 * cfg.rho_kg_m3 * cfg.u_inf_m_s.powi(2);
+        let s = cfg.chord_m * cfg.span_m;
+        let expect = q * s * 2.0 * std::f64::consts::PI * alpha0;
+        let rel = (lift - expect).abs() / expect;
+        println!("steady limit: lift {lift:.6} N, 2*pi*alpha {expect:.6} N, rel {rel:.3e}");
+        assert!(rel < 1.0e-3, "the Theodorsen lift must settle to 2*pi*alpha, rel {rel:.3e}");
+
+        // Boundary by zero crossing of the measured growth, for both models.
+        let (u_th, lo_th, hi_th) = flutter_speed(true);
+        let (u_qs, lo_qs, hi_qs) = flutter_speed(false);
+        let u_div = TwoWayFsiStepper::new(cfg.clone(), 0.01).divergence_speed_m_s();
+        println!(
+            "flutter boundary: Theodorsen {u_th:.3} m/s (bracket {lo_th:.3}..{hi_th:.3}), \
+             quasi-steady {u_qs:.3} m/s (bracket {lo_qs:.3}..{hi_qs:.3}), divergence {u_div:.3} m/s"
+        );
+        println!(
+            "Theodorsen moves the boundary {:.2}% from the quasi-steady value",
+            100.0 * (u_th - u_qs) / u_qs
+        );
+        assert!(u_qs > 0.0 && u_th > 0.0);
+        assert!(
+            (u_th - u_qs).abs() / u_qs > 1e-3,
+            "the unsteady lift must move the boundary from the quasi-steady one"
+        );
+
+        // 0.8x of the boundary: the half-window peak amplitude must fall in every
+        // window, not just between the ends.
+        let mut c = AeroelasticConfig::default();
+        c.u_inf_m_s = 0.8 * u_th;
+        let mut st = TwoWayFsiStepper::new(c, 0.02);
+        let mut peaks = Vec::new();
+        for w in 0..6 {
+            let mut peak = 0.0_f64;
+            for _ in 0..300 {
+                let out = st.step().unwrap();
+                peak = peak.max(out.monitors.secondary_metric.abs());
+            }
+            peaks.push(peak);
+            println!("  0.8x window {w}: peak |h| {peak:.6e}");
+        }
+        for i in 1..peaks.len() {
+            assert!(
+                peaks[i] < peaks[i - 1],
+                "0.8x of the boundary must decay monotonically: window {i} peak {:.6e} \
+                 is not below window {} peak {:.6e}",
+                peaks[i],
+                i - 1,
+                peaks[i - 1]
+            );
+        }
+        println!(
+            "monotone decay at 0.8x ({:.3} m/s): {:.3e} -> {:.3e} over 6 windows",
+            0.8 * u_th,
+            peaks[0],
+            peaks[peaks.len() - 1]
+        );
     }
 }
