@@ -14,7 +14,17 @@ use crate::{tier_banner, GpuAdapterReport};
 /// `adapter`, `banner`, `demo_eligible`, `checks`, `all_passed`.
 pub fn verify_tier(report: &GpuAdapterReport) -> serde_json::Value {
     let banner = tier_banner(report);
-    let banner_second = tier_banner(report);
+    // Determinism: the banner must be a pure function of the report data.
+    // Rebuild it from a serde round-trip so hidden state (iter order,
+    // timestamps, addresses) cannot leak in. A real two-probe comparison is
+    // done by the CLI, which calls `probe_gpu()` twice.
+    let banner_deterministic = match serde_json::to_value(report)
+        .ok()
+        .and_then(|v| serde_json::from_value::<GpuAdapterReport>(v).ok())
+    {
+        Some(copy) => tier_banner(&copy) == banner,
+        None => false,
+    };
     let tier = match &report.chosen_tier {
         HardwareTier::DiscreteGpu => "discrete_gpu",
         HardwareTier::IntegratedGpu => "integrated_gpu",
@@ -29,7 +39,6 @@ pub fn verify_tier(report: &GpuAdapterReport) -> serde_json::Value {
     let banner_one_line = !banner.is_empty() && !banner.contains('\n') && !banner.contains('\r');
     let banner_names_tier = banner.contains(tier);
     let banner_names_adapter = banner.contains(&sanitized_adapter);
-    let banner_deterministic = banner == banner_second;
     let whitelist_excludes_bench = !blackbird_core::scene::SolverChoice::GpuLbmBench {
         lbm: Default::default(),
     }
