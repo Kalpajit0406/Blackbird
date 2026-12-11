@@ -205,7 +205,21 @@ pub fn project_orthographic_svg(positions: &[[f64; 3]], triangles: &[[usize; 3]]
         min_y = -1.0;
         max_y = 1.0;
     }
-    let span = (max_x - min_x).max(max_y - min_y).max(1e-6);
+    let extent_x = max_x - min_x;
+    let extent_y = max_y - min_y;
+    let raw_span = extent_x.max(extent_y);
+    // A single projected point (or a part with no extent in either direction)
+    // has no sheet to fit. The old `.max(1e-6)` produced a 1e-6 m viewBox: a
+    // technically valid SVG that looks like a drawing of the part. Use a fixed
+    // 1 m sheet instead and say so in the file.
+    let no_extent = raw_span <= 0.0 || !raw_span.is_finite();
+    if no_extent {
+        min_x = -1.0;
+        max_x = 1.0;
+        min_y = -1.0;
+        max_y = 1.0;
+    }
+    let span = if no_extent { 2.0 } else { raw_span };
     let pad = 0.02 * span;
     let (vb_x, vb_y) = (min_x - pad, min_y - pad);
     let (vb_w, vb_h) = ((max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad);
@@ -218,6 +232,13 @@ pub fn project_orthographic_svg(positions: &[[f64; 3]], triangles: &[[usize; 3]]
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"400\" viewBox=\"{vb_x:.4} {vb_y:.4} {vb_w:.4} {vb_h:.4}\">"
     );
     let _ = writeln!(svg, "<!-- Blackbird 2D Drawing: {title} -->");
+    if no_extent {
+        let _ = writeln!(
+            svg,
+            "<!-- the projected geometry has no extent in x or z; this sheet is a fixed \
+             1 m square, not a drawing of the part -->"
+        );
+    }
     for t in triangles {
         for k in 0..3 {
             let a = positions[t[k]];
