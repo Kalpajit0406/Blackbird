@@ -5,6 +5,9 @@ struct Uniforms {
     sun_dir: vec4<f32>,
     light_vp: mat4x4<f32>,
     pbr_mode: vec4<f32>, // x = pbr on (0/1), y = sun intensity, z = env intensity, w = shadow strength
+    // x = apply the sRGB OETF (1) or not (0), y = environment fine frequency
+    output: vec4<f32>,
+    tex: vec4<f32>, // x = model coarse freq (cycles/m), y = model fine freq, z = model extent (m), w = env coarse freq
 };
 
 @group(0) @binding(0)
@@ -19,7 +22,8 @@ struct MeshIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
-    @location(3) uv: vec2<f32>,
+    // x: surface class (0 = modelled body, 1 = ground/terrain).
+    @location(3) surface: vec2<f32>,
     @location(4) pbr: vec4<f32>,
 };
 
@@ -28,7 +32,7 @@ struct MeshOut {
     @location(0) color: vec4<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) world_pos: vec3<f32>,
-    @location(3) uv: vec2<f32>,
+    @location(3) surface: vec2<f32>,
     @location(4) pbr: vec4<f32>,
 };
 
@@ -39,7 +43,7 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.color = in.color;
     out.normal = normalize(in.normal);
     out.world_pos = in.pos;
-    out.uv = in.uv;
+    out.surface = in.surface;
     out.pbr = in.pbr;
     return out;
 }
@@ -99,11 +103,69 @@ fn ggx_d(nh: f32, rough: f32) -> f32 {
     return a2 / max(3.14159265 * d * d, 1e-6);
 }
 
-fn geom_smith(nh: f32, nv: f32, rough: f32) -> f32 {
+/// Perturb a normal by the gradient of the triplanar height field.
+///
+/// The old surface relief was an albedo multiply: `albedo * (0.82 + 0.3*wear)`.
+/// That darkens a patch but leaves the normal untouched, so the lighting does
+/// not respond to the pattern at all — it reads as a printed texture, not as a
+/// surface. Bump mapping perturbs the normal along the height gradient instead,
+/// which is what makes a rivet line catch the light and a dent show a shadow
+/// side. The finite-difference step is one world unit scaled to the noise
+/// frequency, so the relief stays the same physical size at any zoom level.
+fn perturb_normal(base: vec3<f32>, p: vec3<f32>, scale: f32, strength: f32) -> vec3<f32> {
+    if strength <= 0.0 {
+        return base;
+    }
+    // Tangent basis from the shading normal. The reference axis is switched when
+    // the normal lies near it, otherwise the cross product collapses and the
+    // gradient is undefined.
+    let ref_axis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(base.x) > 0.9);
+    let t = normalize(cross(ref_axis, base));
+    let b = cross(base, t);
+    let eps = 1.0 / max(scale, 1e-3) * 0.35;
+    let h0 = fbm(p * scale);
+    let ht = fbm((p + t * eps) * scale);
+    let hb = fbm((p + b * eps) * scale);
+    // `height_grad` is in units of the noise amplitude per eps of distance.
+    let grad = vec2<f32>((ht - h0) / eps, (hb - h0) / eps);
+    let bumped = base - (t * grad.x + b * grad.y) * strength;
+    return normalize(select(base, bumped, length(bumped) > 1e-6));
+}
+
+/// Colour of the direct solar beam after its path through the atmosphere.
+///
+/// A low sun crosses far more air, so Rayleigh scattering removes the blue end
+/// of the beam first and what reaches the surface is amber. That is a real
+/// effect, but a renderer with a *fixed* exposure cannot also show the beam
+/// losing several stops of intensity — it would just go black at dusk. So this
+/// keeps the normalised chromatic shift from the same `beta` used by `sky_env`
+/// and leaves the intensity to `pbr_mode.y`, which is a stated modelling
+/// substitute: the hue is physical, the magnitude is not.
+fn sun_radiance() -> vec3<f32> {
+    let sun = normalize(u.sun_dir.xyz);
+    let sun_mu = clamp(sun.y, 0.0, 1.0);
+    let airmass = 1.0 / (sun_mu + 0.15 * pow(max(sun_mu, 1e-4), 0.2535));
+    // Ratio of the red to the blue optical depth over the same path, from the
+    // same relative scattering coefficients the sky uses (5.4 / 1.0).
+    let ratio = clamp(exp(-0.085 * (5.4 - 1.0) * (airmass - 1.0) * 0.55), 0.0, 1.0);
+    let warm = vec3<f32>(1.0, 0.55, 0.22);
+    let white = vec3<f32>(1.0, 0.96, 0.90);
+    return mix(warm, white, ratio);
+}
+
+fn geom_smith(nl: f32, nv: f32, rough: f32) -> f32 {
+    // Smith shadowing-masking for direct lighting is `G1(N.L) * G1(N.V)`:
+    // the light and view directions, never the half vector. The call site used
+    // to pass `(nv, nh)`, so the term that should fade the highlight at grazing
+    // light was computed from `N.H` instead. At a terminator (N.L -> 0, N.V -> 1)
+    // the half vector stays well away from the horizon, `G` stayed near 1, and
+    // the specular lobe did not decay into the shadow side — the surface read as
+    // polished right up to the shaded limb. Both arguments are needed, so they
+    // are named and checked rather than swapped silently.
     let k = rough * rough * 0.5;
     let gv = nv / max(nv * (1.0 - k) + k, 1e-6);
-    let gh = nh / max(nh * (1.0 - k) + k, 1e-6);
-    return gv * gh;
+    let gl = nl / max(nl * (1.0 - k) + k, 1e-6);
+    return gv * gl;
 }
 
 fn fresnel_schlick(cos_t: f32, f0: vec3<f32>) -> vec3<f32> {
@@ -111,15 +173,118 @@ fn fresnel_schlick(cos_t: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * m;
 }
 
+/// The sRGB opto-electronic transfer function, linear light -> display code.
+///
+/// The viewport target is a plain `*8Unorm` format, because egui's
+/// `preferred_framebuffer_format` deliberately picks a non-sRGB swapchain and
+/// does its own encoding. A `*UnormSrgb` target would be encoded by the
+/// hardware; a plain `Unorm` target is not. Everything this shader computes in
+/// the PBR path is linear radiance, so without this step the tone-mapped value
+/// is written to the framebuffer as if it were already display-referred: linear
+/// 0.2 lands at code 51 instead of code 124, and the model reads dark and flat
+/// with its shadow detail crushed. The piecewise curve (linear below
+/// 0.0031308, the 1/2.4 power above it) is the standard sRGB definition, not an
+/// approximation.
+fn srgb_oetf(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+/// One least-significant-bit dither from a 4x4 Bayer matrix, in units of the
+/// 8-bit step.
+///
+/// Encoding linear light into 8 bits after a Reinhard curve leaves long, smooth
+/// gradients — a fuselage tube, a ground plane, a sky reflection — showing
+/// visible contour bands. Adding a sub-quantisation offset in a fixed pattern
+/// turns the band edge into noise the eye does not resolve, at the cost of at
+/// most half a code value. Without it the bands are a fidelity artefact of the
+/// *target*, not of the lighting model.
+fn bayer_dither(px: vec2<f32>) -> f32 {
+    var bayer = array<f32, 16>(
+        0.0, 8.0, 2.0, 10.0,
+        12.0, 4.0, 14.0, 6.0,
+        3.0, 11.0, 1.0, 9.0,
+        15.0, 7.0, 13.0, 5.0,
+    );
+    let x = u32(max(px.x, 0.0)) % 4u;
+    let y = u32(max(px.y, 0.0)) % 4u;
+    let idx = y * 4u + x;
+    return (bayer[idx] / 16.0 - 0.5) / 255.0;
+}
+
+/// Map tone-mapped linear radiance to the framebuffer's encoding, with the
+/// dither applied only when the encoding step is going to quantise.
+fn present(linear: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
+    let encoded = select(linear, srgb_oetf(linear), u.output.x > 0.5);
+    let d = select(0.0, bayer_dither(px), u.output.x > 0.5);
+    return clamp(encoded + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+/// Rayleigh-ish single-scattering sky for a uniform atmosphere.
+///
+/// The old version mixed three hand-picked colours by height and added a sun
+/// disc. That reads as a gradient, not as a sky: the horizon never brightens
+/// toward the sun, the sky does not redden at low sun, and the zenith has a
+/// fixed value no matter where the sun is. This evaluates the standard
+/// Rayleigh phase function `(3/16pi)(1 + cos^2 theta)` against optical depth
+/// along the view ray, with the sun's own path length setting how much blue is
+/// scattered out of the direct beam. The two consequences that make a sky look
+/// real fall out of the physics rather than being authored:
+///
+/// * the sky brightens and whitens toward the horizon and around the sun,
+/// * with the sun low, `sun_path` is long, the beam is depleted and reddened,
+///   and the anti-solar sky takes on the deeper blue.
+///
+/// It is a single-scatter model with a uniform density profile, so it has no
+/// Earth shadow, no ozone layer and no aerosol haze. Those are stated limits,
+/// not hidden assumptions.
 fn sky_env(r: vec3<f32>) -> vec3<f32> {
-    let t = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
-    let horizon = vec3<f32>(0.72, 0.78, 0.86);
-    let zenith = vec3<f32>(0.18, 0.38, 0.72);
-    let ground = vec3<f32>(0.32, 0.30, 0.26);
-    var c = mix(horizon, zenith, pow(t, 1.4));
-    c = mix(ground, c, smoothstep(0.42, 0.55, t));
-    let sun_amt = pow(max(dot(r, normalize(u.sun_dir.xyz)), 0.0), 350.0);
-    c += vec3<f32>(1.0, 0.92, 0.78) * sun_amt * 6.0;
+    let dir = normalize(r);
+    let sun = normalize(u.sun_dir.xyz);
+    // Spherical-shell air mass: 1 at the zenith, ~38 at the horizon. The
+    // classic 1/(cos + 0.15*cos^0.253) fit is used because it stays finite at
+    // the horizon, where a plain 1/cos diverges.
+    let mu = clamp(dir.y, -1.0, 1.0);
+    let cos_z = max(mu, 0.0);
+    let airmass = 1.0 / (cos_z + 0.15 * pow(max(cos_z, 1e-4), 0.2535));
+    let sun_mu = clamp(sun.y, 0.0, 1.0);
+    let sun_airmass = 1.0 / (sun_mu + 0.15 * pow(max(sun_mu, 1e-4), 0.2535));
+
+    // Rayleigh scattering coefficient per metre at 680/550/440 nm, relative.
+    // Blue is scattered out of the beam roughly 5.5x faster than red, which is
+    // the whole reason a clear sky is blue and a low sun is orange.
+    let beta = vec3<f32>(1.0, 2.1, 5.4);
+    // Optical depth along the view and along the sun's path, from the same
+    // air mass (uniform density), scaled so the zenith is optically thin.
+    let tau_view = beta * (0.085 * airmass);
+    let tau_sun = beta * (0.085 * sun_airmass);
+    // Transmittance of sunlight reaching the scattering volume, and of the
+    // scattered light reaching the eye.
+    let sun_trans = exp(-(tau_sun));
+    let view_trans = exp(-(tau_view));
+
+    // Rayleigh phase, normalised to 1 at 90 degrees for readability.
+    let cos_theta = dot(dir, sun);
+    let phase = 1.0 + cos_theta * cos_theta;
+    // In-scattered radiance: beta * phase * T_sun * (1 - T_view) / sigma.
+    // The 1 - T_view term is the fraction of the ray that scattered at least
+    // once, which is what makes the horizon look washed out and the zenith deep.
+    let scatter = beta * phase * sun_trans * (vec3<f32>(1.0) - view_trans) / beta;
+
+    // Sky below the horizon blends into a ground bounce. The ground is the
+    // average albedo of dry soil and grass (~0.2) lit by the same beam, so it
+    // darkens when the sun goes down without a second authored constant.
+    let ground_albedo = vec3<f32>(0.22, 0.20, 0.15);
+    let ground = ground_albedo * sun_trans * 0.42 + vec3<f32>(0.06, 0.07, 0.09);
+    let above = smoothstep(-0.02, 0.06, mu);
+    var c = mix(ground, scatter * 0.62 + vec3<f32>(0.035, 0.048, 0.075), above);
+
+    // Mie forward-scatter glow around the sun: a real aureole, not a point.
+    // An aerosol phase lobe this broad is what makes a sun look bright in a
+    // hazy sky while the disc itself stays out of the way.
+    let mie = pow(max(cos_theta, 0.0), 8.0) * 0.12 + pow(max(cos_theta, 0.0), 900.0) * 4.0;
+    c += sun_radiance() * mie * sun_trans;
     return c;
 }
 
@@ -169,6 +334,10 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         let key = normalize(u.sun_dir.xyz);
         let nl = max(dot(n, key), 0.0);
         let shade = 0.55 + 0.45 * nl;
+        // Deliberately *not* run through `present`: a field colour arrives from
+        // the Rust side already in display space (a colormap sample), and this
+        // branch only scales its brightness. Encoding it again would brighten
+        // every contour and break the match between the surface and its legend.
         return vec4<f32>(clamp(albedo0 * shade, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
     if u.pbr_mode.x < 0.5 {
@@ -187,37 +356,62 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let metallic = clamp(in.pbr.x, 0.0, 1.0);
     let roughness = clamp(in.pbr.y, 0.04, 1.0);
     let dirt = clamp(in.pbr.z, 0.0, 1.0);
-    let wear = triplanar(in.world_pos, n, 6.0);
-    let grit = triplanar(in.world_pos, n, 42.0);
+    // Frequencies come from the body's own extent (see `texel_frequencies` on
+    // the Rust side), not from a fixed cycles-per-metre literal. A hardcoded
+    // 6.0 made the material a different substance on every model: 60 cells
+    // across a 10 m wing, 6 across a 1 m chord, and 0.12 across a 20 mm
+    // bracket, which is why small parts read as one flat patch of colour.
+    //
+    // The ground takes the scene's density instead of the body's: in a case
+    // with a 240 m terrain and a 6 m wing the two sizes differ by 40x, so one
+    // number cannot serve both. `in.surface.x` selects which set applies.
+    let is_env = in.surface.x > 0.5;
+    let coarse_freq = select(u.tex.x, u.tex.w, is_env);
+    let fine_freq = select(u.tex.y, u.output.y, is_env);
+    let wear = triplanar(in.world_pos, n, coarse_freq);
+    let grit = triplanar(in.world_pos, n, fine_freq);
     var albedo = albedo0 * (0.82 + 0.30 * wear);
     albedo = mix(albedo, vec3<f32>(0.30, 0.26, 0.20), dirt * smoothstep(0.45, 0.85, grit));
     let rough = clamp(roughness + (grit - 0.5) * 0.35 * dirt, 0.04, 1.0);
+    // Surface relief: the wear field perturbs the normal so the pattern is lit
+    // rather than only tinted. Two octaves at different strengths give a coarse
+    // panel ripple plus a fine grain; the strength scales with how rough the
+    // material is, because a mirror has to stay smooth.
+    var nb = perturb_normal(n, in.world_pos, coarse_freq, 0.06 * rough);
+    nb = perturb_normal(nb, in.world_pos, fine_freq, 0.025 * rough * (0.4 + dirt));
     let sun_dir = normalize(u.sun_dir.xyz);
     let view_dir = normalize(u.eye_pos.xyz - in.world_pos);
     let half_vec = normalize(sun_dir + view_dir);
-    let nl = max(dot(n, sun_dir), 0.0);
-    let nv = max(dot(n, view_dir), 0.0);
-    let nh = max(dot(n, half_vec), 0.0);
+    let nl = max(dot(nb, sun_dir), 0.0);
+    let nv = max(dot(nb, view_dir), 1e-4);
+    let nh = max(dot(nb, half_vec), 0.0);
     let hv = max(dot(half_vec, view_dir), 0.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let fres = fresnel_schlick(hv, f0);
     let d_ggx = ggx_d(nh, rough);
-    let g_smith = geom_smith(nv, nh, rough);
+    let g_smith = geom_smith(nl, nv, rough);
     let denom = max(4.0 * nl * nv, 1e-4);
     let spec_brdf = d_ggx * g_smith * fres / denom;
     let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
     let shadow = mix(1.0, shadow_pcf(in.world_pos, n), u.pbr_mode.w);
-    let sun_col = vec3<f32>(1.0, 0.95, 0.86) * u.pbr_mode.y;
+    let sun_col = sun_radiance() * u.pbr_mode.y;
     var col = (kd * albedo / 3.14159265 + spec_brdf) * sun_col * nl * shadow;
-    // Environment: hemisphere sky + mirror-direction reflection (analytic PMREM substitute).
-    let refl = reflect(-view_dir, n);
+    // Environment: the same analytic sky the reflection sees, plus a hemisphere
+    // term built from that sky's own zenith and horizon colours, so the ambient
+    // responds to the sun's height instead of being a fixed pair of constants.
+    let refl = reflect(-view_dir, nb);
     let env = sky_env(refl);
     let env_spec = env * fres * u.pbr_mode.z * (1.0 - rough * 0.72);
-    let hemi = mix(vec3<f32>(0.30, 0.28, 0.25), vec3<f32>(0.55, 0.65, 0.85), n.y * 0.5 + 0.5);
+    let sky_up = sky_env(vec3<f32>(0.0, 1.0, 0.0));
+    let sky_side = sky_env(vec3<f32>(1.0, 0.0, 0.0));
+    let sky_down = sky_env(vec3<f32>(0.0, -1.0, 0.0));
+    let hemi = mix(sky_down, mix(sky_side, sky_up, clamp(nb.y * 0.5 + 0.5, 0.0, 1.0)), 0.5);
     let env_diff = hemi * albedo * (1.0 - metallic) * u.pbr_mode.z;
     col += env_spec + env_diff * 0.55;
     col = col / (col + vec3<f32>(0.85));
-    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+    // `col` is now display-referred but still *linear*: it must go through the
+    // target's transfer function before it is stored. See `srgb_oetf`.
+    return vec4<f32>(present(col, in.clip_pos.xy), alpha);
 }
 
 struct RibbonIn {
