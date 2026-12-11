@@ -303,11 +303,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "blackbird-circuit"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "blackbird-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blackbird-cad",
+ "blackbird-circuit",
  "blackbird-cluster",
  "blackbird-core",
  "blackbird-data",
