@@ -108,7 +108,7 @@ pub fn run_mrt_channel(
     s_bulk: f64,
     fx: f64,
     steps: usize,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, crate::lbm::LbmError> {
     let m = moment_matrix();
     let minv = invert_19(m);
     // Equilibrium moments: rho, momenta, and the energy/stress values at
@@ -182,7 +182,14 @@ pub fn run_mrt_channel(
                     j[1] += fq[q] * CY[q] as f64;
                     j[2] += fq[q] * CZ[q] as f64;
                 }
-                let inv = 1.0 / rho.max(1e-12);
+                let inv = if rho.is_finite() && rho > crate::lbm::MIN_LATTICE_RHO {
+                    1.0 / rho
+                } else {
+                    // A collapsed cell is left at rest, never amplified: the
+                    // old `rho.max(1e-12)` divided by 1e-12. The scan below
+                    // reports the collapse.
+                    0.0
+                };
                 let u = [(j[0] + 0.5 * fx) * inv, j[1] * inv, j[2] * inv];
                 // Moments of f.
                 let mut mom = [0.0_f64; 19];
@@ -234,6 +241,46 @@ pub fn run_mrt_channel(
         std::mem::swap(&mut f, &mut f_next);
     }
 
+    // One measurement pass on the final state: a diverged lattice must not be
+    // returned as a profile.
+    let mut min_rho = f64::INFINITY;
+    let mut max_speed = 0.0_f64;
+    for y in 1..ny - 1 {
+        for z in 0..nz {
+            for x in 0..nx {
+                let cell = idx(x, y, z);
+                let mut rho = 0.0;
+                let mut j = [0.0_f64; 3];
+                for q in 0..19 {
+                    let v = f[q * n + cell];
+                    rho += v;
+                    j[0] += v * CX[q] as f64;
+                    j[1] += v * CY[q] as f64;
+                    j[2] += v * CZ[q] as f64;
+                }
+                min_rho = min_rho.min(rho);
+                if rho > crate::lbm::MIN_LATTICE_RHO {
+                    let speed =
+                        (j[0] * j[0] + j[1] * j[1] + j[2] * j[2]).sqrt() / rho;
+                    max_speed = max_speed.max(speed);
+                } else {
+                    max_speed = f64::INFINITY;
+                }
+            }
+        }
+    }
+    if !min_rho.is_finite()
+        || min_rho <= crate::lbm::MIN_LATTICE_RHO
+        || !max_speed.is_finite()
+        || max_speed > crate::lbm::MAX_LATTICE_SPEED
+    {
+        return Err(crate::lbm::LbmError::Diverged {
+            step: steps,
+            min_rho,
+            max_speed,
+        });
+    }
+
     let mx = nx / 2;
     let mz = nz / 2;
     let mut prof = vec![0.0_f64; ny];
@@ -245,9 +292,13 @@ pub fn run_mrt_channel(
             rho += f[q * n + cell];
             jx += f[q * n + cell] * CX[q] as f64;
         }
-        *p = jx / rho.max(1e-12);
+        *p = if rho.is_finite() && rho > crate::lbm::MIN_LATTICE_RHO {
+            jx / rho
+        } else {
+            0.0
+        };
     }
-    prof
+    Ok(prof)
 }
 
 #[cfg(test)]
@@ -281,7 +332,7 @@ mod tests {
         let fx = 1.0e-5_f64;
         let h = (ny - 1) as f64;
         let umax = poiseuille_umax(fx, h, nu);
-        let prof = run_mrt_channel(nx, ny, nz, s_nu, 1.0, fx, 4000);
+        let prof = run_mrt_channel(nx, ny, nz, s_nu, 1.0, fx, 4000).expect("stable run");
         let exact = poiseuille_profile(ny, umax);
         let mut err = 0.0;
         let mut norm = 0.0;
