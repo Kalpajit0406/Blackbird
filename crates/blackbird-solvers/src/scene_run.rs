@@ -295,7 +295,8 @@ where
                         scene.operating_point.reynolds_number,
                         atmo.kinematic_viscosity_m2_s,
                         mac,
-                    );
+                    )
+                    .map_err(|e| SceneRunError::Aircraft(e.to_string()))?;
                     let prop_cfg = aircraft_to_propeller_config(
                         assembly,
                         freestream,
