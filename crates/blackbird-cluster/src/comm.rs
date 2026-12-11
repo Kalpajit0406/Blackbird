@@ -41,6 +41,10 @@ pub enum ClusterError {
     MailboxFull(usize, usize),
     #[error("SU2 export refused '{field}' = {value}")]
     BadSu2Input { field: &'static str, value: f64 },
+    /// The case name is a string, so it cannot be reported through
+    /// `BadSu2Input { value: f64 }` without inventing a NaN for it.
+    #[error("SU2 export refused an empty case name")]
+    EmptySu2CaseName,
     #[error("{field} has {got} entries, expected {expected}")]
     LengthMismatch {
         field: &'static str,
