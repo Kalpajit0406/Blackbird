@@ -176,6 +176,17 @@ only with the matching gate):
   a cycles-per-metre literal: a fixed frequency (the old `6.0` / `42.0`)
   made the material a different substance on every model, and one number
   cannot serve a 6 m wing and a 240 m terrain in the same scene.
+- `Uniforms.cloud` = `[cover, advection m/s, wavelength m, time s]`, and the
+  shader's `cloud_shadow_at` applies it **per fragment** on both the BRDF
+  path and the data-field path. It is the same unit-mean travelling pattern
+  as `Lighting::cloud_shadow`, which carries the tests. Do not fold a cloud
+  sample into `pbr_mode.y`: that slot is the raw `sun_intensity`, and a
+  single pattern sample taken at the model centre dims every pixel equally
+  (it is an exposure control, not a shadow).
+- `Uniforms.inv_view_proj` exists for `vs_sky`/`fs_sky`, which draw
+  `sky_env` as the background by unprojecting the far plane. It must be the
+  inverse of the same `view_proj` the geometry uses, the sky pipeline is
+  bound before the grid and the geometry, and it writes no depth.
 - `DisplaySnapshot::ground_extent_m` is the ground's measured span; the
   model box (`bbox_min`/`bbox_max`) excludes the ground, which is
   appended after the box is taken.
@@ -324,6 +335,19 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   empirical. `regime` names which closure ran. A station past `k = 1` (the
   momentum limit) is refused by name, and so is a fixed point that does not
   converge, instead of returning the last iterate.
+- **Attached-flow band (`ATTACHED_FLOW_BAND_DEG = 12.5`, `core::scene`)** —
+  the lattice still solves past the band and still returns its numbers (they
+  are the correct solution of the linear problem), but the headline no longer
+  calls that attached flow. The constant lives in `core` because the VLM
+  decides `attached_flow` from it and preflight warns a scene against it
+  before any solve; `vlm::VLM_ATTACHED_FLOW_BAND_DEG` is a re-export, not a
+  copy. VLM results carry an `incidence` block (`alpha_deg`,
+  `peak_total_deg`, `attached_flow_band_deg`, `past_band`, `note`), and
+  preflight's `incidence_past_attached_flow_band` computes alpha + decayed
+  terrain upwash + `3 * sigma_w / U` before the solve. Measured defect that
+  motivated it: a 6 m / 40 m hill field at 5 m height put a station at
+  50.75 deg, the lattice returned `cl 3.5976`, and the headline said
+  `attached_flow: true` with no warning anywhere.
 - **Gust & unsteady (`gust`, `unsteady`)** — Dryden turbulence filter
   (seeded, deterministic) and unsteady pitch with a Leishman–Beddoes
   dynamic-stall model. CLI: `blackbird unsteady --k 0.10`.
@@ -540,6 +564,44 @@ before `run` on a new script. Integration tests live in
   case with no `terrain` keeps the quad. Example:
   `cases/wing_over_hills/scene.json`. Gate evidence in
   `docs/VALIDATION_GATES.md`.
+  **Orographic upwash decays with height.** `vlm`/`propwash` fly the
+  terrain's slope as a per-station incidence, and the increment is
+  `atan((dh/dx) * exp(-2*pi*z/L))` - the linearised potential-flow
+  solution over a sinusoidal ridge - not `atan(dh/dx)`. The bare slope is
+  the `z = 0` contact limit and using it flew the wing at ground level: an
+  8 m / 90 m hill field asked for 36.4 deg of incidence and a 6 m / 40 m
+  one for 45.75 deg at `alpha = 5`, and the lattice returned `cl 3.5976`
+  while the headline said `attached_flow: true`. The height is a stated
+  number: `CaseScene::flight_height_agl_m()` reads the scene's
+  `flight_height_m`, else the inline wing's `ground_height_m` (the height
+  the lattice already places its mirror at), else `wind.flight_height_m`.
+  A hill case that states none of them is refused by the preflight blocker
+  `terrain_without_flight_height` and by
+  `SceneRunError::TerrainNeedsFlightHeight`; `bad_flight_height` refuses a
+  negative one. Flat ground (`hill_amplitude_m == 0`) is the no-terrain
+  solve bit for bit.
+- **Wind contract**: a scene may carry an optional `wind` field
+  (`WindSpec` in `blackbird-core::scene`, not written when absent, so an
+  old scene parses unchanged and is solved in still air): `mean_speed_m_s`,
+  `direction_deg` (meteorological, it blows *from*), `reference_height_m`
+  (10), `shear` (`power` | `log`), `power_exponent` (0.14), `roughness_m`,
+  `turbulence_intensity`, `length_scale_m` (the Dryden `Lw`, 100),
+  `spectrum` (`dryden` | `von_karman`), `flight_height_m`, `advection_m_s`
+  (unset = Taylor's hypothesis at the model airspeed), `seed`.
+  `WindSpec::validate` names every refusal and `to_wind_config(airspeed)`
+  delegates to `WindConfig::validate`, so one authority decides what a wind
+  may be. Preflight: `bad_wind` blocker; `wind_not_consumed` warning for
+  the solvers without a span-station list (it fires for propwash and does
+  not fire for vlm). Consumer: `scene_run::wind_effects` walks the span at
+  `dy / advection`, turns each station's vertical gust `w` into
+  `atan(w / V)` with `V = Re * nu / c` from the scene's own atmosphere, and
+  stacks it on the terrain term. The results carry a `wind` block with
+  `peak_gust_w_m_s`, `peak_incidence_deg`, the mean shear at the flight
+  height, `relative_speed_m_s` and `sideslip_deg`, and a `not_modelled`
+  string naming sideslip - the lattice has no sideways degree of freedom,
+  so a crosswind's angle is reported, not solved, and the mean wind leaves
+  the dimensionless coefficients unchanged. Example:
+  `cases/wing_gust_wind_re1e6/scene.json`.
 - **Named selections (F12)**: a scene may carry `named_selections`
   (`[{name, target}]`, target `{"kind": "physical_group", "group"}` or
   `{"kind": "aircraft_component", "component"}`) and
@@ -744,6 +806,17 @@ Fix the doc when you implement the item; do not assume it exists:
   `--listen`. (`apalis`/`axum`/`rmcp`/HTTP-MCP below are still absent.)
 - Terrain connectors in `blackbird-data` — only weather (Open-Meteo,
   METAR) exists; ERA5 is a credential check that fails clearly.
+- **Wind is in the scene contract now** (see Section 8): `CaseScene.wind`
+  feeds `scene_run::wind_effects` for the VLM. What is still *not* modelled:
+  sideslip (the lattice has one trace along the span, so a crosswind angle
+  is reported and not solved), the mean wind's force contribution (it
+  scales the forces and leaves the coefficients unchanged, and `cl`/`cd`
+  are reported against the airspeed), a gust on any solver other than the
+  VLM, and vertical variation of the mean wind across the span. The cloud
+  drift the viewport draws still comes from `lighting.cloud_advection_m_s`
+  - a display parameter, not the scene's wind - so the view does not show
+  the weather the solve is using. Do not describe a scene as displaying its
+  weather until the two are wired together.
 - Phase exit criteria in `docs/VALIDATION_GATES.md` for Phases 1-3
   (wing CL vs AVL, cylinder drag, Ladson/DPW drag counts, 30M-cell
   timing) are targets, not measured gates. `verify` today measures
