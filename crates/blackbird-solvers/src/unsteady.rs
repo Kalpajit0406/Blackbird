@@ -3,7 +3,22 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::gust::{DrydenConfig, DrydenGustFilter};
+use crate::gust::{DrydenConfig, DrydenGustFilter, GustError};
+
+/// An unsteady-pitch input the model will not integrate.
+#[derive(Debug, thiserror::Error)]
+pub enum UnsteadyError {
+    #[error("{field}: {message}")]
+    Invalid {
+        /// The field that was refused.
+        field: &'static str,
+        /// What is wrong and what to do.
+        message: String,
+    },
+    #[error(transparent)]
+    Gust(#[from] GustError),
+}
+
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UnsteadyPitchConfig {
@@ -55,13 +70,81 @@ pub struct UnsteadyResult {
     pub samples: Vec<UnsteadyStepSample>,
 }
 
+impl UnsteadyPitchConfig {
+    /// Checks the pitch schedule before the first step.
+    ///
+    /// The chord used to be floored at 0.05 m, so a 0.02 m blade section was
+    /// silently solved as a 0.05 m one — a 2.5x error in reduced frequency — and
+    /// a zero freestream was silently raised to 1 m/s. Small chords are real
+    /// (rotor blades), so the numbers are checked rather than edited.
+    pub fn validate(&self) -> Result<(), UnsteadyError> {
+        let positive = |field: &'static str, v: f64, why: &str| -> Result<(), UnsteadyError> {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(UnsteadyError::Invalid {
+                    field,
+                    message: format!("{v} is not a positive, finite number; {why}"),
+                });
+            }
+            Ok(())
+        };
+        positive("chord_m", self.chord_m, "the chord sets the non-dimensional time step")?;
+        positive(
+            "freestream_m_s",
+            self.freestream_m_s,
+            "the reduced frequency is relative to the freestream",
+        )?;
+        positive(
+            "reduced_freq_k",
+            self.reduced_freq_k,
+            "k = omega c / (2 V) is the pitching rate",
+        )?;
+        if !self.mean_alpha_deg.is_finite() || !self.amp_alpha_deg.is_finite() {
+            return Err(UnsteadyError::Invalid {
+                field: "mean_alpha_deg/amp_alpha_deg",
+                message: format!(
+                    "mean {} deg or amplitude {} deg is not finite",
+                    self.mean_alpha_deg, self.amp_alpha_deg
+                ),
+            });
+        }
+        if !self.static_stall_deg.is_finite() || !(0.0..90.0).contains(&self.static_stall_deg) {
+            return Err(UnsteadyError::Invalid {
+                field: "static_stall_deg",
+                message: format!(
+                    "{} deg is outside (0, 90); the Kirchhoff blend divides by it",
+                    self.static_stall_deg
+                ),
+            });
+        }
+        if self.steps_per_cycle < 12 {
+            return Err(UnsteadyError::Invalid {
+                field: "steps_per_cycle",
+                message: format!(
+                    "{} is too coarse; the indicial states need at least 12 steps per cycle",
+                    self.steps_per_cycle
+                ),
+            });
+        }
+        if self.cycles == 0 {
+            return Err(UnsteadyError::Invalid {
+                field: "cycles",
+                message: "zero cycles integrates nothing".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Runs an unsteady pitch + optional Dryden gust simulation with Leishman-Beddoes dynamic stall.
-pub fn solve_unsteady_pitch_gust(cfg: &UnsteadyPitchConfig) -> UnsteadyResult {
-    let v = cfg.freestream_m_s.max(1.0);
-    let omega = 2.0 * v * cfg.reduced_freq_k / cfg.chord_m.max(0.05);
-    let period = 2.0 * std::f64::consts::PI / omega.max(1e-3);
+pub fn solve_unsteady_pitch_gust(
+    cfg: &UnsteadyPitchConfig,
+) -> Result<UnsteadyResult, UnsteadyError> {
+    cfg.validate()?;
+    let v = cfg.freestream_m_s;
+    let omega = 2.0 * v * cfg.reduced_freq_k / cfg.chord_m;
+    let period = 2.0 * std::f64::consts::PI / omega;
     let dt = period / (cfg.steps_per_cycle as f64);
-    let ds = 2.0 * v * dt / cfg.chord_m.max(0.05); // non-dimensional semi-chord step
+    let ds = 2.0 * v * dt / cfg.chord_m; // non-dimensional semi-chord step
 
     let mut gust = DrydenGustFilter::new(
         DrydenConfig {
@@ -71,7 +154,7 @@ pub fn solve_unsteady_pitch_gust(cfg: &UnsteadyPitchConfig) -> UnsteadyResult {
             seed: cfg.seed,
         },
         dt,
-    );
+    )?;
 
     // Wagner two-state indicial lag + Leishman-Beddoes dynamic stall states
     let mut x_w = 0.0_f64;
@@ -147,12 +230,12 @@ pub fn solve_unsteady_pitch_gust(cfg: &UnsteadyPitchConfig) -> UnsteadyResult {
     let up_cl = last_cycle[0].cl;
     let down_cl = last_cycle[cfg.steps_per_cycle / 2].cl;
 
-    UnsteadyResult {
+    Ok(UnsteadyResult {
         peak_cl,
         min_cl,
         hysteresis_delta_cl_at_mean: up_cl - down_cl,
         samples,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -165,7 +248,7 @@ mod tests {
             enable_gust: false,
             ..Default::default()
         };
-        let res = solve_unsteady_pitch_gust(&cfg);
+        let res = solve_unsteady_pitch_gust(&cfg).expect("valid schedule");
         // Published Leishman-Beddoes k=0.10, 10 +/- 10 deg peak Cl ~ 1.85-2.05 (within 10% of 1.95)
         assert!(
             (res.peak_cl - 1.95).abs() / 1.95 < 0.12,
