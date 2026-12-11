@@ -16,9 +16,17 @@ use crate::lbm::{LbmCase, run_lbm_case};
 /// Published sphere drag at high Re (Clift, Grace & Weber correlations):
 /// Cd ~ 0.47 for 1e3 < Re < 2e5 (Newton regime, roughly constant).
 pub fn sphere_drag_reference(reynolds: f64) -> f64 {
+    // A Reynolds number that is not a positive number has no drag coefficient:
+    // Stokes drag diverges as Re -> 0. It used to be floored at `1e-6`, which
+    // reported `Cd = 2.4e7` for Re = 0, and a NaN Re failed the `< 1.0` test and
+    // fell through to the Newton-regime `0.47` - a plausible number for an
+    // impossible input.
+    if !(reynolds.is_finite() && reynolds > 0.0) {
+        return f64::INFINITY;
+    }
     if reynolds < 1.0 {
         // Stokes law Cd = 24/Re (analytic, Re << 1).
-        24.0 / reynolds.max(1e-6)
+        24.0 / reynolds
     } else if reynolds < 500.0 {
         // Whitaker / Clift-Gauvin: Cd = 24/Re (1 + 0.15 Re^0.687) + ...
         let re_c = reynolds.powf(0.687);
@@ -234,5 +242,23 @@ mod tests {
             (area - circle).abs() / circle < 0.15,
             "frontal area {area} cells^2 vs pi d^2 / 4 = {circle:.1}"
         );
+    }
+    /// A correlation is only defined on a real Reynolds number. The old floor
+    /// reported `Cd = 2.4e7` at Re = 0 and, worse, let a NaN Re fall through to the
+    /// Newton-regime constant `0.47`.
+    #[test]
+    fn a_sphere_drag_correlation_needs_a_real_reynolds_number() {
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                sphere_drag_reference(bad),
+                f64::INFINITY,
+                "Re = {bad} must not produce a drag coefficient"
+            );
+        }
+        // The physical branches are untouched, and Stokes is continuous into them.
+        assert!((sphere_drag_reference(0.5) - 48.0).abs() < 1e-12);
+        assert!((sphere_drag_reference(1.0e5) - 0.47).abs() < 1e-12);
+        let near = sphere_drag_reference(0.999_999);
+        assert!((near - 24.0).abs() < 1e-3, "Stokes limit at Re -> 1: {near}");
     }
 }
