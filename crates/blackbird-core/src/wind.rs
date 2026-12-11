@@ -17,16 +17,36 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How the mean speed varies with height.
+///
+/// Spelled snake_case on the wire, because a scene is JSON and every other
+/// field in it is snake_case; the PascalCase spelling is still accepted so a
+/// hand-written config does not break. `Power` is the default because it is the
+/// one with no extra parameter to get wrong: a `Log` law silently means nothing
+/// without a roughness length, and `None` means a wind that does not slow down
+/// near the ground, which is not what a boundary layer does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShearLaw {
+    /// The default: a power-law boundary layer, `U(z) = U_ref (z/z_ref)^a`.
+    #[default]
+    #[serde(alias = "Power")]
     Power,
+    #[serde(alias = "Log")]
     Log,
+    #[serde(alias = "None")]
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Which gust spectrum the frozen field is generated from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Spectrum {
+    /// The default: Dryden, whose scale length is the one MIL-F-8785C states.
+    #[default]
+    #[serde(alias = "Dryden")]
     Dryden,
+    #[serde(alias = "VonKarman")]
     VonKarman,
 }
 
