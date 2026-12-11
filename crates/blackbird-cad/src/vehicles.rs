@@ -181,6 +181,11 @@ fn naca4_y(x: f64, m: f64, p: f64) -> (f64, f64) {
     (yc, dyc)
 }
 
+/// Fraction of chord over which the camber-line normal is blended to vertical
+/// at the leading edge. See the note in [`naca4_ring`]: without it a
+/// finely-sampled section folds back through the nose.
+const NOSE_NORMAL_BLEND_FRACTION: f64 = 0.02;
+
 fn naca4_ring(sec: &Section, m_points: usize) -> Vec<[f64; 2]> {
     // Cosine spacing, dense at the leading edge.
     let mut xs: Vec<f64> = Vec::with_capacity(m_points);
@@ -198,6 +203,19 @@ fn naca4_ring(sec: &Section, m_points: usize) -> Vec<[f64; 2]> {
                 - 0.1015 * x.powi(4));
         let theta = dyc.atan();
         let (st, ct) = theta.sin_cos();
+        // The camber line is offset normal to itself, so the upper surface
+        // sits at `x - yt*sin(theta)`. Near the nose the camber slope is steep
+        // and the thickness is still growing, so that term can exceed `x` and
+        // the section folds back through the leading edge: on a 64-point
+        // cosine ring the point at 0.12 % chord landed at x < 0, and the
+        // leading-edge height then read 4.4 mm high on a panel whose dihedral
+        // line is exact. The camber normal is therefore blended back to
+        // vertical over the first `NOSE_NORMAL_BLEND_FRACTION` of chord, which
+        // keeps both surfaces on `x >= 0` and still meets at a single leading
+        // edge point. Aft of the blend the section is the analytic NACA one.
+        let t = (x / NOSE_NORMAL_BLEND_FRACTION).clamp(0.0, 1.0);
+        let w = t * t * (3.0 - 2.0 * t);
+        let (st, ct) = (st * w, ct);
         upper.push([
             sec.chord * (x - yt * st),
             sec.chord * (yc + yt * ct),
@@ -287,7 +305,7 @@ impl Default for RotorParams {
             chord_m: 0.025,
             pitch_deg: 12.0,
             hub_radius_m: 0.012,
-            radial_points: 12,
+            radial_points: ROTOR_SPAN_POINTS,
             chord_points: default_chord_points(),
         }
     }
@@ -722,7 +740,7 @@ fn wing_panel(
         camber: 0.04,
         camber_pos: 0.4,
     };
-    let raw = loft_airfoil(&sts, 20, &sec);
+    let raw = loft_airfoil(&sts, AIRFOIL_SECTION_POINTS, &sec);
     let mesh = validate_generated(
         "wing-panel",
         &serde_json::json!({
@@ -815,7 +833,7 @@ fn control_surface(spec: ControlSurfaceSpec<'_>) -> Result<ValidatedMesh, crate:
         camber: 0.04,
         camber_pos: 0.4,
     };
-    let raw = loft_airfoil(&sts, 12, &sec);
+    let raw = loft_airfoil(&sts, CONTROL_SURFACE_SECTION_POINTS, &sec);
     let mut mesh = validate_generated(
         "control-surface",
         &serde_json::json!({ "y0": y0, "y1": y1, "gap_m": gap_m, "stations": stations }),
@@ -874,6 +892,44 @@ impl Default for DroneParams {
     }
 }
 
+// ------------------------------------------------------------------
+// Tessellation. These counts set how closely the closed bodies follow
+// the surface they are named after, and the shipped models were coarse:
+// the trainer wing came out of `aircraft build` at 824 triangles and the
+// fuselage at 624, i.e. a 1.4 m span segment on a swept, tapered wing and
+// a 24-sided tube for a 1.7 m diameter body. Both read as faceted solids
+// under any specular light, which is what a low-poly model looks like.
+//
+// A ruled loft between two correct sections is exact only where the
+// surface is straight: taper, sweep, twist and the ogive nose all curve
+// it, so the station count is the chord-error control, and the section
+// count is the leading-edge control (the ring is cosine spaced, so the
+// error at the nose falls as the square of the spacing).
+// ------------------------------------------------------------------
+
+/// Span stations per half wing. 5 m half-span over this count is a
+/// 0.12 m segment, small enough that the taper reads as a curve.
+pub const MAIN_WING_SPAN_STATIONS: usize = 41;
+/// Span stations for the tailplane and fin (the smaller surfaces).
+pub const TAIL_SPAN_STATIONS: usize = 17;
+/// Span stations for a control surface (aileron, elevator, rudder).
+pub const CONTROL_SURFACE_SPAN_STATIONS: usize = 11;
+/// Section points around one airfoil ring, cosine spaced at the nose.
+pub const AIRFOIL_SECTION_POINTS: usize = 64;
+/// Section points for a control surface: thinner, less cambered, so a
+/// slightly coarser ring is still smooth at the hinge.
+pub const CONTROL_SURFACE_SECTION_POINTS: usize = 40;
+/// Axial stations and radial points of a revolved fuselage.
+pub const FUSELAGE_AXIAL_STATIONS: usize = 61;
+pub const FUSELAGE_RADIAL_POINTS: usize = 48;
+/// The drone body is a 30 cm shell, so it needs fewer rings than a 6 m
+/// fuselage but the same smooth nose.
+pub const DRONE_BODY_AXIAL_STATIONS: usize = 33;
+pub const DRONE_BODY_RADIAL_POINTS: usize = 28;
+/// Span stations of a drone arm and of a rotor blade.
+pub const DRONE_ARM_SPAN_STATIONS: usize = 11;
+pub const ROTOR_SPAN_POINTS: usize = 24;
+
 fn part(
     name: &str,
     kind: &str,
@@ -907,8 +963,8 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
     let body_raw = fuselage_with_ogive(
         params.body_length_m,
         params.body_radius_m,
-        13,
-        20,
+        DRONE_BODY_AXIAL_STATIONS,
+        DRONE_BODY_RADIAL_POINTS,
     );
     let body = validate_generated("drone-body", params, body_raw)?;
     parts.push(part(
@@ -933,7 +989,16 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
         // Arm: cambered airfoil panel from the body centre out to the motor
         // centre, yawed onto its diagonal. The root sits inside the body so
         // the parts overlap rather than float apart.
-        let arm = wing_panel(0.0, arm_len, 5, &|_s| arm_chord, 0.0, 0.0, 0.16, 0.0)?;
+        let arm = wing_panel(
+            0.0,
+            arm_len,
+            DRONE_ARM_SPAN_STATIONS,
+            &|_s| arm_chord,
+            0.0,
+            0.0,
+            0.16,
+            0.0,
+        )?;
         let arm = rotated_z(arm, deg - 90.0);
         parts.push(part(
             &format!("arm_{}", i + 1),
@@ -961,7 +1026,7 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
             chord_m: params.rotor_chord_m,
             pitch_deg: params.rotor_pitch_deg,
             hub_radius_m: 1.4 * params.motor_radius_m,
-            radial_points: 12,
+            radial_points: ROTOR_SPAN_POINTS,
             chord_points: 14,
         };
         let rotor = build_rotor_blades_dir(&rparams, clockwise)?;
@@ -1065,7 +1130,12 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     let r = params.fuselage_radius_m;
 
     // Fuselage.
-    let fus_raw = fuselage_with_ogive(l, r, 19, 24);
+    let fus_raw = fuselage_with_ogive(
+        l,
+        r,
+        FUSELAGE_AXIAL_STATIONS,
+        FUSELAGE_RADIAL_POINTS,
+    );
     let fus = validate_generated("airplane-fuselage", params, fus_raw)?;
     parts.push(part("fuselage", "fuselage", "Al 6061-T6", fus, &[
         "engine, propeller, cockpit interior and systems inside the fuselage",
@@ -1097,7 +1167,7 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     let panel_right = wing_panel(
         0.0,
         half_span,
-        7,
+        MAIN_WING_SPAN_STATIONS,
         &chord_at,
         params.wing_dihedral_deg,
         params.wing_incidence_deg,
@@ -1110,7 +1180,7 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     let aileron_right = control_surface(ControlSurfaceSpec {
         y0: ail_y0,
         y1: half_span,
-        stations: 5,
+        stations: CONTROL_SURFACE_SPAN_STATIONS,
         chord_fn: &aileron_chord,
         gap_m: params.hinge_gap_m,
         thickness_ratio: 0.10,
@@ -1177,11 +1247,20 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     // Horizontal tailplane (two mirrored panels) + elevator.
     let tail_half = 0.5 * params.tail_span_m;
     let tail_chord_fn = |s: f64| params.tail_chord_m * (1.0 - 0.3 * s);
-    let tailplane_right = wing_panel(0.0, tail_half, 5, &tail_chord_fn, 0.0, 0.0, 0.10, 0.0)?;
+    let tailplane_right = wing_panel(
+        0.0,
+        tail_half,
+        TAIL_SPAN_STATIONS,
+        &tail_chord_fn,
+        0.0,
+        0.0,
+        0.10,
+        0.0,
+    )?;
     let elevator_right = control_surface(ControlSurfaceSpec {
         y0: 0.0,
         y1: tail_half,
-        stations: 4,
+        stations: CONTROL_SURFACE_SPAN_STATIONS,
         chord_fn: &tail_chord_fn,
         gap_m: params.hinge_gap_m,
         thickness_ratio: 0.09,
@@ -1211,7 +1290,7 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     let fin = wing_panel(
         0.0,
         params.fin_height_m,
-        5,
+        TAIL_SPAN_STATIONS,
         &|s| params.tail_chord_m * (1.0 - 0.4 * s),
         0.0,
         0.0,
@@ -1230,7 +1309,7 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     let rud = control_surface(ControlSurfaceSpec {
         y0: 0.0,
         y1: params.fin_height_m,
-        stations: 5,
+        stations: CONTROL_SURFACE_SPAN_STATIONS,
         chord_fn: &|s| params.tail_chord_m * (1.0 - 0.4 * s),
         gap_m: params.hinge_gap_m,
         thickness_ratio: 0.09,
@@ -1270,7 +1349,12 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     ));
     for side in 0..2 {
         let sy = if side == 0 { 1.0 } else { -1.0 };
-        let main_x = wing_x + 0.10 * root_chord;
+        // Main gear sits just aft of the wing/centre-of-mass region (55% of
+        // the root chord aft of the leading edge, still under the wing),
+        // not at the leading edge: a tricycle rests on its mains, so the
+        // solid-volume CG must stay ahead of the main axle or the nose
+        // gear carries no load.
+        let main_x = wing_x + 0.55 * root_chord;
         let main_y = 0.55 * r * sy;
         let main_len = (0.35 * r) - ground_z;
         let main_strut = build_strut(main_len, 1.2 * gear_r, 2)?;
@@ -1735,8 +1819,25 @@ pub fn write_parts_stl_and_reload(
 /// envelope cannot be reached (a blade phase that does not point along an
 /// axis) the measured box is smaller and the difference is negative, which
 /// is why the check is an upper bound and not an equality.
-pub fn expected_bbox(kind: &str, params_json: &serde_json::Value) -> Option<[[f64; 3]; 2]> {
+///
+/// A known kind with a missing parameter used to return `None`, which the
+/// report wrote as `expected_bbox_m: null`: the envelope check silently
+/// disappeared and a build that had drifted from its own numbers looked as
+/// clean as one that had not. A missing key is now an error that names it.
+/// An unknown kind is still `Ok(None)` — there is no envelope to check.
+pub fn expected_bbox(
+    kind: &str,
+    params_json: &serde_json::Value,
+) -> Result<Option<[[f64; 3]; 2]>, crate::CadError> {
     let g = |k: &str| -> Option<f64> { params_json.get(k).and_then(|v| v.as_f64()) };
+    let require = |k: &str| -> Result<f64, crate::CadError> {
+        g(k).ok_or_else(|| {
+            crate::CadError::InvalidBody(format!(
+                "the analytic envelope for a '{kind}' needs the number '{k}' and the parameter \
+                 block does not carry it; pass the same parameters the builder used"
+            ))
+        })
+    };
     match kind {
         "drone" => {
             // The prop disc, not the blade phase, sets the envelope: a rotor
@@ -1744,46 +1845,50 @@ pub fn expected_bbox(kind: &str, params_json: &serde_json::Value) -> Option<[[f6
             // [-arm-R, +arm+R] on both axes for some blade phase. Individual
             // blades only touch that envelope on the axes they point along, so
             // the measured box may be smaller and can never be larger.
-            let arm = g("arm_span_m")? * std::f64::consts::FRAC_PI_4.cos();
-            let reach = arm + g("rotor_radius_m")?;
-            let body_l = g("body_length_m")?;
-            let body_r = g("body_radius_m")?;
-            let motor_h = g("motor_height_m")?;
-            let rotor_chord = g("rotor_chord_m")?;
+            let arm = require("arm_span_m")? * std::f64::consts::FRAC_PI_4.cos();
+            let reach = arm + require("rotor_radius_m")?;
+            let body_l = require("body_length_m")?;
+            let body_r = require("body_radius_m")?;
+            let motor_h = require("motor_height_m")?;
+            let rotor_chord = require("rotor_chord_m")?;
             // Rotor disc plane: motor mount 4 mm up, then the motor height
             // scaled as the builder places it, plus a hub gap.
             let rotor_z = 0.004 + motor_h * 1.28 + 0.006;
             let half_x = reach.max(0.5 * body_l);
-            Some([
+            Ok(Some([
                 [-half_x, -reach, -body_r],
                 // A blade at pitch stays inside half a chord of the disc plane.
                 [half_x, reach, rotor_z + 0.5 * rotor_chord],
-            ])
+            ]))
         }
         "airplane" => {
-            let l = g("fuselage_length_m")?;
-            let span = g("wing_span_m")?;
-            let r = g("fuselage_radius_m")?;
-            let fin_h = g("fin_height_m")?;
-            let root_c = g("wing_root_chord_m")?;
-            let tail_c = g("tail_chord_m")?;
-            let tail_arm = g("tail_arm_m").unwrap_or(0.0);
+            let l = require("fuselage_length_m")?;
+            let span = require("wing_span_m")?;
+            let r = require("fuselage_radius_m")?;
+            let fin_h = require("fin_height_m")?;
+            let root_c = require("wing_root_chord_m")?;
+            let tail_c = require("tail_chord_m")?;
+            // The two optional keys take the builder's own defaults, so the
+            // envelope cannot drift from the geometry when a partial parameter
+            // file leaves them out (`hinge_gap_m` defaults to 1 cm, not 0).
+            let defaults = AirplaneParams::default();
+            let tail_arm = g("tail_arm_m").unwrap_or(defaults.tail_arm_m);
             let wing_x = 0.35 * l;
             let wing_arm = if tail_arm > 0.0 { tail_arm } else { 0.62 * l };
             let tail_le_x = (wing_x + 0.25 * root_c + wing_arm - 0.25 * tail_c).max(0.0);
-            let gap = g("hinge_gap_m").unwrap_or(0.0);
+            let gap = g("hinge_gap_m").unwrap_or(defaults.hinge_gap_m);
             // A control surface's trailing edge sits one hinge gap behind its
             // own section's trailing edge.
             let x_max = l
                 .max(wing_x + root_c + gap)
                 .max(tail_le_x + tail_c + gap);
-            Some([
+            Ok(Some([
                 // The nose gear reaches 1.5 radii below the fuselage axis.
                 [0.0, -0.5 * span, -1.5 * r],
                 [x_max, 0.5 * span, 0.30 * r + fin_h],
-            ])
+            ]))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1832,7 +1937,7 @@ pub fn write_vehicle_output(
     write_vehicle_glb(&out_dir.join("model.glb"), parts, appearance)?;
     let mut report = vehicle_report(parts, density);
     report.stl_reload_watertight = reload;
-    report.expected_bbox_m = expected_bbox(kind, params_json);
+    report.expected_bbox_m = expected_bbox(kind, params_json)?;
     report.bbox_difference_m = bbox_difference_m(parts, report.expected_bbox_m);
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| crate::CadError::InvalidBody(format!("report json: {e}")))?;
@@ -1849,6 +1954,42 @@ mod tests {
 
     fn vol_sign(mesh: &ValidatedMesh) -> f64 {
         crate::signed_volume_for_test(mesh)
+    }
+
+    #[test]
+    fn an_incomplete_parameter_block_is_refused_instead_of_unchecked() {
+        // A known kind with a missing number used to give `None`, i.e.
+        // `expected_bbox_m: null` and no envelope check at all.
+        let err = expected_bbox("drone", &serde_json::json!({}))
+            .expect_err("an empty drone block must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("drone"), "{msg}");
+        assert!(msg.contains("body_length_m") || msg.contains("arm_span_m"), "{msg}");
+
+        // A partial block that omits only the optional key is fine, and takes
+        // the builder's default (1 cm hinge gap, not 0).
+        let mut plane = serde_json::to_value(AirplaneParams::default()).expect("params json");
+        plane.as_object_mut().expect("object").remove("hinge_gap_m");
+        let partial = expected_bbox("airplane", &plane)
+            .expect("the optional key may be absent")
+            .expect("airplane is a known kind");
+        let full = expected_bbox(
+            "airplane",
+            &serde_json::to_value(AirplaneParams::default()).expect("params json"),
+        )
+        .expect("complete")
+        .expect("known");
+        assert!(
+            (partial[1][0] - full[1][0]).abs() < 1e-12,
+            "the envelope must not shrink when an optional key is left out: {} vs {}",
+            partial[1][0],
+            full[1][0]
+        );
+
+        // An unknown kind has no envelope, and that is not an error.
+        assert!(expected_bbox("submarine", &serde_json::json!({}))
+            .expect("unknown kind is allowed")
+            .is_none());
     }
 
     #[test]
@@ -2020,6 +2161,24 @@ mod tests {
             "gear_nose_strut", "gear_main_wheel_left",
         ] {
             assert!(names.contains(&need), "missing part {need}; have {names:?}");
+        }
+        // Tricycle balance: the solid-volume centre of mass (equal-density
+        // volume centroid) must sit ahead of the main-gear axle, else the
+        // nose gear carries no load. Main-axle x comes from the wheel bbox.
+        {
+            let main = parts.iter().find(|p| p.name == "gear_main_wheel_left").unwrap();
+            let main_x = 0.5 * (main.mesh.report.bbox_min_m[0] + main.mesh.report.bbox_max_m[0]);
+            let (mut vol, mut mx) = (0.0f64, 0.0f64);
+            for p in &parts {
+                let v = p.mesh.report.volume_m3;
+                vol += v;
+                mx += v * p.mesh.report.center_of_mass_m[0];
+            }
+            let cg_x = mx / vol;
+            assert!(
+                cg_x < main_x,
+                "solid-volume CG x={cg_x:.3} must stay ahead of main gear x={main_x:.3}"
+            );
         }
         for p in &parts {
             assert!(p.mesh.report.watertight, "{} not watertight: {:?}", p.name, p.mesh.report.errors);
@@ -2274,7 +2433,9 @@ mod tests {
         let drone = DroneParams::default();
         let parts = build_drone(&drone).unwrap();
         let p = serde_json::to_value(&drone).unwrap();
-        let expected = expected_bbox("drone", &p).expect("drone box");
+        let expected = expected_bbox("drone", &p)
+            .expect("a complete drone parameter block has an envelope")
+            .expect("drone is a known kind");
         let diff = bbox_difference_m(&parts, Some(expected)).expect("difference");
         for (axis, d) in diff.iter().enumerate() {
             assert!(
@@ -2293,7 +2454,9 @@ mod tests {
         let plane = AirplaneParams::default();
         let parts = build_airplane(&plane).unwrap();
         let p = serde_json::to_value(&plane).unwrap();
-        let expected = expected_bbox("airplane", &p).expect("airplane box");
+        let expected = expected_bbox("airplane", &p)
+            .expect("a complete airplane parameter block has an envelope")
+            .expect("airplane is a known kind");
         let diff = bbox_difference_m(&parts, Some(expected)).expect("difference");
         let detail: Vec<String> = parts
             .iter()
@@ -2322,15 +2485,16 @@ mod tests {
 
     #[test]
     fn glb_and_stl_output_round_trip() {
-        let parts = build_drone(&DroneParams::default()).unwrap();
+        let params = DroneParams::default();
+        let parts = build_drone(&params).unwrap();
         let dir = std::env::temp_dir().join("blackbird_vehicle_test_out");
         let _ = std::fs::remove_dir_all(&dir);
+        // The whole parameter block, because the envelope check refuses a
+        // partial one rather than returning an unchecked build.
+        let params_json = serde_json::to_value(&params).unwrap();
         let report = write_vehicle_output(
             "drone",
-            &serde_json::json!({
-                "arm_span_m": 0.34, "rotor_radius_m": 0.127,
-                "body_length_m": 0.30, "body_radius_m": 0.055
-            }),
+            &params_json,
             &parts,
             &dir,
             &|name| match name {
