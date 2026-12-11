@@ -98,6 +98,154 @@ fn sandbox_rejects_unexposed_std_fs_at_admission() {
 }
 
 #[test]
+fn sandbox_blocks_raw_stdout_so_json_stays_parseable() {
+    // stdout belongs to the JSON contract; scripts log through `log::info`/`log::warn`.
+    for src in [
+        r#"pub fn main() { std::io::println("hijack") }"#,
+        r#"pub fn main() { std::io::print("hijack") }"#,
+        r#"pub fn main() { std::io::dbg("hijack") }"#,
+    ] {
+        let err = check_script(src).expect_err("raw stdout must fail admission check");
+        assert!(matches!(err, ScriptError::AdmissionFailed(_)), "{err:?}");
+    }
+    // `log::info` is the supported path and is captured, not printed.
+    let out = run_script(
+        r#"pub fn main() { log::info("captured"); 7 }"#,
+        None,
+        &default_cfg(),
+    )
+    .expect("log::info must work");
+    assert_eq!(out.return_value, 7);
+    assert_eq!(out.logs, vec!["INFO: captured".to_string()]);
+}
+
+#[test]
+fn rune_heap_memory_limit_is_enforced() {
+    // 100_000 i64 values (0.8 MB) against a 64 KiB Rune-heap cap.
+    let grow = r#"
+        pub fn main() {
+            let v = [];
+            let i = 0;
+            while i < 100_000 {
+                v.push(i);
+                i += 1;
+            }
+            v.len()
+        }
+    "#;
+    let cfg = ScriptConfig {
+        memory_limit_bytes: 64 * 1024,
+        wall_clock_timeout_ms: 10_000,
+        ..default_cfg()
+    };
+    let err = run_script(grow, None, &cfg).expect_err("memory limit must stop the allocation");
+    match err {
+        ScriptError::BudgetExceeded { limit_kind, .. } => {
+            assert_eq!(limit_kind, "memory_limit_bytes");
+        }
+        other => panic!("expected a memory budget error, got {other:?}"),
+    }
+    // The same script fits inside the default 16 MiB budget.
+    let cfg = ScriptConfig {
+        wall_clock_timeout_ms: 30_000,
+        ..default_cfg()
+    };
+    let out = run_script(grow, None, &cfg).expect("default budget must admit 0.8 MB");
+    assert_eq!(out.return_value, 100_000);
+}
+
+#[test]
+fn cancelled_run_releases_its_results() {
+    let src = r#"
+        pub fn main() {
+            let sc = scene::load("cases/naca0012_re1e6/case.blackbird.json");
+            let id = run::submit(sc);
+            let cancelled = run::cancel(id);
+            let st = run::status(id);
+            log::info(`cancelled=${cancelled}, status=${st}`);
+            run::results(id)
+        }
+    "#;
+    let err = run_script(src, None, &default_cfg())
+        .expect_err("results of a cancelled run must not be returned");
+    assert!(
+        err.to_string().contains("cancelled"),
+        "error should say the run was cancelled: {err}"
+    );
+}
+
+#[test]
+fn weather_never_invents_numbers() {
+    // An empty data dir with no frozen record: either a live import succeeds, or the call fails
+    // loudly. What it must never do is return fabricated surface state.
+    let scratch = std::env::temp_dir().join(format!(
+        "bb-script-weather-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let host = blackbird_script::host::ScriptHostState::new(
+        ScriptConfig {
+            project_root: scratch.clone(),
+            ..Default::default()
+        },
+        "0".repeat(64),
+        None,
+    );
+    match host.frozen_weather(-33.8688, -151.2093, "2026-12-11T00:00:00Z") {
+        Ok(v) => {
+            let source = v["provenance"]["source"].as_str().unwrap_or("");
+            assert!(
+                !source.contains("offline-isa-fallback"),
+                "fabricated provenance must not be produced, got '{source}'"
+            );
+            assert_eq!(v["requested_time_iso"], "2026-12-11T00:00:00Z");
+        }
+        Err(e) => assert!(
+            e.contains("does not fabricate weather"),
+            "offline failure must name the fix, got: {e}"
+        ),
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn sandbox_rejects_symlinked_path_escape() {
+    // A link inside the project tree that points outside it must not be readable.
+    let root = std::env::temp_dir().join(format!("bb-script-link-{}", std::process::id()));
+    let outside = std::env::temp_dir().join(format!("bb-script-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.json"), "{}").unwrap();
+
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, root.join("link")).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&outside, root.join("link")).is_ok();
+
+    if linked {
+        let host = blackbird_script::host::ScriptHostState::new(
+            ScriptConfig {
+                project_root: root.clone(),
+                ..Default::default()
+            },
+            "0".repeat(64),
+            None,
+        );
+        let err = host
+            .resolve_scoped_path("link/secret.json")
+            .expect_err("symlink escape must be rejected");
+        assert!(err.contains("escapes project directory"), "{err}");
+    } else {
+        // No symlink privilege (Windows without developer mode): nothing to assert.
+        eprintln!("symlink creation not permitted on this host; escape test skipped");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn sandbox_rejects_path_escape() {
     let escape = r#"
         pub fn main() {
