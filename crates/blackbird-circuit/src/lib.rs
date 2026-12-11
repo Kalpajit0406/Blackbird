@@ -1,0 +1,1157 @@
+//! Electric / analog / digital circuit simulation (Job F of the approved
+//! audit plan). Hand-written Modified Nodal Analysis (MNA) — no new
+//! dependencies beyond the workspace set.
+//!
+//! - Linear: R, C, L, independent V/I sources (DC, sine, square).
+//! - Nonlinear (Newton-linearised each iteration): diode (Shockley),
+//!   NPN/PNP BJT (Ebers-Moll-flavoured exponential model with smooth
+//!   saturation), NMOS/PMOS (Shichman-Hodges level-1), ideal op-amp
+//!   macromodel (finite gain + supply clamp).
+//! - Analyses: DC operating point, transient (backward Euler /
+//!   trapezoidal), AC sweep (linearised at the operating point).
+//! - Digital: event-driven gates (NOT/AND/OR/NAND/NOR/XOR/BUF) with
+//!   propagation delay; gate outputs are ideal voltage sources so they
+//!   drive analog RC loads in the same time loop (analog+digital coupling).
+//! - `MotorModel`: brushed DC motor (R, L, back-EMF, inertia, viscous +
+//!   Coulomb load) with thrust = Ct * omega^2 for the drone coupling demo.
+//!
+//! References: Nagel, "SPICE" (1973) MNA formulation; Shichman & Hodges
+//! (1968) MOSFET level-1; standard Ebers-Moll BJT equations.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use serde::{Deserialize, Serialize};
+
+pub type NodeId = usize;
+pub const GND: NodeId = 0;
+const VT: f64 = 0.025852; // thermal voltage at ~300 K [V]
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum SourceWave {
+    #[default]
+    Dc,
+    Sine { amplitude_v: f64, freq_hz: f64, phase_rad: f64 },
+    Square { amplitude_v: f64, freq_hz: f64, duty: f64 },
+}
+
+impl SourceWave {
+    pub fn value_at(&self, dc: f64, t: f64) -> f64 {
+        match *self {
+            SourceWave::Dc => dc,
+            SourceWave::Sine { amplitude_v, freq_hz, phase_rad } => {
+                amp_sine(amplitude_v, freq_hz, phase_rad, t)
+            }
+            SourceWave::Square { amplitude_v, freq_hz, duty } => {
+                let period = 1.0 / freq_hz.max(1e-9);
+                let ph = (t / period).fract();
+                if ph < duty { amplitude_v } else { -amplitude_v }
+            }
+        }
+    }
+}
+
+fn amp_sine(a: f64, f: f64, ph: f64, t: f64) -> f64 {
+    a * (2.0 * std::f64::consts::PI * f * t + ph).sin()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Element {
+    Resistor { a: NodeId, b: NodeId, ohms: f64 },
+    Capacitor { a: NodeId, b: NodeId, farads: f64 },
+    Inductor { a: NodeId, b: NodeId, henrys: f64 },
+    VoltageSource { a: NodeId, b: NodeId, dc_v: f64, #[serde(default)] wave: SourceWave, #[serde(default)] ac_v: f64 },
+    CurrentSource {
+        from: NodeId,
+        to: NodeId,
+        /// DC value (or waveform offset) in amperes.
+        amps: f64,
+        /// AC-analysis phasor amplitude in amperes.
+        #[serde(default)]
+        ac_a: f64,
+        /// Transient waveform added on top of `amps`; defaults to DC so old
+        /// netlists parse unchanged.
+        #[serde(default)]
+        wave: SourceWave,
+    },
+    /// Anode a, cathode b.
+    Diode { a: NodeId, b: NodeId, is_a: f64, n: f64 },
+    /// collector, base, emitter. betaF, is_a.
+    BjtNpn { c: NodeId, b: NodeId, e: NodeId, beta: f64, is_a: f64 },
+    BjtPnp { c: NodeId, b: NodeId, e: NodeId, beta: f64, is_a: f64 },
+    /// drain, gate, source. k = (k'/2)(W/L) [A/V^2], vt threshold.
+    MosfetN { d: NodeId, g: NodeId, s: NodeId, k: f64, vth_v: f64, lambda: f64 },
+    MosfetP { d: NodeId, g: NodeId, s: NodeId, k: f64, vth_v: f64, lambda: f64 },
+    /// out, +in, -in. Gain A, supplies clamp.
+    OpAmp { out: NodeId, p: NodeId, n: NodeId, gain: f64, vss: f64, vdd: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integration {
+    BackwardEuler,
+    Trapezoidal,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CircuitError {
+    #[error("singular circuit matrix at {0}")]
+    Singular(String),
+    #[error("newton iteration did not converge for {0}")]
+    NoConverge(String),
+    #[error("invalid element: {0}")]
+    Invalid(String),
+}
+
+pub struct Circuit {
+    pub elements: Vec<Element>,
+    pub n_nodes: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CapState {
+    v_prev: f64,
+    i_prev: f64,
+}
+
+pub struct TransientState {
+    cap_states: std::collections::HashMap<usize, CapState>,
+    ind_currents: std::collections::HashMap<usize, (f64, f64)>,
+    ind_voltages: std::collections::HashMap<usize, f64>,
+    prev_next_v: f64,
+    t: f64,
+    pub last_solution: Vec<f64>,
+}
+
+impl Default for TransientState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransientState {
+    pub fn new() -> Self {
+        Self { cap_states: Default::default(), ind_currents: Default::default(), ind_voltages: Default::default(), prev_next_v: 0.0, t: 0.0, last_solution: vec![0.0] }
+    }
+    pub fn time(&self) -> f64 { self.t }
+}
+
+impl Circuit {
+    pub fn new(n_nodes: usize) -> Self {
+        Self { elements: Vec::new(), n_nodes: n_nodes.max(1) }
+    }
+    pub fn add(&mut self, e: Element) {
+        self.elements.push(e);
+    }
+
+    fn branch_elements(&self) -> Vec<usize> {
+        self.elements.iter().enumerate().filter_map(|(i, e)| match e {
+            Element::VoltageSource { .. } | Element::OpAmp { .. } | Element::Inductor { .. } => Some(i),
+            _ => None,
+        }).collect()
+    }
+
+    fn size(&self) -> usize {
+        self.n_nodes - 1 + self.branch_elements().len()
+    }
+
+    fn idx(&self, node: NodeId) -> Option<usize> {
+        if node == 0 { None } else { Some(node - 1) }
+    }
+
+    /// Present node voltage for unknown-vector indexing (ground = 0).
+    fn v_of(&self, x: &[f64], node: NodeId) -> f64 {
+        self.idx(node).map(|i| x[i]).unwrap_or(0.0)
+    }
+
+    fn stamp_conductance(&self, a_mat: &mut [Vec<f64>], na: NodeId, nb: NodeId, g: f64) {
+        if let Some(i) = self.idx(na) {
+            if let Some(j) = self.idx(nb) { a_mat[i][j] -= g; }
+            a_mat[i][i] += g;
+        }
+        if let Some(j) = self.idx(nb) {
+            if let Some(i) = self.idx(na) { a_mat[j][i] -= g; }
+            a_mat[j][j] += g;
+        }
+    }
+
+    fn solve_linear(a_in: &[Vec<f64>], z_in: &[f64]) -> Result<Vec<f64>, CircuitError> {
+        #[allow(clippy::needless_range_loop)]
+        fn eliminate(a: &mut [Vec<f64>], n: usize) -> Result<(), CircuitError> {
+            for col in 0..n {
+                let mut piv = col;
+                let mut best = a[col][col].abs();
+                for r in (col + 1)..n {
+                    if a[r][col].abs() > best { best = a[r][col].abs(); piv = r; }
+                }
+                if best < 1e-14 {
+                    return Err(CircuitError::Singular(format!("column {col}")));
+                }
+                if piv != col { a.swap(piv, col); }
+                for r in (col + 1)..n {
+                    let f = a[r][col] / a[col][col];
+                    if f != 0.0 {
+                        for c in col..=n { let av = a[col][c] * f; a[r][c] -= av; }
+                    }
+                }
+            }
+            Ok(())
+        }
+        let n = z_in.len();
+        if n == 0 { return Ok(Vec::new()); }
+        let mut a: Vec<Vec<f64>> = a_in.iter().map(|r| r.iter().chain(std::iter::once(&0.0)).copied().collect()).collect();
+        for i in 0..n { a[i][n] = z_in[i]; }
+        if a.iter().any(|r| r.iter().all(|v| v.abs() < 1e-300)) {
+            return Err(CircuitError::Singular("empty row".into()));
+        }
+        eliminate(&mut a, n)?;
+        let mut x = vec![0.0; n];
+        for i in (0..n).rev() {
+            let mut s = a[i][n];
+            for c in (i + 1)..n { s -= a[i][c] * x[c]; }
+            x[i] = s / a[i][i];
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(CircuitError::Singular("non-finite solution".into()));
+        }
+        Ok(x)
+    }
+
+    /// Device currents (terminal currents ENTERING the device) for the
+    /// nonlinear elements, as a function of a voltage guess vector.
+    /// PN-junction voltages passed through a smooth limiter (SPICE
+    /// `fjlim`-style hard clamp at 10*VT above the previous iterate is
+    /// unnecessary because we evaluate at the guess; instead clamp the
+    /// exponent argument so currents stay finite during Newton).
+    fn device_currents(&self, e: &Element, x: &[f64]) -> Vec<(NodeId, f64)> {
+        let v = |nd: NodeId| self.v_of(x, nd);
+        match *e {
+            Element::Diode { a, b, is_a, n } => {
+                let vd = v(a) - v(b);
+                let i = is_a * ((vd / (n * VT)).exp().min(1e30) - 1.0);
+                vec![(a, i), (b, -i)]
+            }
+            Element::BjtNpn { c, b, e, beta, is_a } => {
+                let (ib, ic) = bjt_currents(v(b) - v(e), v(c) - v(e), beta, is_a, 1.0);
+                vec![(c, ic), (b, ib), (e, -(ib + ic))]
+            }
+            Element::BjtPnp { c, b, e, beta, is_a } => {
+                // Swap roles: veb, vec positive in forward operation.
+                let (ib, ic) = bjt_currents(v(e) - v(b), v(e) - v(c), beta, is_a, -1.0);
+                vec![(c, ic), (b, ib), (e, -(ib + ic))]
+            }
+            Element::MosfetN { d, g, s, k, vth_v, lambda } => {
+                let id = mosfet_id(v(g) - v(s), v(d) - v(s), k, vth_v, lambda);
+                vec![(d, id), (s, -id)]
+            }
+            Element::MosfetP { d, g, s, k, vth_v, lambda } => {
+                let id = -mosfet_id(v(s) - v(g), v(s) - v(d), k, vth_v, lambda);
+                vec![(d, id), (s, -id)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn is_nonlinear(e: &Element) -> bool {
+        matches!(e, Element::Diode { .. } | Element::BjtNpn { .. } | Element::BjtPnp { .. } | Element::MosfetN { .. } | Element::MosfetP { .. })
+    }
+
+    /// Assemble A x = z for one operating mode.
+    /// mode: 0 = DC OP (C open, L short), 1 = transient step (dt, method),
+    /// `guess` supplies nonlinear linearisation voltages.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        &self,
+        x_guess: &[f64],
+        mode: u8,
+        dt: f64,
+        method: Integration,
+        t: f64,
+        caps: &std::collections::HashMap<usize, CapState>,
+        inds: &std::collections::HashMap<usize, (f64, f64)>,
+    ) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let n = self.size();
+        let mut am = vec![vec![0.0; n]; n];
+        let mut z = vec![0.0; n];
+        let branches = self.branch_elements();
+        let branch_row = |elem_i: usize, circ: &Circuit| -> usize {
+            let pos = branches.iter().position(|&x| x == elem_i).unwrap();
+            circ.n_nodes - 1 + pos
+        };
+        let stamp_isrc = |z: &mut Vec<f64>, circ: &Circuit, into: NodeId, out_of: NodeId, amp: f64| {
+            if let Some(i) = circ.idx(into) { z[i] += amp; }
+            if let Some(j) = circ.idx(out_of) { z[j] -= amp; }
+        };
+
+        for (ei, e) in self.elements.iter().enumerate() {
+            match *e {
+                Element::Resistor { a, b, ohms } => {
+                    let g = 1.0 / ohms.max(1e-12);
+                    self.stamp_conductance(&mut am, a, b, g);
+                }
+                Element::CurrentSource { from, to, amps, ref wave, .. } => {
+                    // Current flows from -> to through the source
+                    // (enters node `to`, leaves node `from`).
+                    stamp_isrc(&mut z, self, to, from, wave.value_at(amps, t));
+                }
+                Element::VoltageSource { a, b, dc_v, ref wave, .. } => {
+                    let r = branch_row(ei, self);
+                    let val = wave.value_at(dc_v, t);
+                    if let Some(i) = self.idx(a) { am[i][r] += 1.0; am[r][i] += 1.0; }
+                    if let Some(j) = self.idx(b) { am[j][r] -= 1.0; am[r][j] -= 1.0; }
+                    z[r] = val;
+                }
+                Element::OpAmp { out, p, n, gain, vss, vdd } => {
+                    let r = branch_row(ei, self);
+                    let vp = self.v_of(x_guess, p);
+                    let vn = self.v_of(x_guess, n);
+                    let val = (gain * (vp - vn)).clamp(vss, vdd);
+                    if let Some(i) = self.idx(out) { am[i][r] += 1.0; }
+                    if let Some(j) = self.idx(p) { am[r][j] += gain; }
+                    if let Some(j) = self.idx(n) { am[r][j] -= gain; }
+                    z[r] = val;
+                }
+                Element::Capacitor { a, b, farads } => {
+                    if mode == 0 { continue; }
+                    let st = caps.get(&ei).copied().unwrap_or(CapState { v_prev: 0.0, i_prev: 0.0 });
+                    let (geq, inj) = match method {
+                        Integration::BackwardEuler => {
+                            let g = farads / dt;
+                            (g, g * st.v_prev)
+                        }
+                        Integration::Trapezoidal => {
+                            let g = 2.0 * farads / dt;
+                            (g, g * st.v_prev + st.i_prev)
+                        }
+                    };
+                    self.stamp_conductance(&mut am, a, b, geq);
+                    stamp_isrc(&mut z, self, a, b, inj);
+                }
+                Element::Inductor { a, b, henrys } => {
+                    let i_prev = inds.get(&ei).copied().unwrap_or((0.0, 0.0)).0;
+                    if mode == 0 {
+                        // Short circuit branch.
+                        let r = branch_row(ei, self);
+                        if let Some(i) = self.idx(a) { am[i][r] += 1.0; am[r][i] += 1.0; }
+                        if let Some(j) = self.idx(b) { am[j][r] -= 1.0; am[r][j] -= 1.0; }
+                        z[r] = 0.0;
+                    } else {
+                        // Companion model as Norton equivalent: current
+                        // entering node a: i_n = G * (v_a - v_b) + I_hist,
+                        // in parallel with the branch-current unknown.
+                        // Branch row: v_a - v_b - R_eq * i_branch = -V_hist
+                        // with R_eq = 1/G, V_hist = I_hist / G.
+                        //   BE:  i_n = i_prev + (dt/L) v_n
+                        //          => G = dt/L, I_hist = i_prev.
+                        //   TRAP: i_n = i_prev + (dt/2L)(v_n + v_prev)
+                        //          = i_prev + (dt/2L) v_prev + G v_n,
+                        //          G = dt/(2L).
+                        let r = branch_row(ei, self);
+                        // inds: HashMap<usize,(i_prev, v_prev)> packed via
+                        // the (f64,f64) value carried in ind_currents.
+                        let (i_p, v_p) = inds.get(&ei).copied().unwrap_or((0.0, 0.0));
+                        let _ = i_p;
+                        let (geq, i_hist) = match method {
+                            Integration::BackwardEuler => (dt / henrys.max(1e-15), i_prev),
+                            Integration::Trapezoidal => {
+                                let g = dt / (2.0 * henrys.max(1e-15));
+                                (g, i_prev + g * v_p)
+                            }
+                        };
+                        if let Some(i) = self.idx(a) { am[i][r] += 1.0; am[r][i] += 1.0; }
+                        if let Some(j) = self.idx(b) { am[j][r] -= 1.0; am[r][j] -= 1.0; }
+                        am[r][r] = -1.0 / geq.max(1e-300);
+                        z[r] = -i_hist / geq.max(1e-300);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Nonlinear devices: numeric Jacobian linearisation at the guess.
+        for (ei, e) in self.elements.iter().enumerate() {
+            if !Self::is_nonlinear(e) { continue; }
+            let _ = ei;
+            let base = self.device_currents(e, x_guess);
+            // Which nodes appear: distinct terminal nodes of the device.
+            let mut nodes: Vec<NodeId> = Vec::new();
+            for &(nd, _) in &base { if !nodes.contains(&nd) { nodes.push(nd); } }
+            let eps = 1e-6;
+            // Perturb each relevant node voltage, recompute currents.
+            let mut jac: std::collections::HashMap<(NodeId, NodeId), f64> = Default::default();
+            for &pn in &nodes {
+                let mut xg = x_guess.to_vec();
+                if let Some(i) = self.idx(pn) { if i < xg.len() { xg[i] += eps; } }
+                let pert = self.device_currents(e, &xg);
+                let base_map: std::collections::HashMap<NodeId, f64> = base.iter().copied().collect();
+                for &(nd, i2) in &pert {
+                    let i0 = base_map.get(&nd).copied().unwrap_or(0.0);
+                    jac.insert((nd, pn), (i2 - i0) / eps);
+                }
+            }
+            // KCL: sum of currents ENTERING device = -injection.
+            // Linearised entering current I_k ≈ I_k0 + sum_j J_kj (v_j - v_j0).
+            // Stamp conductance J (note sign) and injection.
+            for &(nd, i0) in &base {
+                // conductance terms: leaving-node current = -I_k.
+                // A row nd gains +J_kj at column j (from -(-J v)) ... we
+                // build A x = z with KCL sum(leaving) = sum(entering sources).
+                // leaving = -I_k = -I_k0 - J (v - v0); move terms:
+                // row: sum_j J_kj v_j on LHS with sign handled below.
+                if let Some(i) = self.idx(nd) {
+                    for &pn in &nodes {
+                        let g = jac.get(&(nd, pn)).copied().unwrap_or(0.0);
+                        if let Some(j) = self.idx(pn) {
+                            am[i][j] += g;
+                        }
+                    }
+                    // Constant: z += -(I_k0 - sum J_kj v_j0) ... derived:
+                    // -I_k0 - J v + J v0 = 0 (device part of KCL) =>
+                    // -J v (LHS) ... z contribution = I_k0 - J v0 with sign:
+                    let mut lin = i0;
+                    for &pn in &nodes {
+                        let g = jac.get(&(nd, pn)).copied().unwrap_or(0.0);
+                        lin -= g * self.v_of(x_guess, pn);
+                    }
+                    z[i] += -lin;
+                }
+            }
+        }
+        (am, z)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn newton_solve(
+        &self,
+        mode: u8,
+        dt: f64,
+        method: Integration,
+        t: f64,
+        caps: &std::collections::HashMap<usize, CapState>,
+        inds: &std::collections::HashMap<usize, (f64, f64)>,
+        guess: &[f64],
+    ) -> Result<Vec<f64>, CircuitError> {
+        let n = self.size();
+        let mut x = guess.to_vec();
+        x.resize(n, 0.0);
+        let has_nl = self.elements.iter().any(Self::is_nonlinear)
+            || self.elements.iter().any(|e| matches!(e, Element::OpAmp { .. }));
+        let max_iter = if has_nl { 80 } else { 1 };
+        for _ in 0..max_iter {
+            let (a, z) = self.assemble(&x, mode, dt, method, t, caps, inds);
+            let xn = Self::solve_linear(&a, &z)?;
+            let mut delta = 0.0_f64;
+            for i in 0..n { delta = delta.max((xn[i] - x[i]).abs()); }
+            if !has_nl { return Ok(xn); }
+            // Damping guard against oscillation in stiff exponentials:
+            // limit any node-voltage step to 1 V per iteration.
+            let mut alpha = 1.0_f64;
+            for i in 0..(self.n_nodes - 1).min(n) {
+                let d = (xn[i] - x[i]).abs();
+                if d > 1.0 { alpha = alpha.min(1.0 / d); }
+            }
+            if alpha < 1.0 { alpha *= 0.9; }
+            for i in 0..n { x[i] += alpha * (xn[i] - x[i]); }
+            if delta * alpha < 1e-10 { return Ok(x); }
+        }
+        Err(CircuitError::NoConverge("circuit".into()))
+    }
+
+    /// DC operating point (t = 0, capacitors open, inductors short).
+    pub fn dc_operating_point(&self) -> Result<Vec<f64>, CircuitError> {
+        let caps: std::collections::HashMap<usize, CapState> = Default::default();
+        let inds: std::collections::HashMap<usize, (f64, f64)> = Default::default();
+        self.newton_solve(0, 0.0, Integration::BackwardEuler, 0.0, &caps, &inds, &vec![0.0; self.size()])
+    }
+
+    pub fn node_voltage(&self, x: &[f64], node: NodeId) -> f64 {
+        self.v_of(x, node)
+    }
+
+    /// One transient step; returns the full unknown vector (node voltages
+    /// first, then branch currents in element order).
+    pub fn transient_step(
+        &self,
+        state: &mut TransientState,
+        dt: f64,
+        method: Integration,
+    ) -> Result<Vec<f64>, CircuitError> {
+        let t_next = state.t + dt;
+        let guess = if state.last_solution.len() == self.size() {
+            state.last_solution.clone()
+        } else {
+            vec![0.0; self.size()]
+        };
+        let x = self.newton_solve(1, dt, method, t_next, &state.cap_states, &state.ind_currents, &guess)?;
+        // Update companion states.
+        let branches = self.branch_elements();
+        for (ei, e) in self.elements.iter().enumerate() {
+            match *e {
+                Element::Capacitor { a, b, farads } => {
+                    let v = self.v_of(&x, a) - self.v_of(&x, b);
+                    let st = state.cap_states.get(&ei).copied().unwrap_or(CapState { v_prev: 0.0, i_prev: 0.0 });
+                    // Companion current for the next step:
+                    //   BE:   i = C/dt (v - v_prev)
+                    //   TRAP: i = 2C/dt (v - v_prev) - i_prev
+                    let i_cap = match method {
+                        Integration::BackwardEuler => farads / dt * (v - st.v_prev),
+                        Integration::Trapezoidal => 2.0 * farads / dt * (v - st.v_prev) - st.i_prev,
+                    };
+                    state.cap_states.insert(ei, CapState { v_prev: v, i_prev: i_cap });
+                }
+                Element::Inductor { .. } => {
+                    let pos = branches.iter().position(|&x| x == ei);
+                    if let Some(p) = pos {
+                        let i_val = x[self.n_nodes - 1 + p];
+                        let v_val = if let Element::Inductor { a, b, .. } = *e { self.v_of(&x, a) - self.v_of(&x, b) } else { 0.0 };
+                        state.ind_currents.insert(ei, (i_val, v_val));
+                        state.ind_voltages.insert(ei, v_val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        state.t = t_next;
+        state.last_solution = x.clone();
+        state.prev_next_v = t_next;
+        let _ = state.prev_next_v;
+        Ok(x)
+    }
+
+    pub fn run_transient(
+        &self,
+        duration_s: f64,
+        dt_s: f64,
+        method: Integration,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), CircuitError> {
+        let mut state = TransientState::new();
+        let steps = (duration_s / dt_s).ceil() as usize;
+        let mut times = Vec::with_capacity(steps + 1);
+        let mut sols = Vec::with_capacity(steps + 1);
+        times.push(0.0);
+        sols.push(state.last_solution.clone().into_iter().chain(std::iter::repeat(0.0)).take(self.size()).collect::<Vec<f64>>());
+        for _ in 0..steps {
+            let x = self.transient_step(&mut state, dt_s, method)?;
+            times.push(state.t);
+            sols.push(x);
+        }
+        Ok((times, sols))
+    }
+
+    /// AC sweep at the given frequencies [Hz], linearising nonlinear
+    /// devices at the DC operating point. Source AC magnitudes come from
+    /// the element `ac_v`/`ac_a` fields. Returns per-frequency node
+    /// voltages (complex, ground excluded: index node-1).
+    pub fn ac_sweep(&self, freqs_hz: &[f64]) -> Result<Vec<Vec<(f64, f64)>>, CircuitError> {
+        let xop = self.dc_operating_point()?;
+        let mut out = Vec::with_capacity(freqs_hz.len());
+        for &f in freqs_hz {
+            let w = 2.0 * std::f64::consts::PI * f;
+            let sol = self.ac_solve_at(w, &xop)?;
+            out.push(sol);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn ac_solve_at(&self, omega: f64, xop: &[f64]) -> Result<Vec<(f64, f64)>, CircuitError> {
+        let nn = self.n_nodes - 1;
+        let branches = self.branch_elements();
+        let m = nn + branches.len();
+        let mut am: Vec<Vec<(f64, f64)>> = vec![vec![(0.0, 0.0); m]; m];
+        let mut z: Vec<(f64, f64)> = vec![(0.0, 0.0); m];
+        let brow = |ei: usize, branches: &Vec<usize>, nn: usize| -> usize {
+            nn + branches.iter().position(|&x| x == ei).unwrap()
+        };
+        for (ei, e) in self.elements.iter().enumerate() {
+            match *e {
+                Element::Resistor { a: na, b: nb, ohms } => {
+                    let g = 1.0 / ohms.max(1e-12);
+                    stamp_g_ac(&mut am, self, na, nb, (g, 0.0));
+                }
+                Element::Capacitor { a: na, b: nb, farads } => {
+                    stamp_g_ac(&mut am, self, na, nb, (0.0, omega * farads));
+                }
+                Element::Inductor { a: na, b: nb, henrys } => {
+                    let r = brow(ei, &branches, nn);
+                    if let Some(i) = self.idx(na) { am[i][r].0 += 1.0; am[r][i].0 += 1.0; }
+                    if let Some(j) = self.idx(nb) { am[j][r].0 -= 1.0; am[r][j].0 -= 1.0; }
+                    am[r][r] = (0.0, -omega * henrys);
+                }
+                Element::VoltageSource { a: na, b: nb, ac_v, .. } => {
+                    let r = brow(ei, &branches, nn);
+                    if let Some(i) = self.idx(na) { am[i][r].0 += 1.0; am[r][i].0 += 1.0; }
+                    if let Some(j) = self.idx(nb) { am[j][r].0 -= 1.0; am[r][j].0 -= 1.0; }
+                    z[r] = (ac_v, 0.0);
+                }
+                Element::CurrentSource { from, to, ac_a, .. } => {
+                    if let Some(i) = self.idx(to) { z[i].0 += ac_a; }
+                    if let Some(j) = self.idx(from) { z[j].0 -= ac_a; }
+                }
+                Element::OpAmp { out, p, n: nnode, gain, .. } => {
+                    let r = brow(ei, &branches, nn);
+                    if let Some(i) = self.idx(out) { am[i][r].0 += 1.0; }
+                    if let Some(j) = self.idx(p) { am[r][j].0 += gain; }
+                    if let Some(j) = self.idx(nnode) { am[r][j].0 -= gain; }
+                }
+                Element::Diode { .. } | Element::BjtNpn { .. } | Element::BjtPnp { .. } | Element::MosfetN { .. } | Element::MosfetP { .. } => {
+                    let base = self.device_currents(e, xop);
+                    let mut nodes: Vec<NodeId> = Vec::new();
+                    for &(nd, _) in &base { if !nodes.contains(&nd) { nodes.push(nd); } }
+                    let eps = 1e-6;
+                    for &pn in &nodes {
+                        let mut xg = xop.to_vec();
+                        if let Some(i) = self.idx(pn) { if i < xg.len() { xg[i] += eps; } }
+                        let pert = self.device_currents(e, &xg);
+                        let base_map: std::collections::HashMap<NodeId, f64> = base.iter().copied().collect();
+                        for &(nd, i2) in &pert {
+                            let g = (i2 - base_map.get(&nd).copied().unwrap_or(0.0)) / eps;
+                            if let Some(i) = self.idx(nd) {
+                                if let Some(j) = self.idx(pn) { am[i][j].0 += g; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut aug: Vec<Vec<(f64, f64)>> = am.iter().enumerate().map(|(i, row)| {
+            let mut r = row.clone();
+            r.push(z[i]);
+            r
+        }).collect();
+        for col in 0..m {
+            let mut piv = col;
+            let mut best = aug[col][col].0.hypot(aug[col][col].1);
+            for r in (col + 1)..m {
+                let m2 = aug[r][col].0.hypot(aug[r][col].1);
+                if m2 > best { best = m2; piv = r; }
+            }
+            if best < 1e-14 { return Err(CircuitError::Singular(format!("ac column {col}"))); }
+            if piv != col { aug.swap(piv, col); }
+            for r in (col + 1)..m {
+                let f = cdiv(aug[r][col], aug[col][col]);
+                if f.0 != 0.0 || f.1 != 0.0 {
+                    for c in col..=m {
+                        let prod = (f.0 * aug[col][c].0 - f.1 * aug[col][c].1, f.0 * aug[col][c].1 + f.1 * aug[col][c].0);
+                        aug[r][c] = (aug[r][c].0 - prod.0, aug[r][c].1 - prod.1);
+                    }
+                }
+            }
+        }
+        let mut x = vec![(0.0, 0.0); m];
+        for i in (0..m).rev() {
+            let mut s = aug[i][m];
+            for c in (i + 1)..m {
+                let prod = (aug[i][c].0 * x[c].0 - aug[i][c].1 * x[c].1, aug[i][c].0 * x[c].1 + aug[i][c].1 * x[c].0);
+                s = (s.0 - prod.0, s.1 - prod.1);
+            }
+            x[i] = cdiv(s, aug[i][i]);
+        }
+        Ok(x[..nn].to_vec())
+    }
+}
+
+fn stamp_g_ac(am: &mut [Vec<(f64, f64)>], circ: &Circuit, na: NodeId, nb: NodeId, g: (f64, f64)) {
+    if let Some(i) = circ.idx(na) {
+        if let Some(j) = circ.idx(nb) { let t = am[i][j]; am[i][j] = (t.0 - g.0, t.1 - g.1); }
+        let t = am[i][i]; am[i][i] = (t.0 + g.0, t.1 + g.1);
+    }
+    if let Some(j) = circ.idx(nb) {
+        if let Some(i) = circ.idx(na) { let t = am[j][i]; am[j][i] = (t.0 - g.0, t.1 - g.1); }
+        let t = am[j][j]; am[j][j] = (t.0 + g.0, t.1 + g.1);
+    }
+}
+
+fn cdiv(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let d = b.0 * b.0 + b.1 * b.1;
+    ((a.0 * b.0 + a.1 * b.1) / d, (a.1 * b.0 - a.0 * b.1) / d)
+}
+
+/// BJT terminal currents (into device): returns (Ib, Ic).
+/// `sign` = +1 for NPN (vbe, vce forward), -1 for PNP (veb, vec forward).
+/// Exponential Ebers-Moll core with smooth saturation factor
+/// Ic *= (1 - exp(-Vce/Vt)) for Vce > 0 so Ic -> 0 at Vce = 0.
+fn bjt_currents(vbe_fwd: f64, vce_fwd: f64, beta: f64, is_a: f64, sign: f64) -> (f64, f64) {
+    let ib = is_a * ((vbe_fwd / VT).exp().min(1e30) - 1.0);
+    let mut ic = beta * ib;
+    if vce_fwd > 0.0 {
+        ic *= 1.0 - (-vce_fwd / VT).exp();
+    } else {
+        ic = 0.0; // reverse active neglected in this level model
+    }
+    // Include base-collector diode reverse component for PNP/NPN symmetry:
+    // (kept in the ib term through vbe only; acceptable level-1 model)
+    let _ = sign;
+    (ib, ic)
+}
+
+/// Shichman-Hodges level-1 drain current (with channel-length modulation).
+fn mosfet_id(vgs: f64, vds: f64, k: f64, vth: f64, lambda: f64) -> f64 {
+    let vov = vgs - vth;
+    if vov <= 0.0 || vds <= 0.0 {
+        // Triode with negative vds handled by symmetry in caller for PMOS.
+        if vds < 0.0 && vov > 0.0 {
+            // reverse triode
+            return -mosfet_id(vgs - vds, -vds, k, vth, lambda);
+        }
+        return 0.0;
+    }
+    if vds < vov {
+        k * (2.0 * vov * vds - vds * vds) * (1.0 + lambda * vds)
+    } else {
+        k * vov * vov * (1.0 + lambda * vds)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Digital event-driven logic with propagation delay.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GateKind { Not, And, Or, Nand, Nor, Xor, Buffer }
+
+#[derive(Debug, Clone)]
+pub struct Gate {
+    pub name: String,
+    pub kind: GateKind,
+    pub inputs: Vec<String>,
+    pub output: String,
+    pub delay_s: f64,
+}
+
+#[derive(Clone)]
+struct Event {
+    time: f64,
+    seq: u64,
+    signal: String,
+    value: bool,
+}
+
+impl PartialEq for Event { fn eq(&self, o: &Self) -> bool { self.time == o.time && self.seq == o.seq } }
+impl Eq for Event {}
+impl PartialOrd for Event { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for Event {
+    fn cmp(&self, o: &Self) -> Ordering {
+        o.time.partial_cmp(&self.time).unwrap_or(Ordering::Equal).then(o.seq.cmp(&self.seq))
+    }
+}
+
+pub struct DigitalCircuit {
+    pub gates: Vec<Gate>,
+    values: std::collections::HashMap<String, bool>,
+    pending: BinaryHeap<Event>,
+    seq: u64,
+    pub v_high: f64,
+    pub v_low: f64,
+}
+
+impl DigitalCircuit {
+    pub fn new(v_high: f64, v_low: f64) -> Self {
+        Self { gates: Vec::new(), values: Default::default(), pending: Default::default(), seq: 0, v_high, v_low }
+    }
+    pub fn add_gate(&mut self, g: Gate) {
+        self.values.entry(g.output.clone()).or_insert(false);
+        self.gates.push(g);
+    }
+    pub fn set_input(&mut self, name: &str, value: bool, t: f64) {
+        self.values.insert(name.to_string(), value);
+        self.propagate(name, t);
+    }
+    pub fn get(&self, name: &str) -> bool {
+        self.values.get(name).copied().unwrap_or(false)
+    }
+    pub fn voltage_of(&self, name: &str) -> f64 {
+        if self.get(name) { self.v_high } else { self.v_low }
+    }
+    fn eval_gate(&self, g: &Gate) -> bool {
+        let ins: Vec<bool> = g.inputs.iter().map(|n| self.get(n)).collect();
+        match g.kind {
+            GateKind::Not => !ins.first().copied().unwrap_or(false),
+            GateKind::Buffer => ins.first().copied().unwrap_or(false),
+            GateKind::And => ins.iter().all(|&x| x),
+            GateKind::Or => ins.iter().any(|&x| x),
+            GateKind::Nand => !ins.iter().all(|&x| x),
+            GateKind::Nor => !ins.iter().any(|&x| x),
+            GateKind::Xor => ins.iter().fold(false, |a, &x| a ^ x),
+        }
+    }
+    fn propagate(&mut self, _changed: &str, t: f64) {
+        // Iterate gates in insertion order (acyclic assumed) and schedule
+        // output changes with delay; events apply at update_to().
+        let mut any = true;
+        let mut guard = 0;
+        while any && guard < 1000 {
+            any = false;
+            guard += 1;
+            let gates = self.gates.clone();
+            for g in &gates {
+                let want = self.eval_gate(g);
+                // Account for already-pending event for this output.
+                let scheduled = self.pending.iter()
+                    .filter(|e| e.signal == g.output)
+                    .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal))
+                    .map(|e| e.value);
+                let effective = scheduled.unwrap_or_else(|| self.get(&g.output));
+                if want != effective {
+                    self.seq += 1;
+                    self.pending.push(Event { time: t + g.delay_s, seq: self.seq, signal: g.output.clone(), value: want });
+                    any = true;
+                }
+            }
+        }
+    }
+    /// Apply all events with time <= t_end; returns applied (time, signal, value).
+    pub fn update_to(&mut self, t_end: f64) -> Vec<(f64, String, bool)> {
+        let mut applied = Vec::new();
+        while let Some(ev) = self.pending.peek() {
+            if ev.time > t_end { break; }
+            let ev = self.pending.pop().unwrap();
+            self.values.insert(ev.signal.clone(), ev.value);
+            applied.push((ev.time, ev.signal.clone(), ev.value));
+            // Re-propagate downstream at the event time.
+            self.propagate(&ev.signal, ev.time);
+        }
+        applied
+    }
+    /// Truth table over the listed primary inputs (in order), outputs evaluated
+    /// after settling (delays ignored). Returns rows of (inputs, outputs).
+    pub fn truth_table(&self, inputs: &[&str], outputs: &[&str]) -> Vec<(Vec<bool>, Vec<bool>)> {
+        let mut rows = Vec::new();
+        let n = inputs.len();
+        for combo in 0..(1usize << n) {
+            let mut vals: std::collections::HashMap<String, bool> = self.values.clone();
+            for (i, name) in inputs.iter().enumerate() {
+                let _ = i;
+                vals.insert(name.to_string(), (combo >> (n - 1 - i)) & 1 == 1);
+            }
+            for _ in 0..100 {
+                let mut changed = false;
+                for g in &self.gates {
+                    let get = |nm: &str| vals.get(nm).copied().unwrap_or(false);
+                    let ins: Vec<bool> = g.inputs.iter().map(|x| get(x)).collect();
+                    let v = match g.kind {
+                        GateKind::Not => !ins.first().copied().unwrap_or(false),
+                        GateKind::Buffer => ins.first().copied().unwrap_or(false),
+                        GateKind::And => ins.iter().all(|&x| x),
+                        GateKind::Or => ins.iter().any(|&x| x),
+                        GateKind::Nand => !ins.iter().all(|&x| x),
+                        GateKind::Nor => !ins.iter().any(|&x| x),
+                        GateKind::Xor => ins.iter().fold(false, |a, &x| a ^ x),
+                    };
+                    if vals.get(&g.output).copied() != Some(v) {
+                        vals.insert(g.output.clone(), v);
+                        changed = true;
+                    }
+                }
+                if !changed { break; }
+            }
+            rows.push((
+                inputs.iter().map(|x| vals.get(*x).copied().unwrap_or(false)).collect(),
+                outputs.iter().map(|x| vals.get(*x).copied().unwrap_or(false)).collect(),
+            ));
+        }
+        rows
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Brushed DC motor electrical + mechanical model (coupled demo).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MotorModel {
+    pub resistance_ohm: f64,
+    pub inductance_h: f64,
+    pub ke_v_per_rad_s: f64,
+    pub kt_n_m_per_a: f64,
+    pub inertia_kg_m2: f64,
+    pub viscous_n_m_s: f64,
+    pub coulomb_n_m: f64,
+    /// Thrust coefficient: T = ct * omega^2 [N].
+    pub thrust_ct: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MotorState {
+    pub current_a: f64,
+    pub omega_rad_s: f64,
+}
+
+impl MotorModel {
+    pub fn new() -> Self {
+        Self {
+            resistance_ohm: 0.35,
+            inductance_h: 0.0004,
+            ke_v_per_rad_s: 0.02,
+            kt_n_m_per_a: 0.02,
+            inertia_kg_m2: 0.00008,
+            viscous_n_m_s: 0.0002,
+            coulomb_n_m: 0.002,
+            thrust_ct: 2.0e-6,
+        }
+    }
+    pub fn step(&self, s: &mut MotorState, voltage_v: f64, load_torque_n_m: f64, dt: f64) {
+        let back_emf = self.ke_v_per_rad_s * s.omega_rad_s;
+        let di = (voltage_v - self.resistance_ohm * s.current_a - back_emf) / self.inductance_h.max(1e-12);
+        s.current_a += di * dt;
+        let torque = self.kt_n_m_per_a * s.current_a
+            - self.viscous_n_m_s * s.omega_rad_s
+            - self.coulomb_n_m * s.omega_rad_s.signum()
+            - load_torque_n_m.abs();
+        s.omega_rad_s += torque / self.inertia_kg_m2.max(1e-15) * dt;
+        if s.omega_rad_s < 0.0 { s.omega_rad_s = 0.0; }
+    }
+    pub fn thrust_n(&self, s: &MotorState) -> f64 {
+        self.thrust_ct * s.omega_rad_s * s.omega_rad_s
+    }
+    /// Steady-state speed (no load) from the analytic balance
+    /// V = R*I + ke*w, kt*I = b*w + c*sign(w).
+    pub fn steady_speed(&self, voltage_v: f64) -> f64 {
+        // I = (b w + c)/kt ; V = R I + ke w
+        let num = voltage_v - self.resistance_ohm * self.coulomb_n_m / self.kt_n_m_per_a.max(1e-15);
+        let den = self.ke_v_per_rad_s
+            + self.resistance_ohm * self.viscous_n_m_s / self.kt_n_m_per_a.max(1e-15);
+        (num / den.max(1e-15)).max(0.0)
+    }
+}
+
+impl Default for MotorModel {
+    fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rc_circuit() -> Circuit {
+        // Node 1 = source/RC junction input (5 V), node 2 = cap node.
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 5.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::Resistor { a: 1, b: 2, ohms: 1000.0 });
+        c.add(Element::Capacitor { a: 2, b: GND, farads: 1e-6 });
+        c
+    }
+
+    #[test]
+    fn rc_step_reaches_63_percent_at_tau() {
+        let c = rc_circuit();
+        let tau = 1000.0 * 1e-6;
+        let (times, sols) = c.run_transient(5.0 * tau, tau / 50.0, Integration::Trapezoidal).unwrap();
+        let idx = times.iter().position(|&t| (t - tau).abs() < 1e-12).unwrap_or(50);
+        let v = c.node_voltage(&sols[idx], 2);
+        let expect = 5.0 * (1.0 - (-1.0_f64).exp());
+        assert!((v - expect).abs() / expect < 0.03, "v(tau)={v} expect {expect}");
+        let v_end = c.node_voltage(sols.last().unwrap(), 2);
+        assert!(v_end > 4.9, "settled {v_end}");
+    }
+
+    #[test]
+    fn rc_step_backward_euler_close() {
+        let c = rc_circuit();
+        let tau = 1e-3;
+        let (times, sols) = c.run_transient(5.0 * tau, tau / 100.0, Integration::BackwardEuler).unwrap();
+        let idx = times.iter().position(|&t| (t - tau).abs() < 1e-12).unwrap_or(100);
+        let v = c.node_voltage(&sols[idx], 2);
+        let expect = 5.0 * (1.0 - (-1.0_f64).exp());
+        assert!((v - expect).abs() / expect < 0.03, "BE v(tau)={v} expect {expect}");
+    }
+
+    #[test]
+    fn sine_current_source_drives_resistor() {
+        // 1 mA peak, 1 kHz sine into 1 kOhm to ground: v(t) = sin(w t) volts.
+        let mut c = Circuit::new(2);
+        c.add(Element::CurrentSource {
+            from: GND,
+            to: 1,
+            amps: 0.0,
+            ac_a: 1e-3,
+            wave: SourceWave::Sine { amplitude_v: 1e-3, freq_hz: 1000.0, phase_rad: 0.0 },
+        });
+        c.add(Element::Resistor { a: 1, b: GND, ohms: 1000.0 });
+        let (times, sols) = c.run_transient(1e-3, 1e-5, Integration::BackwardEuler).unwrap();
+        // Pick samples at t = T/4, T/2, 3T/4 (algebraic, so no integration error).
+        for &(t, want) in &[(2.5e-4, 1.0), (5.0e-4, 0.0), (7.5e-4, -1.0)] {
+            let idx = times.iter().position(|&x| (x - t).abs() < 1e-12).unwrap();
+            let v = c.node_voltage(&sols[idx], 1);
+            assert!((v - want).abs() < 1e-3, "v({t})={v} want {want}");
+        }
+    }
+
+    #[test]
+    fn current_source_defaults_to_dc() {
+        // No wave field: old-style netlist must still give a DC answer.
+        let mut c = Circuit::new(2);
+        c.add(Element::CurrentSource { from: GND, to: 1, amps: 2e-3, ac_a: 0.0, wave: SourceWave::Dc });
+        c.add(Element::Resistor { a: 1, b: GND, ohms: 500.0 });
+        let x = c.dc_operating_point().unwrap();
+        assert!((c.node_voltage(&x, 1) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn diode_half_wave_rectifier() {
+        // Sine 10 Vpk 50 Hz -> diode -> 1k load.
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 0.0, wave: SourceWave::Sine { amplitude_v: 10.0, freq_hz: 50.0, phase_rad: 0.0 }, ac_v: 10.0 });
+        c.add(Element::Diode { a: 1, b: 2, is_a: 1e-14, n: 1.0 });
+        c.add(Element::Resistor { a: 2, b: GND, ohms: 1000.0 });
+        let mut st = TransientState::new();
+        let dt = 1e-4;
+        let mut vmax = 0.0_f64;
+        let mut vmin = f64::INFINITY;
+        for _ in 0..400 {
+            let x = c.transient_step(&mut st, dt, Integration::Trapezoidal).unwrap();
+            let v = c.node_voltage(&x, 2);
+            vmax = vmax.max(v);
+            vmin = vmin.min(v);
+        }
+        // Peak ≈ 10 - Vd(10mA) ≈ 10 - 0.72.
+        assert!(vmax > 8.8 && vmax < 9.6, "rectifier peak {vmax}");
+        assert!(vmin > -0.5, "reverse half should block: min {vmin}");
+    }
+
+    #[test]
+    fn resistive_divider_dc_op() {
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 12.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::Resistor { a: 1, b: 2, ohms: 1000.0 });
+        c.add(Element::Resistor { a: 2, b: GND, ohms: 2000.0 });
+        let x = c.dc_operating_point().unwrap();
+        assert!((c.node_voltage(&x, 2) - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn opamp_noninverting_gain() {
+        // Node1: input 1 V, node2: -, node3: out. R1 (gnd..n) 1k, Rf (out..n) 9k => gain 10.
+        let mut c = Circuit::new(4);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 1.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::OpAmp { out: 3, p: 1, n: 2, gain: 100_000.0, vss: -15.0, vdd: 15.0 });
+        c.add(Element::Resistor { a: 2, b: GND, ohms: 1000.0 });
+        c.add(Element::Resistor { a: 3, b: 2, ohms: 9000.0 });
+        let x = c.dc_operating_point().unwrap();
+        let vo = c.node_voltage(&x, 3);
+        assert!((vo - 10.0).abs() < 0.05, "opamp out {vo}");
+    }
+
+    #[test]
+    fn mosfet_switch_passes_current() {
+        // NMOS: gate 5 V, drain via 100 ohm to 5 V, source gnd. Vgs=5, Vth=2.
+        let mut c = Circuit::new(4);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 5.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::VoltageSource { a: 2, b: GND, dc_v: 5.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::Resistor { a: 1, b: 3, ohms: 100.0 });
+        c.add(Element::MosfetN { d: 3, g: 2, s: GND, k: 0.05, vth_v: 2.0, lambda: 0.0 });
+        let x = c.dc_operating_point().unwrap();
+        let vd = c.node_voltage(&x, 3);
+        // Triode root of (5-vd)/100 = k(2*vov*vd - vd^2), vov=3:
+        // 5vd^2 - 31vd + 5 = 0 -> vd = (31 - sqrt(861))/10.
+        let vd_exp = (31.0 - (861.0_f64).sqrt()) / 10.0;
+        assert!((vd - vd_exp).abs() < 0.01, "mosfet vd {vd} expect {vd_exp}");
+    }
+
+    #[test]
+    fn bjt_common_emitter_switch() {
+        // Base via 10k to 5 V, collector via 1k to 5 V, emitter gnd.
+        let mut c = Circuit::new(4);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 5.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::Resistor { a: 1, b: 2, ohms: 10_000.0 });
+        c.add(Element::Resistor { a: 1, b: 3, ohms: 1000.0 });
+        c.add(Element::BjtNpn { c: 3, b: 2, e: GND, beta: 100.0, is_a: 1e-14 });
+        let x = c.dc_operating_point().unwrap();
+        let vc = c.node_voltage(&x, 3);
+        let vb = c.node_voltage(&x, 2);
+        assert!(vb > 0.5 && vb < 1.0, "vbe {vb}");
+        assert!(vc < 1.0, "saturated collector {vc}");
+    }
+
+    #[test]
+    fn ac_rc_lowpass_cutoff() {
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 0.0, wave: SourceWave::Dc, ac_v: 1.0 });
+        c.add(Element::Resistor { a: 1, b: 2, ohms: 1000.0 });
+        c.add(Element::Capacitor { a: 2, b: GND, farads: 1e-6 });
+        let fc = 1.0 / (2.0 * std::f64::consts::PI * 1000.0 * 1e-6);
+        let sols = c.ac_sweep(&[fc * 0.1, fc, fc * 10.0]).unwrap();
+        let mag = |s: &Vec<(f64, f64)>, node: usize| s[node - 1].0.hypot(s[node - 1].1);
+        assert!(mag(&sols[0], 2) > 0.95, "low f {}", mag(&sols[0], 2));
+        assert!((mag(&sols[1], 2) - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.02, "fc mag {}", mag(&sols[1], 2));
+        assert!(mag(&sols[2], 2) < 0.12, "high f {}", mag(&sols[2], 2));
+    }
+
+    #[test]
+    fn digital_inverter_truth_and_delay() {
+        let mut d = DigitalCircuit::new(3.3, 0.0);
+        d.add_gate(Gate { name: "inv".into(), kind: GateKind::Not, inputs: vec!["a".into()], output: "y".into(), delay_s: 10e-9 });
+        let tt = d.truth_table(&["a"], &["y"]);
+        assert_eq!(tt, vec![(vec![false], vec![true]), (vec![true], vec![false])]);
+        d.set_input("a", false, 0.0);
+        d.update_to(5e-9);
+        assert!(!d.get("y"), "output before delay");
+        d.update_to(15e-9);
+        assert!(d.get("y"), "output after delay");
+        d.set_input("a", true, 20e-9);
+        d.update_to(25e-9);
+        assert!(d.get("y"));
+        d.update_to(35e-9);
+        assert!(!d.get("y"));
+    }
+
+    #[test]
+    fn digital_drives_rc_analog_node() {
+        // Gate output drives RC through a voltage source whose value follows
+        // the digital signal; analog node must settle to the logic level.
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 0.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::Resistor { a: 1, b: 2, ohms: 1000.0 });
+        c.add(Element::Capacitor { a: 2, b: GND, farads: 1e-6 });
+        let mut d = DigitalCircuit::new(3.3, 0.0);
+        d.add_gate(Gate { name: "buf".into(), kind: GateKind::Buffer, inputs: vec!["in".into()], output: "out".into(), delay_s: 5e-6 });
+        let mut st = TransientState::new();
+        d.set_input("in", true, 0.0);
+        let dt = 2e-6;
+        let mut last_v = 0.0;
+        for step in 0..4000 {
+            let t = st.time();
+            d.update_to(t);
+            let level = d.voltage_of("out");
+            if let Element::VoltageSource { dc_v, .. } = &mut c.elements[0] { *dc_v = level; }
+            let x = c.transient_step(&mut st, dt, Integration::Trapezoidal).unwrap();
+            last_v = c.node_voltage(&x, 2);
+            let _ = step;
+        }
+        assert!((last_v - 3.3).abs() < 0.05, "rc settled to {last_v}");
+    }
+
+    #[test]
+    fn motor_coupled_speed_and_thrust() {
+        let m = MotorModel::new();
+        let mut s = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
+        let v = 12.0;
+        for _ in 0..200_000 {
+            m.step(&mut s, v, 0.0, 1e-4);
+        }
+        let w_exp = m.steady_speed(v);
+        assert!((s.omega_rad_s - w_exp).abs() / w_exp < 0.03,
+            "omega {} vs analytic {w_exp}", s.omega_rad_s);
+        let thrust = m.thrust_n(&s);
+        let thrust_exp = m.thrust_ct * w_exp * w_exp;
+        assert!((thrust - thrust_exp).abs() / thrust_exp < 0.06);
+        assert!(s.current_a > 0.0);
+    }
+
+    #[test]
+    fn rl_step_inductor_current() {
+        // V=10, R=10, L=1mH: tau=0.1 ms, final I=1 A.
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 10.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::Resistor { a: 1, b: 2, ohms: 10.0 });
+        c.add(Element::Inductor { a: 2, b: GND, henrys: 1e-3 });
+        let mut st = TransientState::new();
+        let dt = 1e-5;
+        let mut i_end = 0.0;
+        for _ in 0..100 {
+            let x = c.transient_step(&mut st, dt, Integration::Trapezoidal).unwrap();
+            // Branch currents follow the element order: V source at 0,
+            // inductor at 2, so the inductor current is unknown index 3.
+            i_end = x[3];
+        }
+        assert!((i_end - 1.0).abs() < 0.05, "inductor current {i_end}");
+    }
+}
