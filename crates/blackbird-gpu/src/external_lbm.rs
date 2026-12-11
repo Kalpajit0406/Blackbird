@@ -1575,7 +1575,7 @@ mod tests {
                 gpu.min_rho.is_none() && gpu.max_speed.is_none(),
                 "the GPU path cannot measure density and must not claim it"
             );
-            let rel = (gpu.cd - cpu.cd).abs() / cpu.cd.max(1e-6);
+            let rel = (gpu.cd - cpu.cd).abs() / cpu.cd.max(1e-6); // floor: test-only relative error; cpu.cd is asserted finite and positive above
             assert!(
                 rel < 0.03,
                 "cpu cd {:.4} vs gpu cd {:.4} ({:.1}% apart)",
