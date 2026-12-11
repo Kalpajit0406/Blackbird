@@ -37,7 +37,8 @@ use blackbird_ui::gizmo::{
     projected_axis_ends,
 };
 use blackbird_ui::mesh_field::{
-    ColorMap, DisplaySnapshot, PickHit, PickQuantity, ScalarRange, WingDisplay, build_display_snapshot,
+    ColorMap, DisplaySnapshot, PickHit, PickQuantity, ScalarRange,
+    build_display_snapshot_with_terrain,
     DEFAULT_DISPLACEMENT_EXAGGERATION, build_live_snapshot, build_triangle_mesh_snapshot,
     colour_bar_ticks, map_scalar, pick_mesh,
 };
@@ -347,14 +348,19 @@ fn first_flight_scene() -> CaseScene {
         .expect("first-flight template must parse")
 }
 
-/// Span and panel count for the 2D-to-3D wing display.
+/// The planform the 2D-to-3D wing display should draw.
 ///
 /// A panel or VLM run solves a section, and the view extrudes that section
-/// across a span so the pressure field can be seen in 3D. The span used to be
-/// a hardcoded 2 m over 12 panels whichever scene was open, which drew a wing
-/// that was not the model. When the scene carries an aircraft assembly, its
-/// wing numbers are used; a scene with no assembly says so in the view note.
-fn display_wing_size(scene: &CaseScene) -> (f32, usize) {
+/// across a span so the pressure field can be seen in 3D. The span used to be a
+/// hardcoded 2 m over 12 panels whichever scene was open, and the chord was
+/// always 1 m, so a trainer with a 10 m span, a 1.5 m root and a 1.0 m tip came
+/// out as a 2 m constant-chord slab. Every number now comes from the assembly
+/// when the scene has one, from the solver block when it has none, and a scene
+/// with neither says so in the view note.
+fn display_wing(
+    scene: &CaseScene,
+    colormap: ColorMap,
+) -> (blackbird_ui::mesh_field::WingDisplay, Option<String>) {
     /// Panels for a span: one per `DISPLAY_SPAN_SEGMENT_M`, within the mesher's
     /// range. A solver panel count is the wrong number here — the trainer's
     /// 9 VLM panels across 10 m rendered as nine 1.1 m strips.
@@ -364,17 +370,211 @@ fn display_wing_size(scene: &CaseScene) -> (f32, usize) {
     }
     if let Some(ac) = &scene.aircraft {
         if let Some(wing) = ac.first_wing() {
-            if let blackbird_core::aircraft::ComponentParams::Wing { span_m, .. } = &wing.params
+            if let blackbird_core::aircraft::ComponentParams::Wing {
+                span_m,
+                root_chord_m,
+                tip_chord_m,
+                sweep_deg,
+                dihedral_deg,
+                ..
+            } = &wing.params
             {
-                if span_m.is_finite() && *span_m > 0.0 {
-                    let span = *span_m as f32;
-                    return (span, panels_for(span));
+                let display = blackbird_ui::mesh_field::WingDisplay::tapered(
+                    *span_m as f32,
+                    panels_for(*span_m as f32),
+                    *root_chord_m as f32,
+                    *tip_chord_m as f32,
+                    colormap,
+                )
+                // Sweep and dihedral are part of the planform the assembly
+                // names. Drawing them keeps the view from showing an
+                // unswept flat wing for a swept, raised one.
+                .with_angles(*sweep_deg as f32, *dihedral_deg as f32);
+                if display.planform_is_usable() {
+                    return (display, None);
                 }
+                // The assembly parsed, so its numbers should be usable. If they
+                // are not, the run itself will refuse them; say the view is a
+                // stand-in so the drawing is not mistaken for the model.
+                return (
+                    blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap),
+                    Some(format!(
+                        "Wing planform is not usable (span {span_m} m, root chord \
+                         {root_chord_m} m, tip chord {tip_chord_m} m); the view shows a 2 m \
+                         rectangular section instead."
+                    )),
+                );
             }
         }
     }
-    // No assembly: a 2 m section is a display aid, labelled as one below.
-    (2.0, panels_for(2.0))
+    // No assembly, but the solver block may still name a wing: a `vlm` or
+    // `propwash` case states span, chords and (now) sweep and dihedral. Those are
+    // the numbers `scene_run` puts on the lattice, so they are the numbers the
+    // view must draw.
+    let (inline_wing, _angles) = match &scene.solver {
+        blackbird_core::SolverChoice::Vlm { wing }
+        | blackbird_core::SolverChoice::Propwash { wing, .. } => (Some(wing), ()),
+        _ => (None, ()),
+    };
+    if let Some(w) = inline_wing {
+        let display = blackbird_ui::mesh_field::WingDisplay::tapered(
+            w.span_m as f32,
+            panels_for(w.span_m as f32),
+            w.root_chord_m as f32,
+            w.tip_chord_m as f32,
+            colormap,
+        )
+        .with_angles(w.sweep_deg as f32, w.dihedral_deg as f32);
+        if display.planform_is_usable() {
+            return (display, None);
+        }
+        return (
+            blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap),
+            Some(format!(
+                "Wing planform is not usable (span {} m, root chord {} m, tip chord {} m); \
+                 the view shows a 2 m rectangular section instead.",
+                w.span_m, w.root_chord_m, w.tip_chord_m
+            )),
+        );
+    }
+    // No wing anywhere: a 2 m section is a display aid, labelled as one below.
+    (
+        blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap),
+        None,
+    )
+}
+
+/// The view draws the numbers the solver integrates.
+///
+/// `display_wing` is the one place a scene's planform becomes display geometry.
+/// It used to draw a 2 m unit-chord slab for every case and, later, a correct
+/// span with the wrong chords; both were wings nobody had asked for. These gates
+/// hold the two ends together: the scene's span and chords, and the sweep and
+/// dihedral `scene_run` puts on the station lattice.
+#[cfg(test)]
+mod display_wing_tests {
+    use super::*;
+
+    fn vlm_scene(wing: &str) -> CaseScene {
+        let json = format!(
+            r#"{{"schema_version":"0.1.0","case_name":"draw",
+                "operating_point":{{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0}},
+                "solver":{{"kind":"vlm","wing":{{"span_m":10.0,"root_chord_m":1.5,
+                  "tip_chord_m":1.0,"n_span":8,"n_chord":2{wing}}}}}}}"#
+        );
+        CaseScene::from_json_str(&json).expect("valid scene")
+    }
+
+    #[test]
+    fn the_view_draws_the_scene_span_chords_and_angles() {
+        let scene = vlm_scene(r#","sweep_deg":25.0,"dihedral_deg":7.0"#);
+        let (wing, note) = display_wing(&scene, ColorMap::Viridis);
+        assert!(note.is_none(), "a usable scene must not carry a note: {note:?}");
+        assert!((wing.span_m - 10.0).abs() < 1e-6);
+        assert!((wing.root_chord_m - 1.5).abs() < 1e-6);
+        assert!((wing.tip_chord_m - 1.0).abs() < 1e-6);
+        assert!((wing.sweep_deg - 25.0).abs() < 1e-6);
+        assert!((wing.dihedral_deg - 7.0).abs() < 1e-6);
+        assert!(wing.planform_is_usable());
+
+        // No angles stated is the flat sheet, exactly: an older scene's view is
+        // unchanged, and no note is invented for it.
+        let straight = vlm_scene("");
+        let (flat, note) = display_wing(&straight, ColorMap::Viridis);
+        assert_eq!(flat.sweep_deg, 0.0);
+        assert_eq!(flat.dihedral_deg, 0.0);
+        assert!((flat.span_m - 10.0).abs() < 1e-6);
+        assert!(note.is_none());
+    }
+
+    /// A scene with no wing still gets the labelled 2 m aid, and a scene whose
+    /// wing cannot scale a section gets the aid *and* the reason.
+    #[test]
+    fn a_scene_without_a_usable_wing_says_so() {
+        let panel = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"p",
+                "airfoil":{"kind":"naca4","code":"0012"},
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0}}"#,
+        )
+        .expect("valid scene");
+        let (aid, note) = display_wing(&panel, ColorMap::Turbo);
+        assert!((aid.span_m - 2.0).abs() < 1e-6);
+        assert!(note.is_none(), "a panel case is a section, not a bad planform");
+
+        // Not JSON: a duplicate `tip_chord_m` key is the sort of thing a scene
+        // reader should not be handed. The struct is built and then edited, which
+        // is what a caller with a programmatic planform ends up doing.
+        let mut bad = vlm_scene("");
+        if let blackbird_core::SolverChoice::Vlm { wing } = &mut bad.solver {
+            wing.tip_chord_m = 0.0;
+        }
+        let (aid, note) = display_wing(&bad, ColorMap::Viridis);
+        assert!((aid.span_m - 2.0).abs() < 1e-6);
+        let text = note.expect("an unusable planform must report why");
+        assert!(
+            text.contains("tip chord 0") || text.contains("0 m"),
+            "the note must name the numbers: {text}"
+        );
+    }
+}
+
+/// Resolve a scene's ground description into a display terrain.
+///
+/// A case that names hills must be drawn on those hills, or the view is showing
+/// a different world from the one that was solved. `TerrainSpec::to_terrain` is
+/// the single authority for whether the numbers are a terrain at all, so an
+/// invalid spec is reported and the flat shadow-catcher quad is used *with the
+/// reason attached* rather than quietly substituting a plane that looks fine.
+/// The viewport light a scene asks for. A scene with no `lighting` block keeps
+/// the built-in light, so old scenes look the same.
+fn lighting_from_scene(scene: &CaseScene) -> Lighting {
+    let mut light = Lighting::default();
+    let Some(spec) = scene.lighting else {
+        return light;
+    };
+    if let Some(sun) = spec.sun {
+        light.sun_from_place = Some(sun);
+    }
+    if let Some(az) = spec.sun_azimuth_deg {
+        light.sun_azimuth_deg = az as f32;
+    }
+    if let Some(el) = spec.sun_elevation_deg {
+        light.sun_elevation_deg = el as f32;
+    }
+    light.cloud_cover = spec.cloud_cover as f32;
+    light.cloud_advection_m_s = if spec.cloud_advection_m_s > 0.0 {
+        spec.cloud_advection_m_s as f32
+    } else {
+        light.cloud_advection_m_s
+    };
+    light.cloud_wavelength_m = if spec.cloud_wavelength_m > 0.0 {
+        spec.cloud_wavelength_m as f32
+    } else {
+        light.cloud_wavelength_m
+    };
+    light.time_s = spec.time_s as f32;
+    light
+}
+
+fn scene_terrain(
+    scene: &CaseScene,
+) -> (
+    Option<blackbird_core::ground::Terrain>,
+    Option<String>,
+) {
+    let Some(spec) = scene.terrain.as_ref() else {
+        return (None, None);
+    };
+    match spec.to_terrain() {
+        Ok(t) => (Some(t), None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "Ground spec is invalid ({e}); the view shows a flat plane, not the terrain \
+                 the case names."
+            )),
+        ),
+    }
 }
 
 /// Builds the display mesh for the first-flight scene from its saved
@@ -385,14 +585,16 @@ fn display_wing_size(scene: &CaseScene) -> (f32, usize) {
 fn first_flight_snapshot(colormap: ColorMap) -> (Arc<DisplaySnapshot>, CaseScene, ScalarRange) {
     let scene = first_flight_scene();
     let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
-    let (span_m, panels) = display_wing_size(&scene);
-    let (snap, range) = build_display_snapshot(
+    let (wing, _planform_note) = display_wing(&scene, colormap);
+    let (terrain, _note) = scene_terrain(&scene);
+    let (snap, range) = build_display_snapshot_with_terrain(
         1,
         &foil,
         &[],
         scene.operating_point.angle_of_attack_deg,
         0.0,
-        WingDisplay::new(span_m, panels, colormap),
+        wing,
+        terrain.as_ref(),
     );
     (Arc::new(snap), scene, range)
 }
@@ -940,7 +1142,103 @@ impl BlackbirdApp {
         if let Some(path) = &run_path {
             app.open_run_file(path);
         }
+        // `--scene` only used to seed `scene_path`, which is consulted when a
+        // run is opened. Started with `--scene` alone, the window kept the
+        // first-flight demo, so a screenshot of it showed the wrong geometry.
+        if app.run.is_none() {
+            if let Some(path) = &scene_path {
+                app.open_scene_file(path);
+            }
+        }
         app
+    }
+
+    /// Shows a scene file in the viewport: the drawn wing, the terrain and the
+    /// planform note come from the scene itself. No solve is run.
+    fn open_scene_file(&mut self, path: &std::path::Path) {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.logs
+                    .push(format!("Could not read scene {}: {e}", path.display()));
+                return;
+            }
+        };
+        let scene = match CaseScene::from_json_str(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                self.logs
+                    .push(format!("Could not parse scene {}: {e}", path.display()));
+                return;
+            }
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let foil = match resolve_airfoil(&scene, dir) {
+            Ok(f) => f,
+            Err(e) => {
+                self.logs
+                    .push(format!("Scene {} has no resolvable airfoil: {e}", path.display()));
+                return;
+            }
+        };
+        self.run = None;
+        self.matched_scene = None;
+        self.run_xfoil_ref = None;
+        self.demo_scene = scene.clone();
+        self.lighting = lighting_from_scene(&scene);
+        self.snapshot_version += 1;
+        let alpha = scene.operating_point.angle_of_attack_deg;
+        let (wing, planform_note) = display_wing(&scene, self.colormap);
+        let (terrain, terrain_note) = scene_terrain(&scene);
+        let (snap, range) = build_display_snapshot_with_terrain(
+            self.snapshot_version,
+            &foil,
+            &[],
+            alpha,
+            0.0,
+            wing,
+            terrain.as_ref(),
+        );
+        let snap = Arc::new(snap);
+        self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+        self.snapshot = snap;
+        self.scalar_range = range;
+        self.geometry_is_demo = false;
+        for note in planform_note.into_iter().chain(terrain_note) {
+            self.logs.push(note);
+        }
+        // Item 2: the ground under the wing is not decoration. Print the slope
+        // the VLM will turn into station incidence, so the picture and the
+        // solver number can be read together.
+        if let Some(t) = &terrain {
+            let cell = t.extent_m / (t.nx.max(2) - 1) as f64;
+            let mut peak = 0.0_f64;
+            let mut ix = 0;
+            while ix < t.nx.saturating_sub(1) {
+                let x = -0.5 * t.extent_m + (ix as f64 + 0.5) * cell;
+                let mut iy = 0;
+                while iy < t.ny {
+                    let y = -0.5 * t.extent_m + (iy as f64 + 0.5) * cell;
+                    let slope = (t.height_at(x + cell, y) - t.height_at(x, y)) / cell;
+                    peak = peak.max(slope.abs());
+                    iy += 3;
+                }
+                ix += 3;
+            }
+            self.logs.push(format!(
+                "Terrain {}x{} over {:.0} m: peak |dh/dx| {peak:.4} = {:.2} deg of VLM station                  incidence (the slope the ground adds to the wing)",
+                t.nx,
+                t.ny,
+                t.extent_m,
+                peak.atan().to_degrees()
+            ));
+        }
+        self.logs.push(format!(
+            "Opened scene '{}' from {} ({}), drawn without a solve",
+            scene.case_name,
+            path.display(),
+            scene.solver.name()
+        ));
     }
 
     /// Opens a saved run file. On success the case tree, receipt,
@@ -1016,20 +1314,28 @@ impl BlackbirdApp {
                 if let Ok(foil) = resolve_airfoil(&scene, path.parent().unwrap_or(Path::new("."))) {
                     self.snapshot_version += 1;
                     let alpha = scene.operating_point.angle_of_attack_deg;
-                    let (span_m, panels) = display_wing_size(&scene);
-                    let (snap, range) = build_display_snapshot(
+                    let (wing, planform_note) = display_wing(&scene, self.colormap);
+                    let (terrain, terrain_note) = scene_terrain(&scene);
+                    let (snap, range) = build_display_snapshot_with_terrain(
                         self.snapshot_version,
                         &foil,
                         &[],
                         alpha,
                         0.0,
-                        WingDisplay::new(span_m, panels, self.colormap),
+                        wing,
+                        terrain.as_ref(),
                     );
                     let snap = Arc::new(snap);
                     self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
                     self.snapshot = snap;
                     self.scalar_range = range;
                     self.geometry_is_demo = false;
+                    if let Some(note) = planform_note {
+                        self.logs.push(note);
+                    }
+                    if let Some(note) = terrain_note {
+                        self.logs.push(note);
+                    }
                 }
                 self.apply_ui_state(&project.ui_state);
                 self.apply_test_groups(&project.settings.test_groups);
@@ -1428,14 +1734,16 @@ impl BlackbirdApp {
                             run.cp_surface.iter().map(|p| (p.x, p.cp)).collect();
                         let alpha = run.alpha_deg.unwrap_or(0.0);
                         let cl = run.receipt.headline_coefficients.cl;
-                        let (span_m, panels) = display_wing_size(&scene);
-                        let (snap, range) = build_display_snapshot(
+                        let (wing, planform_note) = display_wing(&scene, self.colormap);
+                        let (terrain, terrain_note) = scene_terrain(&scene);
+                        let (snap, range) = build_display_snapshot_with_terrain(
                             self.snapshot_version,
                             &foil,
                             &cp_pairs,
                             alpha,
                             cl,
-                            WingDisplay::new(span_m, panels, self.colormap),
+                            wing,
+                            terrain.as_ref(),
                         );
                         let snap = Arc::new(snap);
                         let n = run.cp_surface.len();
@@ -1443,7 +1751,7 @@ impl BlackbirdApp {
                         self.snapshot = snap;
                         self.scalar_range = range;
                         built_run_geometry = true;
-                        if n > 0 {
+                        let mut note = if n > 0 {
                             format!(
                                 "3D view shows this run: saved Cp ({n} points) on {} from the matched case.",
                                 foil.name
@@ -1453,7 +1761,16 @@ impl BlackbirdApp {
                                 "3D view shows {} from the matched case. This run saved no surface data.",
                                 foil.name
                             )
+                        };
+                        if let Some(planform) = planform_note {
+                            note.push(' ');
+                            note.push_str(&planform);
                         }
+                        if let Some(ground) = terrain_note {
+                            note.push(' ');
+                            note.push_str(&ground);
+                        }
+                        note
                     }
                     Err(reason) => format!("Could not load case geometry: {reason}"),
                 }
@@ -1858,6 +2175,11 @@ impl BlackbirdApp {
 impl eframe::App for BlackbirdApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let t0 = Instant::now();
+        // The cloud pattern is carried by the scene's wind. Advancing the scene
+        // clock every frame moves the shadow, so the sky is not frozen.
+        if self.lighting.cloud_cover > 0.0 {
+            self.lighting.time_s += (self.last_frame_ms as f32 / 1000.0).min(0.1);
+        }
         let ctx = ui.ctx().clone();
 
         // Top menu bar: Project open/save via a path text field
@@ -3350,8 +3672,10 @@ mod aircraft_geometry_tests {
             r#"{"schema_version":"0.1.0","case_name":"bare",
                 "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1e6}}"#,
         );
-        let (span, panels) = display_wing_size(&bare);
+        let (wing, note) = display_wing(&bare, ColorMap::Viridis);
+        let (span, panels) = (wing.span_m, wing.span_panels);
         assert!((span - 2.0).abs() < 1.0e-6, "span {span}");
+        assert!(note.is_none(), "a bare scene is the documented display aid");
         assert_eq!(
             panels,
             (2.0_f32 / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round() as usize
@@ -3367,8 +3691,13 @@ mod aircraft_geometry_tests {
                      "kind":"wing","span_m":16.0,"root_chord_m":1.5,"tip_chord_m":1.0,
                      "thickness_ratio":0.12,"span_stations":18,"chord_points":24}}]}}"#,
         );
-        let (span, panels) = display_wing_size(&with_wing);
+        let (wing, note) = display_wing(&with_wing, ColorMap::Viridis);
+        let (span, panels) = (wing.span_m, wing.span_panels);
         assert!((span - 16.0).abs() < 1.0e-6, "span {span}");
+        assert!(note.is_none(), "the assembly's own planform is usable");
+        // The chords come from the assembly, so the drawn sheet is the model.
+        assert!((wing.root_chord_m - 1.5).abs() < 1.0e-6, "root {}", wing.root_chord_m);
+        assert!((wing.tip_chord_m - 1.0).abs() < 1.0e-6, "tip {}", wing.tip_chord_m);
         assert_eq!(
             panels,
             (16.0_f32 / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round() as usize
@@ -3391,7 +3720,7 @@ mod aircraft_geometry_tests {
                          "kind":"wing","span_m":{span_m},"root_chord_m":1.5,"tip_chord_m":1.0,
                          "thickness_ratio":0.12,"span_stations":{stations},"chord_points":24}}}}]}}}}"#
             );
-            display_wing_size(&scene_with(&json)).1
+            display_wing(&scene_with(&json), ColorMap::Viridis).0.span_panels
         };
         let coarse_panels = make(9, 10.0);
         let fine_panels = make(80, 10.0);
@@ -3419,8 +3748,39 @@ mod aircraft_geometry_tests {
                      "kind":"wing","span_m":5000.0,"root_chord_m":1.0,"tip_chord_m":1.0,
                      "thickness_ratio":0.12,"span_stations":9,"chord_points":12}}]}}"#,
         );
-        let (_, panels) = display_wing_size(&scene);
+        let panels = display_wing(&scene, ColorMap::Viridis).0.span_panels;
         assert_eq!(panels, blackbird_ui::mesh_field::MAX_DISPLAY_SPAN_PANELS);
+    }
+
+    #[test]
+    fn sweep_and_dihedral_reach_the_display_sheet() {
+        // A swept, raised trainer: the display must draw both, because the view
+        // otherwise showed an unswept flat wing for the model the scene names.
+        let scene = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"swept",
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1e6},
+                "aircraft":{"name":"swept","components":[
+                  {"name":"main_wing","kind":"wing","params":{
+                     "kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,
+                     "sweep_deg":25.0,"dihedral_deg":5.0,
+                     "thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]}}"#,
+        );
+        let (wing, _) = display_wing(&scene, ColorMap::Viridis);
+        assert!((wing.sweep_deg - 25.0).abs() < 1.0e-5, "sweep {}", wing.sweep_deg);
+        assert!((wing.dihedral_deg - 5.0).abs() < 1.0e-5, "dihedral {}", wing.dihedral_deg);
+
+        // An older scene carries no angles, so it stays unswept and flat.
+        let old = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"old",
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1e6},
+                "aircraft":{"name":"old","components":[
+                  {"name":"main_wing","kind":"wing","params":{
+                     "kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,
+                     "thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]}}"#,
+        );
+        let (wing, _) = display_wing(&old, ColorMap::Viridis);
+        assert_eq!(wing.sweep_deg, 0.0);
+        assert_eq!(wing.dihedral_deg, 0.0);
     }
 }
 
