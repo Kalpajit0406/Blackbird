@@ -164,7 +164,7 @@ fn display_wing_params(p: &WingParams) -> (WingParams, String) {
     out.span_stations = span_stations;
     out.chord_points = chord_points;
     let note = format!(
-        "lofted at {span_stations} span stations and {chord_points} section points          (one station per {ASSEMBLY_SPAN_SEGMENT_M} m of span); the assembly declares          {} / {}. The declared span count is the VLM n_span, so it sets the solve, not          the body",
+        "lofted at {span_stations} span stations and {chord_points} section points (one station per {ASSEMBLY_SPAN_SEGMENT_M} m of span); the assembly declares {} / {}. The declared span count is the VLM n_span, so it sets the solve, not the body",
         p.span_stations, p.chord_points
     );
     (out, note)
@@ -172,12 +172,12 @@ fn display_wing_params(p: &WingParams) -> (WingParams, String) {
 
 fn display_fuselage_params(p: &FuselageParams) -> (FuselageParams, String) {
     let axial_stations = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
-    let radial_points = p.radial_points.max(ASSEMBLY_RADIAL_POINTS).min(ASSEMBLY_MAX_RADIAL);
+    let radial_points = p.radial_points.clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
     let mut out = p.clone();
     out.axial_stations = axial_stations;
     out.radial_points = radial_points;
     let note = format!(
-        "lofted at {axial_stations} axial stations and {radial_points} ring points          (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares          {} / {}",
+        "lofted at {axial_stations} axial stations and {radial_points} ring points (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares {} / {}",
         p.axial_stations, p.radial_points
     );
     (out, note)
@@ -185,12 +185,12 @@ fn display_fuselage_params(p: &FuselageParams) -> (FuselageParams, String) {
 
 fn display_nacelle_params(p: &NacelleParams) -> (NacelleParams, String) {
     let axial_stations = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
-    let radial_points = p.radial_points.max(ASSEMBLY_RADIAL_POINTS).min(ASSEMBLY_MAX_RADIAL);
+    let radial_points = p.radial_points.clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
     let mut out = p.clone();
     out.axial_stations = axial_stations;
     out.radial_points = radial_points;
     let note = format!(
-        "lofted at {axial_stations} axial stations per skin and {radial_points} ring points          (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares          {} / {}",
+        "lofted at {axial_stations} axial stations per skin and {radial_points} ring points (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares {} / {}",
         p.axial_stations, p.radial_points
     );
     (out, note)
@@ -615,7 +615,12 @@ mod tests {
                 serde_json::from_str(&validation_text).unwrap();
             assert_eq!(validation["watertight"].as_bool(), Some(true));
             assert_eq!(validation["valid_for_solver"].as_bool(), Some(true));
-            assert!(validation["volume_m3"].as_f64().unwrap_or(0.0) > 0.0);
+            let volume = validation["volume_m3"]
+                .as_f64()
+                .unwrap_or_else(|| {
+                    panic!("validation report for {} has no volume_m3", component.name)
+                });
+            assert!(volume > 0.0, "{} has zero volume", component.name);
             assert!(component.volume_m3 > 0.0);
         }
 
