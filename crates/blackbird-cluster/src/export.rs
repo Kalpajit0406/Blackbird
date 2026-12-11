@@ -15,23 +15,40 @@ pub const SU2_MESH_FILENAME: &str = "mesh.su2";
 /// Standard sea-level static temperature, used when the caller gives none.
 pub const SU2_DEFAULT_TEMPERATURE_K: f64 = 288.15;
 
-/// Writes an SU2 v7-style `.cfg` for a RANS case.
+/// Writes an SU2 v7-style `.cfg` for a RANS case at the ISA sea-level
+/// temperature ([`SU2_DEFAULT_TEMPERATURE_K`]).
 ///
 /// Inputs are validated: a non-finite Mach, Reynolds number or angle of
-/// attack, a negative Reynolds number, a Mach outside `[0, 1)`, or a
-/// non-positive freestream temperature is refused by name. A config full of
-/// `nan` would be accepted by SU2's parser and produce a meaningless run.
+/// attack, a negative Reynolds number, a Mach outside `[0, 1)`, or an empty case
+/// name is refused by name. A config full of `nan` would be accepted by SU2's
+/// parser and produce a meaningless run.
 pub fn export_su2_case(
     case_name: &str,
     mach: f64,
     reynolds: f64,
     aoa_deg: f64,
 ) -> Result<String, ClusterError> {
+    export_su2_case_with_temperature(case_name, mach, reynolds, aoa_deg, SU2_DEFAULT_TEMPERATURE_K)
+}
+
+/// Writes an SU2 v7-style `.cfg` for a RANS case at a stated freestream
+/// temperature.
+///
+/// This is the implementation: [`export_su2_case`] calls it with the ISA
+/// default. The temperature is a real input because SU2 takes
+/// `FREESTREAM_TEMPERATURE` with `FREESTREAM_OPTION= TEMPERATURE`, and a
+/// non-positive or non-finite one is refused by name -- the check used to guard
+/// a constant that no caller could change, so it could never fire and the
+/// documentation claimed a parameter the signature did not have.
+pub fn export_su2_case_with_temperature(
+    case_name: &str,
+    mach: f64,
+    reynolds: f64,
+    aoa_deg: f64,
+    temperature_k: f64,
+) -> Result<String, ClusterError> {
     if case_name.trim().is_empty() {
-        return Err(ClusterError::BadSu2Input {
-            field: "case_name",
-            value: f64::NAN,
-        });
+        return Err(ClusterError::EmptySu2CaseName);
     }
     if !(mach.is_finite() && (0.0..1.0).contains(&mach)) {
         return Err(ClusterError::BadSu2Input {
@@ -51,7 +68,7 @@ pub fn export_su2_case(
             value: aoa_deg,
         });
     }
-    let temperature = SU2_DEFAULT_TEMPERATURE_K;
+    let temperature = temperature_k;
     if !(temperature.is_finite() && temperature > 0.0) {
         return Err(ClusterError::BadSu2Input {
             field: "freestream_temperature_k",
@@ -121,7 +138,34 @@ mod tests {
         ));
         assert!(matches!(
             export_su2_case("   ", 0.2, 1.0e6, 0.0),
-            Err(ClusterError::BadSu2Input { field: "case_name", .. })
+            Err(ClusterError::EmptySu2CaseName)
         ));
+        // The temperature is a real input now, so a bad one is refused.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    export_su2_case_with_temperature("x", 0.2, 1.0e6, 0.0, bad),
+                    Err(ClusterError::BadSu2Input {
+                        field: "freestream_temperature_k",
+                        ..
+                    })
+                ),
+                "temperature {bad} was accepted"
+            );
+        }
+    }
+
+    /// A caller-stated temperature reaches the file, and the default is the ISA
+    /// sea-level value.
+    #[test]
+    fn su2_case_writes_the_stated_freestream_temperature() {
+        let cold = export_su2_case_with_temperature("cruise", 0.78, 1.2e7, 1.0, 216.65)
+            .expect("valid case");
+        assert!(cold.contains("FREESTREAM_TEMPERATURE= 216.6500"), "{cold}");
+        let default = export_su2_case("cruise", 0.78, 1.2e7, 1.0).expect("valid case");
+        assert!(
+            default.contains(&format!("FREESTREAM_TEMPERATURE= {SU2_DEFAULT_TEMPERATURE_K:.4}")),
+            "{default}"
+        );
     }
 }
