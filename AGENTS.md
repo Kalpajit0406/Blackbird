@@ -112,6 +112,16 @@ Do not run the full suite for a docs-only change.
 7. **Fail loudly**: unknown units, non-watertight meshes, an unknown
    future `schema_version`, or a VRAM budget over the hard limit must
    error immediately with a structured diagnostic. Never guess silently.
+8. **No silent floors**: `x.max(1e-6)` in front of a division is the same
+   fault as guessing. If an input has no physical value, the function
+   returns `Result` and names the field. This applies to solver physics
+   (BEMT inflow, hover/hover-switch, live wind heights and reference
+   speeds, the FSI mass matrix, `sigma = M/W`, the motor parameters), not
+   just to I/O. A floor is allowed only where it is a *named constant with
+   a stated reason* for a quantity that is genuinely bounded below
+   (`SIGMA_SCALE_MIN_MEAN_M_S`, `FRICTION_REGULARIZATION_M_S`), and it
+   must be documented beside the constant. A measurement a backend cannot
+   take is `None`, not a made-up number.
 
 ## 5. Workspace layout and dependencies
 
@@ -153,7 +163,7 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 
 | Crate | Contents |
 |---|---|
-| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `suspension` (quarter car + half car + oleo gear; `Result` steppers, one-sided tyre, oleo bump stop, `SuspensionError`), `ground` (`Terrain::from_grid` + `Result`), `wind` (Dryden/von Kármán frozen-sample field), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
+| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `suspension` (quarter car + half car + oleo gear; `Result` steppers, one-sided tyre, oleo bump stop, `SuspensionError`), `ground` (`Terrain::from_grid`, `Terrain::analytic -> Result`, `GroundMaterial::validate`, contact laws `bekker_pressure` / `sinkage_for_load` / `janosi_traction` / `evaluate_contact` all `Result<_, TerrainError>`, `MIN_PATCH_WIDTH_M`), `wind` (Dryden/von Kármán frozen-sample field; `WindConfig::validate`, `WindField::new -> Result<_, WindError>`, `sample -> Result`, `dt = 0` is "this instant") |
 | `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`); Phase P7 `sketch` (2D constraint solver: Levenberg–Marquardt with adaptive damping and `free_dofs = n_vars - rank(J)`), `feature_tree` (parametric SolidWorks-style features), `mates` (assembly mates, interference, sheet-metal bend allowance, 2D orthographic SVG); `vehicles` (quadrotor drone + airplane + rotor blades, analytic bbox check) |
 | `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm` (+ viscous/compressible S5), `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `unstructured_rans` (S1-S3/S6/S7 Gmsh `.msh` v2 FVM RANS + VTK), `cht` (conjugate heat transfer), `acoustics` (FWH compact dipole + 1D Helmholtz duct modes), `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + 2D dispatch WGSL), `external_lbm` (S4 GPU external-flow LBM with Smagorinsky LES & momentum-exchange force integration) |
@@ -199,6 +209,17 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   headline coefficient to a throughput or a speed.
 - **VLM (`vlm::solve_vlm_wing`)** — 3D horseshoe vortex lattice with
   mirror-image ground effect; induced drag must match lifting-line theory.
+  `VlmWingConfig::validate` names every field it refuses
+  (`VlmError::BadConfig`), and each formulation has its own **Mach limit**:
+  `VLM_PG_MACH_LIMIT = 0.7` inviscid, `VLM_KORN_MACH_LIMIT = 0.88` for
+  `solve_vlm_viscous_wing` (`VlmError::MachOutOfRange`). It used to be
+  `mach.clamp(0.0, 0.7)` / `clamp(0.0, 0.88)`, so one scene Mach gave two
+  different answers. The viscous path solves the lattice **incompressibly** and
+  applies the Karman-Tsien factor once; it used to apply Prandtl-Glauert inside
+  `solve_vlm_wing` *and* KT on top (lift corrected twice). A
+  `ground_height_m` of zero is refused (the mirror plane is singular); the
+  `0.05 * MAC` height floor and the `0.85` lift knock inside it are named
+  modelling substitutes.
   **AVL import (`avl::parse_avl`, F8)** — keyword-driven `.avl` geometry
   subset per the AVL 3.40 User Primer §5.2.1/§5.3 (SURFACE, SECTION,
   NACA/AFILE/AIRFOIL, ANGLE, YDUPLICATE, TRANSLATE, SCALE, CONTROL,
@@ -210,14 +231,23 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   parse/re-emit round-trip — no citable wing-only AVL numbers exist, so
   the AVL-numbers comparison is deferred to cycle 5. AVL itself is never
   ported, linked, or run (GPL oracle boundary).
-- **Propulsion (`propulsion`)** — BEMT actuator disk (`solve_bemt_actuator_disk`)
-  and propwash superposition on the VLM wing (`solve_propwash_vlm`). Both
-  return `Result<_, PropulsionError>`: `PropellerConfig::validate` refuses a
-  bad hub/tip radius, zero blades or rpm, a negative chord, a pitch outside
-  (0, 90) deg, and an inflow below `MIN_FREESTREAM_M_S` (1 m/s). The
-  axial-momentum induction is singular at zero inflow and the hover form is
-  not built, so a hover case is an error naming that gap — never a silent 1 m/s
-  floor.
+- **Propulsion (`propulsion`)** — BEMT actuator disk (`solve_bemt_actuator_disk`),
+  the hover/climb form (`solve_hover_bemt`) and propwash superposition on the
+  VLM wing (`solve_propwash_vlm`). All return `Result<_, PropulsionError>`:
+  `PropellerConfig::validate` refuses a bad hub/tip radius, zero blades or rpm,
+  a non-positive chord, a pitch outside (0, 90) deg, and a negative or
+  non-finite inflow. The freestream is used as given — there is no 1 m/s floor.
+  Two induction closures share one blade-element integration: the classical
+  axial `a/(1-a)` form above `MIN_FREESTREAM_M_S` (1 m/s), and below it the
+  annulus momentum balance solved in closed form,
+  `z^2(1-k) - z*V_inf - k*(Omega r (1-a'))^2 = 0` with `z = v_i + V_inf` and
+  `k = sigma*cn/(4F)`. The hover branch reports `momentum_thrust_ratio` (the
+  integrated momentum thrust over the blade-element thrust, measured 1.0000)
+  and `figure_of_merit` (`T*v_i/P`, measured 0.89 on the default rotor); the
+  axial branch reports `None` for both because its high-induction switch is
+  empirical. `regime` names which closure ran. A station past `k = 1` (the
+  momentum limit) is refused by name, and so is a fixed point that does not
+  converge, instead of returning the last iterate.
 - **Gust & unsteady (`gust`, `unsteady`)** — Dryden turbulence filter
   (seeded, deterministic) and unsteady pitch with a Leishman–Beddoes
   dynamic-stall model. CLI: `blackbird unsteady --k 0.10`.
@@ -250,11 +280,22 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   The
   result carries a settling check (`cd_window_drift` between the two
   halves of the averaging window), because an unsettled window can look
-  closer to a reference than the converged one. Measured cylinder grid
-  study at `Re = 25,000`: settled `Cd = 1.053` (10.7 cells/D) and `1.029`
-  (21.3 cells/D) vs published `1.2` — about `-13%`, so the **S4 drag gate
-  is NOT met**; earlier `1.126`/`1.196` values were under-converged
-  windows. Reproduce with `cargo test -p blackbird-gpu --release --test
+  closer to a reference than the converged one. A collapsed cell is left
+  at rest and the run is refused (`GpuError::Diverged`), sharing
+  `blackbird_core::lattice` bounds with the CPU solver.
+  Measured cylinder grid study at `Re = 25,000`, `u_inlet = 0.05`
+  (2026-12-11, after the density guard fix): `Cd = 1.3433` at 10.0
+  cells/D, `1.2167` at 16.0, `1.2229` at 20.0 (4000 steps) and `1.0954`
+  at 20.0 cells/D with 8000 steps — the finest time-refined grid is
+  `-8.7%` against published `1.2` with a `7.3%` window drift, so the
+  **S4 drag gate is NOT met** and the window is still not settled. The
+  study now also prints the lattice's viscosity budget: `tau_0 - 1/2` is
+  `1.2e-4` at 20 cells/D, and resolving the shear layer (`tau_0 - 1/2 >=
+  0.05`) at this `Re` and inlet speed would need about `8,333` cells
+  across the diameter. The run is therefore LES-dominated, which is where
+  the `10.4%` change between 4000 and 8000 steps comes from — this is a
+  resolution limit of the setup, not a tuning target, and it is reported
+  as such. Reproduce with `cargo test -p blackbird-gpu --release --test
   cylinder_drag_grid_study -- --ignored --nocapture`.
 - **RANS (`rans::solve_rans_3d`)** — cell-centred finite-volume **SIMPLE**
   loop: Rhie–Chow momentum interpolation, Jacobi-preconditioned
@@ -442,10 +483,20 @@ before `run` on a new script. Integration tests live in
 - **Preflight** (`blackbird_core::preflight`): blockers stop a run before
   any solve. Codes: `missing_airfoil` (panel scene, no airfoil),
   `bad_reynolds` (not positive or not finite), `bad_mach` (outside
-  [0, 1)), `bad_ncrit` (not positive), `bad_alpha` (not finite).
-  One warning: `alpha_outside_verified_band` (alpha outside -5..10 deg).
-  Every message names the fix. `run_scene` fails with the first blocker
-  as `SceneRunError::Preflight`.
+  [0, 1)), `mach_above_panel_limit` (panel scene above
+  `PANEL_MACH_LIMIT = 0.85`, the same bound the solver enforces as
+  `Panel2dError::MachOutOfRange`; the message points at `vlm` as the
+  higher-Mach alternative), `mach_above_vlm_limit` (`vlm`/`propwash`
+  scene above `VLM_MACH_LIMIT = 0.70`, mirroring
+  `vlm::VLM_PG_MACH_LIMIT`; the message names the viscous path as the
+  higher-Mach alternative), `bad_ncrit` (not positive), `bad_alpha` (not
+  finite). One warning: `alpha_outside_verified_band` (alpha outside
+  -5..10 deg). Every message names the fix. `run_scene` fails with the
+  first blocker as `SceneRunError::Preflight`. A panel `Panel2dConfig` is
+  also validated in the solver: `NoViscousIterations(0)`, `BadRelaxation`
+  outside (0, 1], `MachOutOfRange` above 0.85. A side with fewer than
+  three panel points is `BoundaryLayerTooCoarse { side, points }`, never a
+  fabricated boundary layer.
 - **Structures preflight** (`blackbird_structures::preflight`): the
   rigid-body check is a real rank test on the constrained DOFs
   (`rank == 6`), not a count of entries, so a collinear bar needs 5 and
@@ -546,6 +597,22 @@ before `run` on a new script. Integration tests live in
 - **Weather**: import freezes data into `data/weather_<hash12>.json`
   (two frozen samples are committed). Rule: **never call a live API
   during a solve** — load the frozen file.
+- **Ground and wind are `Result` APIs** (`core::ground`, `core::wind`).
+  A `GroundMaterial`, `WindConfig` and `Terrain` are all public structs
+  with no constructor, so a caller can hand-build any of them:
+  `GroundMaterial::validate` checks every field the contact laws divide by
+  or scale with, and `bekker_pressure` / `sinkage_for_load` /
+  `janosi_traction` / `evaluate_contact` return
+  `Result<_, TerrainError>` with `BadGroundMaterial { field, value,
+  reason }` (a zero patch is not floored to `MIN_PATCH_WIDTH_M = 1e-3`,
+  and a load the soil cannot carry within 1 m of sinkage is refused, not
+  returned at the bracket top). `Terrain::analytic` returns `Result` and
+  refuses a grid below 2x2 or a non-positive amplitude/wavelength rather
+  than silently correcting it. `WindConfig::validate` +
+  `WindField::new -> Result<_, WindError>` refuse a zero roughness,
+  reference height, exponent, advection or length scale;
+  `WindField::sample -> Result` and `set_wind_field` on the live steppers
+  return `Result`.
 
 ## 9. Hardware limits (the governor)
 
@@ -748,7 +815,7 @@ steps below use outside programs, not a linked kernel.
 | S1 | RANS mesh file import (CGNS or VTK from an outside mesher such as Gmsh), with boundary conditions named in the scene (inlet, outlet, wall). This is the largest single step. | A RANS case runs on an imported mesh, not a mesh built in code. |
 | S2 | Real force and moment report for RANS from the mesh surface (lift, drag, moment), replacing the drag-only headline. | Ladson NACA 0012 drag within 5 counts; reference data stored first. |
 | S3 | Grid study gate: same case on 3 mesh sizes; `verify` reports the change between sizes. | The gate prints all 3 sizes and their differences. |
-| S4 | GPU LBM on a real body: voxelise a validated mesh, curved-wall rule, force integration. Code is built (voxelizer, Bouzidi walls, Smagorinsky LES, time-averaged momentum-exchange forces, `cd_window_drift` settling check). | Cylinder drag within 5% at Re 25,000. **Measured, NOT met**: settled `Cd = 1.053` / `1.029` on 10.7 / 21.3 cells/D vs published `1.2` (`-12%` / `-14%`, grid spread `2.3%`). |
+| S4 | GPU LBM on a real body: voxelise a validated mesh, curved-wall rule, force integration. Code is built (voxelizer, Bouzidi walls, Smagorinsky LES, time-averaged momentum-exchange forces, `cd_window_drift` settling check, shared lattice bounds with `GpuError::Diverged`). | Cylinder drag within 5% at Re 25,000. **Measured, NOT met**: finest time-refined grid `Cd = 1.0954` at 20.0 cells/D (`-8.7%` vs `1.2`, window drift `7.3%`); coarser grids `1.3433` / `1.2167` / `1.2229`, grid spread `10.55%`. Cause measured: `tau_0 - 1/2 = 1.2e-4`, so the LES term carries the shear, and a resolved `tau` would need ~8,333 cells/D. |
 | S5 | Compressible and higher-Mach panel/VLM corrections, then a viscous-coupled VLM drag model. | Each step gated against stored reference data. |
 | S6 | Result files in standard form (VTK/CGNS) plus a residual history file, so other tools can open the results. | A result file opens in an outside viewer. |
 | S7 | Receipt note: which gates passed or were skipped, and the mesh size used. | Every receipt carries the note. |
