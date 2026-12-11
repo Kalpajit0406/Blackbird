@@ -31,7 +31,19 @@ pub fn d2q9_weights() -> [f64; 9] {
 
 /// One D2Q9 channel run: solid walls at y=0 and y=ny-1, periodic in x,
 /// body force `fx`. Returns the x-velocity profile at mid-x.
-pub fn run_d2q9_channel(nx: usize, ny: usize, omega: f64, fx: f64, steps: usize) -> Vec<f64> {
+///
+/// Refuses a diverged lattice: the guard used to be `rho.max(1e-12)` (so a
+/// collapsed cell was divided by `1e-12`, amplifying it by up to 1e12) and the
+/// divergence term `fx / rho` was not guarded at all.
+pub fn run_d2q9_channel(
+    nx: usize,
+    ny: usize,
+    omega: f64,
+    fx: f64,
+    steps: usize,
+) -> Result<Vec<f64>, crate::lbm::LbmError> {
+    let mut min_rho = 1.0_f64;
+    let mut max_speed = 0.0_f64;
     let w = d2q9_weights();
     let n = nx * ny;
     let mut f = vec![0.0_f64; 9 * n];
@@ -70,9 +82,15 @@ pub fn run_d2q9_channel(nx: usize, ny: usize, omega: f64, fx: f64, steps: usize)
                     ux += fq[q] * D2Q9_CX[q] as f64;
                     uy += fq[q] * D2Q9_CY[q] as f64;
                 }
-                let inv = 1.0 / rho.max(1e-12);
-                let mx = ux * inv + fx / rho;
+                let collapsed = !rho.is_finite() || rho <= crate::lbm::MIN_LATTICE_RHO;
+                let inv = if collapsed { 0.0 } else { 1.0 / rho };
+                let mx = ux * inv + if collapsed { 0.0 } else { fx * inv };
                 let my = uy * inv;
+                if !wall {
+                    min_rho = min_rho.min(rho);
+                    let speed = (mx * mx + my * my).sqrt();
+                    max_speed = max_speed.max(if collapsed { f64::INFINITY } else { speed });
+                }
                 for q in 0..9 {
                     let cu = D2Q9_CX[q] as f64 * mx + D2Q9_CY[q] as f64 * my;
                     let feq = w[q] * rho * (1.0 + cu / cs2 + cu * cu / (2.0 * cs2 * cs2) - (mx * mx + my * my) / (2.0 * cs2));
@@ -81,6 +99,17 @@ pub fn run_d2q9_channel(nx: usize, ny: usize, omega: f64, fx: f64, steps: usize)
             }
         }
         std::mem::swap(&mut f, &mut f_next);
+    }
+    let bad = !min_rho.is_finite()
+        || min_rho <= crate::lbm::MIN_LATTICE_RHO
+        || !max_speed.is_finite()
+        || max_speed > crate::lbm::MAX_LATTICE_SPEED;
+    if bad {
+        return Err(crate::lbm::LbmError::Diverged {
+            step: steps,
+            min_rho,
+            max_speed,
+        });
     }
     // Profile at mid-x.
     let mx = nx / 2;
@@ -93,7 +122,7 @@ pub fn run_d2q9_channel(nx: usize, ny: usize, omega: f64, fx: f64, steps: usize)
         }
         *p = ux;
     }
-    prof
+    Ok(prof)
 }
 
 /// Analytic Poiseuille profile for a channel of height `ny - 1` (lattice
@@ -167,7 +196,7 @@ mod tests {
         let nu = (1.0 / omega - 0.5) / 3.0;
         let h = (ny - 1) as f64;
         let umax = poiseuille_umax(fx, h, nu);
-        let prof = run_d2q9_channel(nx, ny, omega, fx, 4000);
+        let prof = run_d2q9_channel(nx, ny, omega, fx, 4000).expect("stable run");
         let exact = poiseuille_profile(ny, umax);
         let mut err = 0.0;
         let mut norm = 0.0;
@@ -192,7 +221,7 @@ mod tests {
 
     #[test]
     fn d2q9_profile_is_symmetric() {
-        let prof = run_d2q9_channel(16, 21, 1.2, 1.0e-5, 3000);
+        let prof = run_d2q9_channel(16, 21, 1.2, 1.0e-5, 3000).expect("stable run");
         let centre = prof[10];
         assert!(centre > 0.0);
         assert!((prof[9] - prof[11]).abs() / centre < 0.05);
