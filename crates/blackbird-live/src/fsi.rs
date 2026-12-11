@@ -405,11 +405,30 @@ pub fn solve_typical_section_flutter(
             // caller (`unwrap` used to be safe only because `step` could not fail).
             let out = st.step()?;
             if step == 50 {
-                e0 = out.monitors.mass_or_energy.max(1e-12);
+                e0 = out.monitors.mass_or_energy;
             }
             e_end = out.monitors.mass_or_energy;
         }
-        let ratio = (e_end / e0.max(1e-12)).ln() * 0.5;
+        // The growth rate is `0.5 * ln(E_end / E_50)`, so both ends must be
+        // positive. They used to be floored at `1e-12`, which turned a section
+        // that had gone to rest (`E = 0`, the *stable* answer) into a ratio of
+        // `1e0` — a growth rate of 0 — and a diverging case whose energy had
+        // collapsed numerically into a finite "growth". Neither is a measurement.
+        if !(e0 > 0.0 && e0.is_finite()) {
+            return Err(LiveError::Solver(format!(
+                "flutter sweep at u = {u:.6} m/s: structural energy at step 50 is {e0}, so \
+                 the log growth rate 0.5*ln(E_end/E_50) does not exist; the section has \
+                 settled to rest or the integration has collapsed"
+            )));
+        }
+        if !(e_end > 0.0 && e_end.is_finite()) {
+            return Err(LiveError::Solver(format!(
+                "flutter sweep at u = {u:.6} m/s: structural energy at the last step is \
+                 {e_end}, so the log growth rate 0.5*ln(E_end/E_50) does not exist; the \
+                 integration has collapsed"
+            )));
+        }
+        let ratio = (e_end / e0).ln() * 0.5;
         if crit_speed.is_none() && ratio > 0.05 {
             crit_speed = Some(u);
         }
