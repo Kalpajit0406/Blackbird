@@ -18,6 +18,8 @@ pub enum SceneError {
     UnknownFutureVersion(String),
     #[error("missing schema_version field")]
     MissingSchemaVersion,
+    #[error("{0}")]
+    Validation(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -36,6 +38,30 @@ pub struct WingConfig {
     pub n_chord: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ground_height_m: Option<f64>,
+    /// Leading-edge sweep, degrees. Positive is swept aft.
+    ///
+    /// The vortex lattice solves a station list, so a swept planform is a
+    /// different induced-flow problem and produces a different lift slope. It
+    /// used to be a display-only angle: the view could show a swept wing while
+    /// `solve_vlm_wing` solved an unswept sheet. Zero is the unswept wing and is
+    /// not written, so an older scene keeps its hash.
+    #[serde(default, skip_serializing_if = "is_zero_angle")]
+    pub sweep_deg: f64,
+    /// Dihedral, degrees. Positive raises the tips.
+    ///
+    /// Display geometry and lattice geometry are the same number now: the tip
+    /// sits at `z = (b/2)*tan(dihedral)` in both. Zero is not written.
+    #[serde(default, skip_serializing_if = "is_zero_angle")]
+    pub dihedral_deg: f64,
+}
+
+/// Serde helper: an absent-by-default angle is one a case did not state.
+///
+/// Written as a free function because `skip_serializing_if` needs a path, and
+/// `f64::is_zero` does not exist. A zero angle is the unswept, flat wing, which
+/// is what every scene written before these fields existed already solves.
+fn is_zero_angle(v: &f64) -> bool {
+    *v == 0.0
 }
 
 impl Default for WingConfig {
@@ -47,6 +73,8 @@ impl Default for WingConfig {
             n_span: 24,
             n_chord: 4,
             ground_height_m: None,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
         }
     }
 }
@@ -91,6 +119,20 @@ pub struct UnsteadyParams {
     pub steps_per_cycle: usize,
     pub cycles: usize,
     pub enable_gust: bool,
+    /// Altitude above ground at which the gust is sampled, metres.
+    ///
+    /// The Dryden scale length is `Lw = h`, so this number *is* the gust a case
+    /// flies: the solver used to type `60.0` into its own filter for every
+    /// scene, which made a 10 m flight and a 300 m flight the same turbulence.
+    /// Required when `enable_gust` is true; preflight refuses a gust case that
+    /// does not say. Not written when absent, so an unsteady scene from before
+    /// this field keeps its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub altitude_m: Option<f64>,
+    /// Mean wind at 20 ft (6.096 m), m/s. The Dryden RMS vertical gust is 0.1
+    /// times this. Required when `enable_gust` is true, for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_20ft_m_s: Option<f64>,
 }
 
 impl Default for UnsteadyParams {
@@ -105,6 +147,10 @@ impl Default for UnsteadyParams {
             steps_per_cycle: 180,
             cycles: 2,
             enable_gust: true,
+            // `Default` is a demo schedule, not a case: the scene path requires
+            // these two from the scene so a demo cannot become a physics input.
+            altitude_m: None,
+            wind_20ft_m_s: None,
         }
     }
 }
@@ -117,8 +163,29 @@ pub enum RansModelChoice {
     KOmegaSst,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+/// What the RANS solver integrates forces on.
+///
+/// The structured block-channel case returns drag only. An airfoil goes to the
+/// unstructured finite-volume solver, which integrates pressure and wall shear
+/// over the body and reports lift and pitching moment as well. Absent in an
+/// older scene, which is the channel case.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RansGeometry {
+    #[default]
+    Step,
+    Airfoil,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RansParams {
+    #[serde(default)]
+    pub geometry: RansGeometry,
+    /// First-cell height for the airfoil grid, metres. The wall function needs a
+    /// first cell outside the viscous sublayer; the solver reports the y+ it
+    /// measured, so this is an input, not a promise.
+    #[serde(default = "default_rans_first_height_m")]
+    pub first_height_m: f64,
     #[serde(default)]
     pub model: RansModelChoice,
     pub reynolds: f64,
@@ -132,6 +199,8 @@ pub struct RansParams {
 impl Default for RansParams {
     fn default() -> Self {
         Self {
+            geometry: RansGeometry::Step,
+            first_height_m: default_rans_first_height_m(),
             model: RansModelChoice::KOmegaSst,
             reynolds: 3_000_000.0,
             freestream_u: 1.0,
@@ -141,6 +210,10 @@ impl Default for RansParams {
             nz: 6,
         }
     }
+}
+
+fn default_rans_first_height_m() -> f64 {
+    5.0e-4
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -190,7 +263,7 @@ fn default_gpu_lbm() -> LbmParams {
 
 /// Solver selected by a scene. `panel_2d` is the default for old scenes
 /// and is not serialized, so old scene hashes do not change.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SolverChoice {
     #[default]
@@ -326,6 +399,132 @@ pub struct MeshSpec {
     pub physical_groups: Vec<MeshPhysicalGroup>,
 }
 
+/// Terrain shape a case is solved and displayed against.
+///
+/// This is the scene-side description only: `blackbird-core::ground` owns the
+/// heights and the contact laws, and the UI owns the display mesh. Keeping the
+/// spec here means a case carries the ground it was measured on, instead of the
+/// viewer guessing a flat quad.
+///
+/// Only a `uniform` grid shape exists. A height field has a number of samples
+/// and a domain; there is nothing to choose. `hill_amplitude_m = 0` is a valid
+/// level ground, so a case can say "flat" explicitly rather than by omission.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct TerrainSpec {
+    /// Square domain extent [m], centred on the origin.
+    pub extent_m: f64,
+    /// Height samples along x and y. Both are real solver resolution: a coarse
+    /// grid makes a hill into a ramp.
+    pub nx: usize,
+    pub ny: usize,
+    #[serde(default)]
+    pub hill_amplitude_m: f64,
+    #[serde(default = "default_terrain_wavelength_m")]
+    pub hill_wavelength_m: f64,
+    #[serde(default)]
+    pub seed: u64,
+}
+
+fn default_terrain_wavelength_m() -> f64 {
+    40.0
+}
+
+impl Default for TerrainSpec {
+    fn default() -> Self {
+        Self {
+            extent_m: 200.0,
+            nx: 48,
+            ny: 48,
+            hill_amplitude_m: 0.0,
+            hill_wavelength_m: default_terrain_wavelength_m(),
+            seed: 0,
+        }
+    }
+}
+
+impl TerrainSpec {
+    /// Build the `blackbird_core::ground::Terrain` this spec describes.
+    ///
+    /// A bad spec is refused by `Terrain::analytic`, which names the field. This
+    /// is deliberately not a second validator: one authority for what a terrain
+    /// may be.
+    pub fn to_terrain(&self) -> Result<crate::ground::Terrain, crate::ground::TerrainError> {
+        crate::ground::Terrain::analytic(
+            self.extent_m,
+            self.nx,
+            self.ny,
+            self.hill_amplitude_m,
+            self.hill_wavelength_m,
+            self.seed,
+        )
+    }
+}
+
+/// Sun and sky for the viewport, as the scene states it.
+///
+/// Optional and not written when absent, so an old scene keeps its hash and the
+/// viewport keeps its built-in light. When the place and time are present the
+/// sun direction comes from [`crate::solar`], so the light in a picture is the
+/// light at that place and hour rather than a hand-set angle.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LightingSpec {
+    /// Where and when. Absent keeps the manual angles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun: Option<crate::solar::SolarTime>,
+    /// Manual override, degrees clockwise from +X. Used only when `sun` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_azimuth_deg: Option<f64>,
+    /// Manual override, degrees above the horizon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_elevation_deg: Option<f64>,
+    /// Cloud cover, 0 (clear) to 1 (overcast).
+    #[serde(default)]
+    pub cloud_cover: f64,
+    /// Advection speed of the cloud pattern, m/s.
+    #[serde(default)]
+    pub cloud_advection_m_s: f64,
+    /// Full wavelength of the cloud pattern, metres.
+    #[serde(default)]
+    pub cloud_wavelength_m: f64,
+    /// Scene time, seconds.
+    #[serde(default)]
+    pub time_s: f64,
+}
+
+impl LightingSpec {
+    /// Rejects numbers the viewport cannot draw instead of clamping them.
+    pub fn validate(&self) -> Result<(), SceneError> {
+        if self.cloud_cover.is_finite() && !(0.0..=1.0).contains(&self.cloud_cover) {
+            return Err(SceneError::Validation(format!(
+                "lighting.cloud_cover {} is outside 0..=1",
+                self.cloud_cover
+            )));
+        }
+        for (name, v) in [
+            ("cloud_advection_m_s", self.cloud_advection_m_s),
+            ("cloud_wavelength_m", self.cloud_wavelength_m),
+            ("time_s", self.time_s),
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(SceneError::Validation(format!(
+                    "lighting.{name} {v} is not a non-negative number"
+                )));
+            }
+        }
+        if self.cloud_cover > 0.0 && self.cloud_wavelength_m <= 0.0 {
+            return Err(SceneError::Validation(
+                "lighting.cloud_wavelength_m must be > 0 when cloud_cover > 0".to_string(),
+            ));
+        }
+        if let Some(sun) = self.sun {
+            sun.validate()
+                .and_then(|_| sun.position().map(|_| ()))
+                .map_err(|e| SceneError::Validation(format!("lighting.sun: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CaseScene {
     pub schema_version: String,
@@ -350,6 +549,17 @@ pub struct CaseScene {
     /// so old scenes parse unchanged and keep their hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshSpec>,
+    /// Ground the case is measured against. Optional and not written when
+    /// absent, so old scenes parse unchanged and keep their hash. When present,
+    /// the viewer builds its ground surface from these heights instead of a
+    /// single flat quad, and a contact case uses the same terrain the display
+    /// shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<TerrainSpec>,
+    /// Sun, sky and cloud for the viewport. Optional and not written when
+    /// absent, so an old scene parses unchanged and keeps its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting: Option<LightingSpec>,
     /// Named selections (F12). Optional in the JSON sense: absent or
     /// empty in old scenes, so old scenes parse unchanged and keep
     /// their hash.
@@ -460,6 +670,44 @@ pub struct JournalEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 9 wiring: a scene can state its sun, and the block is optional so
+    /// an older scene keeps its hash and the built-in light.
+    #[test]
+    fn a_scene_can_state_its_sun_and_cloud() {
+        let with_light = r#"{"schema_version":"0.1.0","case_name":"sun","airfoil":{"kind":"naca4","code":"0012"},
+            "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},
+            "lighting":{"sun":{"latitude_deg":51.5,"longitude_deg":-0.13,"year":2026,"month":6,"day":21,"hour_utc":8.0},
+            "cloud_cover":0.7,"cloud_advection_m_s":10.0,"cloud_wavelength_m":40.0,"time_s":3.0}}"#;
+        let s = CaseScene::from_json_str(with_light).unwrap();
+        let spec = s.lighting.expect("lighting parsed");
+        spec.validate().expect("a real place and hour");
+        let pos = spec.sun.unwrap().position().unwrap();
+        println!(
+            "lighting: sun elevation {:.3} deg, azimuth {:.3} deg (London, 2026-06-21 08:00 UTC)",
+            pos.elevation_deg, pos.azimuth_deg
+        );
+        assert!(pos.elevation_deg > 0.0, "the sun is up in June at 08:00");
+
+        // A scene without the block keeps the built-in light and its old hash.
+        let plain = r#"{"schema_version":"0.1.0","case_name":"sun","airfoil":{"kind":"naca4","code":"0012"},
+            "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0}}"#;
+        let p = CaseScene::from_json_str(plain).unwrap();
+        assert!(p.lighting.is_none());
+        assert!(!serde_json::to_string(&p).unwrap().contains("\"lighting\""));
+
+        // Numbers the viewport cannot draw are refused, not clamped.
+        for bad in [
+            r#"{"cloud_cover":1.4}"#,
+            r#"{"cloud_cover":0.5,"cloud_wavelength_m":0.0}"#,
+            r#"{"time_s":-1.0}"#,
+            r#"{"sun":{"latitude_deg":120.0,"longitude_deg":0.0,"year":2026,"month":6,"day":21,"hour_utc":8.0}}"#,
+        ] {
+            let spec: LightingSpec = serde_json::from_str(bad).unwrap();
+            let err = spec.validate().expect_err("must refuse").to_string();
+            println!("lighting refused {bad} -> {err}");
+        }
+    }
 
     #[test]
     fn old_scene_defaults_to_panel_and_hash_is_stable() {
@@ -607,6 +855,113 @@ mod tests {
         let s2 = CaseScene::from_json_str(&out).unwrap();
         assert_eq!(s, s2);
         assert_eq!(s.canonical_hash().unwrap(), s2.canonical_hash().unwrap());
+    }
+
+    /// The `terrain` field is additive: an old scene carries no ground, parses
+    /// unchanged, serializes without the key and hashes the same. A new scene
+    /// with hills round-trips and its hash changes, which is what makes the
+    /// ground part of the case identity rather than a viewer setting.
+    #[test]
+    fn scene_terrain_is_optional_and_changes_the_hash_only_when_present() {
+        let old = r#"{"schema_version":"0.1.0","case_name":"flat","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#;
+        let flat = CaseScene::from_json_str(old).unwrap();
+        assert!(flat.terrain.is_none(), "an old scene has no ground spec");
+        let out = serde_json::to_string(&flat).unwrap();
+        assert!(
+            !out.contains("terrain"),
+            "absent terrain must not serialize: {out}"
+        );
+
+        let hilly = r#"{"schema_version":"0.1.0","case_name":"flat","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},"terrain":{"extent_m":200.0,"nx":24,"ny":24,"hill_amplitude_m":4.0,"hill_wavelength_m":60.0,"seed":3}}"#;
+        let hills = CaseScene::from_json_str(hilly).unwrap();
+        let spec = hills.terrain.expect("the ground spec must parse");
+        assert_eq!(spec.nx, 24);
+        assert_eq!(spec.hill_amplitude_m, 4.0);
+
+        // The spec builds the physics terrain it describes.
+        let terrain = spec.to_terrain().expect("a valid ground spec");
+        assert_eq!(terrain.nx, 24);
+        assert_eq!(terrain.heights.len(), 24 * 24);
+        assert!(
+            terrain.heights.iter().any(|h| h.abs() > 0.5),
+            "a 4 m hill field must have real relief"
+        );
+
+        // Round-trip keeps the spec and the hash.
+        let back = serde_json::to_string(&hills).unwrap();
+        let again = CaseScene::from_json_str(&back).unwrap();
+        assert_eq!(hills.canonical_hash().unwrap(), again.canonical_hash().unwrap());
+
+        // The ground is part of the case identity: same airfoil, different
+        // terrain, different hash.
+        assert_ne!(
+            flat.canonical_hash().unwrap(),
+            hills.canonical_hash().unwrap(),
+            "two cases with different ground must not share a hash"
+        );
+    }
+
+    /// The gust's flight condition is part of the case only when stated.
+    ///
+    /// `UnsteadyParams` gained `altitude_m` and `wind_20ft_m_s` because the
+    /// solver had been typing `60.0` m and `4.0` m/s into its Dryden filter for
+    /// every scene. An unsteady scene written before the fields existed must
+    /// parse, serialize without them and keep its hash; a scene that states them
+    /// keeps them through the round trip.
+    #[test]
+    fn unsteady_gust_weather_is_optional_and_changes_the_hash_only_when_present() {
+        let old = r#"{"schema_version":"0.1.0","case_name":"u","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":10.0,"reynolds_number":1000000.0},"solver":{"kind":"unsteady","unsteady":{"chord_m":1.0,"freestream_m_s":30.0,"mean_alpha_deg":10.0,"amp_alpha_deg":10.0,"reduced_freq_k":0.1,"static_stall_deg":13.5,"steps_per_cycle":30,"cycles":1,"enable_gust":true}}}"#;
+        let bare = CaseScene::from_json_str(old).expect("an old unsteady scene parses");
+        let SolverChoice::Unsteady { unsteady } = &bare.solver else {
+            panic!("expected the unsteady solver");
+        };
+        assert!(unsteady.altitude_m.is_none());
+        assert!(unsteady.wind_20ft_m_s.is_none());
+        let out = serde_json::to_string(&bare).unwrap();
+        // `geometric_altitude_m` lives in the atmosphere block, so the keys are
+        // matched as JSON keys, not as substrings.
+        assert!(
+            !out.contains("\"altitude_m\":") && !out.contains("\"wind_20ft_m_s\":"),
+            "absent weather must not serialize, or every old hash changes: {out}"
+        );
+
+        let stated = old.replace(
+            r#""enable_gust":true"#,
+            r#""enable_gust":true,"altitude_m":120.0,"wind_20ft_m_s":7.0"#,
+        );
+        let with_weather = CaseScene::from_json_str(&stated).expect("stated weather parses");
+        let SolverChoice::Unsteady { unsteady } = &with_weather.solver else {
+            panic!("expected the unsteady solver");
+        };
+        assert_eq!(unsteady.altitude_m, Some(120.0));
+        assert_eq!(unsteady.wind_20ft_m_s, Some(7.0));
+        assert_ne!(
+            bare.canonical_hash().unwrap(),
+            with_weather.canonical_hash().unwrap(),
+            "a different flight condition is a different case"
+        );
+        // Round trip keeps both numbers.
+        let back = serde_json::to_string(&with_weather).unwrap();
+        let again = CaseScene::from_json_str(&back).unwrap();
+        assert_eq!(
+            with_weather.canonical_hash().unwrap(),
+            again.canonical_hash().unwrap()
+        );
+    }
+
+    /// A terrain spec the physics model refuses must be refused by name, not
+    /// silently corrected into something plausible.
+    #[test]
+    fn a_bad_terrain_spec_is_refused_by_name() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"bad","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},"terrain":{"extent_m":-5.0,"nx":1,"ny":1,"hill_amplitude_m":0.0}}"#;
+        let s = CaseScene::from_json_str(raw).unwrap();
+        let spec = s.terrain.expect("the spec parses; it is the physics that refuses it");
+        let err = spec.to_terrain().expect_err("a 1x1 grid over a negative extent is not a terrain");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("extent") || msg.contains("nx") || msg.contains("grid"),
+            "the refusal must name the field: {msg}"
+        );
     }
 
     #[test]
