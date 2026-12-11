@@ -94,6 +94,11 @@ pub fn load_airfoil(
 
 /// Builds a receipt in the one shared shape. Adapters pass their own
 /// `run_id` and `host_gpu` labels.
+///
+/// Hashing the results is fallible on purpose: `serde_json::to_vec` only fails
+/// for a non-string map key or a non-finite float, and `unwrap_or_default()`
+/// used to record the SHA-256 of *empty bytes* as `results_hash`. Two different
+/// runs would then compare equal, which defeats the determinism check.
 pub fn build_receipt(
     scene: &CaseScene,
     scene_hash: &str,
@@ -101,11 +106,11 @@ pub fn build_receipt(
     host_gpu: String,
     results: &Value,
     headline: HeadlineCoefficients,
-) -> RunReceipt {
-    let results_hash = sha256_hex(
-        serde_json::to_vec(results).unwrap_or_default().as_slice(),
-    );
-    RunReceipt {
+) -> Result<RunReceipt, SceneRunError> {
+    let bytes = serde_json::to_vec(results)
+        .map_err(|e| SceneRunError::Serialize(format!("results could not be hashed: {e}")))?;
+    let results_hash = sha256_hex(&bytes);
+    Ok(RunReceipt {
         run_id,
         scene_hash: scene_hash.to_string(),
         solver: scene.solver.name().to_string(),
@@ -115,7 +120,7 @@ pub fn build_receipt(
         status: "completed".to_string(),
         results_hash,
         headline_coefficients: headline,
-    }
+    })
 }
 
 /// Ephemeral progress event emitted during `run_scene_with_events`.
@@ -392,8 +397,13 @@ where
                 lbm.body_fx as f64,
             );
             let u_max = profile.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            // A periodic Poiseuille channel has no body and no angle of attack,
+            // so it has no lift, drag or moment. This used to report
+            // `cl: u_max`, i.e. a peak lattice speed dressed as a lift
+            // coefficient. The peak speed is a real measurement and it lives in
+            // the results as `lbm_poiseuille_cpu.u_max`.
             let headline = HeadlineCoefficients {
-                cl: u_max,
+                cl: 0.0,
                 cd: 0.0,
                 cm: 0.0,
                 attached_flow: false,
@@ -433,7 +443,7 @@ where
         "cpu".to_string(),
         &results,
         headline,
-    );
+    )?;
     results["results_hash"] = Value::String(receipt.results_hash.clone());
     sink(ProgressEvent::Done {
         solver: scene.solver.name().to_string(),
