@@ -154,10 +154,49 @@ a script orchestrates solves, it never runs inside a solver hot path.
 The UI holds no simulation logic of its own.
 
 Shared versions are pinned once in the root `[workspace.dependencies]`
-(anyhow, clap 4 derive, faer, glam, nalgebra, ndarray, rune `=0.14.2`,
-serde/serde_json, sha2, stl_io, thiserror, toml, tracing, wgpu 31).
+(anyhow, clap 4 derive, faer, glam, naga 31, nalgebra, ndarray, rune
+`=0.14.2`, serde/serde_json, sha2, stl_io, thiserror, toml, tracing, wgpu 31).
+`naga` is a dev-only dependency of `blackbird-ui` (it parses and validates
+`shaders.wgsl` in a test) and is pinned to the same version `wgpu` 31 links,
+so the shader a test checks is the shader the renderer compiles.
 Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 `rayon`, and the egui stack.
+
+Display-vertex and uniform conventions in `blackbird-ui` (change these
+only with the matching gate):
+
+- `MeshVertex::surface` (`[f32; 2]`, `@location(3)`) is the **surface
+  class**, not a UV: `x = 0` is a modelled body, `x = 1` is the ground
+  quad / terrain. The shader uses it to pick between two procedural
+  texture densities. `y` is reserved.
+- `Uniforms.tex` = `[model coarse freq, model fine freq, model extent,
+  ground coarse freq]` (cycles per metre) and `output.y` = ground fine
+  freq. Frequencies are derived by `texel_frequencies` /
+  `env_texel_frequencies` from the body and ground spans, never typed as
+  a cycles-per-metre literal: a fixed frequency (the old `6.0` / `42.0`)
+  made the material a different substance on every model, and one number
+  cannot serve a 6 m wing and a 240 m terrain in the same scene.
+- `DisplaySnapshot::ground_extent_m` is the ground's measured span; the
+  model box (`bbox_min`/`bbox_max`) excludes the ground, which is
+  appended after the box is taken.
+- `WingDisplay` carries the planform, not just a span: `root_chord_m`,
+  `tip_chord_m`, `sweep_deg`, `dihedral_deg`. The section is scaled per
+  station (`c(z) = root + (tip - root)*|z|/(b/2)`) and placed by
+  `(u*c + z*tan(sweep), v*c + z*tan(dihedral), z)`, with the normal taken
+  from the true span direction so a tapered wing shades as a surface and
+  not a prism. A unit chord drew a 1.5 m root as 1 m. `main::display_wing`
+  reads the numbers from `ComponentParams::Wing`; `WingDisplay::new` stays
+  the rectangular/unit-chord constructor for section-only callers.
+  A planform that cannot scale a section falls back *and* reports through
+  `DisplaySnapshot::planform_note` (`planform_warning()`), never silently.
+  The angles are **solved**, not just drawn: `WingConfig` carries
+  `sweep_deg` / `dihedral_deg` (zero is unswept, not written, so old scenes
+  keep their hash), `scene_run` puts them on the station lattice, and
+  `stations_from_planform` is the one bridge from a planform to lattice
+  geometry. `main::display_wing` reads the same numbers — assembly first,
+  then the solver block, then a labelled 2 m aid — so the view cannot show
+  a planform the solve ignored. `propwash` wraps the flat sheet and refuses
+  a planform it cannot consume.
 
 ### Crate map
 
@@ -231,6 +270,43 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   parse/re-emit round-trip — no citable wing-only AVL numbers exist, so
   the AVL-numbers comparison is deferred to cycle 5. AVL itself is never
   ported, linked, or run (GPL oracle boundary).
+  **Sweep and dihedral (`vlm::VlmStation`, `solve_vlm_wing_with_stations`)** —
+  a station list places each leading edge at `x_le` (sweep) and `z_le`
+  (dihedral) with its own chord and incidence, so a swept or raised wing is
+  a different induced-flow problem and produces a different lift slope.
+  `stations_from_planform(span, root, tip, sweep, dihedral)` builds the three
+  stations a linear planform needs; `scene_run`, `aircraft_wing_stations` and
+  `avl_to_vlm_stations` all use it. A wing with both angles zero takes the
+  flat path unchanged. Bands are named and mirrored in preflight:
+  `VLM_SWEEP_BAND_DEG = (-45, 45)` (past it the span projection is no longer
+  the Kutta-Joukowski force on the vortex line) and
+  `VLM_DIHEDRAL_BAND_DEG = (-20, 20)` (lift is kept vertical; the sideways
+  component and semispan coupling are not modelled). Preflight blockers:
+  `wing_sweep_deg_outside_band`, `wing_dihedral_deg_outside_band`,
+  `bad_wing_sweep_deg` / `bad_wing_dihedral_deg` (not finite), and
+  `propwash_wing_planform` (propwash has no station list — it refuses rather
+  than solving unswept). Results carry a `planform` block naming what was
+  integrated. Measured: 6 m wing, 1.0/0.6 chords, 4 deg — flat CL 0.32904 /
+  CDi 0.0044332; 30 deg sweep + 5 deg dihedral CL 0.29691 / CDi 0.0036711
+  (−9.8 % / −17.2 %). **Measured, not validated**: no stored reference for
+  the configuration.
+  **Spanwise gust (`vlm::VlmGust`, additive)** — `solve_vlm_wing_with_gust`
+  puts a per-station incidence on the right-hand side
+  (`alpha + increment_rad(y)`) instead of one `-sin(alpha)` for the whole
+  wing, so a shear layer can roll it. `VlmGust::validate` refuses a
+  non-finite amplitude/phase, a non-positive wavelength, and an amplitude
+  past `VLM_GUST_MAX_AMPLITUDE_DEG = 30.0` (a published validity band:
+  beyond static stall the attached-flow lattice has no answer to give).
+  The amplitude is an incidence in degrees, not a velocity — a caller
+  holding a vertical gust `w` at airspeed `V` passes `atan(w / V)`.
+  `VlmResult.roll_moment_coeff` is `2*sum(Gamma*y*dy)/(S*b*beta)` and is
+  `None` with no gust. CLI: `vlm --gust-amp --gust-wavelength
+  [--gust-phase]`; a missing wavelength is an error, never a default.
+  Measured: 6 m rectangular wing at 5 deg, no gust CL 0.37690 /
+  CDi 0.007355 / roll null; 2 deg over a 24 m wavelength at phase -90
+  gives CL 0.37687 / CDi 0.007587 / **roll +0.01218** and tip CL
+  0.158 vs 0.242. No published reference exists for the configuration, so
+  the roll coefficient is measured, not validated.
 - **Propulsion (`propulsion`)** — BEMT actuator disk (`solve_bemt_actuator_disk`),
   the hover/climb form (`solve_hover_bemt`) and propwash superposition on the
   VLM wing (`solve_propwash_vlm`). All return `Result<_, PropulsionError>`:
@@ -309,7 +385,14 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   Gmsh/CGNS import yet. Do not quote its drag numbers against DPW data —
   `cd_total = 3.14` at `Re = 1000` is a qualitative separation result on a
   coarse grid, and reattachment is measured from the wall-shear sign
-  change. (F11 mesh contract — scene `mesh` spec +
+  change. The k-omega SST closure coefficients are named
+  (`SST_BETA_1/2`, `SST_SIGMA_K_1/2`, `SST_SIGMA_W_1/2`) and the omega
+  production coefficient is `sst_gamma()` evaluated from them (0.5532, not
+  the truncated literal `0.55` that used to be inline). `k`, `omega` and
+  `nu_t` are bounded by named guards with a declared kind; `k` deliberately
+  has **no** floor because `k = 0` is the correct laminar answer, and
+  `RansResult::turbulence_bounds` reports per-bound counts so a run whose
+  coefficients rest on a clamp is visible. (F11 mesh contract — scene `mesh` spec +
   `blackbird mesh generate/info/validate`, pinned Gmsh 4.12.1, recorded
   argv/version — is the first step toward S1 mesh import; see Section 8.)
 - **Unstructured Gmsh RANS (`unstructured_rans::solve_unstructured_rans`,
@@ -442,6 +525,21 @@ before `run` on a new script. Integration tests live in
   pinned one is a warning in the receipt (and on stderr), never a
   failure. Box case measured on this VM: 341 nodes, 1140 elements,
   physical group `solid` (see `docs/VALIDATION_GATES.md`).
+- **Ground contract (terrain)**: a scene may carry an optional `terrain`
+  field (`TerrainSpec` in `blackbird-core::scene`, not written when
+  absent, so old scenes parse unchanged and keep their hash):
+  `extent_m`, `nx`, `ny`, `hill_amplitude_m` (0 is a valid level
+  ground), `hill_wavelength_m` (default 40 m), `seed`.
+  `TerrainSpec::to_terrain()` delegates to
+  `blackbird_core::ground::Terrain::analytic`, so there is one authority
+  for what a terrain may be and no second validator. Preflight blocker
+  `bad_terrain` refuses a spec the physics model cannot build, naming the
+  field, so `scene validate` and `run` agree. The viewer builds its ground
+  surface from these heights (`mesh_field::terrain_surface`, normals from
+  the height gradient) instead of a single flat shadow-catcher quad; a
+  case with no `terrain` keeps the quad. Example:
+  `cases/wing_over_hills/scene.json`. Gate evidence in
+  `docs/VALIDATION_GATES.md`.
 - **Named selections (F12)**: a scene may carry `named_selections`
   (`[{name, target}]`, target `{"kind": "physical_group", "group"}` or
   `{"kind": "aircraft_component", "component"}`) and
