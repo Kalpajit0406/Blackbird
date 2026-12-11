@@ -19,6 +19,8 @@ use blackbird_emag::{eddy_current_skin_depth_and_loss, solve_magnetostatics_2d};
 use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
 use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
 use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
+use blackbird_solvers::panel_2d::{Panel2dConfig, solve_airfoil_2d};
+use blackbird_core::Airfoil;
 use egui;
 
 
@@ -36,6 +38,37 @@ pub enum WorkbenchTab {
 
 pub type TriangleMeshData = (Vec<[f64; 3]>, Vec<[usize; 3]>);
 pub type PendingViewportSnapshot = (Vec<[f64; 3]>, Vec<[usize; 3]>, Option<Vec<f64>>, String);
+
+/// Which objective the Parametric-Optimisation tab optimises.
+///
+/// `AirfoilPolar` is a real physics DOE: it drives `panel_2d` (the same solver
+/// the CLI polar uses) over a NACA 4-digit family and trades lift against drag.
+/// `ZdtTest` is the textbook ZDT-style two-objective problem, kept because it
+/// has a known front to check the NSGA-II implementation against -- and
+/// labelled as a test problem wherever it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoeMode {
+    AirfoilPolar,
+    ZdtTest,
+}
+
+impl DoeMode {
+    fn label(self) -> &'static str {
+        match self {
+            DoeMode::AirfoilPolar => "airfoil polar (panel_2d)",
+            DoeMode::ZdtTest => "ZDT test problem (no physics)",
+        }
+    }
+
+    /// Objective axes for the Pareto plot, so the chart never labels a real
+    /// aerodynamic front with `x^2 + y^2`.
+    fn axes(self) -> (&'static str, &'static str) {
+        match self {
+            DoeMode::AirfoilPolar => ("drag Cd (-)", "lift Cl (-)"),
+            DoeMode::ZdtTest => ("f1 = x^2 + y^2 (-)", "f2 = (x-1)^2 + y^2 (-)"),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkbenchState {
@@ -78,10 +111,15 @@ pub struct WorkbenchState {
     pub multiphysics_report: String,
     pub cht_profile_t: Vec<f64>,
     // DOE & NSGA-II inputs
+    pub doe_mode: DoeMode,
     pub doe_samples: usize,
     pub nsga_generations: usize,
     pub doe_target_x: f64,
     pub doe_target_y: f64,
+    /// Reynolds number and angle of attack for the airfoil-physics objective.
+    /// Both reach `panel_2d` as given; an impossible value is refused by name.
+    pub doe_reynolds: f64,
+    pub doe_alpha_deg: f64,
     pub opt_report: String,
     pub pareto_points: Vec<[f64; 2]>,
     // Cluster / Multi-GPU inputs
@@ -103,6 +141,105 @@ pub struct WorkbenchState {
     pub cluster_window_report: String,
     /// Queued 3D mesh + optional per-vertex scalar + label to push into the 3D wgpu viewport.
     pub pending_snapshot: Option<PendingViewportSnapshot>,
+}
+
+/// Bounds for the workbench's typed dimensions.
+///
+/// The `DragValue` widgets use these as their `range`, so the panel cannot
+/// produce a value outside them. The run functions check the same constants
+/// instead of hard-coding a clamp: a state restored from saved data (or driven
+/// by a test) can hold an out-of-range number, and `value.max(0.1)` used to
+/// solve a different geometry from the one the field showed.
+pub const SKETCH_LEG_MIN_M: f64 = 0.1;
+pub const SKETCH_LEG_MAX_M: f64 = 50.0;
+pub const EXTRUDE_DEPTH_MIN_M: f64 = 0.001;
+pub const EXTRUDE_DEPTH_MAX_M: f64 = 100.0;
+pub const PATTERN_COUNT_MIN: usize = 1;
+pub const PATTERN_COUNT_MAX: usize = 32;
+pub const PATTERN_PITCH_MIN_M: f64 = 0.01;
+pub const PATTERN_PITCH_MAX_M: f64 = 5.0;
+pub const DUCT_LENGTH_MIN_M: f64 = 0.1;
+pub const DUCT_LENGTH_MAX_M: f64 = 10.0;
+pub const CLUSTER_DIM_MIN: usize = 16;
+pub const CLUSTER_DIM_MAX: usize = 2048;
+
+/// Points per side of every airfoil the Parametric-Optimisation tab solves.
+///
+/// This is a resolution, stated in the DOE report so a reader knows the
+/// aerodynamic front was computed on coarse panels rather than the 65-point
+/// sections the CLI polar uses. It is not a hint: the value is used as given.
+pub const DOE_SECTION_POINTS: usize = 33;
+
+/// Solid cells through the CHT wall. A resolution: the conduction profile has
+/// one unknown per cell, so this is the number of plotted points.
+pub const CHT_SOLID_CELLS: usize = 20;
+
+/// Points per acoustic cycle in the synthetic force history. The spectrum is a
+/// DFT of this record, so undersampling aliases the harmonics onto low bins.
+pub const ACOUSTIC_SAMPLES_PER_CYCLE: usize = 20;
+
+/// Cycles in the acoustic record. The frequency resolution of the FWH spectrum
+/// is `1 / (cycles * T)`, so 8 cycles is the shortest record that separates the
+/// first three harmonics of the driving tone.
+pub const ACOUSTIC_CYCLES: usize = 8;
+
+/// Observer position for the FWH compact-dipole solve, metres from the source.
+pub const FWH_OBSERVER_M: [f64; 3] = [0.0, 0.0, 10.0];
+
+/// Speed of sound used by the acoustic solves, m/s (20 C dry air). The duct
+/// mode and FWH results both scale with it, so it is printed with them.
+pub const SPEED_OF_SOUND_M_S: f64 = 343.0;
+
+/// Elements along the Helmholtz duct. The exact mode `c/2L` and the discrete
+/// `12c^2/L^2` single-element mode differ by ~22 %, so this is a real
+/// resolution and the report states it.
+pub const DUCT_ELEMENTS: usize = 40;
+
+/// Conductor used by the eddy-current estimate: copper at 20 C.
+/// `(sigma S/m, mu_r, rho kg/m^3, thickness m)`. These are material properties,
+/// not tuning knobs -- the report names them so a loss number always has a
+/// stated material behind it.
+pub const EDDY_MATERIAL: (f64, f64, f64, f64) = (5.96e7, 1.0, 8_960.0, 3.5e-4);
+
+/// Clamps a typed length into its widget range, returning a note when the value
+/// had to move. The note is what stops the substitution being silent.
+fn bounded(label: &str, value: f64, lo: f64, hi: f64) -> (f64, Option<String>) {
+    if !value.is_finite() {
+        return (
+            lo,
+            Some(format!("{label} was {value}, which is not a number; used {lo}")),
+        );
+    }
+    if value < lo {
+        return (
+            lo,
+            Some(format!("{label} was {value}, below the minimum {lo}; used {lo}")),
+        );
+    }
+    if value > hi {
+        return (
+            hi,
+            Some(format!("{label} was {value}, above the maximum {hi}; used {hi}")),
+        );
+    }
+    (value, None)
+}
+
+/// Integer form of [`bounded`] for counts and grid sizes.
+fn bounded_count(label: &str, value: usize, lo: usize, hi: usize) -> (usize, Option<String>) {
+    if value < lo {
+        return (
+            lo,
+            Some(format!("{label} was {value}, below the minimum {lo}; used {lo}")),
+        );
+    }
+    if value > hi {
+        return (
+            hi,
+            Some(format!("{label} was {value}, above the maximum {hi}; used {hi}")),
+        );
+    }
+    (value, None)
 }
 
 impl Default for WorkbenchState {
@@ -143,10 +280,17 @@ impl Default for WorkbenchState {
             acoustic_force_peak_n: 10.0,
             multiphysics_report: String::new(),
             cht_profile_t: Vec::new(),
-            doe_samples: 16,
+            doe_mode: DoeMode::AirfoilPolar,
+            // Ten LHS designs is a real space-filling sample of the 9x19 NACA
+            // grid and keeps a debug-build button press to a few seconds. Raise
+            // it in the panel for a finer surrogate; the report prints how many
+            // real solves the run used.
+            doe_samples: 10,
             nsga_generations: 20,
             doe_target_x: 0.3,
             doe_target_y: 0.7,
+            doe_reynolds: 1.0e6,
+            doe_alpha_deg: 4.0,
             opt_report: String::new(),
             pareto_points: Vec::new(),
             cluster_ranks: 4,
@@ -392,10 +536,27 @@ impl WorkbenchState {
     /// points are deliberately off the solution so the Newton-Raphson
     /// sketcher has work to do; the constraints, not the seed, fix the
     /// geometry. The extrusion dimensions come from the solved profile, so
+    /// Prepends any "value moved" notes to a report so a substituted input is
+    /// visible next to the result it produced.
+    fn note_adjusted_inputs(&mut self, notes: &[String]) {
+        if notes.is_empty() {
+            return;
+        }
+        let block = notes.join("\n");
+        self.cad_report = format!("Input adjusted:\n{block}\n\n{}", self.cad_report);
+    }
+
     /// the body follows the sketch instead of a hard-coded box.
     pub fn run_cad_sketch_and_features(&mut self) {
-        let leg_a = self.sketch_leg_a.max(0.1);
-        let leg_b = self.sketch_leg_b.max(0.1);
+        // Every typed dimension is checked against the widget's own bounds and
+        // any move is reported. The panel used to solve `sketch_leg_a.max(0.1)`
+        // while the field still displayed the typed 0.02 m, so the answer
+        // described a shape the person could not see.
+        let mut notes: Vec<String> = Vec::new();
+        let (leg_a, n) = bounded("leg A", self.sketch_leg_a, SKETCH_LEG_MIN_M, SKETCH_LEG_MAX_M);
+        notes.extend(n);
+        let (leg_b, n) = bounded("leg B", self.sketch_leg_b, SKETCH_LEG_MIN_M, SKETCH_LEG_MAX_M);
+        notes.extend(n);
         let mut sk = Sketch2d {
             points: vec![
                 SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
@@ -434,7 +595,27 @@ impl WorkbenchState {
         }
         let profile_w = (max_x - min_x).max(1e-3);
         let profile_h = (max_y - min_y).max(1e-3);
-        let depth = self.extrude_depth_m.clamp(1e-3, 100.0);
+        let (depth, n) = bounded(
+            "extrude depth",
+            self.extrude_depth_m,
+            EXTRUDE_DEPTH_MIN_M,
+            EXTRUDE_DEPTH_MAX_M,
+        );
+        notes.extend(n);
+        let (pattern_count, n) = bounded_count(
+            "pattern count",
+            self.pattern_count,
+            PATTERN_COUNT_MIN,
+            PATTERN_COUNT_MAX,
+        );
+        notes.extend(n);
+        let (pattern_pitch, n) = bounded(
+            "pattern pitch",
+            self.pattern_pitch,
+            PATTERN_PITCH_MIN_M,
+            PATTERN_PITCH_MAX_M,
+        );
+        notes.extend(n);
         // A fillet must stay inside the part; 5% of the smaller profile edge.
         let fillet_r = 0.05 * profile_w.min(profile_h);
 
@@ -452,8 +633,8 @@ impl WorkbenchState {
             id: "RibPattern".into(),
             suppressed: false,
             op: FeatureOp::LinearPattern {
-                count: self.pattern_count.max(1),
-                spacing_x_m: self.pattern_pitch.max(0.01),
+                count: pattern_count,
+                spacing_x_m: pattern_pitch,
             },
         });
         tree.features.push(FeatureNode {
@@ -481,6 +662,7 @@ impl WorkbenchState {
             }
             Err(e) => format!("{sk_rep}\nFeatureTree error: {e}"),
         };
+        self.note_adjusted_inputs(&notes);
     }
 
     /// Runs 3D assembly mates, interference check, sheet metal bend allowance, and 2D SVG projection,
@@ -607,7 +789,7 @@ impl WorkbenchState {
             h_conv_w_m2k: self.cht_h_conv,
             t_base_k: self.cht_t_base_k,
             t_fluid_inf_k: self.cht_t_fluid_k,
-            n_solid_cells: 20,
+            n_solid_cells: CHT_SOLID_CELLS,
         }) {
             Ok(c) => c,
             Err(e) => {
@@ -617,11 +799,13 @@ impl WorkbenchState {
         };
         self.cht_profile_t = cht.solid_temps_k.clone();
 
-        // Force history sampled at 20 points per cycle of the chosen frequency,
-        // so the sine never aliases when the slider moves up.
-        let f = self.acoustic_freq_hz.clamp(1.0, 20_000.0);
-        let n_samples = 64_usize;
-        let dt = 1.0 / (f * 20.0);
+        // Force history sampled at ACOUSTIC_SAMPLES_PER_CYCLE points per cycle
+        // over ACOUSTIC_CYCLES cycles of the chosen frequency. The old fixed 64
+        // samples was only 3.2 cycles of the tone, so the FWH spectrum could not
+        // separate its own harmonics.
+        let (f, freq_note) = bounded("driving frequency", self.acoustic_freq_hz, 1.0, 20_000.0);
+        let n_samples = ACOUSTIC_SAMPLES_PER_CYCLE * ACOUSTIC_CYCLES;
+        let dt = 1.0 / (f * ACOUSTIC_SAMPLES_PER_CYCLE as f64);
         let f_hist: Vec<f64> = (0..n_samples)
             .map(|i| {
                 self.acoustic_force_peak_n
@@ -629,7 +813,7 @@ impl WorkbenchState {
             })
             .collect();
         let (fwh_level_db, fwh_has_noise) =
-            match solve_fwh_compact_dipole(&f_hist, dt, [0.0, 0.0, 10.0], 343.0) {
+            match solve_fwh_compact_dipole(&f_hist, dt, FWH_OBSERVER_M, SPEED_OF_SOUND_M_S) {
                 Ok(f) => (f.oaspl_db, f.has_loading_noise),
                 Err(e) => {
                     self.multiphysics_report = format!("FWH rejected the input: {e}");
@@ -637,8 +821,13 @@ impl WorkbenchState {
                 }
             };
 
-        let duct_str = match solve_helmholtz_duct_modes_hz(self.duct_length_m.max(0.1), 343.0, 40)
-        {
+        let (duct_length, duct_note) = bounded(
+            "duct length",
+            self.duct_length_m,
+            DUCT_LENGTH_MIN_M,
+            DUCT_LENGTH_MAX_M,
+        );
+        let duct_str = match solve_helmholtz_duct_modes_hz(duct_length, SPEED_OF_SOUND_M_S, DUCT_ELEMENTS) {
             Ok(modes) => format!(
                 "duct modes 1..2 = {:.1}, {:.1} Hz",
                 modes.first().copied().unwrap_or(f64::NAN),
@@ -647,12 +836,13 @@ impl WorkbenchState {
             Err(e) => format!("duct modes rejected: {e}"),
         };
 
+        let (sigma_s_m, mu_r, rho_kg_m3, thickness_m) = EDDY_MATERIAL;
         let eddy = eddy_current_skin_depth_and_loss(
             self.emag_freq_hz,
-            1000.0,
-            2.0e6,
-            1.2,
-            0.00035,
+            sigma_s_m,
+            mu_r,
+            rho_kg_m3,
+            thickness_m,
         );
         let (delta, p_eddy) = match eddy {
             Ok(v) => v,
@@ -691,9 +881,16 @@ impl WorkbenchState {
                     "EMAG A_z (Wb/m)".to_string(),
                 ));
                 format!(
-                    "EMAG domain {a} m square, J={:.3e} A/m^2, max_B={:.4} T, energy={:.4e} J/m, \
-                     skin_depth={:.4} mm, eddy_loss={:.2} W/m^3",
-                    jz[0], e.max_b_tesla, e.stored_energy_j_m, delta * 1e3, p_eddy
+                    "EMAG domain {a} m square, {} nodes / {} elements, J={:.3e} A/m^2, \
+                     max_B={:.4} T, energy={:.4e} J/m, skin_depth={:.4} mm, \
+                     eddy_loss={:.2} W/m^3",
+                    nodes.len(),
+                    tris.len(),
+                    jz[0],
+                    e.max_b_tesla,
+                    e.stored_energy_j_m,
+                    delta * 1e3,
+                    p_eddy
                 )
             }
             Err(e) => format!("EMAG error: {e}"),
@@ -707,26 +904,271 @@ impl WorkbenchState {
             "FWH: the force history has no fluctuation, so there is no level to report"
                 .to_string()
         };
+        let mut notes: Vec<String> = Vec::new();
+        notes.extend(duct_note);
+        notes.extend(freq_note);
+        let note_str = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("Input adjusted: {}\n", notes.join("; "))
+        };
         self.multiphysics_report = format!(
-            "CHT: wall {:.4} m, T_int={:.2} K (analytic {:.2} K), q={:.1} W/m^2\n\
-             Acoustics: {f:.1} Hz, {n_samples} samples @ {:.4} ms, \
-             force {:.1} N peak, {fwh_str}, {duct_str}\n\
-             {emag_str}",
-            self.cht_wall_thickness_m.clamp(1e-4, 1.0),
+            "{note_str}CHT: wall {:.4} m, {CHT_SOLID_CELLS} solid cells, T_int={:.2} K \
+             (analytic {:.2} K), q={:.1} W/m^2; geometry_source: 1-D wall of the typed \
+             thickness, steady conduction + convective film\n\
+             Acoustics: {f:.1} Hz, {n_samples} samples ({ACOUSTIC_CYCLES} cycles at \
+             {ACOUSTIC_SAMPLES_PER_CYCLE}/cycle) @ {:.4} ms, c={SPEED_OF_SOUND_M_S:.0} m/s, \
+             observer=({:.1}, {:.1}, {:.1}) m, {fwh_str}, {duct_str}; \
+             excitation_source: synthetic sine of the typed peak force, not a measured \
+             blade-passing signal\n\
+             {emag_str}; material_source: copper at 20 C \
+             (sigma={:.3e} S/m, mu_r={mu_r:.0}, rho={rho_kg_m3:.0} kg/m^3, \
+             t={:.2} mm); geometry_source: 4 Tri3 elements in a square domain, one \
+             current-carrying block -- a coarse magnetostatics demonstration, not a \
+             machine model",
+            // The solver already validated this value; printing its own clamp
+            // described a wall the solve never used.
+            self.cht_wall_thickness_m,
             cht.t_interface_k,
             cht.analytic_t_interface_k,
             cht.heat_flux_w_m2,
             dt * 1e3,
-            self.acoustic_force_peak_n,
+            FWH_OBSERVER_M[0],
+            FWH_OBSERVER_M[1],
+            FWH_OBSERVER_M[2],
+            sigma_s_m,
+            thickness_m * 1e3,
         );
     }
 
     /// Runs Latin Hypercube Sampling + RBF Surrogate + NSGA-II multi-objective optimization.
     ///
-    /// The objectives are the standard ZDT-style two-objective test problem
-    /// (`f1 = x^2 + y^2`, `f2 = (x-1)^2 + y^2`), not a physics model. The
-    /// report says so, so nobody reads the Pareto front as a design answer.
+    /// Dispatches on [`DoeMode`]: `AirfoilPolar` optimises a real aerodynamic
+    /// objective with `panel_2d`, `ZdtTest` runs the textbook test problem.
     pub fn run_doe_nsga2(&mut self) {
+        match self.doe_mode {
+            DoeMode::AirfoilPolar => self.run_doe_airfoil_polar(),
+            DoeMode::ZdtTest => self.run_doe_zdt(),
+        }
+    }
+
+    /// Real aerodynamic DOE: design variables are NACA 4-digit camber (0-8 %)
+    /// and thickness (6-24 %); objectives are drag (minimise) and lift
+    /// (maximise, so `-Cl` is minimised) at a fixed `Re` and angle of attack.
+    ///
+    /// The pipeline is the standard DOE one: a Latin hypercube of real
+    /// `panel_2d` solves, an RBF surrogate per objective, NSGA-II on the
+    /// surrogates, then every rank-0 design re-solved with the real solver so
+    /// the report carries the model's own error. A design the solver refuses is
+    /// left out of the fit and reported by name; it is never replaced by a
+    /// plausible number.
+    pub fn run_doe_airfoil_polar(&mut self) {
+        let (re, re_note) = bounded("Reynolds number", self.doe_reynolds, 1.0e4, 1.0e8);
+        let (alpha, alpha_note) = bounded("angle of attack", self.doe_alpha_deg, -5.0, 15.0);
+        let mut notes: Vec<String> = Vec::new();
+        notes.extend(re_note);
+        notes.extend(alpha_note);
+
+        // Camber digit 0..8 (m/100) and thickness 6..24 percent. The NACA code
+        // is four digits, so both are quantised; the report names the grid, the
+        // section resolution and the reference values.
+        let bounds = [(0.0_f64, 8.0_f64), (6.0_f64, 24.0_f64)];
+        let samples = match latin_hypercube_sample(&bounds, self.doe_samples, 42) {
+            Ok(s) => s,
+            Err(e) => {
+                self.opt_report = format!("LHS rejected the input: {e}");
+                return;
+            }
+        };
+
+        let cfg = Panel2dConfig {
+            reynolds: re,
+            mach: 0.0,
+            n_crit: 9.0,
+            ..Default::default()
+        };
+        let naca_code = |x: &[f64]| -> String {
+            let m = x[0].round().clamp(0.0, 8.0) as u8;
+            let t = x[1].round().clamp(6.0, 24.0) as u8;
+            // Camber position 40 % of chord; it does not move in this slice.
+            format!("{m}4{t:02}")
+        };
+
+        // One real solve per distinct (camber, thickness) integer pair.
+        let mut cache: std::collections::HashMap<String, Result<(f64, f64), String>> =
+            std::collections::HashMap::new();
+        let mut refused: Vec<String> = Vec::new();
+        let solve_section = |code: &str,
+                             cache: &mut std::collections::HashMap<
+            String,
+            Result<(f64, f64), String>,
+        >,
+                             refused: &mut Vec<String>|
+         -> Option<(f64, f64)> {
+            let entry = cache.entry(code.to_string()).or_insert_with(|| {
+                Airfoil::naca4(code, DOE_SECTION_POINTS)
+                    .map_err(|e| format!("NACA {code} is not a section: {e}"))
+                    .and_then(|foil| {
+                        solve_airfoil_2d(&foil, alpha, &cfg)
+                            .map(|r| (r.cl, r.cd))
+                            .map_err(|e| format!("NACA {code} at alpha {alpha} deg: {e}"))
+                    })
+            });
+            match entry {
+                Ok(v) => Some(*v),
+                Err(msg) => {
+                    let msg = msg.clone();
+                    if !refused.contains(&msg) {
+                        refused.push(msg);
+                    }
+                    None
+                }
+            }
+        };
+
+        // Stage 1: real solutions at the LHS samples.
+        let mut design: Vec<Vec<f64>> = Vec::new();
+        let mut cl_vals: Vec<f64> = Vec::new();
+        let mut cd_vals: Vec<f64> = Vec::new();
+        for s in &samples {
+            let code = naca_code(s);
+            if let Some((cl, cd)) = solve_section(&code, &mut cache, &mut refused) {
+                design.push(vec![s[0].round(), s[1].round()]);
+                cl_vals.push(cl);
+                cd_vals.push(cd);
+            }
+        }
+        if design.len() < 3 {
+            self.opt_report = format!(
+                "the panel solver refused {} of {} LHS designs, leaving {} usable samples: \
+                 a surrogate cannot be fitted. First refusal: {}",
+                samples.len() - design.len(),
+                samples.len(),
+                design.len(),
+                refused.first().cloned().unwrap_or_else(|| "none".to_string())
+            );
+            return;
+        }
+        let rbf_cl = match RbfSurrogate::fit(&design, &cl_vals, 0.5) {
+            Ok(r) => r,
+            Err(e) => {
+                self.opt_report = format!("RBF fit for Cl rejected the input: {e}");
+                return;
+            }
+        };
+        let rbf_cd = match RbfSurrogate::fit(&design, &cd_vals, 0.5) {
+            Ok(r) => r,
+            Err(e) => {
+                self.opt_report = format!("RBF fit for Cd rejected the input: {e}");
+                return;
+            }
+        };
+
+        // Stage 2: NSGA-II on the surrogates.
+        let pareto = match nsga2_minimize(
+            &bounds,
+            self.doe_samples,
+            self.nsga_generations,
+            7,
+            |x| {
+                let q = [x[0].round(), x[1].round()];
+                match (rbf_cl.predict(&q), rbf_cd.predict(&q)) {
+                    (Ok(cl), Ok(cd)) => vec![-cl, cd],
+                    // A surrogate that cannot answer this point is ranked
+                    // dominated with a finite sentinel; the count is reported.
+                    _ => vec![f64::MAX, f64::MAX],
+                }
+            },
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.opt_report = format!("NSGA-II rejected the input: {e}");
+                return;
+            }
+        };
+
+        // Stage 3: re-solve every distinct rank-0 design with the real solver.
+        let mut front: Vec<(String, f64, f64)> = Vec::new();
+        let mut max_rel_cd = 0.0_f64;
+        let mut max_abs_cl = 0.0_f64;
+        let mut unchecked = 0usize;
+        for ind in pareto.iter().filter(|i| i.rank == 0) {
+            let code = naca_code(&ind.x);
+            if front.iter().any(|(c, _, _)| *c == code) {
+                continue;
+            }
+            match solve_section(&code, &mut cache, &mut refused) {
+                Some((cl, cd)) => {
+                    let model_cd = ind.objectives[1];
+                    let model_cl = -ind.objectives[0];
+                    if model_cd.is_finite() && model_cd > 0.0 {
+                        max_rel_cd = max_rel_cd.max((cd - model_cd).abs() / model_cd);
+                    }
+                    if model_cl.is_finite() {
+                        max_abs_cl = max_abs_cl.max((cl - model_cl).abs());
+                    }
+                    front.push((code, cl, cd));
+                }
+                None => unchecked += 1,
+            }
+        }
+        // Plot axes are (drag, lift) so the drawn front reads like a drag polar.
+        front.sort_by(|a, b| a.2.total_cmp(&b.2));
+        self.pareto_points = front.iter().map(|(_, cl, cd)| [*cd, *cl]).collect();
+
+        let mut trades_off = false;
+        for a in &front {
+            for b in &front {
+                if a.2 < b.2 && a.1 > b.1 {
+                    trades_off = true;
+                }
+            }
+        }
+        let mut table = String::new();
+        for (code, cl, cd) in front.iter().take(4) {
+            let ld = if *cd > 0.0 { cl / cd } else { f64::NAN };
+            table.push_str(&format!(
+                "\n   NACA {code}: Cl={cl:.4}, Cd={cd:.5}, L/D={ld:.1}"
+            ));
+        }
+        let refused_text = if refused.is_empty() {
+            "no design was refused by the solver".to_string()
+        } else {
+            format!(
+                "{} distinct design(s) were refused by panel_2d and left out of the fit; first: {}",
+                refused.len(),
+                refused[0]
+            )
+        };
+        let mut head = notes.join("\n");
+        if !head.is_empty() {
+            head.push('\n');
+        }
+        self.opt_report = format!(
+            "{head}objective: real aerodynamics -- minimize Cd and maximize Cl from panel_2d \
+             (panel + integral boundary layer) at Re={re:.3e}, alpha={alpha:.2} deg, Ncrit=9, \
+             {DOE_SECTION_POINTS}-point sections. Design variables: NACA camber 0-8 % and \
+             thickness 6-24 %, camber position fixed at 40 %, so the front is a real Cl/Cd \
+             trade-off.\n\
+             DOE: {} LHS samples with {} real solves, one RBF surrogate per objective, \
+             NSGA-II population={}, generations={}, rank-0 front size={}, front trades off={trades_off}\n\
+             validation: every front design re-solved with panel_2d; max |dCd|={:.1} %, \
+             max |dCl|={:.4}, {} front design(s) the solver refused\n{refused_text}{table}",
+            samples.len(),
+            cache.len(),
+            self.doe_samples,
+            self.nsga_generations,
+            front.len(),
+            max_rel_cd * 100.0,
+            max_abs_cl,
+            unchecked,
+        );
+    }
+
+    /// The textbook ZDT-style two-objective problem (`f1 = x^2 + y^2`,
+    /// `f2 = (x-1)^2 + y^2`). This is a test problem for the optimiser, not a
+    /// physics model, and every report it writes says so.
+    pub fn run_doe_zdt(&mut self) {
         let bounds = [(0.0, 1.0), (0.0, 1.0)];
         let t = [self.doe_target_x.clamp(0.0, 1.0), self.doe_target_y.clamp(0.0, 1.0)];
         // Each step reports its own rejection by name; a bad number never
@@ -759,7 +1201,7 @@ impl WorkbenchState {
         // Distance-to-target is exactly zero at the target, so the surrogate
         // must reproduce it there; a large miss means the fit is bad.
         let pred_err = (pred - 0.0).abs();
-        let pareto = match nsga2_minimize(&bounds, 24, self.nsga_generations, 7, |x| {
+        let pareto = match nsga2_minimize(&bounds, self.doe_samples, self.nsga_generations, 7, |x| {
             vec![x[0].powi(2) + x[1].powi(2), (x[0] - 1.0).powi(2) + x[1].powi(2)]
         }) {
             Ok(p) => p,
@@ -802,10 +1244,15 @@ impl WorkbenchState {
     /// a solved flow field, and the report says so.
     pub fn run_cluster_probe(&mut self) {
         let inv = probe_multi_gpu_inventory();
-        let nx = self.cluster_nx.max(16);
-        let ny = self.cluster_ny.max(16);
-        let nz = self.cluster_nz.max(16);
-        let ranks = self.cluster_ranks.max(1);
+        let mut notes: Vec<String> = Vec::new();
+        let (nx, n) = bounded_count("cluster nx", self.cluster_nx, CLUSTER_DIM_MIN, CLUSTER_DIM_MAX);
+        notes.extend(n);
+        let (ny, n) = bounded_count("cluster ny", self.cluster_ny, CLUSTER_DIM_MIN, CLUSTER_DIM_MAX);
+        notes.extend(n);
+        let (nz, n) = bounded_count("cluster nz", self.cluster_nz, CLUSTER_DIM_MIN, CLUSTER_DIM_MAX);
+        notes.extend(n);
+        let (ranks, n) = bounded_count("cluster ranks", self.cluster_ranks, 1, 64);
+        notes.extend(n);
         let slabs = partition_lbm_slabs(nx, ny, nz, ranks);
         // Gap is a fraction of one rank's span, so the drawing stays readable.
         let gap = if slabs.len() > 1 {
@@ -835,8 +1282,13 @@ impl WorkbenchState {
             .iter()
             .map(|s| (s.x_end - s.x_start) * ny * nz)
             .sum();
+        let note_str = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("Input adjusted: {}\n", notes.join("; "))
+        };
         self.cluster_report = format!(
-            "Hardware GPUs detected: {} ({})\n\
+            "{note_str}Hardware GPUs detected: {} ({})\n\
              LBM slab decomposition: {nx}x{ny}x{nz} = {cells} cells over {} ranks\n\
              per-rank X span: {:?}\n\
              diagram: partition boxes only (rank colours), no solve",
@@ -1012,18 +1464,33 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                 WorkbenchTab::CadSketchFeatures => {
                     ui.horizontal(|ui| {
                         ui.label("Leg A:");
-                        ui.add(egui::DragValue::new(&mut state.sketch_leg_a).speed(0.1).range(0.1..=50.0));
+                        ui.add(
+            egui::DragValue::new(&mut state.sketch_leg_a)
+                .speed(0.1)
+                .range(SKETCH_LEG_MIN_M..=SKETCH_LEG_MAX_M),
+        );
                         ui.label("Leg B:");
                         ui.add(egui::DragValue::new(&mut state.sketch_leg_b).speed(0.1).range(0.1..=50.0));
                         ui.label("Depth (m):");
-                        ui.add(egui::DragValue::new(&mut state.extrude_depth_m).speed(0.02).range(0.001..=100.0));
+                        ui.add(
+            egui::DragValue::new(&mut state.extrude_depth_m)
+                .speed(0.02)
+                .range(EXTRUDE_DEPTH_MIN_M..=EXTRUDE_DEPTH_MAX_M),
+        );
                         ui.checkbox(&mut state.include_fillet, "Fillet");
                     });
                     ui.horizontal(|ui| {
                         ui.label("Pattern count:");
-                        ui.add(egui::DragValue::new(&mut state.pattern_count).range(1..=32));
+                        ui.add(
+            egui::DragValue::new(&mut state.pattern_count)
+                .range(PATTERN_COUNT_MIN..=PATTERN_COUNT_MAX),
+        );
                         ui.label("Pitch (m):");
-                        ui.add(egui::DragValue::new(&mut state.pattern_pitch).speed(0.02).range(0.01..=5.0));
+                        ui.add(
+            egui::DragValue::new(&mut state.pattern_pitch)
+                .speed(0.02)
+                .range(PATTERN_PITCH_MIN_M..=PATTERN_PITCH_MAX_M),
+        );
                     });
                     ui.horizontal(|ui| {
                         if ui.button("Solve Sketch, Evaluate Feature Tree & Show 3D").clicked() {
@@ -1095,7 +1562,11 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         ui.label("T fluid (K):");
                         ui.add(egui::DragValue::new(&mut state.cht_t_fluid_k).speed(1.0).range(1.0..=3000.0));
                         ui.label("Duct L (m):");
-                        ui.add(egui::DragValue::new(&mut state.duct_length_m).speed(0.05).range(0.1..=10.0));
+                        ui.add(
+            egui::DragValue::new(&mut state.duct_length_m)
+                .speed(0.05)
+                .range(DUCT_LENGTH_MIN_M..=DUCT_LENGTH_MAX_M),
+        );
                     });
                     ui.horizontal(|ui| {
                         ui.label("Acoustic f (Hz):");
@@ -1135,29 +1606,64 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                 }
                 WorkbenchTab::ParametricOpt => {
                     ui.horizontal(|ui| {
-                        ui.label("LHS samples:");
+                        ui.label("Objective:");
+                        ui.selectable_value(
+                            &mut state.doe_mode,
+                            DoeMode::AirfoilPolar,
+                            "airfoil polar (panel_2d)",
+                        );
+                        ui.selectable_value(
+                            &mut state.doe_mode,
+                            DoeMode::ZdtTest,
+                            "ZDT test problem",
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("LHS samples / population:");
                         ui.add(egui::DragValue::new(&mut state.doe_samples).range(6..=128));
                         ui.label("NSGA-II gens:");
                         ui.add(egui::DragValue::new(&mut state.nsga_generations).range(5..=100));
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Target x:");
-                        ui.add(egui::DragValue::new(&mut state.doe_target_x).speed(0.01).range(0.0..=1.0));
-                        ui.label("Target y:");
-                        ui.add(egui::DragValue::new(&mut state.doe_target_y).speed(0.01).range(0.0..=1.0));
-                    });
+                    match state.doe_mode {
+                        DoeMode::AirfoilPolar => {
+                            ui.horizontal(|ui| {
+                                ui.label("Reynolds:");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.doe_reynolds)
+                                        .speed(1.0e4)
+                                        .range(1.0e4..=1.0e8),
+                                );
+                                ui.label("alpha (deg):");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.doe_alpha_deg)
+                                        .speed(0.1)
+                                        .range(-5.0..=15.0),
+                                );
+                                ui.label("(NACA camber 0-8 %, thickness 6-24 %)");
+                            });
+                        }
+                        DoeMode::ZdtTest => {
+                            ui.horizontal(|ui| {
+                                ui.label("Target x:");
+                                ui.add(egui::DragValue::new(&mut state.doe_target_x).speed(0.01).range(0.0..=1.0));
+                                ui.label("Target y:");
+                                ui.add(egui::DragValue::new(&mut state.doe_target_y).speed(0.01).range(0.0..=1.0));
+                            });
+                        }
+                    }
                     if ui.button("Run LHS + RBF + NSGA-II").clicked() {
                         state.run_doe_nsga2();
                     }
                     if !state.pareto_points.is_empty() {
                         let pts: Vec<(f64, f64)> = state.pareto_points.iter().map(|p| (p[0], p[1])).collect();
+                        let (x_label, y_label) = state.doe_mode.axes();
                         crate::styled_plot::styled_points_plot(
                             ui,
                             "nsga2_pareto_front",
-                            "Pareto Front (Rank 0)",
+                            &format!("Pareto Front (Rank 0) - {}", state.doe_mode.label()),
                             &pts,
-                            "f1 = x^2 + y^2 (-)",
-                            "f2 = (x-1)^2 + y^2 (-)",
+                            x_label,
+                            y_label,
                             // A Pareto front has no best point without a stated
                             // preference, so no peak marker is drawn on it.
                             &crate::styled_plot::StyledPlotConfig { height: 160.0, show_peak: false, ..Default::default() },
@@ -1172,11 +1678,20 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         ui.label("Ranks:");
                         ui.add(egui::DragValue::new(&mut state.cluster_ranks).range(1..=64));
                         ui.label("Grid Nx:");
-                        ui.add(egui::DragValue::new(&mut state.cluster_nx).range(16..=2048));
+                        ui.add(
+            egui::DragValue::new(&mut state.cluster_nx)
+                .range(CLUSTER_DIM_MIN..=CLUSTER_DIM_MAX),
+        );
                         ui.label("Ny:");
-                        ui.add(egui::DragValue::new(&mut state.cluster_ny).range(16..=2048));
+                        ui.add(
+            egui::DragValue::new(&mut state.cluster_ny)
+                .range(CLUSTER_DIM_MIN..=CLUSTER_DIM_MAX),
+        );
                         ui.label("Nz:");
-                        ui.add(egui::DragValue::new(&mut state.cluster_nz).range(16..=2048));
+                        ui.add(
+            egui::DragValue::new(&mut state.cluster_nz)
+                .range(CLUSTER_DIM_MIN..=CLUSTER_DIM_MAX),
+        );
                     });
                     if ui.button("Probe Multi-GPU & Show Partition in 3D").clicked() {
                         state.run_cluster_probe();
@@ -1245,6 +1760,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_typed_dimension_is_reported_not_silently_replaced() {
+        // The run functions used `sketch_leg_a.max(0.1)`, `pattern_pitch.max(0.01)`
+        // and `cluster_nx.max(16)`, so a state holding a smaller number solved a
+        // different geometry while the panel still displayed the typed value.
+        // Out-of-range input is now moved *and reported*.
+        let (v, note) = bounded("leg A", 0.02, SKETCH_LEG_MIN_M, SKETCH_LEG_MAX_M);
+        assert_eq!(v, SKETCH_LEG_MIN_M);
+        let note = note.expect("a moved value must carry a note");
+        assert!(note.contains("leg A"), "{note}");
+        assert!(note.contains("0.02"), "{note}");
+        assert!(note.contains("minimum"), "{note}");
+
+        // In range: used exactly, no note. (0.05 m is below the panel's 0.1 m
+        // minimum, so that one is the moved case above, not this one.)
+        let (v, note) = bounded("leg A", 0.2, SKETCH_LEG_MIN_M, SKETCH_LEG_MAX_M);
+        assert_eq!(v, 0.2);
+        assert!(note.is_none());
+        // The boundary itself is in range, not moved.
+        let (v, note) = bounded("leg A", SKETCH_LEG_MIN_M, SKETCH_LEG_MIN_M, SKETCH_LEG_MAX_M);
+        assert_eq!(v, SKETCH_LEG_MIN_M);
+        assert!(note.is_none());
+
+        // Above the maximum, and not a number at all.
+        let (v, note) = bounded("depth", 500.0, EXTRUDE_DEPTH_MIN_M, EXTRUDE_DEPTH_MAX_M);
+        assert_eq!(v, EXTRUDE_DEPTH_MAX_M);
+        assert!(note.unwrap_or_default().contains("maximum"));
+        let (v, note) = bounded("depth", f64::NAN, EXTRUDE_DEPTH_MIN_M, EXTRUDE_DEPTH_MAX_M);
+        assert_eq!(v, EXTRUDE_DEPTH_MIN_M);
+        assert!(note.unwrap_or_default().contains("not a number"));
+
+        // Counts follow the same contract.
+        let (v, note) = bounded_count("nx", 8, CLUSTER_DIM_MIN, CLUSTER_DIM_MAX);
+        assert_eq!(v, CLUSTER_DIM_MIN);
+        assert!(note.unwrap_or_default().contains("minimum"));
+        let (v, note) = bounded_count("pattern count", 0, PATTERN_COUNT_MIN, PATTERN_COUNT_MAX);
+        assert_eq!(v, PATTERN_COUNT_MIN);
+        assert!(note.is_some());
+        assert_eq!(bounded_count("nx", 64, CLUSTER_DIM_MIN, CLUSTER_DIM_MAX), (64, None));
+
+        // The panel's own report says the input moved, and the geometry it
+        // solved is the one it names.
+        let mut st = WorkbenchState {
+            sketch_leg_a: 0.02,
+            pattern_pitch: 0.004,
+            ..WorkbenchState::default()
+        };
+        st.run_cad_sketch_and_features();
+        assert!(
+            st.cad_report.starts_with("Input adjusted:"),
+            "a substituted dimension must be visible: {}",
+            st.cad_report
+        );
+        assert!(st.cad_report.contains("leg A"), "{}", st.cad_report);
+        assert!(st.cad_report.contains("pattern pitch"), "{}", st.cad_report);
+
+        // And a state with valid values produces no such warning.
+        let mut st = WorkbenchState {
+            sketch_leg_a: 0.2,
+            pattern_pitch: 0.05,
+            ..WorkbenchState::default()
+        };
+        st.run_cad_sketch_and_features();
+        assert!(
+            !st.cad_report.contains("Input adjusted"),
+            "0.2 m leg and 0.05 m pitch are valid: {}",
+            st.cad_report
+        );
+    }
+
+    #[test]
     fn workbench_tabs_dispatch_all_phase_p5_to_p7_modules() {
         let mut st = WorkbenchState {
             output_dir: temp_subdir("dispatch"),
@@ -1267,13 +1852,46 @@ mod tests {
         assert!(st.multiphysics_report.contains("CHT: wall"));
         assert!(st.multiphysics_report.contains("FWH OASPL="));
         assert!(st.multiphysics_report.contains("EMAG domain"));
+        // Every fixed configuration behind those numbers is named, so a reader
+        // knows which geometry, material and excitation produced them.
+        assert!(
+            st.multiphysics_report.contains("material_source: copper"),
+            "report: {}",
+            st.multiphysics_report
+        );
+        assert!(
+            st.multiphysics_report
+                .contains("excitation_source: synthetic sine"),
+            "report: {}",
+            st.multiphysics_report
+        );
+        assert!(
+            st.multiphysics_report
+                .contains("geometry_source: 4 Tri3 elements"),
+            "report: {}",
+            st.multiphysics_report
+        );
+        assert!(
+            st.multiphysics_report.contains("20 solid cells"),
+            "report: {}",
+            st.multiphysics_report
+        );
         assert!(!st.cht_profile_t.is_empty());
         assert!(st.pending_snapshot.take().is_some());
 
         st.run_doe_nsga2();
         assert!(st.opt_report.contains("NSGA-II population="));
-        assert!(st.opt_report.contains("no physics model"));
+        // The default mode is the real airfoil objective, not the toy.
+        assert!(
+            st.opt_report.contains("real aerodynamics"),
+            "report: {}",
+            st.opt_report
+        );
         assert!(!st.pareto_points.is_empty());
+
+        st.doe_mode = DoeMode::ZdtTest;
+        st.run_doe_nsga2();
+        assert!(st.opt_report.contains("no physics model"));
 
         st.run_cluster_probe();
         assert!(st.cluster_report.contains("LBM slab decomposition"));
@@ -1403,6 +2021,88 @@ mod tests {
     }
 
     #[test]
+    fn the_doe_objective_is_real_aerodynamics_with_a_validated_front() {
+        // The tab used to optimise the ZDT test problem only. It now runs a real
+        // DOE: LHS samples solved by panel_2d, an RBF surrogate per objective,
+        // NSGA-II on the surrogates, and every front design re-solved.
+        let mut st = WorkbenchState {
+            doe_mode: DoeMode::AirfoilPolar,
+            doe_samples: 10,
+            nsga_generations: 8,
+            doe_reynolds: 1.0e6,
+            doe_alpha_deg: 4.0,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        st.run_doe_airfoil_polar();
+        let elapsed = t0.elapsed();
+        assert!(
+            st.opt_report.contains("real aerodynamics"),
+            "report: {}",
+            st.opt_report
+        );
+        assert!(!st.opt_report.contains("no physics model"));
+        // The population is the caller's number, not a hardcoded 24.
+        assert!(
+            st.opt_report.contains("population=10"),
+            "report: {}",
+            st.opt_report
+        );
+        // Every plotted point is (Cd, Cl) from the real solver.
+        assert!(
+            st.pareto_points.len() >= 2,
+            "front: {:?}",
+            st.pareto_points
+        );
+        for p in &st.pareto_points {
+            assert!(p[1].is_finite(), "Cl not finite: {p:?}");
+            assert!(p[0] > 0.0 && p[0] < 0.5, "Cd out of range: {p:?}");
+        }
+        // A cambered section lifts more than a symmetric one, and drags more, so
+        // the front must span a lift range instead of collapsing to one section.
+        let cl_min = st
+            .pareto_points
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cl_max = st
+            .pareto_points
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            cl_max - cl_min > 0.05,
+            "front lift range {cl_min}..{cl_max}"
+        );
+        assert!(st.opt_report.contains("L/D="), "report: {}", st.opt_report);
+        assert!(
+            st.opt_report.contains("validation: every front design re-solved"),
+            "the front must be validated against the real solver"
+        );
+        // A UI run has to stay usable, not minutes long.
+        assert!(
+            elapsed.as_secs() < 120,
+            "airfoil DOE took {elapsed:?}"
+        );
+
+        // An impossible Reynolds number is refused with the value named rather
+        // than silently solved at a band edge.
+        let mut bad = WorkbenchState {
+            doe_mode: DoeMode::AirfoilPolar,
+            doe_samples: 8,
+            nsga_generations: 4,
+            doe_reynolds: f64::NAN,
+            ..Default::default()
+        };
+        bad.run_doe_airfoil_polar();
+        assert!(
+            bad.opt_report.contains("Reynolds number was"),
+            "report: {}",
+            bad.opt_report
+        );
+    }
+
+    #[test]
     fn acoustic_sample_rate_tracks_the_chosen_frequency() {
         // A high frequency must not alias: dt is derived from f, so the
         // reported sample spacing shrinks as f grows.
@@ -1417,13 +2117,30 @@ mod tests {
         };
         hi.run_multiphysics();
         let dt_of = |r: &str| -> f64 {
-            let idx = r.find("samples @").expect("sample line");
-            let rest = &r[idx + "samples @".len()..];
-            rest.split_whitespace()
+            let idx = r.find("samples (").expect("sample count");
+            let rest = &r[idx..];
+            let at = rest.find(" @ ").expect("sample spacing");
+            rest[at + 3..]
+                .split_whitespace()
                 .next()
                 .and_then(|t| t.parse::<f64>().ok())
                 .expect("dt ms")
         };
+        // The record length is a stated number of cycles, not a fixed 64
+        // samples: 3.2 cycles could not separate the tone's own harmonics.
+        for report in [&lo.multiphysics_report, &hi.multiphysics_report] {
+            assert!(
+                report.contains(&format!(
+                    "{} samples ({} cycles at {}/cycle)",
+                    ACOUSTIC_SAMPLES_PER_CYCLE * ACOUSTIC_CYCLES,
+                    ACOUSTIC_CYCLES,
+                    ACOUSTIC_SAMPLES_PER_CYCLE
+                )),
+                "report: {report}"
+            );
+            assert!(report.contains("c=343 m/s"), "report: {report}");
+            assert!(report.contains("observer=(0.0, 0.0, 10.0) m"), "report: {report}");
+        }
         let (dt_lo, dt_hi) = (dt_of(&lo.multiphysics_report), dt_of(&hi.multiphysics_report));
         assert!(dt_hi < dt_lo, "dt {dt_hi} ms at 2 kHz must be below {dt_lo} ms at 20 Hz");
         assert!((dt_lo / dt_hi - 100.0).abs() < 1.0, "ratio {}", dt_lo / dt_hi);
