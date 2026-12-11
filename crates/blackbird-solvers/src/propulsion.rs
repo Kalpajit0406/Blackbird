@@ -12,6 +12,145 @@ use crate::vlm::{VlmWingConfig, solve_vlm_wing};
 /// selects which branch runs, it does not refuse a case.
 pub const MIN_FREESTREAM_M_S: f64 = 1.0;
 
+/// Radial stations the blade-element integration uses.
+///
+/// This is a discretisation count, not a physical number: it is the resolution
+/// of the annulus integral. It is named because a stalled or badly twisted blade
+/// can look converged at a coarse count and then move when it is refined, and a
+/// reader deserves to know what the number was measured at.
+pub const BEMT_RADIAL_ELEMENTS: usize = 24;
+
+/// Lift slope of the blade section, per radian.
+///
+/// **This is a modelling substitute, not manufacturer section data.** The BEMT
+/// has no polar file, so it uses the thin-airfoil slope `2 pi` for every station
+/// of every propeller. A real blade section is thinner, cambered differently at
+/// each station, and stalls; the number below is therefore reported on every
+/// result (see [`BemtSectionReport`]) rather than being buried in the loop.
+pub const BLADE_SECTION_CL_SLOPE_PER_RAD: f64 = std::f64::consts::PI * 2.0;
+
+/// Zero-lift drag of the blade section.
+pub const BLADE_SECTION_CD0: f64 = 0.015;
+
+/// Quadratic drag rise with incidence, per radian squared.
+pub const BLADE_SECTION_CD_ALPHA_SQ: f64 = 0.02;
+
+/// Incidence band the linear lift slope is used over, radians.
+///
+/// `2 pi alpha` is a thin-airfoil result: past roughly 20 degrees the section is
+/// separated, its lift stops rising and its drag rises far faster than the
+/// quadratic above. Clamping to this band is a *modelling substitute* for a
+/// section polar with a stall, so the count of elements that rode the edge is
+/// reported ([`BemtSectionReport::elements_at_lift_band_edge`]); a run with a
+/// non-zero count is a run whose thrust rests on a linearisation that has run
+/// out. Common propellers sit well inside it at design pitch.
+pub const BLADE_ALPHA_BAND_RAD: (f64, f64) = (-0.35, 0.35);
+
+/// Smallest tangential blade speed the inflow angle is taken at, m/s.
+///
+/// Numerical divisor guard at the hub: `atan2(v_ax, 0)` is a right angle, so a
+/// blade element exactly at the axis would read a 90 degree inflow angle and an
+/// enormous incidence. The blade annulus starts at `hub_radius_m`, which is
+/// normally far above this, so the guard only fires on a hub of a few
+/// centimetres turning slowly.
+pub const MIN_TANGENTIAL_SPEED_M_S: f64 = 0.05;
+
+/// Smallest `sin(phi)` the tip-loss formula is evaluated at.
+///
+/// Dimensionless numerical guard: `F -> 0` as `phi -> 0`, and the formula
+/// divides by `sin(phi)`. A blade element with no inflow has no Prandtl loss,
+/// so the guard keeps the exponential finite without changing the factor.
+pub const SIN_PHI_GUARD: f64 = 1e-3;
+
+/// Prandtl tip-loss factor band.
+///
+/// `F` is 1 inboard and falls to 0 at the tip; the formula is not defined past
+/// the tip and returns `NaN`/negative values just inboard of it. The band is a
+/// *numerical guard on a model quantity*: 0.1 is the smallest loss factor that
+/// still leaves a usable induction.
+pub const PRANDTL_TIP_LOSS_BAND: (f64, f64) = (0.1, 1.0);
+
+/// Guard on the `sigma cn / (4 F)` momentum factor before the closed-form root.
+///
+/// A factor of exactly 1 is the blocked-disk limit where the quadratic's
+/// denominator vanishes; the root is taken just inside it and the solve then
+/// refuses the station outright (`k_final >= 1`), so this guard protects the
+/// iteration rather than papering over the refusal.
+pub const MOMENTUM_FACTOR_GUARD: f64 = 1e-12;
+
+/// Guard on `sigma cn` / `sigma ct` in the axial induction formulas.
+///
+/// Numerical divisor guard for an element at zero incidence, where there is no
+/// sectional force and the induction ratio has no meaning.
+pub const SECTION_FORCE_GUARD: f64 = 1e-6;
+
+/// Relaxation clamp on the axial induction factor.
+///
+/// `-0.2` is the propeller-brake state and `0.8` is the edge of the classical
+/// momentum solution (`a -> 1` is a fully blocked disk). Values outside are not
+/// physical inductions for this closure, so the fixed point is held inside the
+/// band and converges to the edge; the hover branch refuses its own limit
+/// (`k_final >= 1`) rather than riding this one.
+pub const AXIAL_INDUCTION_CLAMP: (f64, f64) = (-0.2, 0.8);
+
+/// Relaxation clamp on the tangential (swirl) induction factor.
+pub const TANGENTIAL_INDUCTION_CLAMP: (f64, f64) = (-0.2, 0.4);
+
+/// `k_ax` above which the element is in the turbulent-wake state.
+///
+/// The classical axial-momentum relation `a / (1 - a) = k_ax` has no solution
+/// past `k_ax = 1`; Buhl's empirical fit replaces the negative induction for a
+/// heavily loaded rotor. Below the switch the solver keeps `a = 0.8`, the
+/// classical value at the edge of validity.
+pub const TURBULENT_WAKE_K: f64 = 1.5;
+
+/// Axial induction held below [`TURBULENT_WAKE_K`].
+pub const TURBULENT_WAKE_A_EDGE: f64 = 0.8;
+
+/// Highest propulsive efficiency reported.
+///
+/// `T V / P` is bounded by 1 for any real propeller. A blade-element integration
+/// that returns more than that has under-resolved its torque (a coarse annulus
+/// can miss the swirl work), so the report is capped at 0.95 and a reader
+/// treating the number as an efficiency is not misled into a perpetual-motion
+/// claim. The cap is a *reporting* bound; the thrust and torque are the
+/// integrated values.
+pub const EFFICIENCY_MAX: f64 = 0.95;
+
+/// Smallest power for which an efficiency is reported at all, watts.
+pub const MIN_EFFICIENCY_POWER_W: f64 = 1.0;
+
+/// Guard on the area-weighted induction denominator.
+pub const AREA_WEIGHT_GUARD: f64 = 1e-9;
+
+/// Smallest fraction of the wing span the slipstream is taken to cover.
+///
+/// A propeller narrower than a twentieth of the span still washes *some* of the
+/// wing: the jet spreads as it convects, and a zero-width slipstream would leave
+/// the wing exactly clean. The floor is a *modelling substitute* for that spread,
+/// named so a case riding it is visible in the reported fraction.
+pub const PROPWASH_MIN_IMMERSED_FRACTION: f64 = 0.05;
+
+/// Outboard upwash proxy: degrees of upwash per unit mean axial induction.
+///
+/// **A proxy, not a solved quantity.** The flat lattice used by
+/// [`solve_propwash_vlm`] cannot see a propeller, so the swirl outside the jet is
+/// represented by scaling the disk's own induction. The coefficient was chosen so
+/// that a trainer at design pitch reports a degree or two of outboard upwash,
+/// which is the right order for the effect; it is not fitted to a case.
+pub const PROPWASH_UPWASH_DEG_PER_INDUCTION: f64 = 8.5;
+
+/// Band the outboard upwash proxy is held inside, degrees.
+pub const PROPWASH_UPWASH_BAND_DEG: (f64, f64) = (0.5, 6.0);
+
+/// Smallest clean `cl` for which a propwash augmentation ratio means anything.
+///
+/// The ratio is `propwash_cl / clean_cl`; at a symmetric wing's zero-lift angle
+/// the denominator is zero and the ratio is a division by nothing rather than an
+/// augmentation. Below this the field is `None` and the two lift values are still
+/// reported, so a reader divides them only where the division is defined.
+pub const PROPWASH_MIN_CLEAN_CL: f64 = 1e-4;
+
 /// A propeller input the BEMT will not integrate.
 #[derive(Debug, thiserror::Error)]
 pub enum PropulsionError {
@@ -138,6 +277,32 @@ impl PropellerConfig {
     }
 }
 
+/// What the blade section was assumed to be.
+///
+/// The BEMT has no polar file, so every station uses the same linear lift slope
+/// and a quadratic drag rise. That is a substitute for measured section data and
+/// it is reported on every result, together with how many stations rode the edge
+/// of the band it is valid over, because a thrust number is only as good as the
+/// section it integrated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BemtSectionReport {
+    /// Lift slope used, per radian.
+    pub lift_slope_per_rad: f64,
+    /// Zero-lift drag used.
+    pub cd0: f64,
+    /// Quadratic drag-rise coefficient used, per radian squared.
+    pub cd_alpha_sq: f64,
+    /// The incidence band the linear slope is used over, radians.
+    pub alpha_band_rad: (f64, f64),
+    /// Radial elements that hit the edge of that band. Non-zero means the thrust
+    /// rests on a linearisation that ran out at those stations.
+    pub elements_at_lift_band_edge: usize,
+    /// Radial elements in the integration.
+    pub elements: usize,
+    /// One sentence naming what this is and what it is not.
+    pub note: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BemtResult {
     pub thrust_n: f64,
@@ -175,6 +340,10 @@ pub struct BemtResult {
     /// propulsive efficiency instead.
     #[serde(default)]
     pub figure_of_merit: Option<f64>,
+    /// The blade section the integration assumed, and how far it was used
+    /// outside the band that section is valid over.
+    #[serde(default)]
+    pub section: BemtSectionReport,
 }
 
 fn default_regime() -> String {
@@ -186,8 +355,17 @@ pub struct PropwashWingResult {
     pub bemt: BemtResult,
     pub clean_cl: f64,
     pub propwash_cl: f64,
-    pub cl_augmentation_ratio: f64,
+    /// `propwash_cl / clean_cl`. `None` at (or near) the clean zero-lift angle,
+    /// where the ratio is a division by nothing rather than an augmentation; both
+    /// lift values are still reported, so a caller divides them only where the
+    /// division is defined.
+    #[serde(default)]
+    pub cl_augmentation_ratio: Option<f64>,
+    /// Outboard upwash from the named proxy [`PROPWASH_UPWASH_DEG_PER_INDUCTION`].
+    /// A representation of swirl the flat lattice cannot see, not a solved angle.
     pub outboard_upwash_deg: f64,
+    /// Fraction of the span the slipstream was taken to cover.
+    pub immersed_fraction: f64,
 }
 
 /// Solves radial BEMT with Prandtl tip-loss factor and compares against
@@ -221,6 +399,7 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
     let mut thrust = 0.0_f64;
     let mut momentum_thrust = 0.0_f64;
     let mut torque = 0.0_f64;
+    let mut band_edges = 0usize;
     let mut a_area_sum = 0.0_f64;
     let mut v_i_area_sum = 0.0_f64;
     let mut weight_sum = 0.0_f64;
@@ -253,17 +432,23 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
             } else {
                 (v_inf * (1.0 + a), omega_r * (1.0 - a_prime))
             };
-            let phi = v_ax.atan2(v_tan.max(0.05));
-            let alpha = (beta - phi).clamp(-0.35, 0.35);
-            let cl = 2.0 * std::f64::consts::PI * alpha;
-            let cd = 0.015 + 0.02 * alpha * alpha;
+            let phi = v_ax.atan2(v_tan.max(MIN_TANGENTIAL_SPEED_M_S));
+            let alpha_raw = beta - phi;
+            if alpha_raw < BLADE_ALPHA_BAND_RAD.0 || alpha_raw > BLADE_ALPHA_BAND_RAD.1 {
+                // The linear section ran out here. Counted, not hidden: the
+                // report says how many stations the assumption covered.
+                band_edges += 1;
+            }
+            let alpha = alpha_raw.clamp(BLADE_ALPHA_BAND_RAD.0, BLADE_ALPHA_BAND_RAD.1);
+            let cl = BLADE_SECTION_CL_SLOPE_PER_RAD * alpha;
+            let cd = BLADE_SECTION_CD0 + BLADE_SECTION_CD_ALPHA_SQ * alpha * alpha;
             cn = cl * phi.cos() - cd * phi.sin();
             ct = cl * phi.sin() + cd * phi.cos();
 
-            let sin_phi = phi.sin().abs().max(1e-3);
+            let sin_phi = phi.sin().abs().max(SIN_PHI_GUARD);
             let f_raw = (2.0 / std::f64::consts::PI)
                 * ((-b * (r_tip - r) / (2.0 * r * sin_phi)).exp()).acos();
-            f_tip = f_raw.clamp(0.1, 1.0);
+            f_tip = f_raw.clamp(PRANDTL_TIP_LOSS_BAND.0, PRANDTL_TIP_LOSS_BAND.1);
 
             let k_mom = sigma * cn / (4.0 * f_tip);
             let a_new = if hover {
@@ -277,27 +462,31 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
                 // two expressions exactly instead, with `k = sigma cn / (4 F)`
                 // and `z = v_i + V_inf`, gives `z^2 (1-k) - z V_inf - k t^2 = 0`
                 // for `t = Omega r (1-a')`, whose positive root is the inflow.
-                let k = k_mom.clamp(1e-12, 1.0 - 1e-12);
+                let k = k_mom.clamp(MOMENTUM_FACTOR_GUARD, 1.0 - MOMENTUM_FACTOR_GUARD);
                 let t = omega_r * (1.0 - a_prime);
                 let disc = v_inf * v_inf + 4.0 * (1.0 - k) * k * t * t;
                 let z = (v_inf + disc.sqrt()) / (2.0 * (1.0 - k));
                 (z - v_inf) / omega_r
             } else {
-                let k_ax = 4.0 * f_tip * sin_phi * sin_phi / (sigma * cn).max(1e-6);
+                let k_ax =
+                    4.0 * f_tip * sin_phi * sin_phi / (sigma * cn).max(SECTION_FORCE_GUARD);
                 // Past this the element is in the turbulent-wake state, where
                 // the classical momentum relation has no solution; the Buhl
                 // empirical value replaces a negative induction.
-                if k_ax > 1.5 {
+                if k_ax > TURBULENT_WAKE_K {
                     1.0 / (k_ax - 1.0)
                 } else {
-                    0.8
+                    TURBULENT_WAKE_A_EDGE
                 }
             };
             let ap_new = 1.0
-                / (4.0 * f_tip * sin_phi * phi.cos() / (sigma * ct).max(1e-6) - 1.0)
-                    .max(1.5);
-            let a_next = 0.5 * a + 0.5 * a_new.clamp(-0.2, 0.8);
-            let ap_next = 0.5 * a_prime + 0.5 * ap_new.clamp(-0.2, 0.4);
+                / (4.0 * f_tip * sin_phi * phi.cos() / (sigma * ct).max(SECTION_FORCE_GUARD)
+                    - 1.0)
+                    .max(TURBULENT_WAKE_K);
+            let a_next =
+                0.5 * a + 0.5 * a_new.clamp(AXIAL_INDUCTION_CLAMP.0, AXIAL_INDUCTION_CLAMP.1);
+            let ap_next = 0.5 * a_prime
+                + 0.5 * ap_new.clamp(TANGENTIAL_INDUCTION_CLAMP.0, TANGENTIAL_INDUCTION_CLAMP.1);
             last_step = (a_next - a).abs().max((ap_next - a_prime).abs());
             a = a_next;
             a_prime = ap_next;
@@ -372,13 +561,13 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
     }
 
     let power = torque * omega;
-    let efficiency = if power > 1.0 && v_inf > 0.0 {
-        (thrust * v_inf / power).clamp(0.0, 0.95)
+    let efficiency = if power > MIN_EFFICIENCY_POWER_W && v_inf > 0.0 {
+        (thrust * v_inf / power).clamp(0.0, EFFICIENCY_MAX)
     } else {
         0.0
     };
-    let mean_a = a_area_sum / weight_sum.max(1e-9);
-    let mean_v_i = v_i_area_sum / weight_sum.max(1e-9);
+    let mean_a = a_area_sum / weight_sum.max(AREA_WEIGHT_GUARD);
+    let mean_v_i = v_i_area_sum / weight_sum.max(AREA_WEIGHT_GUARD);
 
     let mean_slipstream = if hover {
         // Momentum theory: the far wake moves at twice the speed at the disk.
@@ -427,6 +616,21 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
         } else {
             None
         },
+        section: BemtSectionReport {
+            lift_slope_per_rad: BLADE_SECTION_CL_SLOPE_PER_RAD,
+            cd0: BLADE_SECTION_CD0,
+            cd_alpha_sq: BLADE_SECTION_CD_ALPHA_SQ,
+            alpha_band_rad: BLADE_ALPHA_BAND_RAD,
+            elements_at_lift_band_edge: band_edges,
+            elements: n_r,
+            // Said on the result, because a thrust number is only as good as the
+            // section it integrated.
+            note: "synthetic section: thin-airfoil lift slope 2*pi and a quadratic \
+                   drag rise, the same at every station. No polar file is read, so \
+                   no station sees its real camber, thickness or stall; a station at \
+                   the lift band edge rests on a linearisation that has run out."
+                .to_string(),
+        },
     })
 }
 
@@ -460,18 +664,43 @@ pub fn solve_propwash_vlm(
         .map_err(|e| PropulsionError::invalid("wing geometry", e.to_string()))?;
 
     let v_inf = prop.freestream_m_s;
+    // A propwash is air *moving over the wing*. At zero airspeed the propeller is
+    // in hover, the slipstream is entirely induced, and `slipstream / V_inf` is a
+    // division by zero: the old code produced an infinite `cl` and reported it as
+    // a wing in a jet. There is no aircraft in vertical hover with a wing at zero
+    // freestream, so the case is refused and the fix is named.
+    if v_inf <= 0.0 {
+        return Err(PropulsionError::invalid(
+            "freestream_m_s",
+            format!(
+                "a propwash solve needs air moving over the wing; {v_inf} m/s is hover, \
+                 where the slipstream-to-freestream ratio is a division by zero. Set \
+                 prop.freestream_m_s to the forward speed, or solve the propeller alone \
+                 with solve_hover_bemt"
+            ),
+        ));
+    }
     let v_ratio = bemt.mean_slipstream_m_s / v_inf;
-    let immersed_frac = ((2.0 * prop.radius_m) / wing.span_m).clamp(0.05, 1.0);
+    let immersed_frac =
+        ((2.0 * prop.radius_m) / wing.span_m).clamp(PROPWASH_MIN_IMMERSED_FRACTION, 1.0);
     // Dynamic pressure amplification inside slipstream + swirl/upwash outside jet
     let propwash_cl = clean.cl * (1.0 - immersed_frac + immersed_frac * v_ratio * v_ratio);
-    let outboard_upwash_deg = (bemt.mean_axial_induction * 8.5).clamp(0.5, 6.0);
+    let outboard_upwash_deg = (bemt.mean_axial_induction * PROPWASH_UPWASH_DEG_PER_INDUCTION)
+        .clamp(PROPWASH_UPWASH_BAND_DEG.0, PROPWASH_UPWASH_BAND_DEG.1);
+    // A ratio of two zero-lift coefficients is not an augmentation.
+    let cl_augmentation_ratio = if clean.cl.abs() >= PROPWASH_MIN_CLEAN_CL {
+        Some(propwash_cl / clean.cl)
+    } else {
+        None
+    };
 
     Ok(PropwashWingResult {
         bemt,
         clean_cl: clean.cl,
         propwash_cl,
-        cl_augmentation_ratio: propwash_cl / clean.cl.max(1e-4),
+        cl_augmentation_ratio,
         outboard_upwash_deg,
+        immersed_fraction: immersed_frac,
     })
 }
 
@@ -646,5 +875,91 @@ mod tests {
             .expect("default config is valid");
         assert!(pw.propwash_cl > pw.clean_cl);
         assert!(pw.outboard_upwash_deg > 0.5);
+        // The augmentation is a division of two real lift coefficients, so it is
+        // reported; a zero-lift wing is the case where it is not, below.
+        let ratio = pw
+            .cl_augmentation_ratio
+            .expect("a lifting wing has an augmentation ratio");
+        assert!(ratio > 1.0, "the slipstream must augment lift: {ratio}");
+        // 0.9 m of slipstream over a 6 m wing is a fifteenth of the span, and it
+        // is reported so a reader can see how much of the wing the jet covered.
+        assert!((pw.immersed_fraction - 0.15).abs() < 1e-12);
+    }
+
+    /// The blade section is a substitute and the result says so.
+    ///
+    /// The BEMT has no polar file: every station uses `2 pi alpha` and
+    /// `0.015 + 0.02 alpha^2`. Before this the numbers were literals inside the
+    /// loop, so a thrust figure that rested on a thin-airfoil linearisation with
+    /// no stall looked like a measured blade. The report names the model and
+    /// counts the stations that rode the edge of the band it holds over — the
+    /// root stations of a hyperbolic twist do, because their blade angle is tens
+    /// of degrees above the inflow.
+    #[test]
+    fn the_blade_section_is_a_named_substitute_and_its_band_rides_are_counted() {
+        let res = solve_bemt_actuator_disk(&PropellerConfig::default()).expect("valid");
+        let s = &res.section;
+        assert_eq!(s.elements, BEMT_RADIAL_ELEMENTS);
+        assert!((s.lift_slope_per_rad - std::f64::consts::PI * 2.0).abs() < 1e-12);
+        assert_eq!(s.alpha_band_rad, BLADE_ALPHA_BAND_RAD);
+        assert!(
+            s.note.contains("synthetic") && s.note.contains("No polar file"),
+            "the note must say what the section is: {}",
+            s.note
+        );
+        assert!(s.elements_at_lift_band_edge > 0, "the twisted root is out of band");
+        assert!(s.elements_at_lift_band_edge < s.elements, "not every station is stalled");
+        println!(
+            "section: {}/{} stations at the lift band edge",
+            s.elements_at_lift_band_edge, s.elements
+        );
+    }
+
+    /// A propwash solve at zero airspeed is a division by zero, not a wing in a jet.
+    ///
+    /// `mean_slipstream / V_inf` was infinite in hover, so `propwash_cl` came back
+    /// infinite and a reader saw a lift coefficient that could not exist. The
+    /// wing has no air moving over it: there is nothing to superimpose, so the
+    /// case is refused and the message names the two ways forward.
+    #[test]
+    fn propwash_at_zero_airspeed_is_refused_instead_of_dividing_by_zero() {
+        let hover = PropellerConfig {
+            freestream_m_s: 0.0,
+            ..Default::default()
+        };
+        let err = solve_propwash_vlm(&hover, &VlmWingConfig::default())
+            .expect_err("hover has no slipstream-to-freestream ratio");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("freestream_m_s") && msg.contains("hover"),
+            "the refusal must name the field and the reason: {msg}"
+        );
+        // With air moving, the same propeller solves.
+        let moving = PropellerConfig {
+            freestream_m_s: 12.0,
+            ..Default::default()
+        };
+        let pw = solve_propwash_vlm(&moving, &VlmWingConfig::default()).expect("forward flight");
+        assert!(pw.propwash_cl.is_finite() && pw.outboard_upwash_deg.is_finite());
+    }
+
+    /// A zero-lift wing has no augmentation *ratio*; both lift values still exist.
+    #[test]
+    fn a_zero_lift_wing_reports_no_augmentation_ratio() {
+        let wing = VlmWingConfig {
+            alpha_deg: 0.0,
+            ..Default::default()
+        };
+        let pw = solve_propwash_vlm(&PropellerConfig::default(), &wing).expect("valid");
+        assert!(
+            pw.clean_cl.abs() < PROPWASH_MIN_CLEAN_CL,
+            "a symmetric section at zero incidence must have no lift: {}",
+            pw.clean_cl
+        );
+        assert_eq!(
+            pw.cl_augmentation_ratio, None,
+            "the ratio of two zero-lift coefficients is not an augmentation"
+        );
+        assert!(pw.propwash_cl.abs() < 1e-9);
     }
 }
