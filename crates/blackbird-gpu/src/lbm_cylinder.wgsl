@@ -14,7 +14,9 @@ struct CylParams {
     cyl_r: f32,
     _pad1: f32,
     _pad2: f32,
-    _pad3: f32,
+    // Density floor, supplied by the host from MIN_LATTICE_RHO so the shader
+    // and the CPU fallback refuse at the same value.
+    rho_floor: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: CylParams;
@@ -147,10 +149,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         uz = uz + fq * f32(CZ[q]);
     }
 
-    let inv_rho = 1.0 / max(rho, 1e-4);
-    ux = ux * inv_rho;
-    uy = uy * inv_rho;
-    uz = uz * inv_rho;
+    // A collapsed cell is left at rest. `1.0 / max(rho, 1e-4)` made a 1e-20
+    // cell report a 1e16 velocity, so a single bad cell produced a huge drag
+    // coefficient instead of a reported divergence. The host reads `rho_out`
+    // and refuses the step.
+    if (rho > params.rho_floor && rho < 1.0e30) {
+        let inv_rho = 1.0 / rho;
+        ux = ux * inv_rho;
+        uy = uy * inv_rho;
+        uz = uz * inv_rho;
+    } else {
+        ux = 0.0;
+        uy = 0.0;
+        uz = 0.0;
+    }
     let uu = 1.5 * (ux * ux + uy * uy + uz * uz);
 
     for (var q: u32 = 0u; q < 19u; q = q + 1u) {
