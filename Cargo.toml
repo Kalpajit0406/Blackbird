@@ -8,6 +8,7 @@ members = [
     "crates/blackbird-live",
     "crates/blackbird-gpu",
     "crates/blackbird-cluster",
+    "crates/blackbird-circuit",
     "crates/blackbird-emag",
     "crates/blackbird-opt",
     "crates/blackbird-data",
