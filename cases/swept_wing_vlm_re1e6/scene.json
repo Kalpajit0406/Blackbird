@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "swept_wing_vlm_re1e6",
+  "operating_point": {
+    "angle_of_attack_deg": 4.0,
+    "reynolds_number": 1000000.0
+  },
+  "solver": {
+    "kind": "vlm",
+    "wing": {
+      "span_m": 6.0,
+      "root_chord_m": 1.0,
+      "tip_chord_m": 0.6,
+      "n_span": 24,
+      "n_chord": 4,
+      "sweep_deg": 30.0,
+      "dihedral_deg": 5.0
+    }
+  }
+}
