@@ -1,5 +1,6 @@
-//! Phase P7.1: SolidWorks-style 2D Parametric Sketcher & Constraint Solver
-//! (damped Gauss-Newton / Levenberg-Marquardt solver over geometric & dimensional constraints).
+//! Phase P7.1: SolidWorks-style 2D parametric sketcher and constraint solver.
+//! Levenberg–Marquardt over geometric and dimensional constraints, with
+//! adaptive damping, step rejection, and a rank-based remaining-mobility count.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -10,7 +11,18 @@ pub enum SketchError {
     UnknownPoint(usize),
     #[error("sketch constraint solver did not converge (residual {0:.3e})")]
     DidNotConverge(f64),
+    #[error("sketch constraint solver stalled: no damping trial reduced the residual (residual {residual:.3e}, damping {damping:.3e})")]
+    Stalled { residual: f64, damping: f64 },
+    #[error("sketch solve tolerance must be finite and positive (got {0})")]
+    BadTolerance(f64),
+    #[error("sketch distance constraint on points {a} and {b} is not positive (got {dist})")]
+    BadDistance { a: usize, b: usize, dist: f64 },
 }
+
+/// Levenberg–Marquardt damping bounds and per-iteration trial count.
+const LM_LAMBDA_MIN: f64 = 1e-12;
+const LM_LAMBDA_MAX: f64 = 1e12;
+const LM_MAX_DAMPING_TRIES: usize = 40;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SketchPoint {
@@ -54,8 +66,19 @@ impl Sketch2d {
             .ok_or(SketchError::UnknownPoint(id))
     }
 
-    /// Solves all 2D geometric and dimensional constraints via damped Gauss-Newton.
+    /// Solves all 2D geometric and dimensional constraints by
+    /// Levenberg–Marquardt: the damping `lambda` is adapted each iteration and
+    /// a step that increases the residual is rejected and retried with more
+    /// damping. A fixed small damping (a plain Gauss–Newton step) can overshoot
+    /// on a nonlinear constraint and diverge, and it cannot recover.
+    ///
+    /// `free_dofs` in the report is the remaining mobility
+    /// `n_vars - rank(J)`, not the number of free coordinates: a sketch whose
+    /// coordinates are all constrained by its constraint set has no DOF left.
     pub fn solve(&mut self, max_iters: usize, tol: f64) -> Result<SketchSolveReport, SketchError> {
+        if !tol.is_finite() || tol <= 0.0 {
+            return Err(SketchError::BadTolerance(tol));
+        }
         // Map free point coordinates to variable indices
         let mut var_map = Vec::new();
         for (i, pt) in self.points.iter().enumerate() {
@@ -68,87 +91,224 @@ impl Sketch2d {
         let n_eq = self.constraints.len();
         if n_vars == 0 || n_eq == 0 {
             let res = self.max_abs_residual()?;
+            let rank = if n_eq == 0 { 0 } else { self.jacobian_rank(&var_map, tol)? };
             return Ok(SketchSolveReport {
                 converged: res <= tol,
                 iterations: 0,
                 final_residual: res,
-                free_dofs: n_vars,
+                free_dofs: n_vars - rank,
             });
         }
 
         let mut iters = 0usize;
-        for it in 0..max_iters.max(1) {
+        let mut lambda = 1e-3_f64;
+        'outer: for it in 0..max_iters.max(1) {
             iters = it + 1;
             let r = self.eval_residuals()?;
-            let last_res = r.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-            if last_res <= tol {
+            let cost = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let max_res = r.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if max_res <= tol {
+                let rank = self.jacobian_rank(&var_map, tol)?;
                 return Ok(SketchSolveReport {
                     converged: true,
                     iterations: iters,
-                    final_residual: last_res,
-                    free_dofs: n_vars,
+                    final_residual: max_res,
+                    free_dofs: n_vars - rank,
                 });
             }
 
             // Finite-difference Jacobian J (n_eq x n_vars)
-            let eps = 1e-7_f64;
-            let mut jac = vec![vec![0.0_f64; n_vars]; n_eq];
-            for (col, &(pidx, coord)) in var_map.iter().enumerate() {
-                let save = if coord == 0 {
-                    self.points[pidx].x
-                } else {
-                    self.points[pidx].y
-                };
-                if coord == 0 {
-                    self.points[pidx].x = save + eps;
-                } else {
-                    self.points[pidx].y = save + eps;
-                }
-                let rp = self.eval_residuals()?;
-                if coord == 0 {
-                    self.points[pidx].x = save;
-                } else {
-                    self.points[pidx].y = save;
-                }
-                for row in 0..n_eq {
-                    jac[row][col] = (rp[row] - r[row]) / eps;
-                }
-            }
+            let jac = self.jacobian(&var_map, &r)?;
+            // Step size scaled by the coordinate magnitude, so "the step did
+            // nothing" is judged relative to the sketch's own size.
+            let x_norm = self
+                .points
+                .iter()
+                .map(|p| p.x.abs().max(p.y.abs()))
+                .fold(1.0_f64, f64::max);
 
-            // Normal equations (J^T J + lambda I) dx = -J^T r
-            let lambda = 1e-6_f64;
-            let mut a_mat = vec![vec![0.0_f64; n_vars]; n_vars];
-            let mut b_vec = vec![0.0_f64; n_vars];
-            for i in 0..n_vars {
-                a_mat[i][i] = lambda;
-                for row in 0..n_eq {
-                    b_vec[i] -= jac[row][i] * r[row];
-                    for j in 0..n_vars {
-                        a_mat[i][j] += jac[row][i] * jac[row][j];
+            // Try the LM step, raising the damping until the cost drops.
+            let mut accepted = false;
+            for _ in 0..LM_MAX_DAMPING_TRIES {
+                let mut a_mat = vec![vec![0.0_f64; n_vars]; n_vars];
+                let mut b_vec = vec![0.0_f64; n_vars];
+                for i in 0..n_vars {
+                    for row in 0..n_eq {
+                        b_vec[i] -= jac[row][i] * r[row];
+                        for j in 0..n_vars {
+                            a_mat[i][j] += jac[row][i] * jac[row][j];
+                        }
                     }
                 }
-            }
-            let dx = solve_dense_linear(&mut a_mat, &mut b_vec);
-            for (col, &(pidx, coord)) in var_map.iter().enumerate() {
-                if coord == 0 {
-                    self.points[pidx].x += dx[col];
-                } else {
-                    self.points[pidx].y += dx[col];
+                // Levenberg damping: `J^T J + lambda I`.
+                //
+                // Scaling the damping by the diagonal of `J^T J` (Marquardt)
+                // is wrong for a sketch: an under-constrained sketch has a
+                // rank-deficient `J^T J`, so a coordinate that no constraint
+                // touches has a near-zero diagonal and the solve amplifies
+                // that coordinate enormously. Measured case: one distance
+                // constraint between two free points diverged on the very
+                // first Marquardt step and then stalled at 5% residual.
+                // Plain `lambda I` keeps the matrix positive definite with
+                // condition proportional to `1 + ||J||^2 / lambda`.
+                for (i, row) in a_mat.iter_mut().enumerate() {
+                    row[i] += lambda;
                 }
+                let Some(dx) = solve_dense_linear(&mut a_mat, &mut b_vec) else {
+                    lambda = (lambda * 10.0).min(LM_LAMBDA_MAX);
+                    continue;
+                };
+                let step_norm = dx.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let saved: Vec<(usize, usize, f64)> = var_map
+                    .iter()
+                    .map(|&(p, c)| {
+                        let v = if c == 0 { self.points[p].x } else { self.points[p].y };
+                        (p, c, v)
+                    })
+                    .collect();
+                for (col, &(pidx, coord)) in var_map.iter().enumerate() {
+                    if coord == 0 {
+                        self.points[pidx].x += dx[col];
+                    } else {
+                        self.points[pidx].y += dx[col];
+                    }
+                }
+                let cost_new = self
+                    .eval_residuals()?
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f64>()
+                    .sqrt();
+                // Compare with a relative slack: at convergence the cost is
+                // flat, and a strict `<=` rejects the rounding-level changes
+                // that remain, which raises the damping until the trial gives
+                // up even though the sketch is already solved.
+                if cost_new.is_finite() && cost_new <= cost * (1.0 + 1e-14) {
+                    lambda = (lambda * 0.3).max(LM_LAMBDA_MIN);
+                    accepted = true;
+                    // A step this small cannot make further progress, so the
+                    // result is whatever the residual says it is.
+                    if step_norm <= 1e-15 * x_norm {
+                        break 'outer;
+                    }
+                    break;
+                }
+                for (p, c, v) in saved {
+                    if c == 0 {
+                        self.points[p].x = v;
+                    } else {
+                        self.points[p].y = v;
+                    }
+                }
+                lambda = (lambda * 10.0).min(LM_LAMBDA_MAX);
+            }
+            if !accepted {
+                let res = self.max_abs_residual()?;
+                if res <= tol {
+                    let rank = self.jacobian_rank(&var_map, tol)?;
+                    return Ok(SketchSolveReport {
+                        converged: true,
+                        iterations: iters,
+                        final_residual: res,
+                        free_dofs: n_vars - rank,
+                    });
+                }
+                return Err(SketchError::Stalled {
+                    residual: res,
+                    damping: lambda,
+                });
             }
         }
 
         let last_res = self.max_abs_residual()?;
         if last_res <= tol {
+            let rank = self.jacobian_rank(&var_map, tol)?;
             Ok(SketchSolveReport {
                 converged: true,
                 iterations: iters,
                 final_residual: last_res,
-                free_dofs: n_vars,
+                free_dofs: n_vars - rank,
             })
         } else {
             Err(SketchError::DidNotConverge(last_res))
         }
+    }
+
+    fn jacobian(&mut self, var_map: &[(usize, usize)], r0: &[f64]) -> Result<Vec<Vec<f64>>, SketchError> {
+        let n_vars = var_map.len();
+        let n_eq = r0.len();
+        let eps = 1e-7_f64;
+        let mut jac = vec![vec![0.0_f64; n_vars]; n_eq];
+        for (col, &(pidx, coord)) in var_map.iter().enumerate() {
+            let save = if coord == 0 {
+                self.points[pidx].x
+            } else {
+                self.points[pidx].y
+            };
+            if coord == 0 {
+                self.points[pidx].x = save + eps;
+            } else {
+                self.points[pidx].y = save + eps;
+            }
+            let rp = self.eval_residuals()?;
+            if coord == 0 {
+                self.points[pidx].x = save;
+            } else {
+                self.points[pidx].y = save;
+            }
+            for row in 0..n_eq {
+                jac[row][col] = (rp[row] - r0[row]) / eps;
+            }
+        }
+        Ok(jac)
+    }
+
+    /// Numeric rank of the constraint Jacobian, from a row echelon reduction
+    /// with a relative pivot tolerance. This is what decides how much mobility
+    /// the sketch has left.
+    fn jacobian_rank(&mut self, var_map: &[(usize, usize)], tol: f64) -> Result<usize, SketchError> {
+        if var_map.is_empty() {
+            return Ok(0);
+        }
+        let r0 = self.eval_residuals()?;
+        let jac = self.jacobian(var_map, &r0)?;
+        let n_vars = var_map.len();
+        let mut rows: Vec<Vec<f64>> = jac;
+        let scale = rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        let pivot_tol = if scale > 0.0 { tol.max(1e-12) * scale } else { tol };
+        let mut rank = 0usize;
+        for col in 0..n_vars {
+            let Some(piv) = (rank..rows.len()).max_by(|&a, &b| {
+                rows[a][col]
+                    .abs()
+                    .partial_cmp(&rows[b][col].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) else {
+                break;
+            };
+            if rows[piv][col].abs() <= pivot_tol {
+                continue;
+            }
+            rows.swap(rank, piv);
+            let head = rows[rank].clone();
+            let inv = 1.0 / head[col];
+            for row in rows.iter_mut().skip(rank + 1) {
+                let f = row[col] * inv;
+                if f != 0.0 {
+                    for (j, h) in head.iter().enumerate().skip(col) {
+                        row[j] -= f * h;
+                    }
+                }
+            }
+            rank += 1;
+            if rank == rows.len() {
+                break;
+            }
+        }
+        Ok(rank)
     }
 
     fn max_abs_residual(&self) -> Result<f64, SketchError> {
@@ -169,6 +329,9 @@ impl Sketch2d {
                     res.push(((pa.x - pb.x).powi(2) + (pa.y - pb.y).powi(2)).sqrt());
                 }
                 SketchConstraint::Distance { a, b, dist } => {
+                    if !dist.is_finite() || dist <= 0.0 {
+                        return Err(SketchError::BadDistance { a, b, dist });
+                    }
                     let pa = &self.points[self.index_of(a)?];
                     let pb = &self.points[self.index_of(b)?];
                     let d = ((pa.x - pb.x).powi(2) + (pa.y - pb.y).powi(2)).sqrt();
@@ -213,7 +376,10 @@ impl Sketch2d {
     }
 }
 
-fn solve_dense_linear(a: &mut [Vec<f64>], b: &mut [f64]) -> Vec<f64> {
+/// Solves the dense system in place by Gaussian elimination with partial
+/// pivoting. Returns `None` when the matrix is numerically singular, instead
+/// of substituting a floor on the pivot and returning a meaningless step.
+fn solve_dense_linear(a: &mut [Vec<f64>], b: &mut [f64]) -> Option<Vec<f64>> {
     let n = b.len();
     for k in 0..n {
         let mut piv = k;
@@ -226,7 +392,10 @@ fn solve_dense_linear(a: &mut [Vec<f64>], b: &mut [f64]) -> Vec<f64> {
         }
         a.swap(k, piv);
         b.swap(k, piv);
-        let diag = if a[k][k].abs() > 1e-14 { a[k][k] } else { 1e-14 };
+        if a[k][k].abs() <= 1e-14 {
+            return None;
+        }
+        let diag = a[k][k];
         for i in (k + 1)..n {
             let f = a[i][k] / diag;
             let (head, tail) = a.split_at_mut(i);
@@ -242,10 +411,12 @@ fn solve_dense_linear(a: &mut [Vec<f64>], b: &mut [f64]) -> Vec<f64> {
         for j in (i + 1)..n {
             sum -= a[i][j] * x[j];
         }
-        let diag = if a[i][i].abs() > 1e-14 { a[i][i] } else { 1e-14 };
-        x[i] = sum / diag;
+        if a[i][i].abs() <= 1e-14 {
+            return None;
+        }
+        x[i] = sum / a[i][i];
     }
-    x
+    Some(x)
 }
 
 #[cfg(test)]
@@ -273,5 +444,96 @@ mod tests {
         assert!(sk.points[1].y.abs() < 1e-8);
         assert!(sk.points[2].x.abs() < 1e-8);
         assert!((sk.points[2].y - 4.0).abs() < 1e-8);
+        // 2 free points = 4 coordinates, 4 independent constraints, so the
+        // sketch is fully constrained and has no mobility left.
+        assert_eq!(rep.free_dofs, 0, "report: {rep:?}");
+    }
+
+    #[test]
+    fn remaining_mobility_is_counted_from_the_constraint_rank() {
+        // One distance between two free points leaves 3 DOF (translation,
+        // rotation, and the mirror image of the point pair). The old report
+        // returned the free coordinate count (4), which is not mobility.
+        let mut sk = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: false },
+                SketchPoint { id: 1, x: 2.4, y: 0.3, fixed: false },
+            ],
+            constraints: vec![SketchConstraint::Distance { a: 0, b: 1, dist: 2.0 }],
+        };
+        let rep = sk.solve(50, 1e-10).unwrap();
+        assert!(rep.converged);
+        assert_eq!(rep.free_dofs, 3, "report: {rep:?}");
+        let d = (sk.points[1].x - sk.points[0].x).hypot(sk.points[1].y - sk.points[0].y);
+        assert!((d - 2.0).abs() < 1e-9, "distance {d}");
+
+        // No constraints at all: every coordinate is free.
+        let mut free = Sketch2d {
+            points: vec![SketchPoint { id: 0, x: 1.0, y: 1.0, fixed: false }],
+            constraints: Vec::new(),
+        };
+        assert_eq!(free.solve(10, 1e-9).unwrap().free_dofs, 2);
+        // Nothing to solve and no residual is converged, not an error.
+        assert!(free.solve(10, 1e-9).unwrap().converged);
+    }
+
+    #[test]
+    fn solver_rejects_unphysical_or_ambiguous_input() {
+        let mut sk = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+                SketchPoint { id: 1, x: 1.0, y: 0.0, fixed: false },
+            ],
+            constraints: vec![SketchConstraint::Distance { a: 0, b: 1, dist: -2.0 }],
+        };
+        let err = sk.solve(20, 1e-9).expect_err("a negative distance is not a length");
+        assert!(err.to_string().contains("not positive"), "error: {err}");
+        sk.constraints = vec![SketchConstraint::Distance { a: 0, b: 9, dist: 1.0 }];
+        let err = sk.solve(20, 1e-9).expect_err("unknown point id");
+        assert!(matches!(err, SketchError::UnknownPoint(9)), "error: {err}");
+        sk.constraints = vec![SketchConstraint::Horizontal { a: 0, b: 1 }];
+        let err = sk.solve(20, 0.0).expect_err("a zero tolerance solves nothing");
+        assert!(matches!(err, SketchError::BadTolerance(_)), "error: {err}");
+    }
+
+    #[test]
+    fn inconsistent_constraints_fail_instead_of_reporting_success() {
+        // Both points are fixed 2 m apart but constrained to 3 m: no motion
+        // can ever satisfy this, so the solver must say so.
+        let mut sk = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+                SketchPoint { id: 1, x: 2.0, y: 0.0, fixed: true },
+            ],
+            constraints: vec![SketchConstraint::Distance { a: 0, b: 1, dist: 3.0 }],
+        };
+        let rep = sk.solve(10, 1e-9).expect("no variables is still a report");
+        assert!(!rep.converged, "report: {rep:?}");
+        assert!((rep.final_residual - 1.0).abs() < 1e-12, "{rep:?}");
+    }
+
+    #[test]
+    fn lm_recovers_when_a_plain_gauss_newton_step_would_overshoot() {
+        // A distant, badly scaled start on a strongly nonlinear constraint
+        // set. Damping is what keeps this converging; an undamped step
+        // oscillates or diverges and then reports no convergence.
+        let mut sk = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+                SketchPoint { id: 1, x: 40.0, y: -35.0, fixed: false },
+                SketchPoint { id: 2, x: 41.0, y: 20.0, fixed: false },
+            ],
+            constraints: vec![
+                SketchConstraint::Distance { a: 0, b: 1, dist: 1.0 },
+                SketchConstraint::Distance { a: 1, b: 2, dist: 1.0 },
+                SketchConstraint::Horizontal { a: 0, b: 1 },
+                SketchConstraint::Parallel { a1: 0, a2: 1, b1: 1, b2: 2 },
+            ],
+        };
+        let rep = sk.solve(400, 1e-9).expect("damped solve converges");
+        assert!(rep.converged, "report: {rep:?}");
+        let d01 = (sk.points[1].x - sk.points[0].x).abs();
+        assert!((d01 - 1.0).abs() < 1e-6, "|P0P1| = {d01}");
+        assert!(sk.points[1].y.abs() < 1e-6, "horizontal: y = {}", sk.points[1].y);
     }
 }
