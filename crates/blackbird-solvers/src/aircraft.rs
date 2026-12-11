@@ -143,6 +143,58 @@ pub fn aircraft_to_vlm_config(
     })
 }
 
+/// The sweep and dihedral the assembly's wing states, degrees.
+///
+/// `None` when the assembly has no wing. The angles are the assembly's own
+/// numbers, not a default: an assembly that states a 10 degree sweep is a swept
+/// wing, and both the lattice and the viewer must use that number.
+pub fn assembly_wing_angles(assembly: &AircraftAssembly) -> Option<(f64, f64)> {
+    let wing = assembly.first_wing()?;
+    match &wing.params {
+        ComponentParams::Wing {
+            sweep_deg,
+            dihedral_deg,
+            ..
+        } => Some((*sweep_deg, *dihedral_deg)),
+        _ => None,
+    }
+}
+
+/// The lattice stations an assembly's wing describes, or `None` when it is
+/// unswept and flat.
+///
+/// `aircraft_to_vlm_config` carries a span and two chords, which is a flat
+/// sheet. The assembly may also state a sweep and a dihedral; those were parsed,
+/// built into the CAD body and drawn swept, while the solve stayed flat. This is
+/// the bridge: the same numbers the display draws become the station list the
+/// lattice integrates.
+pub fn aircraft_wing_stations(
+    assembly: &AircraftAssembly,
+) -> Option<Vec<crate::vlm::VlmStation>> {
+    let wing = assembly.first_wing()?;
+    let (span_m, root_chord_m, tip_chord_m, sweep_deg, dihedral_deg) = match &wing.params {
+        ComponentParams::Wing {
+            span_m,
+            root_chord_m,
+            tip_chord_m,
+            sweep_deg,
+            dihedral_deg,
+            ..
+        } => (*span_m, *root_chord_m, *tip_chord_m, *sweep_deg, *dihedral_deg),
+        _ => return None,
+    };
+    if sweep_deg == 0.0 && dihedral_deg == 0.0 {
+        return None;
+    }
+    Some(crate::vlm::stations_from_planform(
+        span_m,
+        root_chord_m,
+        tip_chord_m,
+        sweep_deg,
+        dihedral_deg,
+    ))
+}
+
 /// Builds the propeller config from the assembly's FIRST engine
 /// component. Freestream speed and density come from the scene
 /// operating point + atmosphere at run time (see
@@ -224,6 +276,8 @@ mod tests {
                         thickness_ratio: 0.12,
                         span_stations: 9,
                         chord_points: 24,
+                        sweep_deg: 0.0,
+                        dihedral_deg: 0.0,
                     },
                 },
                 AircraftComponent {
