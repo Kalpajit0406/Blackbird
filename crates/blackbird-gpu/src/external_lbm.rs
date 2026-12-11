@@ -35,6 +35,43 @@ pub struct VoxelGrid {
     pub origin: [f64; 3],
 }
 
+impl VoxelGrid {
+    /// `true` when the cell at `(ix, iy, iz)` is inside the body.
+    fn is_solid(&self, ix: usize, iy: usize, iz: usize) -> bool {
+        self.flags[iz * self.nx * self.ny + iy * self.nx + ix] == 1
+    }
+
+    /// Frontal projected area of the body in lattice units squared: the number
+    /// of `(y, z)` columns that contain any solid cell. This is the reference
+    /// area the drag coefficient must be divided by for a stream along `+x`,
+    /// measured from the voxelised body instead of guessed from the box size.
+    pub fn frontal_area_cells(&self) -> f64 {
+        let mut count = 0usize;
+        for iz in 0..self.nz {
+            for iy in 0..self.ny {
+                if (0..self.nx).any(|ix| self.is_solid(ix, iy, iz)) {
+                    count += 1;
+                }
+            }
+        }
+        count as f64
+    }
+
+    /// Height of the body's shadow on the `y` axis, in cells: the number of
+    /// `y` rows that contain any solid cell. Used as the reference length for
+    /// the Reynolds number and `cd_window_*` reporting.
+    pub fn projected_height_cells(&self) -> f64 {
+        let mut count = 0usize;
+        for iy in 0..self.ny {
+            let any = (0..self.nz).any(|iz| (0..self.nx).any(|ix| self.is_solid(ix, iy, iz)));
+            if any {
+                count += 1;
+            }
+        }
+        count as f64
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExternalLbmResult {
     pub backend: String,
@@ -46,6 +83,12 @@ pub struct ExternalLbmResult {
     pub cd: f64,
     pub cl: f64,
     pub cs: f64,
+    /// Reference length in lattice cells used by the Reynolds number.
+    #[serde(default)]
+    pub reference_length_cells: f64,
+    /// Reference area in lattice cells squared used by `cd`/`cl`/`cs`.
+    #[serde(default)]
+    pub reference_area_cells: f64,
     /// Lattice torque about the grid centre (Job 4, r x F momentum exchange).
     #[serde(default)]
     pub torque_lbm: [f64; 3],
@@ -55,6 +98,23 @@ pub struct ExternalLbmResult {
     pub solid_cells: usize,
     pub elapsed_ms: f64,
     pub mlups: f64,
+    /// Mean drag over the first half of the averaging window.
+    #[serde(default)]
+    pub cd_window_first: f64,
+    /// Mean drag over the second half of the averaging window.
+    #[serde(default)]
+    pub cd_window_second: f64,
+    /// `|cd_window_second - cd_window_first| / |cd_window_second|`: how much
+    /// the mean is still moving between the two halves of the window. A value
+    /// near zero means the window is settled; a large value means the run is
+    /// still transient and `cd` must not be quoted as a steady result.
+    #[serde(default)]
+    pub cd_window_drift: f64,
+    /// Why the GPU kernel did not produce this result, when an adapter existed
+    /// but the GPU run failed. `None` means no fallback happened. Never silent:
+    /// a CPURayon answer that came from a failed GPU attempt says so here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_fallback_reason: Option<String>,
 }
 
 const W19: [f32; 19] = [
@@ -68,6 +128,265 @@ const CY: [i32; 19] = [0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1,
 const CZ: [i32; 19] = [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1];
 const OPP: [usize; 19] = [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17];
 
+/// `CY` mirror index: the lattice direction with the same `x`/`z` and opposite `y`.
+/// Used for the slip (free-slip) `y` faces, mirroring `lbm_external.wgsl`.
+const FLIP_Y: [usize; 19] = [0, 1, 2, 4, 3, 5, 6, 9, 10, 7, 8, 11, 12, 13, 14, 17, 18, 15, 16];
+
+/// Streaming (pull) plus Bouzidi interpolated bounce-back for one fluid cell.
+///
+/// Returns the post-streaming populations in `f_loc` and the momentum-exchange
+/// force `sum -(f_incident + f_reflected) * c_q` over the wall links in `force`.
+/// This is the CPU mirror of the WGSL kernel: `wall_q[cell]` is the sub-voxel
+/// wall distance used by both branches (`q <= 0.5` interpolates with the next
+/// fluid node behind the cell, `q > 0.5` with the cell's own population).
+#[inline]
+fn stream_and_bounce(
+    f_in: &[f32],
+    grid: &VoxelGrid,
+    idx: usize,
+    u_in: f32,
+    uu_in: f32,
+) -> ([f32; 19], [f32; 3]) {
+    let nx = grid.nx;
+    let ny = grid.ny;
+    let nz = grid.nz;
+    let n_cells = nx * ny * nz;
+    let x = (idx % nx) as i32;
+    let y = ((idx / nx) % ny) as i32;
+    let z = (idx / (nx * ny)) as i32;
+    let mut f_loc = [0.0_f32; 19];
+    let mut force = [0.0_f32; 3];
+
+    for (q, slot) in f_loc.iter_mut().enumerate() {
+        let sx = x - CX[q];
+        let sy = y - CY[q];
+        let sz = z - CZ[q];
+        *slot = if sx < 0 {
+            let cu = CX[q] as f32 * u_in;
+            W19[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu_in)
+        } else if sx >= nx as i32 {
+            let nb_prev = (z as usize) * nx * ny + (y as usize) * nx + (nx - 2);
+            f_in[q * n_cells + nb_prev]
+        } else {
+            let ny_i = sy.clamp(0, ny as i32 - 1) as usize;
+            let pull_q = if sy < 0 || sy >= ny as i32 { FLIP_Y[q] } else { q };
+            let nz_i = sz.rem_euclid(nz as i32) as usize;
+            let nb = nz_i * nx * ny + ny_i * nx + sx as usize;
+            if grid.flags[nb] == 1 {
+                let f_incident = f_in[OPP[q] * n_cells + idx];
+                let qw = grid.wall_q[idx].clamp(0.05, 0.95);
+                let reflected = if qw < 0.5 {
+                    let bx = (x + CX[q]).clamp(0, nx as i32 - 1) as usize;
+                    let by = (y + CY[q]).clamp(0, ny as i32 - 1) as usize;
+                    let bz = (z + CZ[q]).rem_euclid(nz as i32) as usize;
+                    let back = bz * nx * ny + by * nx + bx;
+                    let f_back = if grid.flags[back] == 0 {
+                        f_in[OPP[q] * n_cells + back]
+                    } else {
+                        f_incident
+                    };
+                    2.0 * qw * f_incident + (1.0 - 2.0 * qw) * f_back
+                } else {
+                    let f_same = f_in[q * n_cells + idx];
+                    (0.5 / qw) * f_incident + ((2.0 * qw - 1.0) / (2.0 * qw)) * f_same
+                };
+                let pair = f_incident + reflected;
+                force[0] -= pair * CX[q] as f32;
+                force[1] -= pair * CY[q] as f32;
+                force[2] -= pair * CZ[q] as f32;
+                reflected
+            } else {
+                f_in[pull_q * n_cells + nb]
+            }
+        };
+    }
+    (f_loc, force)
+}
+
+
+/// Body lengths of free stream placed ahead of the body's bounding box.
+pub const UPSTREAM_BODY_LENGTHS: f64 = 1.5;
+/// Body lengths of wake placed behind the body's bounding box.
+pub const DOWNSTREAM_BODY_LENGTHS: f64 = 4.0;
+/// Body lengths of clearance on each of the two transverse axes.
+pub const LATERAL_BODY_LENGTHS: f64 = 2.0;
+
+/// A Cartesian lattice frame around a body, with (near) cubic cells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExternalLatticeFrame {
+    pub domain_min: [f64; 3],
+    pub domain_max: [f64; 3],
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    /// Lattice spacing, `body_length / cells_across`.
+    pub h: f64,
+    /// Body bounding-box length along its longest axis.
+    pub body_length: f64,
+}
+
+/// Bounding box of a triangle mesh, or `None` when the mesh is empty or has a
+/// non-finite coordinate.
+pub fn mesh_bounds(positions: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    if positions.is_empty() {
+        return None;
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in positions {
+        if !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Builds an external-flow lattice around a body.
+///
+/// The domain is the body's bounding box padded by [`UPSTREAM_BODY_LENGTHS`],
+/// [`DOWNSTREAM_BODY_LENGTHS`] and [`LATERAL_BODY_LENGTHS`], and the `nx/ny/nz`
+/// counts are derived from one spacing `h = body_length / cells_across` so the
+/// lattice cells are cubic to within a cell of rounding. Asking for
+/// rectangular counts instead would stretch the geometry and change the flow:
+/// this scheme has no notion of anisotropic spacing.
+pub fn external_lattice_for_bounds(
+    bounds: ([f64; 3], [f64; 3]),
+    cells_across: usize,
+) -> Result<ExternalLatticeFrame, GpuError> {
+    const MIN_CELLS_PER_AXIS: usize = 8;
+    let (lo, hi) = bounds;
+    let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    if !ext.iter().all(|e| e.is_finite() && *e >= 0.0) {
+        return Err(GpuError::BadInput {
+            field: "bounds",
+            message: format!("body bounding box is not finite or is inverted: {lo:?}..{hi:?}"),
+        });
+    }
+    let body_length = ext.iter().copied().fold(0.0_f64, f64::max);
+    if body_length <= 0.0 {
+        return Err(GpuError::BadInput {
+            field: "bounds",
+            message: "body bounding box has zero extent; the mesh has no volume to voxelise"
+                .to_string(),
+        });
+    }
+    if cells_across < MIN_CELLS_PER_AXIS {
+        return Err(GpuError::BadInput {
+            field: "cells_across",
+            message: format!(
+                "resolution must be at least {MIN_CELLS_PER_AXIS} cells across the body, got {cells_across}"
+            ),
+        });
+    }
+    let h = body_length / cells_across as f64;
+    let domain_min = [
+        lo[0] - UPSTREAM_BODY_LENGTHS * body_length,
+        lo[1] - LATERAL_BODY_LENGTHS * body_length,
+        lo[2] - LATERAL_BODY_LENGTHS * body_length,
+    ];
+    let domain_max = [
+        hi[0] + DOWNSTREAM_BODY_LENGTHS * body_length,
+        hi[1] + LATERAL_BODY_LENGTHS * body_length,
+        hi[2] + LATERAL_BODY_LENGTHS * body_length,
+    ];
+    let counts = |span: f64| -> usize {
+        (((span / h).round() as i64).max(MIN_CELLS_PER_AXIS as i64) + 1) as usize
+    };
+    Ok(ExternalLatticeFrame {
+        domain_min,
+        domain_max,
+        nx: counts(domain_max[0] - domain_min[0]),
+        ny: counts(domain_max[1] - domain_min[1]),
+        nz: counts(domain_max[2] - domain_min[2]),
+        h,
+        body_length,
+    })
+}
+
+/// Shared precondition check for both voxelizers (CPU and GPU).
+///
+/// A one-cell axis used to be read as two (`nx.max(2)`) while the grid stayed
+/// `nx` wide: the spacing then did not match the grid. A reversed domain gave a
+/// negative spacing, an empty triangle list gave an all-fluid grid that looked
+/// like a solve, and an out-of-range index panicked inside the ray-parity loop.
+pub fn validate_voxel_inputs(
+    positions: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    domain_min: [f64; 3],
+    domain_max: [f64; 3],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> Result<(), GpuError> {
+    for (axis, (lo, hi)) in ["x", "y", "z"].iter().zip([
+        (domain_min[0], domain_max[0]),
+        (domain_min[1], domain_max[1]),
+        (domain_min[2], domain_max[2]),
+    ]) {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return Err(GpuError::BadInput {
+                field: "domain_bounds",
+                message: format!("{axis} bounds must be finite, got {lo}..{hi}"),
+            });
+        }
+        if hi <= lo {
+            return Err(GpuError::BadInput {
+                field: "domain_bounds",
+                message: format!("{axis} max ({hi}) must exceed {axis} min ({lo})"),
+            });
+        }
+    }
+    for (axis, n) in [("nx", nx), ("ny", ny), ("nz", nz)] {
+        if n < 2 {
+            return Err(GpuError::BadInput {
+                field: match axis {
+                    "nx" => "nx",
+                    "ny" => "ny",
+                    _ => "nz",
+                },
+                message: format!(
+                    "{axis} must be at least 2 (a one-cell axis has no spacing), got {n}"
+                ),
+            });
+        }
+    }
+    if triangles.is_empty() {
+        return Err(GpuError::BadInput {
+            field: "triangles",
+            message: "a voxelizer needs at least one triangle; an empty mesh would read as all fluid"
+                .to_string(),
+        });
+    }
+    for (t, tri) in triangles.iter().enumerate() {
+        for &vi in tri.iter() {
+            if vi >= positions.len() {
+                return Err(GpuError::BadInput {
+                    field: "triangles",
+                    message: format!(
+                        "triangle {t} references vertex {vi}, but only {} vertices were given",
+                        positions.len()
+                    ),
+                });
+            }
+        }
+    }
+    if let Some((i, p)) = positions
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.iter().any(|c| !c.is_finite()))
+    {
+        return Err(GpuError::BadInput {
+            field: "positions",
+            message: format!("vertex {i} has a non-finite coordinate: {p:?}"),
+        });
+    }
+    Ok(())
+}
+
 /// Voxelizes a closed triangle mesh into a Cartesian LBM occupancy grid
 /// (`0=fluid`, `1=solid`, `2=inlet`, `3=outlet`) using ray-parity along +X.
 pub fn voxelize_mesh_to_grid(
@@ -78,10 +397,11 @@ pub fn voxelize_mesh_to_grid(
     nx: usize,
     ny: usize,
     nz: usize,
-) -> VoxelGrid {
-    let dx = (domain_max[0] - domain_min[0]) / (nx.max(2) - 1) as f64;
-    let dy = (domain_max[1] - domain_min[1]) / (ny.max(2) - 1) as f64;
-    let dz = (domain_max[2] - domain_min[2]) / (nz.max(2) - 1) as f64;
+) -> Result<VoxelGrid, GpuError> {
+    validate_voxel_inputs(positions, triangles, domain_min, domain_max, nx, ny, nz)?;
+    let dx = (domain_max[0] - domain_min[0]) / (nx - 1) as f64;
+    let dy = (domain_max[1] - domain_min[1]) / (ny - 1) as f64;
+    let dz = (domain_max[2] - domain_min[2]) / (nz - 1) as f64;
 
     struct TriBox {
         a: [f64; 3],
@@ -159,7 +479,7 @@ pub fn voxelize_mesh_to_grid(
         });
 
     let solid_count = flags.iter().filter(|&&f| f == 1).count();
-    VoxelGrid {
+    Ok(VoxelGrid {
         nx,
         ny,
         nz,
@@ -168,7 +488,7 @@ pub fn voxelize_mesh_to_grid(
         solid_count,
         dx,
         origin: domain_min,
-    }
+    })
 }
 
 fn ray_x_triangle_intersect(py: f64, pz: f64, a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<f64> {
@@ -204,22 +524,187 @@ pub fn solve_external_lbm_3d(
     let nx = grid.nx;
     let ny = grid.ny;
     let nz = grid.nz;
-    let n_cells = nx * ny * nz;
     let _plan = validate_lattice_budget(nx as u64, ny as u64, nz as u64, 172)?;
-
-    let nu_lbm = (u_inlet * ref_len_cells / reynolds.max(1.0)).max(1e-5);
-    let tau_0 = 3.0 * nu_lbm + 0.5;
-    let omega_0 = (1.0 / tau_0).clamp(0.1, 1.98);
+    let flow = ExternalLbmFlow::new(u_inlet, reynolds, ref_len_cells)?;
+    require_reference_area(ref_area_cells)?;
     let cs_smag = 0.14_f32;
 
-    if let Ok(gpu_res) = try_solve_gpu(grid, u_inlet, reynolds, ref_area_cells, omega_0, cs_smag, steps) {
-        return Ok(gpu_res);
+    match try_solve_gpu(grid, &flow, ref_area_cells, cs_smag, steps) {
+        Ok(gpu_res) => Ok(gpu_res),
+        Err(err) => {
+            // No adapter at all is the documented CPU path (`backend` says
+            // "cpu_rayon" and there is nothing to explain). An adapter that
+            // exists but fails is a real defect, or a grid past the adapter's
+            // buffer limit: the CPU kernel still runs, but the result carries
+            // the reason so a slow CPU number is never mistaken for a GPU one.
+            let reason = match &err {
+                GpuError::NoAdapter => None,
+                other => Some(other.to_string()),
+            };
+            if let Some(reason) = &reason {
+                tracing::warn!(
+                    reason = %reason,
+                    "GPU external-LBM run failed; falling back to the CPU kernel"
+                );
+            }
+            let mut res = solve_external_lbm_cpu(
+                grid,
+                u_inlet,
+                reynolds,
+                ref_len_cells,
+                ref_area_cells,
+                steps,
+            )?;
+            res.gpu_fallback_reason = reason;
+            Ok(res)
+        }
     }
+}
 
-    // CPU Rayon fallback
-    let t0 = Instant::now();
+/// Maximum lattice inlet velocity before compressibility error dominates. LBM
+/// is a weakly compressible method; past ~0.1 c_s the pressure field is no longer
+/// a good stand-in for an incompressible one.
+pub const MAX_LATTICE_INLET_VELOCITY: f64 = 0.1;
+
+/// Inlet lattice velocity used by the CLI and MCP external-LBM entry points.
+/// Well below [`MAX_LATTICE_INLET_VELOCITY`], so compressive error stays small;
+/// the Reynolds number comes from the grid and the reference length, not from
+/// this value.
+pub const DEFAULT_INLET_VELOCITY: f64 = 0.05;
+
+/// BGK relaxation rate above which the molecular viscosity alone is too small
+/// to damp lattice stress and stability depends on the Smagorinsky eddy
+/// viscosity. Crossing it is a warning, never a silent clamp: changing `tau`
+/// would change the Reynolds number the result claims to be at.
+pub const FRAGILE_RELAXATION_RATE: f64 = 1.95;
+
+/// Lattice viscosity and relaxation rate derived from the physical case.
+///
+/// The old code did `reynolds.max(1.0)` and `nu.max(1e-5)`, which silently ran a
+/// sub-unit Reynolds number (or a huge one) at the wrong viscosity. Both are now
+/// refused with a message naming the field and the fix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExternalLbmFlow {
+    /// Inlet lattice velocity the whole derivation is based on.
+    pub u_inlet: f64,
+    /// Reynolds number based on the lattice reference length.
+    pub reynolds: f64,
+    /// Body reference length in lattice cells.
+    pub ref_len_cells: f64,
+    /// Lattice kinematic viscosity, `u_lbm * L_cells / Re`.
+    pub nu_lbm: f64,
+    /// BGK relaxation time, `3 nu + 1/2`.
+    pub tau_0: f64,
+    /// BGK relaxation rate, `1 / tau_0`.
+    pub omega_0: f64,
+}
+
+impl ExternalLbmFlow {
+    pub fn new(
+        u_inlet: f64,
+        reynolds: f64,
+        ref_len_cells: f64,
+    ) -> Result<Self, GpuError> {
+        if !u_inlet.is_finite() || u_inlet <= 0.0 {
+            return Err(GpuError::BadInput {
+                field: "u_inlet",
+                message: format!("inlet lattice velocity must be positive and finite, got {u_inlet}"),
+            });
+        }
+        if u_inlet > MAX_LATTICE_INLET_VELOCITY {
+            return Err(GpuError::BadInput {
+                field: "u_inlet",
+                message: format!(
+                    "inlet lattice velocity {u_inlet} exceeds the compressibility limit {MAX_LATTICE_INLET_VELOCITY}; lower it or raise the physical velocity scale"
+                ),
+            });
+        }
+        if !reynolds.is_finite() || reynolds <= 0.0 {
+            return Err(GpuError::BadInput {
+                field: "reynolds",
+                message: format!("Reynolds number must be positive and finite, got {reynolds}"),
+            });
+        }
+        if !ref_len_cells.is_finite() || ref_len_cells <= 0.0 {
+            return Err(GpuError::BadInput {
+                field: "ref_len_cells",
+                message: format!("reference length must be positive and finite, got {ref_len_cells}"),
+            });
+        }
+        let nu_lbm = u_inlet * ref_len_cells / reynolds;
+        let tau_0 = 3.0 * nu_lbm + 0.5;
+        let omega_0 = 1.0 / tau_0;
+        if tau_0 <= 0.5 {
+            return Err(GpuError::BadInput {
+                field: "reynolds",
+                message: format!(
+                    "lattice viscosity {nu_lbm:.3e} is not positive (tau={tau_0:.6}); the BGK operator is only stable for tau > 0.5, so raise the cell count across the body or lower the Reynolds number"
+                ),
+            });
+        }
+        if omega_0 > FRAGILE_RELAXATION_RATE {
+            tracing::warn!(
+                omega_0,
+                tau_0,
+                reynolds,
+                ref_len_cells,
+                "lattice relaxation rate is above {FRAGILE_RELAXATION_RATE}: the molecular viscosity alone cannot damp lattice stress, so this run relies on the Smagorinsky eddy viscosity and needs a resolved grid"
+            );
+        }
+        Ok(Self {
+            u_inlet,
+            reynolds,
+            ref_len_cells,
+            nu_lbm,
+            tau_0,
+            omega_0,
+        })
+    }
+}
+
+/// Refuses a non-positive reference area instead of silently substituting `1.0`.
+fn require_reference_area(ref_area_cells: f64) -> Result<(), GpuError> {
+    if !ref_area_cells.is_finite() || ref_area_cells <= 0.0 {
+        return Err(GpuError::BadInput {
+            field: "ref_area_cells",
+            message: format!(
+                "reference area must be positive and finite, got {ref_area_cells}; cd/cl/cs are force divided by it"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// CPU/`rayon` external-flow LBM. Same scheme as `lbm_external.wgsl`:
+/// pull streaming, Bouzidi interpolated bounce-back from `grid.wall_q`,
+/// Smagorinsky LES, and momentum-exchange wall forces.
+pub fn solve_external_lbm_cpu(
+    grid: &VoxelGrid,
+    u_inlet: f64,
+    reynolds: f64,
+    ref_len_cells: f64,
+    ref_area_cells: f64,
+    steps: usize,
+) -> Result<ExternalLbmResult, GpuError> {
+    let nx = grid.nx;
+    let ny = grid.ny;
+    let nz = grid.nz;
+    let n_cells = nx * ny * nz;
+    let _plan = validate_lattice_budget(nx as u64, ny as u64, nz as u64, 172)?;
+    let flow = ExternalLbmFlow::new(u_inlet, reynolds, ref_len_cells)?;
+    require_reference_area(ref_area_cells)?;
+    if steps == 0 {
+        return Err(GpuError::BadInput {
+            field: "steps",
+            message: "step count must be at least one".to_string(),
+        });
+    }
+    let cs_smag = 0.14_f32;
+    let omega_0 = flow.omega_0;
+
     let mut f_a = vec![0.0_f32; 19 * n_cells];
     let mut f_b = vec![0.0_f32; 19 * n_cells];
+    let t0 = Instant::now();
     let u_in = u_inlet as f32;
     let uu_in = 1.5 * u_in * u_in;
     for q in 0..19 {
@@ -231,82 +716,39 @@ pub fn solve_external_lbm_3d(
     let mut fx_total = 0.0_f64;
     let mut fy_total = 0.0_f64;
     let mut fz_total = 0.0_f64;
+    // Forces are averaged over the second half of the run. An instantaneous
+    // momentum-exchange sum in a shedding wake is phase dependent, so the
+    // reported cd/cl/cs is the mean over the last `steps - window_start` steps
+    // (the same window the GPU path averages over). The window is also split in
+    // half so the result carries a settling check instead of a bare number.
+    let window_start = steps / 2;
+    let window_mid = window_start + (steps - window_start) / 2;
+    let window_len = (steps - window_start).max(1) as f64;
+    let first_len = (window_mid - window_start).max(1) as f64;
+    let second_len = (steps - window_mid).max(1) as f64;
+    let center = [(nx as f64 - 1.0) * 0.5, (ny as f64 - 1.0) * 0.5, (nz as f64 - 1.0) * 0.5];
+    let mut field4: Vec<[f32; 4]> = vec![[0.0; 4]; n_cells];
+    let mut torque_sum = [0.0_f64; 3];
+    // Per-half force sums (x only needs the drag component for the drift check,
+    // but all three are kept so a future lift gate can use them).
+    let mut fx_half = [0.0_f64; 2];
+    let mut fy_half = [0.0_f64; 2];
+    let mut fz_half = [0.0_f64; 2];
 
-    let mut last_step_forces: Vec<[f32; 3]> = Vec::new();
     for s in 0..steps {
         let (f_in, _f_out) = if s % 2 == 0 { (&f_a, &mut f_b) } else { (&f_b, &mut f_a) };
         let step_forces: Vec<[f32; 3]> = (0..n_cells)
             .into_par_iter()
             .map(|idx| {
-                let flag = grid.flags[idx];
-                if flag == 1 || flag == 2 {
+                if grid.flags[idx] != 0 {
                     return [0.0; 3];
                 }
-                let x = (idx % nx) as i32;
-                let y = ((idx / nx) % ny) as i32;
-                let z = (idx / (nx * ny)) as i32;
-                let mut f_loc = [0.0_f32; 19];
-                let mut rho = 0.0_f32;
-                let mut ux = 0.0_f32;
-                let mut uy = 0.0_f32;
-                let mut uz = 0.0_f32;
-                let mut fx_acc = 0.0_f32;
-                let mut fy_acc = 0.0_f32;
-                let mut fz_acc = 0.0_f32;
-
-                for q in 0..19 {
-                    let sx = x - CX[q];
-                    let sy = y - CY[q];
-                    let sz = z - CZ[q];
-                    let fq = if sx < 0 {
-                        let cu = CX[q] as f32 * u_in;
-                        W19[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu_in)
-                    } else if sx >= nx as i32 {
-                        let nb_prev = (z as usize) * nx * ny + (y as usize) * nx + (nx - 2);
-                        f_in[q * n_cells + nb_prev]
-                    } else {
-                        let ny_i = sy.clamp(0, ny as i32 - 1) as usize;
-                        let nz_i = sz.rem_euclid(nz as i32) as usize;
-                        let nb = nz_i * nx * ny + ny_i * nx + (sx as usize);
-                        if grid.flags[nb] == 1 {
-                            let f_bb = f_in[OPP[q] * n_cells + idx];
-                            fx_acc -= 2.0 * f_bb * CX[q] as f32;
-                            fy_acc -= 2.0 * f_bb * CY[q] as f32;
-                            fz_acc -= 2.0 * f_bb * CZ[q] as f32;
-                            f_bb
-                        } else {
-                            f_in[q * n_cells + nb]
-                        }
-                    };
-                    f_loc[q] = fq;
-                    rho += fq;
-                    ux += fq * CX[q] as f32;
-                    uy += fq * CY[q] as f32;
-                    uz += fq * CZ[q] as f32;
-                }
-                let inv_rho = 1.0 / rho.max(1e-4);
-                ux *= inv_rho;
-                uy *= inv_rho;
-                uz *= inv_rho;
-                let uu = 1.5 * (ux * ux + uy * uy + uz * uz);
-                let mut pi_sq = 0.0_f32;
-                let mut feq_arr = [0.0_f32; 19];
-                for q in 0..19 {
-                    let cu = CX[q] as f32 * ux + CY[q] as f32 * uy + CZ[q] as f32 * uz;
-                    feq_arr[q] = W19[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu);
-                    let f_neq = f_loc[q] - feq_arr[q];
-                    pi_sq += f_neq * f_neq;
-                }
-                let tau0 = 1.0 / (omega_0 as f32).max(0.1);
-                let tau_sgs = 0.5
-                    * ((tau0 * tau0 + 18.0 * cs_smag * cs_smag * pi_sq.sqrt() * inv_rho).sqrt() - tau0);
-                let om_eff = 1.0 / (tau0 + tau_sgs).max(0.505);
-                let _ = om_eff;
-                [fx_acc, fy_acc, fz_acc]
+                let (_f_loc, force) = stream_and_bounce(f_in, grid, idx, u_in, uu_in);
+                force
             })
             .collect();
 
-        // Scatter collision output on CPU
+        // Collide and write the post-collision planes.
         let (f_in_r, f_out_w) = if s % 2 == 0 { (&f_a, &mut f_b) } else { (&f_b, &mut f_a) };
         let next_planes: Vec<[f32; 19]> = (0..n_cells)
             .into_par_iter()
@@ -316,6 +758,7 @@ pub fn solve_external_lbm_3d(
                     return W19;
                 }
                 if flag == 2 {
+                    // Inlet: equilibrium at `u_inlet`, rho = 1.
                     let mut arr = [0.0_f32; 19];
                     for q in 0..19 {
                         let cu = CX[q] as f32 * u_in;
@@ -323,39 +766,41 @@ pub fn solve_external_lbm_3d(
                     }
                     return arr;
                 }
-                let x = (idx % nx) as i32;
-                let y = ((idx / nx) % ny) as i32;
-                let z = (idx / (nx * ny)) as i32;
-                let mut f_loc = [0.0_f32; 19];
+                if flag == 3 {
+                    // Outlet: rho = 1, velocity extrapolated from x - 1 (matches
+                    // the WGSL pressure-outlet branch).
+                    let x = (idx % nx) as i32;
+                    let y = (idx / nx) % ny;
+                    let z = idx / (nx * ny);
+                    let nb = z * nx * ny + y * nx + (x - 1).max(0) as usize;
+                    let (mut rho, mut ux, mut uy, mut uz) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+                    for q in 0..19 {
+                        let fv = f_in_r[q * n_cells + nb];
+                        rho += fv;
+                        ux += fv * CX[q] as f32;
+                        uy += fv * CY[q] as f32;
+                        uz += fv * CZ[q] as f32;
+                    }
+                    let inv_r = 1.0 / rho.max(1e-4);
+                    let (vx, vy, vz) = (ux * inv_r, uy * inv_r, uz * inv_r);
+                    let uu_o = 1.5 * (vx * vx + vy * vy + vz * vz);
+                    let mut arr = [0.0_f32; 19];
+                    for q in 0..19 {
+                        let cu = CX[q] as f32 * vx + CY[q] as f32 * vy + CZ[q] as f32 * vz;
+                        arr[q] = W19[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu_o);
+                    }
+                    return arr;
+                }
+                let (f_loc, _force) = stream_and_bounce(f_in_r, grid, idx, u_in, uu_in);
                 let mut rho = 0.0_f32;
                 let mut ux = 0.0_f32;
                 let mut uy = 0.0_f32;
                 let mut uz = 0.0_f32;
                 for q in 0..19 {
-                    let sx = x - CX[q];
-                    let sy = y - CY[q];
-                    let sz = z - CZ[q];
-                    let fq = if sx < 0 {
-                        let cu = CX[q] as f32 * u_in;
-                        W19[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu_in)
-                    } else if sx >= nx as i32 {
-                        let nb_prev = (z as usize) * nx * ny + (y as usize) * nx + (nx - 2);
-                        f_in_r[q * n_cells + nb_prev]
-                    } else {
-                        let ny_i = sy.clamp(0, ny as i32 - 1) as usize;
-                        let nz_i = sz.rem_euclid(nz as i32) as usize;
-                        let nb = nz_i * nx * ny + ny_i * nx + (sx as usize);
-                        if grid.flags[nb] == 1 {
-                            f_in_r[OPP[q] * n_cells + idx]
-                        } else {
-                            f_in_r[q * n_cells + nb]
-                        }
-                    };
-                    f_loc[q] = fq;
-                    rho += fq;
-                    ux += fq * CX[q] as f32;
-                    uy += fq * CY[q] as f32;
-                    uz += fq * CZ[q] as f32;
+                    rho += f_loc[q];
+                    ux += f_loc[q] * CX[q] as f32;
+                    uy += f_loc[q] * CY[q] as f32;
+                    uz += f_loc[q] * CZ[q] as f32;
                 }
                 let inv_rho = 1.0 / rho.max(1e-4);
                 ux *= inv_rho;
@@ -388,28 +833,39 @@ pub fn solve_external_lbm_3d(
             }
         });
 
-        if s + 1 == steps {
-            last_step_forces = step_forces;
-            for f in &last_step_forces {
-                fx_total += f[0] as f64;
-                fy_total += f[1] as f64;
-                fz_total += f[2] as f64;
+        if s >= window_start {
+            for (dst, src) in field4.iter_mut().zip(step_forces.iter()) {
+                *dst = [src[0], src[1], src[2], 0.0];
             }
+            let (fl, tl) =
+                crate::job4_forces::totals_from_force_field(&field4, nx, ny, center)?;
+            fx_total += fl[0];
+            fy_total += fl[1];
+            fz_total += fl[2];
+            torque_sum[0] += tl[0];
+            torque_sum[1] += tl[1];
+            torque_sum[2] += tl[2];
+            let half = usize::from(s >= window_mid);
+            fx_half[half] += fl[0];
+            fy_half[half] += fl[1];
+            fz_half[half] += fl[2];
         }
     }
 
-    let q_dyn = 0.5 * u_inlet * u_inlet * ref_area_cells.max(1.0);
+    let fx_total = fx_total / window_len;
+    let fy_total = fy_total / window_len;
+    let fz_total = fz_total / window_len;
+    let torque_lbm = [
+        torque_sum[0] / window_len,
+        torque_sum[1] / window_len,
+        torque_sum[2] / window_len,
+    ];
+
+    let q_dyn = 0.5 * u_inlet * u_inlet * ref_area_cells;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mlups = (n_cells as f64 * steps as f64) / (elapsed_ms * 1000.0);
-    // Job 4 torque about the grid centre from the final-step force field.
-    // step_forces are per-cell (fx, fy, fz) in the same layout as the GPU
-    // force buffer (vec4 with speed in w); rebuild that layout here.
-    let center = [(nx as f64 - 1.0) * 0.5, (ny as f64 - 1.0) * 0.5, (nz as f64 - 1.0) * 0.5];
-    let field4: Vec<[f32; 4]> = last_step_forces
-        .iter()
-        .map(|f| [f[0], f[1], f[2], 0.0])
-        .collect();
-    let (_f4, torque_lbm) = crate::job4_forces::totals_from_force_field(&field4, nx, ny, center);
+    let cd = fx_total / q_dyn;
+    let (cd_window_first, cd_window_second) = window_halves_cd(fx_half, first_len, second_len, q_dyn);
     Ok(ExternalLbmResult {
         backend: "cpu_rayon".to_string(),
         nx,
@@ -417,23 +873,47 @@ pub fn solve_external_lbm_3d(
         nz,
         steps,
         reynolds,
-        cd: fx_total / q_dyn,
+        cd,
         cl: fy_total / q_dyn,
         cs: fz_total / q_dyn,
+        reference_length_cells: ref_len_cells,
+        reference_area_cells: ref_area_cells,
         torque_lbm,
         force_lbm: [fx_total, fy_total, fz_total],
         solid_cells: grid.solid_count,
         elapsed_ms,
         mlups,
+        cd_window_first,
+        cd_window_second,
+        cd_window_drift: relative_drift(cd_window_first, cd_window_second),
+        gpu_fallback_reason: None,
     })
+}
+
+/// Drag coefficient over each half of the averaging window from the two
+/// per-half force sums. Empty halves fall back to the other half's mean so the
+/// struct always carries a finite, meaningful number.
+fn window_halves_cd(fx_half: [f64; 2], first_len: f64, second_len: f64, q_dyn: f64) -> (f64, f64) {
+    let first = fx_half[0] / first_len / q_dyn;
+    let second = fx_half[1] / second_len / q_dyn;
+    if fx_half[0] == 0.0 && fx_half[1] != 0.0 {
+        (second, second)
+    } else if fx_half[1] == 0.0 && fx_half[0] != 0.0 {
+        (first, first)
+    } else {
+        (first, second)
+    }
+}
+
+/// Relative drift between the two window halves: the settling diagnostic.
+fn relative_drift(first: f64, second: f64) -> f64 {
+    (second - first).abs() / second.abs().max(1e-12)
 }
 
 fn try_solve_gpu(
     grid: &VoxelGrid,
-    u_inlet: f64,
-    reynolds: f64,
+    flow: &ExternalLbmFlow,
     ref_area_cells: f64,
-    omega_0: f64,
     cs_smag: f32,
     steps: usize,
 ) -> Result<ExternalLbmResult, GpuError> {
@@ -452,7 +932,7 @@ fn try_solve_gpu(
     let nz = grid.nz;
     let n_cells = nx * ny * nz;
     let mut init_f = vec![0.0_f32; 19 * n_cells];
-    let u_in = u_inlet as f32;
+    let u_in = flow.u_inlet as f32;
     let uu_in = 1.5 * u_in * u_in;
     for q in 0..19 {
         let cu = CX[q] as f32 * u_in;
@@ -484,7 +964,9 @@ fn try_solve_gpu(
     let force_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ext_lbm_forces"),
         size: force_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -500,7 +982,7 @@ fn try_solve_gpu(
             ny: ny as u32,
             nz: nz as u32,
             step_idx: 0,
-            omega_0: omega_0 as f32,
+            omega_0: flow.omega_0 as f32,
             cs_smag,
             u_inlet: u_in,
             _pad: 0.0,
@@ -612,46 +1094,107 @@ fn try_solve_gpu(
     let wg_y = total_wg.div_ceil(wg_x);
 
     let t0 = Instant::now();
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    for s in 0..steps {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, if s % 2 == 0 { &bg_ab } else { &bg_ba }, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+    // Same averaging window as the CPU path: discard the startup transient,
+    // then accumulate each step's wall force and divide by the window length.
+    // The window runs in two halves so the result carries a settling check
+    // (`cd_window_drift`) instead of a bare number.
+    let window_start = steps / 2;
+    let window_mid = window_start + (steps - window_start) / 2;
+    if window_start > 0 {
+        let mut warm = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for s in 0..window_start {
+            let mut pass = warm.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, if s % 2 == 0 { &bg_ab } else { &bg_ba }, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        queue.submit(Some(warm.finish()));
     }
-    enc.copy_buffer_to_buffer(&force_buf, 0, &read_buf, 0, force_bytes);
-    queue.submit(Some(enc.finish()));
-    let slice = read_buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-    let mapped = slice.get_mapped_range().expect("mapped force range");
-    let force_vals: Vec<[f32; 4]> = bytemuck::cast_slice(&mapped).to_vec();
-    drop(mapped);
-    read_buf.unmap();
     let center = [(nx as f64 - 1.0) * 0.5, (ny as f64 - 1.0) * 0.5, (nz as f64 - 1.0) * 0.5];
-    let (force_lbm, torque_lbm) =
-        crate::job4_forces::totals_from_force_field(&force_vals, nx, ny, center);
+    let mut force_half = [[0.0_f64; 3]; 2];
+    let mut torque_half = [[0.0_f64; 3]; 2];
+    let mut len_half = [0.0_f64; 2];
+    for (half, (lo, hi)) in [(window_start, window_mid), (window_mid, steps)]
+        .into_iter()
+        .enumerate()
+    {
+        let len = hi.saturating_sub(lo);
+        if len == 0 {
+            continue;
+        }
+        queue.write_buffer(&force_buf, 0, &vec![0_u8; force_bytes as usize]);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for s in lo..hi {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, if s % 2 == 0 { &bg_ab } else { &bg_ba }, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        enc.copy_buffer_to_buffer(&force_buf, 0, &read_buf, 0, force_bytes);
+        queue.submit(Some(enc.finish()));
+        let slice = read_buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().expect("mapped force range");
+        let mut force_vals: Vec<[f32; 4]> = bytemuck::cast_slice(&mapped).to_vec();
+        drop(mapped);
+        read_buf.unmap();
+        let inv_window = 1.0 / len as f32;
+        for f in force_vals.iter_mut() {
+            f[0] *= inv_window;
+            f[1] *= inv_window;
+            f[2] *= inv_window;
+            f[3] *= inv_window;
+        }
+        let (fl, tl) =
+            crate::job4_forces::totals_from_force_field(&force_vals, nx, ny, center)?;
+        force_half[half] = fl;
+        torque_half[half] = tl;
+        len_half[half] = len as f64;
+    }
+    // Combine the two half-window means, weighted by how many steps each covers.
+    let total_len = (len_half[0] + len_half[1]).max(1.0);
+    let mut force_lbm = [0.0_f64; 3];
+    let mut torque_lbm = [0.0_f64; 3];
+    for axis in 0..3 {
+        force_lbm[axis] =
+            (force_half[0][axis] * len_half[0] + force_half[1][axis] * len_half[1]) / total_len;
+        torque_lbm[axis] =
+            (torque_half[0][axis] * len_half[0] + torque_half[1][axis] * len_half[1]) / total_len;
+    }
     let (fx_total, fy_total, fz_total) = (force_lbm[0], force_lbm[1], force_lbm[2]);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mlups = (n_cells as f64 * steps as f64) / (elapsed_ms * 1000.0);
-    let q_dyn = 0.5 * u_inlet * u_inlet * ref_area_cells.max(1.0);
+    let q_dyn = 0.5 * flow.u_inlet * flow.u_inlet * ref_area_cells;
+    let (cd_window_first, cd_window_second) = window_halves_cd(
+        [force_half[0][0] * len_half[0], force_half[1][0] * len_half[1]],
+        len_half[0].max(1.0),
+        len_half[1].max(1.0),
+        q_dyn,
+    );
     Ok(ExternalLbmResult {
         backend: format!("gpu ({})", adapter.get_info().name),
         nx,
         ny,
         nz,
         steps,
-        reynolds,
+        reynolds: flow.reynolds,
         cd: fx_total / q_dyn,
         cl: fy_total / q_dyn,
         cs: fz_total / q_dyn,
+        reference_length_cells: flow.ref_len_cells,
+        reference_area_cells: ref_area_cells,
         torque_lbm,
         force_lbm,
         solid_cells: grid.solid_count,
         elapsed_ms,
         mlups,
+        cd_window_first,
+        cd_window_second,
+        cd_window_drift: relative_drift(cd_window_first, cd_window_second),
+        gpu_fallback_reason: None,
     })
 }
 
@@ -677,14 +1220,199 @@ mod tests {
         (pos, tris)
     }
 
+    /// The voxelizers refuse inputs that used to produce a plausible-looking
+    /// empty grid: a reversed domain, a one-cell axis, no triangles, an
+    /// out-of-range index, a non-finite vertex.
+    #[test]
+    fn voxelizer_refuses_unusable_inputs() {
+        let (pos, tris) = closed_box_mesh([0.2, -0.15, -0.15], [0.4, 0.15, 0.15]);
+        let dmin = [0.0, -0.5, -0.5];
+        let dmax = [1.5, 0.5, 0.5];
+        assert!(voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, 48, 32, 32).is_ok());
+
+        let reversed =
+            voxelize_mesh_to_grid(&pos, &tris, [1.5, -0.5, -0.5], [0.0, 0.5, 0.5], 48, 32, 32);
+        assert!(matches!(
+            reversed,
+            Err(GpuError::BadInput {
+                field: "domain_bounds",
+                ..
+            })
+        ));
+
+        let one_cell = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, 1, 32, 32);
+        assert!(matches!(
+            one_cell,
+            Err(GpuError::BadInput { field: "nx", .. })
+        ));
+
+        let empty = voxelize_mesh_to_grid(&pos, &[], dmin, dmax, 48, 32, 32);
+        assert!(matches!(
+            empty,
+            Err(GpuError::BadInput {
+                field: "triangles",
+                ..
+            })
+        ));
+
+        let bad_index = voxelize_mesh_to_grid(&pos, &[[0, 1, 99]], dmin, dmax, 48, 32, 32);
+        assert!(matches!(
+            bad_index,
+            Err(GpuError::BadInput {
+                field: "triangles",
+                ..
+            })
+        ));
+
+        let mut bad_pos = pos.clone();
+        bad_pos[0][0] = f64::NAN;
+        let nan = voxelize_mesh_to_grid(&bad_pos, &tris, dmin, dmax, 48, 32, 32);
+        assert!(matches!(
+            nan,
+            Err(GpuError::BadInput {
+                field: "positions",
+                ..
+            })
+        ));
+    }
+
+    /// The reference length and area must come from the voxelised body, not
+    /// from the box: a 0.3 x 0.3 square cross-section in a 1 x 1 box would give
+    /// a coefficient 11x too small if the box area were used.
+    #[test]
+    fn frontal_area_and_height_are_measured_from_the_body() {
+        let (pos, tris) = closed_box_mesh([0.2, -0.15, -0.15], [0.4, 0.15, 0.15]);
+        let grid =
+            voxelize_mesh_to_grid(&pos, &tris, [0.0, -0.5, -0.5], [1.5, 0.5, 0.5], 48, 32, 32)
+                .expect("valid voxel inputs");
+        let height = grid.projected_height_cells();
+        let area = grid.frontal_area_cells();
+        // 0.3 of 1.0 across 31 intervals is ~9.3 cells, so 9-11 cells wide.
+        assert!(
+            (8.0..=12.0).contains(&height),
+            "projected height should be ~9 cells, got {height}"
+        );
+        assert!(
+            (64.0..=121.0).contains(&area),
+            "frontal area should be ~81 cells^2, got {area}"
+        );
+        // A square cross-section: area is height^2 to within a cell per side.
+        let rel = (area - height * height).abs() / (height * height);
+        assert!(rel < 0.25, "area {area} vs height^2 {}: {rel}", height * height);
+        // The box cross-section is 0.3/1.0 of the box, far from the full box.
+        assert!(area < 0.2 * (grid.ny * grid.nz) as f64);
+    }
+
+    /// One spacing for all three axes: anisotropic cells would stretch the
+    /// geometry, and this scheme has no notion of anisotropic spacing.
+    #[test]
+    fn lattice_frame_keeps_cells_cubic_and_pads_the_body() {
+        let frame = external_lattice_for_bounds(([0.0, 0.0, 0.0], [1.0, 0.2, 0.2]), 20)
+            .expect("valid bounds");
+        assert!((frame.h - 0.05).abs() < 1e-12);
+        let span = [
+            frame.domain_max[0] - frame.domain_min[0],
+            frame.domain_max[1] - frame.domain_min[1],
+            frame.domain_max[2] - frame.domain_min[2],
+        ];
+        let spacing = [
+            span[0] / (frame.nx - 1) as f64,
+            span[1] / (frame.ny - 1) as f64,
+            span[2] / (frame.nz - 1) as f64,
+        ];
+        for (axis, s) in spacing.iter().enumerate() {
+            assert!(
+                (s - frame.h).abs() / frame.h < 0.02,
+                "axis {axis} spacing {s} is not within 2% of {0}",
+                frame.h
+            );
+        }
+        // Upstream 1.5 body lengths, downstream 4, lateral 2 on each side.
+        assert!((frame.domain_min[0] + 1.5).abs() < 1e-12);
+        assert!((frame.domain_max[0] - 5.0).abs() < 1e-12);
+        assert!((frame.domain_min[1] + 2.0).abs() < 1e-12);
+        assert!((frame.domain_max[2] - 2.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lattice_frame_refuses_degenerate_input() {
+        assert!(matches!(
+            external_lattice_for_bounds(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), 20),
+            Err(GpuError::BadInput { field: "bounds", .. })
+        ));
+        assert!(matches!(
+            external_lattice_for_bounds(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]), 4),
+            Err(GpuError::BadInput { field: "cells_across", .. })
+        ));
+        assert!(mesh_bounds(&[]).is_none());
+        assert!(mesh_bounds(&[[0.0, 0.0, f64::NAN]]).is_none());
+        assert_eq!(
+            mesh_bounds(&[[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]]),
+            Some(([0.0; 3], [1.0, 2.0, 3.0]))
+        );
+    }
+
+    #[test]
+    fn external_flow_refuses_impossible_inputs() {
+        // Sub-unit inlet velocity, zero Reynolds number and a non-positive
+        // reference length were all silently corrected before.
+        let cases = [
+            (0.0, 1000.0, 10.0, "u_inlet"),
+            (-0.05, 1000.0, 10.0, "u_inlet"),
+            (0.5, 1000.0, 10.0, "u_inlet"),
+            (0.05, 0.0, 10.0, "reynolds"),
+            (0.05, -1.0, 10.0, "reynolds"),
+            (0.05, 1000.0, 0.0, "ref_len_cells"),
+        ];
+        for (u, re, len, field) in cases {
+            match ExternalLbmFlow::new(u, re, len) {
+                Err(GpuError::BadInput { field: got, .. }) => assert_eq!(got, field),
+                other => panic!("({u}, {re}, {len}) should refuse `{field}`, got {other:?}"),
+            }
+        }
+        // Re = 1000 over 10 cells is a valid lattice case.
+        let flow = ExternalLbmFlow::new(0.05, 1000.0, 10.0).expect("valid flow");
+        assert!((flow.nu_lbm - 5.0e-4).abs() < 1e-15);
+        assert!((flow.tau_0 - 0.5015).abs() < 1e-12);
+        assert!((flow.omega_0 - 1.0 / flow.tau_0).abs() < 1e-12);
+    }
+
     #[test]
     fn voxelize_and_solve_external_lbm_les_bluff_body() {
         let (pos, tris) = closed_box_mesh([0.2, -0.15, -0.15], [0.4, 0.15, 0.15]);
-        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, -0.5, -0.5], [1.5, 0.5, 0.5], 48, 32, 32);
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, -0.5, -0.5], [1.5, 0.5, 0.5], 48, 32, 32)
+            .expect("valid voxel inputs");
         assert!(grid.solid_count > 50, "expected solid voxels, got {}", grid.solid_count);
 
         let res = solve_external_lbm_3d(&grid, 0.04, 25_000.0, 9.6, 9.6 * 9.6, 800).unwrap();
         assert!(res.cd.is_finite() && res.cd > 0.2 && res.cd < 4.0, "cd={}", res.cd);
         assert!(res.cl.abs() < 0.2, "symmetric body cl={}", res.cl);
+    }
+
+    /// The WGSL kernel is the reference; the CPU fallback must reproduce it,
+    /// including Bouzidi wall interpolation. Different summation orders keep
+    /// this approximate, so the tolerance is loose but far tighter than any
+    /// scheme mismatch (which changes `cd` by tens of percent).
+    #[test]
+    fn cpu_fallback_matches_reference_kernel() {
+        let (pos, tris) = closed_box_mesh([0.2, -0.15, -0.15], [0.4, 0.15, 0.15]);
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, -0.5, -0.5], [1.5, 0.5, 0.5], 32, 24, 24)
+            .expect("valid voxel inputs");
+        let cpu = solve_external_lbm_cpu(&grid, 0.04, 25_000.0, 9.6, 9.6 * 9.6, 300)
+            .expect("cpu external lbm must run");
+        assert_eq!(cpu.backend, "cpu_rayon");
+        assert!(cpu.cd.is_finite() && cpu.cd > 0.2 && cpu.cd < 4.0, "cpu cd={}", cpu.cd);
+
+        let flow = ExternalLbmFlow::new(0.04, 25_000.0, 9.6).expect("valid lattice flow");
+        if let Ok(gpu) = try_solve_gpu(&grid, &flow, 9.6 * 9.6, 0.14, 300) {
+            let rel = (gpu.cd - cpu.cd).abs() / cpu.cd.max(1e-6);
+            assert!(
+                rel < 0.03,
+                "cpu cd {:.4} vs gpu cd {:.4} ({:.1}% apart)",
+                cpu.cd,
+                gpu.cd,
+                rel * 100.0
+            );
+        }
     }
 }
