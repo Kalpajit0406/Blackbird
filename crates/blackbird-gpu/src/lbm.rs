@@ -1105,11 +1105,41 @@ fn make_params(
 
 
 
+/// The TRT antisymmetric rate this case must run at, or the reason it cannot.
+///
+/// `trt_omega_minus(...).unwrap_or(case.omega)` used to replace a failed
+/// derivation with the symmetric rate, so a TRT case with an out-of-band
+/// `omega` ran as SRT while still reporting `collision: "trt"`. The
+/// antisymmetric rate is what carries the magic parameter
+/// `Lambda = tau+ * (tau- - 1/2)`; dropping it changes the scheme, so it is
+/// refused here instead.
+pub(crate) fn trt_omega_minus_for_case(case: &LbmCase) -> Result<f64, GpuError> {
+    match case.collision {
+        LbmCollision::Srt => Ok(case.omega),
+        LbmCollision::Trt => trt_omega_minus(case.omega).map_err(|e| {
+            GpuError::BadInput {
+                field: "omega",
+                message: format!(
+                    "TRT collision cannot derive its antisymmetric rate: {e}; the run \
+                     would drop the TRT magic-parameter invariant and behave as SRT. \
+                     Use a relaxation rate in (0, 2) or select the SRT collision"
+                ),
+            }
+        }),
+    }
+}
+
 /// Params variant for the blocked coupling runner: same layout, with the
 /// local particle force switched on at one cell.
+///
+/// `omega_minus` is passed in already resolved (see
+/// [`trt_omega_minus_for_case`]) so a failed derivation cannot be papered over
+/// inside the parameter builder.
 pub(crate) fn make_params_for_coupled(
 
     case: &LbmCase,
+
+    omega_minus: f64,
 
     step_parity: u32,
 
@@ -1120,14 +1150,6 @@ pub(crate) fn make_params_for_coupled(
     on: u32,
 
 ) -> LbmParams {
-
-    let omega_minus = match case.collision {
-
-        LbmCollision::Srt => case.omega,
-
-        LbmCollision::Trt => trt_omega_minus(case.omega).unwrap_or(case.omega),
-
-    };
 
     let mut p = make_params(case, omega_minus, step_parity, case.body_fx);
 
