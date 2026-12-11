@@ -129,11 +129,23 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
 - Grid study (`run_rans_grid_study`): 8x4, 12x6 and 16x8 meshes report
   `cell_counts = [32, 72, 128]`, the drag change between grids, and the
   observed order `log(c1/c2)/log(r)`.
-- **S2 is NOT met**: the force and moment integral (pressure `-∮ p n̂ dA`,
-  viscous `∮ τ_w dA`, moment about a configurable `moment_ref_m`) is built,
-  but no body case has been compared with reference data.
-- **S3 is NOT met**: the grid study runs on a straight channel with no body,
-  so it measures numerical consistency, not a converged body drag.
+- **S2 is checked on a body by symmetry and convergence, not yet against
+  external data**: `run_block_grid_study` integrates the force over the
+  block faces only (`wall_block`) on a 0.25 m x 0.25 m square block centred
+  in a 2.0 m x 0.5 m channel. Measured on the Dell (Re = 1000, SST,
+  20 iterations): cell counts `[120, 480, 1080]`, `cd = [5.481, 5.785,
+  6.015]`, `cd_pressure = [5.417, 5.684, 5.886]`, `cl = [1.0e-14,
+  6.9e-15, 1.8e-15]`, mid-to-fine change `3.82%`. The centred block gives
+  zero lift by symmetry to machine precision and a positive pressure drag.
+- **S3 is checked on a body as well as a channel**: `run_block_grid_study`
+  is the 3-grid study on the block above (16x8, 32x16, 48x24), and the
+  `parity_p4_p7` group of `blackbird verify` now requires it to pass:
+  counts grow, `cd`, `cd_pressure` positive and finite, `|cl| <= 5% of cd`
+  on every grid, and the mid-to-fine change smaller than the
+  coarse-to-mid change and below `35%`. The channel study
+  (`run_rans_grid_study`) stays as the numerical-consistency check. No
+  block drag has been compared with published data, so S2/S3 are
+  convergence and symmetry gates, not validation against experiment.
 - Boundary condition coverage: inlet/farfield are velocity Dirichlet with
   zero-gradient pressure; wall is no-slip; outlet is zero-gradient velocity
   with a fixed pressure; symmetry is slip. There is no pressure inlet, no
@@ -736,6 +748,221 @@ error that names the field, never substitute a plausible zero.
   profile is taken relative to each axle's own starting contact height (a 0.4 m
   terrain step at `t = 0` was a startup shock, not a bump), and the lateral gust
   columns are labelled as recorded, not applied by a longitudinal 2-DOF model.
+- **BEMT freestream floor** (`solvers/propulsion.rs`): `freestream_m_s.max(1.0)`
+  meant a hover case (`V = 0`, the normal case for a multirotor) came back with
+  the thrust and slipstream of a 1 m/s climb and nothing said the model had been
+  changed underneath it. The axial-momentum induction is singular at zero
+  inflow and the climb/hover form is not built, so a lower inflow is now
+  `PropulsionError::Invalid { field: "freestream_m_s" }` naming
+  `MIN_FREESTREAM_M_S` and the missing form. `solve_bemt_actuator_disk` and
+  `solve_propwash_vlm` return `Result`; the propwash path also stopped
+  `expect("valid wing")` on the VLM config (a bad span was a panic, now the VLM
+  error). `PropellerConfig::validate` refuses a hub at or beyond the tip radius,
+  zero blades, zero rpm, a negative chord, a pitch outside (0, 90) deg, and a
+  negative or non-finite freestream. Gates:
+  `a_hover_freestream_is_refused_by_name_instead_of_floored` (also checks that a
+  slower inflow at the same rpm really does make more thrust, so the floor is not
+  hiding an inverted trend), `impossible_propeller_geometry_is_refused_by_field`.
+  CLI `propwash --airspeed` refuses a value below the floor with the reason.
+- **Dryden filter step and airspeed** (`solvers/gust.rs`): `dt_s` was never
+  checked. `dt = 0` collapsed `a_coeff = exp(0) = 1`, `b_coeff = 0`, i.e. a
+  constant zero gust that reads as "calm air, measured"; a **negative** `dt`
+  gave `exp(+|dt|/tau) > 1`, an unstable filter that grows without bound. The
+  airspeed floor `max(5.0)` silently changed the shaping time constant
+  `Lw / V` for a slow aircraft. `DrydenGustFilter::new` now returns
+  `Result<Self, GustError>` and refuses a non-positive/non-finite `dt_s`, an
+  airspeed below `MIN_DRYDEN_AIRSPEED_M_S`, and a negative wind or altitude.
+  The MIL-F-8785C `Lw = h` band (10 ft .. 1000 ft) is still clamped, as the
+  standard itself does, but the filter reports `altitude_clamped` so a
+  high-altitude case is not read as a solve at the altitude that was asked for.
+  Gates: `a_negative_or_zero_step_is_refused_because_the_filter_would_blow_up`,
+  `the_airspeed_floor_is_an_error_not_a_silent_edit`,
+  `an_altitude_outside_the_tabulated_band_is_reported_not_hidden`.
+- **Unsteady pitch chord and freestream** (`solvers/unsteady.rs`):
+  `chord_m.max(0.05)` re-solved a 0.02 m rotor section as a 0.05 m one, a 2.5x
+  error in reduced frequency, and `freestream_m_s.max(1.0)` did the same to the
+  inflow. Both were silent. `UnsteadyPitchConfig::validate` now refuses a
+  non-positive chord/inflow/`k`, a non-finite mean or amplitude angle, a static
+  stall angle outside (0, 90) deg (the Kirchhoff blend divides by it), fewer than
+  12 steps per cycle, and zero cycles; `solve_unsteady_pitch_gust` returns
+  `Result<UnsteadyResult, UnsteadyError>` and carries the gust error through.
+- **Digital netlist** (`blackbird-circuit`): three silent answers in
+  `DigitalCircuit`. `get()`/`eval_gate` read an unknown net name as logic 0, so a
+  misspelled gate input produced a plausible, wrong truth table;
+  `truth_table`'s `outputs` lookup did the same, so a typo came back as a column
+  of `false`; and `propagate`'s `guard < 1000` stopped a delay-free loop at a
+  pass cap and reported whatever inconsistent state it had reached (`a` reading
+  `false` and `b` reading `true` while `a = !b`). `validate_with_inputs` now
+  refuses an undriven net by gate and net name, two gates driving one net, a
+  negative propagation delay, and a NOT/BUFFER without exactly one input or a
+  multi-input gate with fewer than two. It also walks the read graph and refuses
+  a feedback loop with no delay anywhere in it, while a loop *with* delay (a real
+  ring oscillator) passes. `truth_table` returns `Result<Vec<TruthRow>,
+  CircuitError>` and refuses a non-settling netlist, an unknown output, and more
+  than 20 inputs; `update_to` has an event ceiling and `schedule_was_truncated()`
+  reports when a schedule was cut short instead of settled. Gates:
+  `a_gate_reading_a_misspelled_net_is_refused_not_read_as_zero`,
+  `two_gates_driving_one_net_are_refused`,
+  `a_delay_free_loop_has_no_truth_table_and_says_so` (also runs the same ring
+  with a 5 ns delay and checks it toggles only after the delay),
+  `a_truth_table_for_a_misspelled_output_is_refused`.
+- **Circuit transient step** (`blackbird-circuit`): `(duration / dt).ceil() as
+  usize` with `dt = 0` saturated at `usize::MAX`, i.e. a loop that never ends;
+  the companion models divide by `dt` (`i = C/dt (v - v_prev)`), so a zero or
+  negative step was never a discretisation question. `check_step` refuses a
+  non-positive/non-finite step at the `transient_step` and `run_transient` entry
+  points, and `check_transient_args` refuses a run over
+  `MAX_TRANSIENT_STEPS = 20_000_000` with the count in the message. Gates:
+  `a_zero_or_negative_time_step_is_refused_by_name`,
+  `an_absurd_step_count_is_refused_with_the_numbers` (1 s at 1 ns = 1e9 steps;
+  1 ms at 1 ns is 1e6 and must still run — the boundary is where the limit is).
+- **Lattice density floors** (`solvers/lbm.rs`, `d2q9_mrt.rs`, `mrt_run.rs`):
+  every collide+stream loop divided by `rho.max(1e-6)` (or `.max(1e-12)`), which
+  is the wrong direction for a guard. Lattice density is 1 by construction, so a
+  cell that reaches `1e-20` has diverged; dividing it by `1e-6` multiplied its
+  velocity by up to `1e14` and turned a local collapse into an immediate `NaN`,
+  while a run that stayed just above the floor returned numbers that looked like
+  a solve. `d2q9_mrt` also divided the body-force term `fx / rho` with no guard
+  at all next to a guarded `inv`. Each stepper now tracks `min_rho` and
+  `max_speed`; a collapsed cell is left at rest instead of amplified, and
+  `check_physical` / the runner refuse with `LbmError::Diverged` naming the step,
+  the lowest density and the peak speed against `MIN_LATTICE_RHO = 1e-2` and
+  `MAX_LATTICE_SPEED = 0.3` (the incompressible expansion's own limit).
+  `solve_lbm_poiseuille_cpu` returns `Result`, and the scene path maps it to
+  `SceneRunError::LbmSolve`. Gates:
+  `a_diverged_lattice_is_refused_instead_of_reported_as_a_profile` (an
+  over-forced run is refused by name; a stable 1e-5 run reports `min_rho` within
+  1e-2 of unity and a speed under 1e-2, so the check is not simply always
+  failing). The MRT/D2Q9 channel runners use the same constants.
+- **Analytic vehicle envelope** (`cad/vehicles.rs`): `expected_bbox` read raw
+  JSON with `?`, so a parameter block missing a key returned `None` and the
+  report wrote `expected_bbox_m: null` — the envelope check silently vanished,
+  and a build that had drifted from its own numbers looked exactly like one that
+  had not. Two of the shipped scenario commands passed `json!({})`, so the check
+  had never run on them. The optional keys were also read as `0.0` while the
+  builder used its own defaults (`hinge_gap_m` is 1 cm, not 0), so a partial
+  block moved the envelope off the geometry. `expected_bbox` now returns
+  `Result<Option<[[f64; 3]; 2]>, CadError>`, names the missing key on a known
+  kind, takes the optional keys from `AirplaneParams::default()`, and both
+  scenario commands pass the parameters the builder actually used. Gate:
+  `an_incomplete_parameter_block_is_refused_instead_of_unchecked` (empty drone
+  block refused by key name; an airplane block with only `hinge_gap_m` removed
+  produces the same envelope; unknown kind is still `Ok(None)`).
+- **NeuralFoil surrogate geometry clamp** (`solvers/neuralfoil.rs`): the
+  thickness and camber features were clamped to `0.01..0.40` and `-0.1..0.1`
+  with no report, so a 45 % thick section was scored as 40 % and returned a
+  normal-looking `confidence`. The clamp is still applied — it is the band the
+  coefficients were fitted over — but `NeuralFoilPrediction.geometry_clamp_note`
+  now names both raw and clamped values and the confidence is halved for a
+  clamped geometry.
+- **FWH compact dipole inputs and silence level** (`solvers/acoustics.rs`): the
+  observer distance was `r.max(1e-3)`, so asking for the pressure *at* the
+  source returned the level of an observer 1 mm away; `dt_s = 0` divided the
+  force difference by zero; an empty or NaN-carrying history was accepted. All
+  are refused by `AcousticsError` now. Separately, `oaspl_db` was `0.0`
+  whenever `p_rms <= 1e-12` — 0 dB SPL is 20 uPa, the threshold of hearing, so a
+  history with no loading noise read as an audible measurement. The level is now
+  the real formula (the double floor for exact silence) with
+  `has_loading_noise` saying there was no signal; the UI prints "no level to
+  report" rather than that number. Gates:
+  `an_observer_at_the_source_is_refused_not_floored`,
+  `a_silent_history_is_not_reported_as_zero_db` (a constant force gives
+  `p_rms = 0`, `has_loading_noise = false` and a level below -1000 dB, while a
+  real 50 Hz history lands in 50..130 dB).
+- **Sheet-metal developed length** (`cad/mates.rs`): `sheet_metal_flat_length`
+  clamped the K-factor into `0.0..1.0`, so `K = 2.5` was scored as `1.0` and
+  returned a normal-looking flat length, and both the CLI and the MCP tool
+  clamped the bend angle into `1..179` deg, so `--bend-angle 400` printed the
+  number for a 179 deg bend. A negative leg, a negative radius and a zero
+  thickness had no check at all. Every input is now validated by name: legs
+  `>= 0`, radius `>= 0`, thickness `> 0`, angle in `(0, 180]` deg (a hem past
+  180 is a different forming operation, not a larger angle) and K in `[0, 1]`
+  (the neutral axis never lies outside the sheet). The CLI passes the angle the
+  user typed; the UI slider bounds are no longer a substitute for the check, and
+  its report echoes the values the library accepted rather than its own clamps.
+  Gate: `sheet_metal_every_input_is_checked_instead_of_clamped` (each field
+  refused by name; a legal 90 deg bend at r=4 mm, t=2 mm, K=0.4 is
+  0.2075398 m, and 180 deg doubles the allowance).
+- **Digital net reads** (`blackbird-circuit`): `DigitalCircuit::get` returned
+  `false` for any name the netlist did not carry, so `get("outp")` reported
+  logic 0 for a net that does not exist — indistinguishable from a net that is
+  genuinely low, and `validate` cannot catch it because the read happens outside
+  the netlist. `get` and `voltage_of` now return `Result` with
+  `CircuitError::UnknownNet` naming the net and listing the ones that exist;
+  the internal `level` accessor keeps the solver path allocation-free. The PWM
+  scenario reads its output through the checked form, so a misspelled pin is an
+  error instead of a dead channel. Gate:
+  `a_misspelled_net_read_is_refused_not_reported_low` (a typo is refused, the
+  known-net list is in the message, and a real low net still reads `Ok(false)`
+  with 0 V).
+- **Mesh tessellation of the shipped bodies** (`cad/vehicles.rs`,
+  `ui/mesh_field.rs`): `aircraft build cases/aircraft_trainer` produced a 10 m
+  wing at **824 triangles** and a 6 m fuselage at **624** — a 1.4 m span segment
+  on a swept, tapered wing and a 24-sided tube for a 1.7 m body, which is what a
+  faceted solid looks like under a specular highlight. The vehicle bodies now
+  carry named counts (`MAIN_WING_SPAN_STATIONS = 41`,
+  `FUSELAGE_AXIAL_STATIONS = 61`, `FUSELAGE_RADIAL_POINTS = 48`,
+  `AIRFOIL_SECTION_POINTS = 64`, ...): the same wing is ~10k triangles and the
+  fuselage ~6k, still watertight on reload. The viewport's display wing was
+  capped at 32 span panels and used the *solver's* panel count, so the trainer's
+  nine VLM panels were drawn as nine 1.11 m strips; it now targets a
+  `DISPLAY_SPAN_SEGMENT_M = 0.08 m` segment (cap
+  `MAX_DISPLAY_SPAN_PANELS = 256`), so a coarse and a fine solve of the same wing
+  render identically smooth. Gates:
+  `the_display_resolution_follows_the_span_not_the_solver_panel_count`,
+  `an_absurd_span_is_capped_to_what_the_mesher_accepts`.
+  - The finer section exposed a real geometry defect: the NACA 4-digit camber
+    line is offset normal to itself, and near the nose that offset exceeds `x`,
+    so with a 64-point ring the upper surface went to `x < 0` and folded back
+    through the leading edge (the leading-edge height of a 5 deg dihedral panel
+    read 4.4 mm high). The camber normal is now blended to vertical over
+    `NOSE_NORMAL_BLEND_FRACTION = 0.02` of chord, which keeps both surfaces on
+    `x >= 0`, leaves one leading-edge point and is unchanged aft of the blend.
+    The existing dihedral-line gate caught it:
+    `wing_panels_are_mirror_images_with_matching_taper_and_dihedral`.
+- **A loft of rings with different section counts** (`cad/lib.rs::loft`): the ring
+  length came from the first ring and every ring was indexed by that same count,
+  so a shorter ring read the *next* ring's vertices instead of its own. The
+  triangles stayed in range, so the mesh validation could not see it — the body
+  simply came out skewed. The loft now checks every ring against ring 0 and
+  returns an empty mesh with the reason in `notes`, which the validator reports
+  as "mesh contains zero vertices or triangles" plus that note. Gate:
+  `a_loft_of_mismatched_rings_is_refused_instead_of_welded` (3-point ring 1
+  against 4-point ring 0 is refused by index and both counts; equal rings still
+  produce 4 strips and both fan caps).
+- **CHT solid cell count** (`solvers/cht.rs`): `cfg.n_solid_cells.max(2)` turned
+  a request for 1 cell (or 0) into 2. That is a different problem than the one
+  asked for: one cell cannot carry a gradient, so the wall would have been
+  answered as a lumped resistance. The count is now refused by name
+  (`TooFewCells`) and capped at `MAX_CHT_CELLS = 2048` (`TooManyCells`), because
+  the system is dense LU and cost grows as `n^3` — the limit is a property of the
+  solver and is stated in the refusal rather than reached as an allocation
+  failure. The refusal test now covers `0`, `1` and `MAX + 1`.
+- **GPU bench smoke check verdict** (`cli/main.rs`, `ui/main.rs`): the check was
+  `mlups.is_finite() && mlups >= 0.0`, so a bench that reported **0 MLUPS** — the
+  one number that proves it moved no data — was scored as passed in both the CLI
+  `verify` report and the UI Tests panel, and the UI panel printed "MLUPS 0.0" as
+  a pass. Both now require `> 0.0` and say "the bench reported no throughput"
+  when it fails. The UI tier group also stops reading a missing
+  `all_passed` field as "not all passed": a report without a boolean verdict is
+  failed with that reason named, because a changed report is a different fault
+  from a failed tier check. Measured on this host: `all_green: true`,
+  `tier_all_green: true`, bench `mlups = 435.5`.
+- **Tracer wall excursions** (`gpu/job5_particles.rs`): `Tracer::step_rk2`
+  documented "walls reflect by clamp", which is not a reflection — a clamped
+  tracer stops dead on the boundary and every later step moves it by zero, so a
+  streakline piles up into a bright line along the wall. A *bounce* is not
+  available either: a passive tracer has no velocity of its own, it rides the
+  field, so reversing its position while it keeps sampling the same inflow traps
+  it in a one-step resonance at the wall (measured: a 0.1 cell/step field pinned
+  it to a 15.0 / 14.9 oscillation). The tracer therefore stays bounded by the wall
+  nodes and **counts** each step the field pushed it outside, and the Job 5 pipe
+  report carries `tracer_wall_excursions`. A channel profile has zero velocity at
+  both wall nodes, so the honest measurement there is `0`. Gate:
+  `a_tracer_driven_through_a_wall_is_counted_not_quietly_absorbed` (a uniform
+  field pointed at the wall is counted more than 100 times while the position
+  stays in the domain; a parabolic no-slip channel gives exactly 0 over 2000
+  steps).
 
 ## Reference Provenance Note
 - Active `blackbird verify` attached-flow $C_l/C_d$ gates use `cases/naca0012_re1e6/xfoil_ref.json` and `cases/naca2412_re1e6/xfoil_ref.json` (`Re=1e6, Ncrit=9`).- AirfoilTools XFOIL 6.96 polars (`xf-n0012-il-1000000`, `xf-naca2412-il-1000000`) provide the `Top_Xtr` transition and $C_{l,\max}$ reference tables in `panel_2d.rs` and `blackbird report`.
