@@ -96,6 +96,27 @@ pub enum JobStatus {
     Failed,
 }
 
+impl JobStatus {
+    /// The status as it appears on the wire, lower-case snake_case.
+    ///
+    /// One authority. Four places in the daemon used to build this string with
+    /// `format!("{:?}", status).to_lowercase()`, which is a second spelling of
+    /// the `#[serde(rename_all = "snake_case")]` attribute on the enum above and
+    /// disagrees with it as soon as a variant has two words: a future
+    /// `WaitingForGpu` would go out as `"waitingforgpu"` from `Debug` and
+    /// `"waiting_for_gpu"` from serde, in the same API. The test
+    /// `every_status_has_one_wire_name` keeps this function and serde agreeing.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobStatus::Queued => "queued",
+            JobStatus::Running => "running",
+            JobStatus::Completed => "completed",
+            JobStatus::Cancelled => "cancelled",
+            JobStatus::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRecord {
     pub job_id: String,
@@ -474,18 +495,24 @@ fn handle_connection(mut stream: TcpStream, queue: &PersistentJobQueue) {
         _ if method == "GET" && path.starts_with("/jobs/") && path.ends_with("/results") => {
             let job_id = &path["/jobs/".len()..path.len() - "/results".len()];
             match queue.get(job_id) {
-                Ok(rec) => match rec.results {
-                    Some(results) => (200, "OK", results.to_string()),
-                    None => (
-                        202,
-                        "Accepted",
-                        serde_json::json!({
-                            "status": format!("{:?}", rec.status).to_lowercase(),
-                            "results": serde_json::Value::Null,
-                        })
-                        .to_string(),
-                    ),
-                },
+                Ok(rec) => {
+                    // One reply shape whether or not the job has finished: the
+                    // found case used to be the bare results object while the
+                    // pending case was `{status, results}`, so a client had to
+                    // guess which it had. `202` still says "not finished yet".
+                    let done = rec.results.is_some();
+                    let body = serde_json::json!({
+                        "status": rec.status.as_str(),
+                        "results": rec.results.unwrap_or(serde_json::Value::Null),
+                        "error": rec.error,
+                    })
+                    .to_string();
+                    if done {
+                        (200, "OK", body)
+                    } else {
+                        (202, "Accepted", body)
+                    }
+                }
                 Err(_) => (
                     404,
                     "Not Found",
@@ -600,6 +627,39 @@ fn execute_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `JobStatus::as_str` is the wire name, and it is the same one serde
+    /// writes. Two spellings of a status in one API is a client bug waiting to
+    /// happen; this is the test that stops it.
+    #[test]
+    fn every_status_has_one_wire_name() {
+        let all = [
+            JobStatus::Queued,
+            JobStatus::Running,
+            JobStatus::Completed,
+            JobStatus::Cancelled,
+            JobStatus::Failed,
+        ];
+        for s in all {
+            let serde_name = serde_json::to_value(&s)
+                .expect("a unit variant serialises")
+                .as_str()
+                .expect("to a string")
+                .to_string();
+            assert_eq!(
+                s.as_str(),
+                serde_name,
+                "`as_str` and `#[serde(rename_all)]` disagree for {s:?}"
+            );
+            // And the string a client sees is lower-case snake_case, per the
+            // project's JSON naming rule.
+            assert!(
+                s.as_str().chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{:?} is not snake_case",
+                s.as_str()
+            );
+        }
+    }
 
     #[test]
     fn rest_server_submits_gets_and_cancels_over_http() {
