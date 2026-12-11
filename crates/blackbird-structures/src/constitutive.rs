@@ -131,7 +131,11 @@ fn peak_for_exponent(n: f64, e_pa: f64, yield_pa: f64) -> Option<(f64, f64, f64)
     // The residual is monotone increasing in eps_p and is negative at zero.
     let residual = |eps_p: f64| eps_p - n * (1.0 - k * eps_p.powf(n) / e_pa);
     let mut lo = 0.0_f64;
-    let mut hi = n.max(1.0e-6);
+    // `n` is already an upper bracket: at `eps_p = n` the residual is
+    // `n * k * n^n / E`, positive by the guards above. The widening loop below
+    // stays as a guard on the algebra, not as the mechanism, and no floor is
+    // needed to start it - a floor here could only mask a bad `n`.
+    let mut hi = n;
     let mut widened = 0;
     while residual(hi) < 0.0 {
         hi *= 2.0;
