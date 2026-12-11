@@ -350,6 +350,44 @@ pub fn parse_gmsh_msh2(raw: &str) -> Result<StructMesh, MeshError> {
 
     while let Some(line) = lines.next() {
         match line {
+            "$MeshFormat" => {
+                // The header line is "<version> <file-type> <data-size>".
+                // We only parse ASCII v2.x; a v4 file has a different
+                // section layout and must be rejected here rather than
+                // silently producing an empty mesh.
+                let row = lines
+                    .next()
+                    .ok_or_else(|| MeshError::MshParse("missing $MeshFormat body".into()))?;
+                let parts: Vec<&str> = row.split_whitespace().collect();
+                if parts.is_empty() {
+                    return Err(MeshError::MshParse("empty $MeshFormat body".into()));
+                }
+                let version = parts[0];
+                let major = version
+                    .split('.')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .ok_or_else(|| {
+                        MeshError::MshParse(format!("bad $MeshFormat version: {version}"))
+                    })?;
+                if major != 2 {
+                    return Err(MeshError::MshParse(format!(
+                        "unsupported Gmsh file format {version}: only ASCII v2.x is \
+                         supported (regenerate with `gmsh -format msh2`)"
+                    )));
+                }
+                if parts.len() >= 2 && parts[1] != "0" {
+                    return Err(MeshError::MshParse(
+                        "only ASCII Gmsh files are supported (binary file type given)".into(),
+                    ));
+                }
+                // Consume to $EndMeshFormat.
+                for row in lines.by_ref() {
+                    if row == "$EndMeshFormat" {
+                        break;
+                    }
+                }
+            }
             "$PhysicalNames" => {
                 let count: usize = lines
                     .next()
@@ -761,6 +799,36 @@ $EndElements
         assert_eq!(mesh.nodes.len(), 4);
         assert_eq!(mesh.elements.len(), 2);
         assert_eq!(mesh.elements[0].physical_tag.as_deref(), Some("plate"));
+    }
+
+    #[test]
+    fn rejects_gmsh_v4_format_loudly() {
+        // A v4 file has a different section layout; before the version
+        // check it parsed to an empty mesh and validated as "valid".
+        let sample = "\
+$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$Nodes
+1 4 1 4
+1 1 0
+4
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 1.0 1.0 0.0
+4 0.0 1.0 0.0
+$EndNodes
+";
+        let err = parse_gmsh_msh2(sample).expect_err("v4 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("4.1"), "error should name the version: {msg}");
+    }
+
+    #[test]
+    fn rejects_binary_gmsh_format_loudly() {
+        let sample = "$MeshFormat\n2.2 1 8\n$EndMeshFormat\n";
+        let err = parse_gmsh_msh2(sample).expect_err("binary must fail");
+        assert!(err.to_string().contains("ASCII"), "got: {err}");
     }
 
     #[test]
