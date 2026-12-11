@@ -159,7 +159,7 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + 2D dispatch WGSL), `external_lbm` (S4 GPU external-flow LBM with Smagorinsky LES & momentum-exchange force integration) |
 | `blackbird-cluster` | Phase P5 distributed scaling: `partition` (RCB + LBM slab decomposition), `comm` (`RankCommunicator`, `ThreadRankTeam`, `probe_multi_gpu_inventory`), `export` (`export_su2_case`) |
 | `blackbird-emag` | Phase P6.4 Maxwell-FEM: 2D Tri3 magnetostatics (`solve_magnetostatics_2d`, Dirichlet elimination, rejects a mesh with no constrained node), Lorentz `J x B` force, eddy-current skin depth & loss (`eddy_current_skin_depth_and_loss`, `Result` — bad inputs are refused, not clamped) |
-| `blackbird-circuit` | SPICE-style modified nodal analysis: DC operating point with Newton iteration, backward-Euler and trapezoidal transient (capacitor/inductor companion states), AC sweep linearised at the DC point, and level-1 devices (diode, Ebers–Moll BJT, Shichman–Hodges MOSFET, clamped op-amp, digital logic gates with delay). Independent sources carry a `SourceWave` (DC, sine, square) on both voltage and current sources |
+| `blackbird-circuit` | SPICE-style modified nodal analysis: DC operating point with Newton iteration, backward-Euler and trapezoidal transient (capacitor/inductor companion states), AC sweep linearised at the DC point, and level-1 devices (diode, Ebers–Moll BJT, Shichman–Hodges MOSFET, clamped op-amp, digital logic gates with delay). Independent sources carry a `SourceWave` (DC, sine, square) on both voltage and current sources. Transient entry points refuse a non-positive `dt` and a run over `MAX_TRANSIENT_STEPS`; `DigitalCircuit::validate`/`truth_table` refuse an undriven net, a double-driven net, a negative delay and a delay-free feedback loop (`truth_table` returns `Result<Vec<TruthRow>, CircuitError>`) |
 | `blackbird-opt` | Phase P6.5 parametric exploration: `latin_hypercube_sample`, `RbfSurrogate`, `nsga2_minimize` multi-objective Pareto optimizer |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
 | `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets); `open` recovers orphaned `queued`/`running` jobs as `Failed` with a reason; the GPU-bench branch reports zero headline coefficients (never MLUPS as `cl`) |
@@ -211,12 +211,31 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   the AVL-numbers comparison is deferred to cycle 5. AVL itself is never
   ported, linked, or run (GPL oracle boundary).
 - **Propulsion (`propulsion`)** — BEMT actuator disk (`solve_bemt_actuator_disk`)
-  and propwash superposition on the VLM wing (`solve_propwash_vlm`).
+  and propwash superposition on the VLM wing (`solve_propwash_vlm`). Both
+  return `Result<_, PropulsionError>`: `PropellerConfig::validate` refuses a
+  bad hub/tip radius, zero blades or rpm, a negative chord, a pitch outside
+  (0, 90) deg, and an inflow below `MIN_FREESTREAM_M_S` (1 m/s). The
+  axial-momentum induction is singular at zero inflow and the hover form is
+  not built, so a hover case is an error naming that gap — never a silent 1 m/s
+  floor.
 - **Gust & unsteady (`gust`, `unsteady`)** — Dryden turbulence filter
   (seeded, deterministic) and unsteady pitch with a Leishman–Beddoes
   dynamic-stall model. CLI: `blackbird unsteady --k 0.10`.
+  `DrydenGustFilter::new` returns `Result<_, GustError>` (a non-positive `dt`
+  collapses or destabilises the filter; an airspeed below
+  `MIN_DRYDEN_AIRSPEED_M_S` is refused rather than floored) and reports
+  `altitude_clamped` outside the MIL-F-8785C `Lw = h` band.
+  `solve_unsteady_pitch_gust` returns `Result<_, UnsteadyError>` and uses the
+  chord it is given (no 0.05 m floor).
 - **LBM CPU (`lbm::solve_lbm_poiseuille_cpu`)** — D3Q19 solver used for
-  the Poiseuille verification profile.
+  the Poiseuille verification profile. Returns
+  `Result<_, LbmError>`: the stepper tracks `min_rho` / `max_speed` and
+  `check_physical` refuses a run whose density fell below
+  `MIN_LATTICE_RHO` (1e-2) or whose speed passed `MAX_LATTICE_SPEED` (0.3).
+  A collapsed cell is left at rest, never divided by a floor: the old
+  `rho.max(1e-6)` amplified a `1e-20` cell into a `1e14` velocity. The
+  same constants guard the D2Q9 (`run_d2q9_channel`) and D3Q19 MRT
+  (`run_mrt_channel`) channel runners, which also return `Result`.
 - **LBM GPU (`blackbird-gpu::run_lbm_gpu_bench` → `lbm-bench`)** — WGSL
   D3Q19 benchmark that reports measured MLUPS and enforces the governor.
   The general case runner (`run_lbm_case*`) supports host flags, Guo
@@ -479,7 +498,14 @@ before `run` on a new script. Integration tests live in
   invalid mesh. CLI: `cad build <wing|fuselage|nacelle> <out.stl>
   [--params <json>]` writes the STL and `<name>.validation.json`.
   Impossible numbers fail with `CadError::InvalidBody`; nothing is
-  guessed.
+  guessed. `span_stations` is both the mesh loft count **and** the VLM
+  `n_span` for an assembly (`solvers/aircraft.rs`), so it is a solver
+  number: raising it refines the solve. The vehicle bodies in
+  `cad/vehicles.rs` (drone, airplane) are display/mass geometry only and
+  carry their own tessellation constants (`MAIN_WING_SPAN_STATIONS`,
+  `FUSELAGE_AXIAL_STATIONS`, `AIRFOIL_SECTION_POINTS`, ...); the shipped
+  airplane is 10k triangles on a wing and 6k on the fuselage, where it
+  used to be 824 and 624.
 - **Aircraft assembly (F10)**: `AircraftAssembly` in `blackbird-core`
   (`aircraft.rs`) is a named assembly of parametric components
   (wing / fuselage / nacelle / engine), each with an optional
