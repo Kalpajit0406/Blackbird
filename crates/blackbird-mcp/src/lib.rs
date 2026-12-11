@@ -122,6 +122,33 @@ fn pos_arg(args: &Value, key: &str, default: f64) -> Result<f64, String> {
     }
 }
 
+/// Reads an optional string argument (a project-relative path, a units flag).
+///
+/// Absent and `null` both mean "not given". A key that is present with another
+/// type is an **error naming the key**, for the same reason [`num_arg`] is: the
+/// call sites used
+/// `args.get(k).and_then(|v| v.as_str()).ok_or("missing 'k'")`, so
+/// `{"out_dir": 123}` was reported as *missing* -- the client retried with the
+/// same wrong value -- and, worse, the two `msh_path` / `mesh_path` call sites
+/// matched on `Some(...)` only, so a wrong-typed path fell silently into the
+/// built-in demo geometry and answered with coefficients for a body the caller
+/// never asked for.
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(v) => Err(format!("'{key}' must be a string, got {}", value_kind(v))),
+    }
+}
+
+/// Reads a string argument the tool cannot run without.
+///
+/// Same contract as [`str_arg`]: absent is `missing '<key>'`, present-and-typed
+/// wrongly names the key and the type found.
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    str_arg(args, key)?.ok_or_else(|| format!("missing '{key}'"))
+}
+
 fn value_kind(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -349,7 +376,7 @@ impl McpServer {
     }
 
     fn call_tool(&self, params: &Value) -> Result<Value, String> {
-        let name = params.get("name").and_then(|n| n.as_str()).ok_or("missing tool name")?;
+        let name = req_str(params, "name").map_err(|_| "missing tool name".to_string())?;
         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
         match name {
             "run.submit" => {
@@ -359,17 +386,17 @@ impl McpServer {
                 Ok(json!({ "content": [{ "type": "text", "text": json!({ "task_id": task_id, "status": "submitted" }).to_string() }] }))
             }
             "run.status" => {
-                let task_id = args.get("task_id").and_then(|s| s.as_str()).ok_or("missing 'task_id'")?;
+                let task_id = req_str(&args, "task_id")?;
                 let rec = self.queue.get(task_id).map_err(|e| e.to_string())?;
                 Ok(json!({ "content": [{ "type": "text", "text": json!({ "task_id": rec.job_id, "status": rec.status, "progress": rec.progress }).to_string() }] }))
             }
             "run.results" => {
-                let task_id = args.get("task_id").and_then(|s| s.as_str()).ok_or("missing 'task_id'")?;
+                let task_id = req_str(&args, "task_id")?;
                 let rec = self.queue.get(task_id).map_err(|e| e.to_string())?;
                 Ok(json!({ "content": [{ "type": "text", "text": json!({ "receipt": rec.receipt, "results": rec.results }).to_string() }] }))
             }
             "run.cancel" => {
-                let task_id = args.get("task_id").and_then(|s| s.as_str()).ok_or("missing 'task_id'")?;
+                let task_id = req_str(&args, "task_id")?;
                 let cancelled = self.queue.cancel(task_id).map_err(|e| e.to_string())?;
                 Ok(json!({ "content": [{ "type": "text", "text": json!({ "cancelled": cancelled }).to_string() }] }))
             }
@@ -403,23 +430,23 @@ impl McpServer {
                 text_content(&sub)
             }
             "aircraft.build" => {
-                let assembly_path = args.get("assembly_path").and_then(|s| s.as_str()).ok_or("missing 'assembly_path'")?;
-                let out_dir = args.get("out_dir").and_then(|s| s.as_str()).ok_or("missing 'out_dir'")?;
+                let assembly_path = req_str(&args, "assembly_path")?;
+                let out_dir = req_str(&args, "out_dir")?;
                 let rep = mcp_aircraft_build(&self.project_root, assembly_path, out_dir)?;
                 text_content(&rep)
             }
             "aircraft.list" => {
-                let assembly_path = args.get("assembly_path").and_then(|s| s.as_str()).ok_or("missing 'assembly_path'")?;
+                let assembly_path = req_str(&args, "assembly_path")?;
                 let list = mcp_aircraft_list(&self.project_root, assembly_path)?;
                 text_content(&list)
             }
             "selection.list" => {
-                let scene_path = args.get("scene").and_then(|s| s.as_str()).ok_or("missing 'scene'")?;
+                let scene_path = req_str(&args, "scene")?;
                 let list = mcp_selection_list(&self.project_root, scene_path)?;
                 text_content(&list)
             }
             "vlm.avl" => {
-                let avl_path = args.get("avl_path").and_then(|s| s.as_str()).ok_or("missing 'avl_path'")?;
+                let avl_path = req_str(&args, "avl_path")?;
                 let alpha = num_arg(&args, "alpha_deg", 5.0)?;
                 let mach = num_arg(&args, "mach", 0.0)?;
                 let out = mcp_vlm_avl(&self.project_root, avl_path, alpha, mach)?;
@@ -436,7 +463,7 @@ impl McpServer {
                 // nothing saying the geometry was not its own. The label is
                 // returned beside the numbers now.
                 let (msh_str, input_source) =
-                    match args.get("msh_path").and_then(|s| s.as_str()) {
+                    match str_arg(&args, "msh_path")? {
                         Some(rel) => {
                             let p = resolve_project_script_path(&self.project_root, rel)?;
                             (
@@ -500,12 +527,14 @@ impl McpServer {
                 // Real geometry when the caller supplies a validated mesh file; otherwise the
                 // built-in demo cube, and the answer says so.
                 let (positions, triangles, input_source, input_note) =
-                    match args.get("mesh_path").and_then(|s| s.as_str()) {
+                    match str_arg(&args, "mesh_path")? {
                         Some(rel) => {
-                            let units_flag = args
-                                .get("units")
-                                .and_then(|u| u.as_str())
-                                .ok_or("'units' is required with 'mesh_path' (m | mm | in); units are never guessed")?;
+                            let units_flag = req_str(&args, "units").map_err(|e| {
+                                format!(
+                                    "{e}; 'units' is required with 'mesh_path' \
+                                     (m | mm | in) and is never guessed"
+                                )
+                            })?;
                             let units = blackbird_cad::CadUnits::from_flag(units_flag)
                                 .map_err(|e| e.to_string())?;
                             let path = resolve_project_script_path(&self.project_root, rel)?;
@@ -1093,6 +1122,65 @@ mod tests {
         assert!(resp.get("error").is_none(), "history with dt_s failed: {resp}");
         let out: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(out["excitation_source"].as_str().unwrap().contains("caller-supplied"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A string argument that is present but not a string names the key.
+    ///
+    /// The two `msh_path` / `mesh_path` tools used to treat a wrong-typed path as
+    /// *absent* and solve the built-in demo geometry, so `{"mesh_path": 123}`
+    /// answered with coefficients for a cube; and the required-path tools said
+    /// `missing '<key>'`, which sends the client back with the same wrong value.
+    #[test]
+    fn string_args_with_the_wrong_type_are_refused_and_name_the_key() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_str_arg_types");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let call = |id: u32, tool: &str, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+
+        for (id, tool, args, key) in [
+            (1, "run.status", json!({"task_id": 7}), "task_id"),
+            (2, "run.results", json!({"task_id": true}), "task_id"),
+            (3, "run.cancel", json!({"task_id": [1]}), "task_id"),
+            (4, "aircraft.build", json!({"assembly_path": 1, "out_dir": "o"}), "assembly_path"),
+            (5, "aircraft.build", json!({"assembly_path": "a.json", "out_dir": 2}), "out_dir"),
+            (6, "aircraft.list", json!({"assembly_path": 3}), "assembly_path"),
+            (7, "selection.list", json!({"scene": 4}), "scene"),
+            (8, "vlm.avl", json!({"avl_path": 5}), "avl_path"),
+            (9, "cfd.rans_unstructured", json!({"msh_path": 6}), "msh_path"),
+            (10, "cfd.lbm_external", json!({"mesh_path": 7, "units": "m"}), "mesh_path"),
+        ] {
+            let resp = call(id, tool, args);
+            let err = resp["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} accepted a bad {key}: {resp}"));
+            assert!(err.contains(key), "{tool} error must name {key}: {err}");
+            assert!(
+                err.contains("string"),
+                "{tool} error must say it wants a string: {err}"
+            );
+            // And it must not claim the key was absent.
+            assert!(
+                !err.contains("missing"),
+                "{tool} reported a wrong type as missing: {err}"
+            );
+        }
+
+        // A wrong-typed `units` next to a real mesh path is refused, not defaulted.
+        let resp = call(11, "cfd.lbm_external", json!({"mesh_path": "x.stl", "units": 3}));
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(err.contains("units"), "{err}");
+        assert!(err.contains("string"), "{err}");
+
+        // A genuinely absent required argument still says so.
+        let resp = call(12, "run.status", json!({}));
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(err.contains("task_id") && err.contains("missing"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
