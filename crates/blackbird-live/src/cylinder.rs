@@ -224,7 +224,12 @@ impl CylinderLiveStepper {
             let (t0, c0) = w[0];
             let (t1, c1) = w[1];
             if c0 <= 0.0 && c1 > 0.0 {
-                let frac = -c0 / (c1 - c0).max(1e-12);
+                // The crossing test above guarantees `c1 - c0 > 0`, so the
+                // interpolating fraction is well defined; the old `.max(1e-12)`
+                // could never fire and would have placed a crossing at a wrong
+                // time if a flat pair had ever got past the test.
+                debug_assert!(c1 - c0 > 0.0);
+                let frac = -c0 / (c1 - c0);
                 crossings.push(t0 + frac * (t1 - t0));
             }
         }
