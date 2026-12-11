@@ -54,7 +54,19 @@ pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 4],
-    pub uv: [f32; 2],
+    /// Surface class, carried in a channel that nothing else uses.
+    ///
+    /// `x` is `0.0` for a modelled body and `1.0` for the environment (the
+    /// ground quad or the terrain). The shader chooses the procedural texture's
+    /// frequency from this: a material's wear pattern should have a consistent
+    /// cell count across the *body*, while the ground's should have one across
+    /// the *scene*. A single scene-wide frequency cannot do both — a 240 m
+    /// terrain and a 6 m wing in one scene differ by 40x — so the two classes are
+    /// separated here. `y` is reserved and currently always `0.0`.
+    ///
+    /// This was a `uv` channel holding world/chord coordinates that no code
+    /// read; the positions it stored were already in `pos`.
+    pub surface: [f32; 2],
     /// Packed PBR params.
     ///
     /// `x` metallic, `y` roughness, `z` dirt amount, and `w` the **unlit
@@ -105,8 +117,19 @@ pub struct DisplaySnapshot {
     pub stream_vertices: Vec<RibbonVertex>,
     pub slice_vertices: Vec<MeshVertex>,
     pub slice_indices: Vec<u32>,
+    /// Model bounds. The ground is appended *after* these are taken, so this
+    /// box is the body, not the scene.
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
+    /// Span of the ground receiver (the terrain, when the case has one, or the
+    /// shadow-catcher quad), metres — measured from the emitted vertices, so it
+    /// is whatever was actually drawn rather than a re-derived guess.
+    ///
+    /// The shader derives the ground's procedural texture cell size from this.
+    /// A body and its ground cannot share a texel density — a 6 m wing over a
+    /// 240 m terrain differ by 40x — so the two scales travel separately and
+    /// this is the only place the scene side is known.
+    pub ground_extent_m: f32,
     pub pick_positions: Vec<[f32; 3]>,
     pub pick_cp: Vec<f32>,
     pub pick_tris: Vec<[u32; 3]>,
@@ -126,9 +149,22 @@ pub struct DisplaySnapshot {
     /// total: a 300,000-triangle mesh read "of 200,000". The surface can be cut
     /// on its own if the wireframe is switched off, and then nothing said so.
     pub surface_truncated: Option<(usize, usize)>,
+    /// Why the drawn planform is not the planform the scene asked for, when it
+    /// is not. `None` means the sheet is the model's own span and chords.
+    ///
+    /// A wing the assembly describes (10 m span, 1.5 m root, 1.0 m tip) used to
+    /// be drawn as a 2 m constant-chord slab, so the view showed an aeroplane
+    /// nobody had asked for and said nothing. Any substitution now carries its
+    /// reason here and the view prints it.
+    pub planform_note: Option<String>,
 }
 
 impl DisplaySnapshot {
+    /// The sentence the view shows when the drawn wing is not the scene's wing.
+    pub fn planform_warning(&self) -> Option<&str> {
+        self.planform_note.as_deref()
+    }
+
     /// The sentence the view shows when the wireframe is incomplete.
     pub fn wireframe_note(&self) -> Option<String> {
         self.wire_truncated.map(|(drawn, total)| {
@@ -251,6 +287,20 @@ pub fn build_ground_grid_and_axes(extent: f32, y_plane: f32) -> Vec<RibbonVertex
 
 /// Axis-aligned bounds of a vertex list, padded so every side has a usable
 /// extent. An empty list returns the unit box.
+/// The span of a ground receiver: the larger of its two horizontal sides.
+///
+/// A terrain's own `extent_m` is half-width, so the full span is twice it. The
+/// quad is sized from the model box by `ground_receiver_bounds`, and reading it
+/// back from the emitted vertices keeps one authority for the size.
+fn ground_span_of(vertices: &[MeshVertex], from: usize) -> f32 {
+    let g = &vertices[from.min(vertices.len())..];
+    if g.is_empty() {
+        return 0.0;
+    }
+    let (lo, hi) = bbox_of(g);
+    (hi.x - lo.x).max(hi.z - lo.z).max(0.0)
+}
+
 fn bbox_of(vertices: &[MeshVertex]) -> (Vec3, Vec3) {
     if vertices.is_empty() {
         return (Vec3::ZERO, Vec3::ONE);
@@ -343,18 +393,83 @@ pub struct WingDisplay {
     pub span_m: f32,
     /// Spanwise panels across that span (clamped to 4..=32 by the builder).
     pub span_panels: usize,
+    /// Chord of the section at the centreline, metres.
+    ///
+    /// The airfoil is normalised to a unit chord, so this is the scale that turns
+    /// it into the wing the scene names. It used to be fixed at 1 m, which drew a
+    /// 1.5 m root chord as 1 m and a 1.0 m tip chord as 1 m: a tapered wing came
+    /// out as a constant-chord slab.
+    pub root_chord_m: f32,
+    /// Chord at the tip, metres. Equal to [`Self::root_chord_m`] for a
+    /// rectangular wing.
+    pub tip_chord_m: f32,
+    /// Leading-edge sweep, degrees. Positive sweeps the tip aft (`+x`).
+    pub sweep_deg: f32,
+    /// Dihedral, degrees. Positive raises each tip above the centreline.
+    pub dihedral_deg: f32,
     /// Colour ramp for the surface contour and the wake.
     pub colormap: ColorMap,
 }
 
 impl WingDisplay {
-    /// A display sheet with the given size and ramp.
+    /// A rectangular display sheet with a unit chord and the given span and ramp.
+    ///
+    /// Kept for callers that only know a span (a 2D section run, a test sheet).
+    /// A wing the scene describes should go through [`Self::tapered`].
     pub fn new(span_m: f32, span_panels: usize, colormap: ColorMap) -> Self {
         Self {
             span_m,
             span_panels,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
             colormap,
         }
+    }
+
+    /// A display sheet with a real planform: span, root chord, tip chord, ramp.
+    ///
+    /// A non-finite or non-positive chord is not a chord; the builder reports it
+    /// through [`Self::planform_is_usable`] and falls back to a rectangular
+    /// sheet rather than scaling the section by a nonsense number.
+    pub fn tapered(
+        span_m: f32,
+        span_panels: usize,
+        root_chord_m: f32,
+        tip_chord_m: f32,
+        colormap: ColorMap,
+    ) -> Self {
+        Self {
+            span_m,
+            span_panels,
+            root_chord_m,
+            tip_chord_m,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
+            colormap,
+        }
+    }
+
+    /// Sweep and dihedral in the display's own units.
+    ///
+    /// A non-finite angle is not an angle; it is treated as zero and the
+    /// builder's note says so, rather than shearing the wing by NaN.
+    pub fn with_angles(mut self, sweep_deg: f32, dihedral_deg: f32) -> Self {
+        self.sweep_deg = sweep_deg;
+        self.dihedral_deg = dihedral_deg;
+        self
+    }
+
+    /// Whether the chords can scale a section at all.
+    pub fn planform_is_usable(&self) -> bool {
+        let ok = |c: f32| c.is_finite() && c > 0.0;
+        ok(self.root_chord_m) && ok(self.tip_chord_m) && self.span_m.is_finite() && self.span_m > 0.0
+    }
+
+    /// Whether the angles can rotate the planform at all.
+    pub fn angles_are_usable(&self) -> bool {
+        self.sweep_deg.is_finite() && self.dihedral_deg.is_finite()
     }
 }
 
@@ -385,31 +500,110 @@ pub fn ground_receiver_bounds(bbox_min: Vec3, bbox_max: Vec3) -> (Vec3, Vec3) {
     )
 }
 
-/// Appends the ground receiver quad to an existing mesh buffer.
+/// Appends the ground surface to an existing mesh buffer.
 ///
-/// The quad uses `pbr.w = 0.0`, so it takes the lit PBR path (which samples the
-/// shadow map) instead of the unlit contour path a data surface uses. It is
+/// The surface uses `pbr.w = 0.0`, so it takes the lit PBR path (which samples
+/// the shadow map) instead of the unlit contour path a data surface uses. It is
 /// added after the bounds are taken, so it never grows the model's own box or
 /// the camera framing.
+///
+/// With no terrain this is one quad: the cheapest correct shadow catcher. With a
+/// terrain it is the terrain's own triangles, taken from
+/// `blackbird_core::ground::Terrain::mesh`, and the normals are computed from
+/// the neighbouring heights so a slope shades differently from a flat field.
+/// The old code always emitted four vertices, so a hill looked like a painted
+/// circle on a plane.
 fn push_ground_receiver(
     mesh_vertices: &mut Vec<MeshVertex>,
     mesh_indices: &mut Vec<u32>,
     bbox_min: Vec3,
     bbox_max: Vec3,
+    terrain: Option<&blackbird_core::ground::Terrain>,
 ) {
-    let (lo, hi) = ground_receiver_bounds(bbox_min, bbox_max);
+    let Some(terrain) = terrain else {
+        let (lo, hi) = ground_receiver_bounds(bbox_min, bbox_max);
+        let base = mesh_vertices.len() as u32;
+        for (x, z) in [(lo.x, lo.z), (hi.x, lo.z), (hi.x, hi.z), (lo.x, hi.z)] {
+            mesh_vertices.push(MeshVertex {
+                pos: [x, lo.y, z],
+                normal: [0.0, 1.0, 0.0],
+                // Neutral slate, dark enough to read a shadow against it.
+                color: [0.17, 0.18, 0.20, 1.0],
+                surface: [1.0, 0.0],
+                pbr: [0.0, 0.85, 0.35, 0.0],
+            });
+        }
+        mesh_indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        return;
+    };
+
+    // A terrain grids its heights in x/y. The viewport's up axis is y, so the
+    // terrain's own `y` becomes world `z` and its height becomes world `y`.
+    let (nodes, tris) = terrain.mesh();
     let base = mesh_vertices.len() as u32;
-    for (x, z) in [(lo.x, lo.z), (hi.x, lo.z), (hi.x, hi.z), (lo.x, hi.z)] {
+    let nx = terrain.nx;
+    // Normals from the height field's own central differences: a real slope
+    // normal, so a hillside is lit along its gradient rather than as a plane.
+    for (ix, iy) in (0..terrain.ny).flat_map(|iy| (0..nx).map(move |ix| (ix, iy))) {
+        let idx = iy * nx + ix;
+        let x = nodes[idx][0];
+        let z = nodes[idx][1];
+        let h = nodes[idx][2];
+        let hx = if ix + 1 < nx {
+            nodes[idx + 1][2]
+        } else {
+            h
+        };
+        let hx0 = if ix > 0 { nodes[idx - 1][2] } else { h };
+        let hy = if iy + 1 < terrain.ny {
+            nodes[idx + nx][2]
+        } else {
+            h
+        };
+        let hy0 = if iy > 0 { nodes[idx - nx][2] } else { h };
+        let dx = (hx - hx0).max(-1.0e6) as f32;
+        let dy = (hy - hy0).max(-1.0e6) as f32;
+        let step_x = (2.0 * terrain.extent_m / (nx.max(2) - 1) as f64) as f32;
+        let step_y = (2.0 * terrain.extent_m / (terrain.ny.max(2) - 1) as f64) as f32;
+        // dP/dx = (step_x, dhx, 0), dP/dy = (0, dhy, step_y); cross gives the
+        // upward normal.
+        let n = Vec3::new(-dx / step_x, 1.0, -dy / step_y).normalize_or(Vec3::Y);
         mesh_vertices.push(MeshVertex {
-            pos: [x, lo.y, z],
-            normal: [0.0, 1.0, 0.0],
-            // Neutral slate, dark enough to read a shadow against it.
-            color: [0.17, 0.18, 0.20, 1.0],
-            uv: [x, z],
-            pbr: [0.0, 0.85, 0.35, 0.0],
+            pos: [x as f32, h as f32, z as f32],
+            normal: [n.x, n.y, n.z],
+            // Dry-grass/soil tint, varied by height so hills read as shade
+            // bands. Dark enough to keep a cast shadow visible.
+            color: {
+                let t = (h as f32 / terrain.hill_amplitude_m.abs().max(1.0) as f32).clamp(-1.0, 1.0);
+                [
+                    0.19 + 0.05 * t,
+                    0.20 + 0.06 * t,
+                    0.17 + 0.02 * t,
+                    1.0,
+                ]
+            },
+            surface: [1.0, 0.0],
+            // Slightly rougher than the shadow-catcher quad, so the ground reads
+            // as soil rather than polished slate.
+            pbr: [0.0, 0.92, 0.55, 0.0],
         });
     }
-    mesh_indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+    for t in &tris {
+        // The terrain's own triangles are wound clockwise seen from above after
+        // the axis mapping (`x/y/height` becomes `x/height/z`), so the index
+        // order is reversed to face +y. Culling is off in the pipeline, but a
+        // wrong winding still breaks `dpdx x dpdy` flat shading and any future
+        // back-face pass.
+        mesh_indices.extend_from_slice(&[base + t[0] as u32, base + t[2] as u32, base + t[1] as u32]);
+    }
+}
+
+/// Build the display surface for a terrain, for a caller that has one and no model.
+pub fn terrain_surface(terrain: &blackbird_core::ground::Terrain) -> (Vec<MeshVertex>, Vec<u32>) {
+    let mut v = Vec::new();
+    let mut i = Vec::new();
+    push_ground_receiver(&mut v, &mut i, Vec3::ZERO, Vec3::ZERO, Some(terrain));
+    (v, i)
 }
 
 /// Tick values for a colour bar, spanning `[min, max]` inclusive.
@@ -465,11 +659,60 @@ pub fn build_display_snapshot(
     cl: f64,
     wing: WingDisplay,
 ) -> (DisplaySnapshot, ScalarRange) {
+    build_display_snapshot_with_terrain(version, airfoil, cp, alpha_deg, cl, wing, None)
+}
+
+/// Same as [`build_display_snapshot`], against a case's own ground.
+///
+/// The ground under a wing is not always a plane: a case measured over hills
+/// carries a `TerrainSpec`, and the surface it is drawn on has to be that terrain
+/// or the view is showing a different world from the one that was solved. A
+/// `None` terrain keeps the single shadow-catching quad, which is the cheapest
+/// correct answer for a case with no ground description.
+pub fn build_display_snapshot_with_terrain(
+    version: u64,
+    airfoil: &Airfoil,
+    cp: &[(f64, f64)],
+    alpha_deg: f64,
+    cl: f64,
+    wing: WingDisplay,
+    terrain: Option<&blackbird_core::ground::Terrain>,
+) -> (DisplaySnapshot, ScalarRange) {
     let WingDisplay {
         span_m,
         span_panels,
+        mut root_chord_m,
+        mut tip_chord_m,
+        mut sweep_deg,
+        mut dihedral_deg,
         colormap,
     } = wing;
+    // A chord that cannot scale a section is not a planform. Say so through the
+    // returned note rather than drawing a wing from a NaN.
+    let mut planform_note: Option<String> = None;
+    if !wing.planform_is_usable() {
+        planform_note = Some(format!(
+            "Wing planform is not usable (span {span_m} m, root chord {root_chord_m} m, \
+             tip chord {tip_chord_m} m); the view shows a rectangular 1 m section."
+        ));
+        root_chord_m = 1.0;
+        tip_chord_m = 1.0;
+    }
+    // An angle that is not a number cannot rotate a wing. Zero is the safe
+    // value, and the note says the sheet is unswept and flat rather than
+    // shearing every vertex by NaN.
+    if !wing.angles_are_usable() {
+        let extra = format!(
+            "Wing sweep/dihedral are not usable (sweep {sweep_deg} deg, dihedral \
+             {dihedral_deg} deg); the view draws the wing unswept and flat."
+        );
+        planform_note = Some(match planform_note {
+            Some(first) => format!("{first} {extra}"),
+            None => extra,
+        });
+        sweep_deg = 0.0;
+        dihedral_deg = 0.0;
+    }
     let pts = &airfoil.points;
     let n_sec = pts.len().min(200);
     // The span count is a display resolution, not a solver count. It used to
@@ -522,8 +765,55 @@ pub fn build_display_snapshot(
     let material = [0.0_f32, 0.6, 0.0, material_w];
 
     let cp_at = cp_values_at_points(pts, n_sec, cp);
+    // Chord at a span station, metres.
+    //
+    // The section is normalised to a unit chord, so the planform is applied by
+    // scaling it. With `sweep_deg` and `dihedral_deg` at zero the leading edge
+    // stays at `x = 0` for every station, which is the flat sheet the VLM
+    // integrates. When they are not zero this draws the same geometry
+    // `stations_from_planform` hands the lattice: leading edge at
+    // `(y*tan(sweep), |y|*tan(dihedral))` and the chord at its own station. The
+    // two must agree, because a viewer showing a swept wing for a solve that
+    // ignored the sweep is the display claiming a model nobody solved.
+    let chord_at = |z: f32| -> f32 {
+        let t = (z.abs() / half_b).clamp(0.0, 1.0);
+        root_chord_m + (tip_chord_m - root_chord_m) * t
+    };
+    // `d c / d z` for the surface slope. The taper is symmetric about the
+    // centreline, so the slope changes sign there.
+    let dc_dz_at = |z: f32| -> f32 {
+        let slope = (tip_chord_m - root_chord_m) / half_b;
+        if z > 0.0 {
+            slope
+        } else if z < 0.0 {
+            -slope
+        } else {
+            0.0
+        }
+    };
+    // Sweep shears the section downstream (aft, `+x`) as the span grows; dihedral
+    // lifts each tip in `y`. Both are zero for a rectangular, unswept sheet, so
+    // that case keeps its old vertices exactly.
+    let tan_sweep = sweep_deg.to_radians().tan();
+    let tan_dihedral = dihedral_deg.to_radians().tan();
+    // Where a section point sits in the scene, metres. A leading-edge offset is
+    // constant across the section, so the drawn planform keeps its chord.
+    let dihedral_at = |z: f32| -> f32 {
+        if z > 0.0 {
+            tan_dihedral
+        } else if z < 0.0 {
+            -tan_dihedral
+        } else {
+            0.0
+        }
+    };
+    let place = |x: f32, y: f32, c: f32, z: f32| -> [f32; 3] {
+        [x * c + z * tan_sweep, y * c + z * dihedral_at(z), z]
+    };
     for j in 0..=n_span {
         let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
+        let c_j = chord_at(z);
+        let dc_dz = dc_dz_at(z);
         for i in 0..n_sec {
             let x = pts[i][0] as f32;
             let y = pts[i][1] as f32;
@@ -532,15 +822,30 @@ pub fn build_display_snapshot(
             let next = pts[(i + 1).min(n_sec - 1)];
             let dx = (next[0] - prev[0]) as f32;
             let dy = (next[1] - prev[1]) as f32;
-            let n = Vec3::new(dy, -dx, 0.0).normalize_or(Vec3::Y);
+            // True surface normal on a tapered sheet: the section tangent crossed
+            // with the sweep direction `(x dc/dz, y dc/dz, 1)`. For a constant
+            // chord `dc/dz = 0` and this reduces exactly to the old
+            // `(dy, -dx, 0)`, but on a tapered wing the surface is no longer a
+            // prism and a purely in-section normal shades it as if it were.
+            // The span direction also carries the sweep and dihedral shear, so
+            // a swept or raised wing shades as the surface it is.
+            let t_span = Vec3::new(
+                x * dc_dz + tan_sweep,
+                y * dc_dz + dihedral_at(z),
+                1.0,
+            );
+            let n = Vec3::new(dx, dy, 0.0)
+                .cross(t_span)
+                .normalize_or(Vec3::Y);
+            let pos = place(x, y, c_j, z);
             mesh_vertices.push(MeshVertex {
-                pos: [x, y, z],
+                pos,
                 normal: n.to_array(),
                 color: shade(cp),
-                uv: [x, y],
+                surface: [0.0, 0.0],
                 pbr: material,
             });
-            pick_positions.push([x, y, z]);
+            pick_positions.push(pos);
             pick_cp.push(cp);
         }
     }
@@ -607,6 +912,10 @@ pub fn build_display_snapshot(
         let loop_is_ccw = area2 > 0.0;
         for (j, outward) in [(0usize, -1.0_f32), (n_span, 1.0_f32)] {
             let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
+            // The cap is the same section at the same spanwise chord, so it
+            // scales with the strip it closes. A unit-chord cap on a tapered tip
+            // would leave a lip around the end of the wing.
+            let c_tip = chord_at(z);
             let first = mesh_vertices.len() as u32;
             let (mut sx, mut sy, mut scp) = (0.0_f32, 0.0_f32, 0.0_f32);
             for i in 0..n_sec {
@@ -616,26 +925,28 @@ pub fn build_display_snapshot(
                 sx += x;
                 sy += y;
                 scp += c;
+                let cap_pos = place(x, y, c_tip, z);
                 mesh_vertices.push(MeshVertex {
-                    pos: [x, y, z],
+                    pos: cap_pos,
                     normal: [0.0, 0.0, outward],
                     color: shade(c),
-                    uv: [x, y],
+                    surface: [0.0, 0.0],
                     pbr: material,
                 });
-                pick_positions.push([x, y, z]);
+                pick_positions.push(cap_pos);
                 pick_cp.push(c);
             }
             let n = n_sec as f32;
             let centroid = mesh_vertices.len() as u32;
+            let cap_centroid = place(sx / n, sy / n, c_tip, z);
             mesh_vertices.push(MeshVertex {
-                pos: [sx / n, sy / n, z],
+                pos: cap_centroid,
                 normal: [0.0, 0.0, outward],
                 color: shade(scp / n),
-                uv: [sx / n, sy / n],
+                surface: [0.0, 0.0],
                 pbr: material,
             });
-            pick_positions.push([sx / n, sy / n, z]);
+            pick_positions.push(cap_centroid);
             pick_cp.push(scp / n);
             // Outward at +z needs the loop one way, outward at -z the other.
             let keep_order = (outward > 0.0) == loop_is_ccw;
@@ -676,6 +987,11 @@ pub fn build_display_snapshot(
         u_inf + v_vortex
     };
 
+    // The streamline and slice fields are computed in the section's normalised
+    // space (there the vortex sits at `x = 0.25` of a unit chord and the doublet
+    // core radius means something), then scaled into metres with the root chord
+    // so they land on the section that is actually drawn.
+    let c_ref = root_chord_m;
     let mut stream_vertices = Vec::new();
     let n_lines = 18.min(MAX_STREAMLINES);
     let n_steps = 80.min(MAX_STREAMLINE_PTS);
@@ -692,7 +1008,7 @@ pub fn build_display_snapshot(
             // is the incompressible pressure coefficient of the same flow, so
             // the wake is coloured on the same scale as the surface.
             let col = shade(1.0 - spd * spd);
-            push_ribbon_segment(&mut stream_vertices, p, p_next, col);
+            push_ribbon_segment(&mut stream_vertices, p * c_ref, p_next * c_ref, col);
             p = p_next;
         }
     }
@@ -709,10 +1025,10 @@ pub fn build_display_snapshot(
             let mut col = shade(1.0 - spd * spd);
             col[3] = 0.35;
             slice_vertices.push(MeshVertex {
-                pos: [x, y, -0.002],
+                pos: [x * c_ref, y * c_ref, -0.002],
                 normal: [0.0, 0.0, 1.0],
                 color: col,
-                uv: [x, y],
+                surface: [0.0, 0.0],
                 pbr: [0.0, 0.6, 0.0, 1.0],
             });
         }
@@ -744,7 +1060,9 @@ pub fn build_display_snapshot(
 
     // A cast shadow needs a surface to land on. The quad is appended after the
     // bounds above, so it neither grows the model box nor enters picking.
-    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bbox_min, bbox_max);
+    let ground_from = mesh_vertices.len();
+    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bbox_min, bbox_max, terrain);
+    let ground_extent_m = ground_span_of(&mesh_vertices, ground_from);
 
     (
         DisplaySnapshot {
@@ -758,6 +1076,7 @@ pub fn build_display_snapshot(
             slice_indices,
             bbox_min,
             bbox_max,
+            ground_extent_m,
             pick_positions,
             pick_cp,
             pick_tris,
@@ -766,6 +1085,7 @@ pub fn build_display_snapshot(
             // The panel path draws one airfoil section; it only reports a shortfall
             // if the triangle budget kept a cap off, which would leave a hole.
             surface_truncated,
+            planform_note,
         },
         ScalarRange {
             label: range_label.to_string(),
@@ -939,7 +1259,7 @@ pub fn build_live_snapshot(
                         pos,
                         normal: [1.0, 0.0, 0.0],
                         color: col,
-                        uv: [pos[0], pos[1]],
+                        surface: [0.0, 0.0],
                         pbr: [0.0, 0.6, 0.0, 1.0],
                     });
                     pick_positions.push(pos);
@@ -969,12 +1289,16 @@ pub fn build_live_snapshot(
                 slice_indices: Vec::new(),
                 bbox_min,
                 bbox_max,
+                // No ground receiver is emitted on this path.
+                ground_extent_m: 0.0,
                 pick_positions,
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
             surface_truncated: None,
+            // This path draws geometry, not a planform the scene named.
+            planform_note: None,
             };
             (
                 snap,
@@ -1004,12 +1328,16 @@ pub fn build_live_snapshot(
                 slice_indices: Vec::new(),
                 bbox_min: Vec3::new(-1.0, -1.0, -1.0),
                 bbox_max: Vec3::new(1.0, 1.0, 1.0),
+                // No ground is emitted for a 2D slice; the field is the subject.
+                ground_extent_m: 0.0,
                 pick_positions: Vec::new(),
                 pick_cp: Vec::new(),
                 pick_tris: Vec::new(),
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
             surface_truncated: None,
+            // This path draws geometry, not a planform the scene named.
+            planform_note: None,
             };
             (
                 snap,
@@ -1059,7 +1387,7 @@ pub fn build_live_snapshot(
                         pos,
                         normal: [0.0, 0.0, 1.0],
                         color: col,
-                        uv: [pos[0], pos[1]],
+                        surface: [0.0, 0.0],
                         pbr: [0.0, 0.6, 0.0, 1.0],
                     });
                     pick_positions.push(pos);
@@ -1132,12 +1460,16 @@ pub fn build_live_snapshot(
                 slice_indices: Vec::new(),
                 bbox_min: Vec3::new(0.0, -0.5, -0.05),
                 bbox_max: Vec3::new(aspect, 0.5, 0.05),
+                // No ground is emitted for an airfoil section view.
+                ground_extent_m: 0.0,
                 pick_positions,
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
             surface_truncated: None,
+            // This path draws geometry, not a planform the scene named.
+            planform_note: None,
             };
             (
                 snap,
@@ -1177,7 +1509,7 @@ pub fn build_live_snapshot(
                     pos: p.to_array(),
                     normal: [0.0, 1.0, 0.0],
                     color: map_scalar(t, cmap),
-                    uv: [p.x, p.y],
+                    surface: [0.0, 0.0],
                     pbr: [0.0, 0.6, 0.0, 1.0],
                 });
                 pick_positions.push(p.to_array());
@@ -1217,12 +1549,16 @@ pub fn build_live_snapshot(
                 slice_indices: Vec::new(),
                 bbox_min: bmin,
                 bbox_max: bmax,
+                // No ground receiver is emitted on this path.
+                ground_extent_m: 0.0,
                 pick_positions,
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::PressureCoefficient,
                 wire_truncated: None,
             surface_truncated: None,
+            // This path draws geometry, not a planform the scene named.
+            planform_note: None,
             };
             (
                 snap,
@@ -1312,7 +1648,7 @@ pub fn build_live_snapshot(
                             pos: vp.to_array(),
                             normal: face_normal,
                             color: col,
-                            uv: [vp.x, vp.y],
+                            surface: [0.0, 0.0],
                             pbr: [0.0, 0.6, 0.0, 1.0],
                         });
                         pick_positions.push(vp.to_array());
@@ -1342,12 +1678,16 @@ pub fn build_live_snapshot(
                 slice_indices: Vec::new(),
                 bbox_min,
                 bbox_max,
+                // No ground receiver is emitted on this path.
+                ground_extent_m: 0.0,
                 pick_positions,
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
             surface_truncated: None,
+            // This path draws geometry, not a planform the scene named.
+            planform_note: None,
             };
             (
                 snap,
@@ -1466,7 +1806,7 @@ pub fn build_triangle_mesh_snapshot(
                 pos: p.to_array(),
                 normal: n,
                 color: map_scalar(norm_t, colormap),
-                uv: [p.x + p.y, p.z],
+                surface: [0.0, 0.0],
                 pbr: material,
             });
         }
@@ -1487,7 +1827,9 @@ pub fn build_triangle_mesh_snapshot(
     // wireframe note must not report a truncated surface as the total.
     let surface_truncated =
         (max_tris < triangles.len()).then_some((max_tris, triangles.len()));
-    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bmin, bmax);
+    let ground_from = mesh_vertices.len();
+    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bmin, bmax, None);
+    let ground_extent_m = ground_span_of(&mesh_vertices, ground_from);
     let snap = DisplaySnapshot {
         version,
         mesh_vertices,
@@ -1499,12 +1841,16 @@ pub fn build_triangle_mesh_snapshot(
         slice_indices: Vec::new(),
         bbox_min: bmin,
         bbox_max: bmax,
+        ground_extent_m,
         pick_positions,
         pick_cp,
         pick_tris,
         pick_quantity,
         wire_truncated,
         surface_truncated,
+        // A triangle mesh is the geometry it holds; there is no planform to
+        // substitute, so there is nothing to warn about.
+        planform_note: None,
     };
     (
         snap,
@@ -1832,6 +2178,266 @@ mod tests {
         let (flo, fhi) = ground_receiver_bounds(Vec3::new(9.0, 1.0, 4.0), Vec3::new(11.0, 2.0, 6.0));
         assert!(((flo.x + fhi.x) * 0.5 - 10.0).abs() < 1.0e-5, "{flo:?}");
         assert!(((flo.z + fhi.z) * 0.5 - 5.0).abs() < 1.0e-5, "{flo:?}");
+    }
+
+    /// The extruded section was always scaled by a unit chord, so the trainer's
+    /// 10 m wing with a 1.5 m root and a 1.0 m tip came out as a 2 m
+    /// constant-chord slab: a different aeroplane from the assembly, drawn
+    /// without a word. The planform now comes from the scene.
+    #[test]
+    fn the_drawn_planform_is_the_scene_wing_and_not_a_unit_chord_slab() {
+        let foil = blackbird_core::airfoil::Airfoil::naca4("0012", 41).unwrap();
+
+        // The reference trainer wing.
+        let tapered = WingDisplay::tapered(10.0, 20, 1.5, 1.0, ColorMap::Viridis);
+        assert!(tapered.planform_is_usable());
+        let (snap, _) = build_display_snapshot_with_terrain(
+            1,
+            &foil,
+            &[],
+            4.0,
+            0.0,
+            tapered,
+            None,
+        );
+
+        // The root chord sets the widest station, and the tip is narrow: the
+        // ratio of the widest to the narrowest station is the taper ratio.
+        let half_b = 5.0_f32;
+        let body = &snap.mesh_vertices[..snap.mesh_vertices.len() - 4];
+        let root_span = body
+            .iter()
+            .filter(|v| v.pos[2].abs() < 0.5)
+            .map(|v| v.pos[0])
+            .fold(0.0_f32, f32::max);
+        let tip_span = body
+            .iter()
+            .filter(|v| v.pos[2].abs() > half_b - 0.01)
+            .map(|v| v.pos[0])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (root_span - 1.5).abs() < 0.02,
+            "the root chord must be 1.5 m, got {root_span}"
+        );
+        assert!(
+            (tip_span - 1.0).abs() < 0.02,
+            "the tip chord must be 1.0 m, got {tip_span}"
+        );
+
+        // The tip caps close the strip they belong to. A unit-chord cap would
+        // leave a lip around the end of the wing.
+        let cap_max_x = snap
+            .mesh_vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.normal[2].abs() > 0.99)
+            .map(|(_, v)| v.pos[0])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (cap_max_x - 1.0).abs() < 0.05,
+            "the tip cap must match the tip chord (1.0 m), got {cap_max_x}"
+        );
+
+        // A rectangular sheet is the old behaviour exactly: same numbers, no
+        // note. `tapered(.., 1.0, 1.0, ..)` and `new(..)` must agree bit for bit.
+        let (rect_new, _) =
+            build_display_snapshot_with_terrain(2, &foil, &[], 4.0, 0.0, WingDisplay::new(6.0, 8, ColorMap::Turbo), None);
+        let (rect_taper, _) = build_display_snapshot_with_terrain(
+            2,
+            &foil,
+            &[],
+            4.0,
+            0.0,
+            WingDisplay::tapered(6.0, 8, 1.0, 1.0, ColorMap::Turbo),
+            None,
+        );
+        assert_eq!(rect_new.mesh_vertices.len(), rect_taper.mesh_vertices.len());
+        for (a, b) in rect_new.mesh_vertices.iter().zip(rect_taper.mesh_vertices.iter()) {
+            for k in 0..3 {
+                assert_eq!(
+                    a.pos[k].to_bits(),
+                    b.pos[k].to_bits(),
+                    "a unit-chord tapered sheet must be the old rectangular one"
+                );
+            }
+        }
+        assert!(rect_new.planform_note.is_none());
+
+        // A chord that cannot scale a section is refused *and reported*: the
+        // fallback is drawn, but the view says the sheet is not the model.
+        for bad in [
+            WingDisplay::tapered(6.0, 8, f32::NAN, 1.0, ColorMap::Viridis),
+            WingDisplay::tapered(6.0, 8, 1.0, 0.0, ColorMap::Viridis),
+            WingDisplay::tapered(6.0, 8, -2.0, 1.0, ColorMap::Viridis),
+            WingDisplay::tapered(0.0, 8, 1.0, 1.0, ColorMap::Viridis),
+        ] {
+            assert!(!bad.planform_is_usable(), "{bad:?} claimed to be usable");
+            let (snap, _) =
+                build_display_snapshot_with_terrain(3, &foil, &[], 4.0, 0.0, bad, None);
+            assert!(
+                snap.planform_warning().is_some(),
+                "{bad:?} fell back to a slab without saying so"
+            );
+            for v in &snap.mesh_vertices {
+                assert!(
+                    v.pos.iter().all(|c| c.is_finite()),
+                    "a NaN chord reached a vertex position"
+                );
+            }
+        }
+    }
+
+    /// The display vertex channel used to hold `uv` coordinates that nothing
+    /// read. It is the surface class now: 0 for a modelled body, 1 for the
+    /// ground. The shader needs it because a body and its ground cannot share a
+    /// texel density — a 6 m wing over a 240 m terrain differ by 40x — and a
+    /// single scene-wide frequency makes one of them wrong.
+    #[test]
+    fn the_ground_is_classed_as_environment_and_reports_its_own_span() {
+        use blackbird_core::scene::CaseScene;
+
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"hills","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},"terrain":{"extent_m":120.0,"nx":24,"ny":24,"hill_amplitude_m":5.0,"hill_wavelength_m":60.0,"seed":2}}"#,
+        )
+        .expect("valid scene");
+        let spec = scene.terrain.expect("the scene names a ground");
+        let terrain = spec.to_terrain().expect("a valid terrain");
+        let foil = blackbird_core::airfoil::Airfoil::naca4("0012", 65).unwrap();
+
+        let (with_terrain, _) = build_display_snapshot_with_terrain(
+            1,
+            &foil,
+            &[],
+            4.0,
+            0.0,
+            WingDisplay::new(6.0, 48, ColorMap::Viridis),
+            Some(&terrain),
+        );
+
+        // The model box is the wing, not the 240 m ground: the ground is
+        // appended after the box is taken, so the body keeps its own density.
+        let model_span = (with_terrain.bbox_max - with_terrain.bbox_min).length();
+        assert!(
+            model_span < 20.0,
+            "the model box must stay the body, got {model_span} m"
+        );
+        // The ground reports the terrain's own span, measured from the vertices
+        // the terrain emitted. `extent_m` is the full side, so a 120 m terrain
+        // spans 120 m.
+        assert!(
+            (with_terrain.ground_extent_m - 120.0).abs() < 1.0,
+            "a 120 m terrain spans 120 m, reported {}",
+            with_terrain.ground_extent_m
+        );
+
+        // Every ground vertex is classed environment, and every body vertex is
+        // not. A single mis-tagged vertex would make one patch of soil shade at
+        // panel scale (or one panel at hill scale).
+        let body_verts = with_terrain.mesh_vertices.len() - terrain.nx * terrain.ny;
+        for (k, v) in with_terrain.mesh_vertices.iter().enumerate() {
+            let want = if k < body_verts { 0.0 } else { 1.0 };
+            assert_eq!(
+                v.surface[0], want,
+                "vertex {k} of {} has surface class {} but should be {want}",
+                with_terrain.mesh_vertices.len(),
+                v.surface[0]
+            );
+        }
+
+        // With no terrain the shadow-catcher quad is still environment, and the
+        // snapshot reports its span so the shader has a real size to use.
+        let (flat, _) = build_display_snapshot_with_terrain(
+            2,
+            &foil,
+            &[],
+            4.0,
+            0.0,
+            WingDisplay::new(6.0, 48, ColorMap::Viridis),
+            None,
+        );
+        assert!(
+            flat.ground_extent_m > 0.0,
+            "the shadow-catcher quad must report a span, got {}",
+            flat.ground_extent_m
+        );
+        let env_count = flat
+            .mesh_vertices
+            .iter()
+            .filter(|v| v.surface[0] > 0.5)
+            .count();
+        assert_eq!(env_count, 4, "the flat ground is exactly one quad");
+    }
+
+    /// The ground used to be four vertices no matter what the case was measured
+    /// against, so a terrain case displayed as a flat plane with a painted
+    /// circle. With a terrain the surface is the terrain's own triangles and its
+    /// normals come from the height gradient.
+    #[test]
+    fn a_terrain_ground_is_its_own_triangles_with_slope_normals() {
+        use blackbird_core::ground::Terrain;
+        // 40 m domain, 21x21 samples, 3 m hills: a gradient of about
+        // 2*pi*3/20 = 0.94 per metre at the steepest point.
+        let terrain = Terrain::analytic(40.0, 21, 21, 3.0, 20.0, 1).expect("a valid terrain");
+        let (verts, indices) = terrain_surface(&terrain);
+
+        assert_eq!(
+            verts.len(),
+            terrain.nx * terrain.ny,
+            "every height sample must become one vertex"
+        );
+        assert_eq!(
+            indices.len(),
+            (terrain.nx - 1) * (terrain.ny - 1) * 2 * 3,
+            "two triangles per grid cell"
+        );
+        // A flat quad is four vertices and six indices; this must not be that.
+        assert_ne!(verts.len(), 4, "a terrain must not collapse to one quad");
+
+        // Every normal points up (a terrain is a graph over x/z, so no overhang)
+        // and the steepest one is actually tilted: a flat normal field would mean
+        // the height samples were ignored.
+        let mut steepest = 0.0_f32;
+        for v in &verts {
+            let n = Vec3::from_array(v.normal);
+            assert!(n.y > 0.0, "terrain normal points down: {n:?}");
+            assert!(
+                (n.length() - 1.0).abs() < 1e-4,
+                "terrain normal is not unit length: {}",
+                n.length()
+            );
+            steepest = steepest.max((1.0 - n.y).abs());
+        }
+        assert!(
+            steepest > 0.05,
+            "no slope was detected (steepest tilt {steepest}); the heights were ignored"
+        );
+
+        // The vertices sit on the terrain height, so display and physics agree.
+        for (k, v) in verts.iter().enumerate() {
+            let want = terrain.heights[k];
+            assert!(
+                (v.pos[1] as f64 - want).abs() < 1e-4,
+                "vertex {k} is at y = {} but the terrain height is {want}",
+                v.pos[1]
+            );
+        }
+    }
+
+    /// A level terrain is still a real grid, and its normals must be exactly up
+    /// rather than merely close: a flat field has no gradient to normalise.
+    #[test]
+    fn a_level_terrain_has_vertical_normals_and_finite_geometry() {
+        use blackbird_core::ground::Terrain;
+        let terrain = Terrain::analytic(20.0, 9, 9, 0.0, 10.0, 0).expect("a level terrain");
+        let (verts, indices) = terrain_surface(&terrain);
+        assert_eq!(verts.len(), 81);
+        for v in &verts {
+            assert!((v.pos[1]).abs() < 1e-6, "level ground must be at y = 0");
+            let n = Vec3::from_array(v.normal);
+            assert!((n - Vec3::Y).length() < 1e-6, "level normal must be +Y, got {n:?}");
+            assert!(v.pos.iter().all(|c| c.is_finite()));
+        }
+        assert!(indices.iter().all(|i| (*i as usize) < verts.len()));
     }
 
     #[test]
@@ -2215,5 +2821,75 @@ mod tests {
             build_triangle_mesh_snapshot(0, &small_pos, &small_tri, None, "small", ColorMap::Viridis);
         assert!(small.surface_truncated.is_none());
         assert!(small.truncation_notes().is_empty());
+    }
+
+    /// Sweep and dihedral are geometry, not labels: a swept, raised sheet moves
+    /// its tip aft and up, and each span station keeps its own chord.
+    #[test]
+    fn sweep_and_dihedral_move_the_tip_and_keep_each_chord() {
+        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+        let wing = WingDisplay::tapered(10.0, 8, 1.5, 1.0, ColorMap::Viridis).with_angles(20.0, 6.0);
+        let (snap, _) = build_display_snapshot_with_terrain(1, &foil, &[], 0.0, 0.0, wing, None);
+        assert!(snap.planform_note.is_none());
+
+        let half_b = 5.0_f32;
+        let chord_in_slice = |z_want: f32| -> (f32, f32) {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for v in &snap.mesh_vertices {
+                if (v.pos[2] - z_want).abs() < 1.0e-4 && v.pos[1].abs() < 1.0 {
+                    lo = lo.min(v.pos[0]);
+                    hi = hi.max(v.pos[0]);
+                }
+            }
+            (lo, hi)
+        };
+
+        // A chord is measured at a station, so the sweep offset is constant there.
+        for (z, c) in [(-half_b, 1.0_f32), (0.0, 1.5), (half_b, 1.0)] {
+            let (lo, hi) = chord_in_slice(z);
+            let drawn = hi - lo;
+            assert!(
+                (drawn - c).abs() / c < 0.01,
+                "chord at z={z} is {drawn} m, expected {c} m within 1%"
+            );
+        }
+
+        // The tip sits aft by half-span * tan(sweep) and above the centreline by
+        // half-span * tan(dihedral).
+        let tip_shift = half_b * 20.0_f32.to_radians().tan();
+        let tip_rise = half_b * 6.0_f32.to_radians().tan();
+        let root_le = chord_in_slice(0.0).0;
+        let tip_le = chord_in_slice(half_b).0;
+        assert!(
+            (tip_le - root_le - tip_shift).abs() < 0.01,
+            "swept tip leading edge is at {tip_le}, root at {root_le}, shift {tip_shift}"
+        );
+        // At the tip the leading edge sits on the section's y = 0 line, so its
+        // height above the centreline is the dihedral rise alone (the section's
+        // own thickness would otherwise be read as part of the rise).
+        let tip_le_y = snap
+            .mesh_vertices
+            .iter()
+            .filter(|v| {
+                (v.pos[2] - half_b).abs() < 1.0e-4 && v.pos[0] < tip_le + 1.0e-3
+            })
+            .map(|v| v.pos[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (tip_le_y - tip_rise).abs() < 0.01,
+            "dihedral should raise the tip leading edge by {tip_rise} m, it is at {tip_le_y}"
+        );
+
+        // A non-finite angle is refused the same way a bad chord is: zero, and
+        // the note says the sheet is unswept and flat.
+        let bad = WingDisplay::tapered(10.0, 8, 1.5, 1.0, ColorMap::Viridis)
+            .with_angles(f32::NAN, 0.0);
+        let (snap, _) = build_display_snapshot_with_terrain(2, &foil, &[], 0.0, 0.0, bad, None);
+        assert!(snap.planform_warning().is_some());
+        assert!(snap
+            .mesh_vertices
+            .iter()
+            .all(|v| v.pos.iter().all(|c| c.is_finite())));
     }
 }
