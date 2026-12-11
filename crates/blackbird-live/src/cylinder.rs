@@ -7,8 +7,8 @@ use std::time::Instant;
 use blackbird_gpu::CylinderLbmStepper;
 
 use crate::{
-    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, ParameterUpdate,
-    StepOutput,
+    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, NamedMonitor,
+    ParameterUpdate, StepOutput,
 };
 
 pub struct CylinderLiveStepper {
@@ -151,19 +151,25 @@ impl CylinderLiveStepper {
         Some(f_shed * self.inner.cyl_diameter / self.inner.u_inlet)
     }
 
-    pub fn mean_cd_recent(&self, tail: usize) -> f64 {
+    /// Mean drag over the most recent `tail` samples.
+    ///
+    /// `None` before any step has been recorded: the mean of no samples has no
+    /// value, and `0.0` would read like a real zero-drag measurement.
+    pub fn mean_cd_recent(&self, tail: usize) -> Option<f64> {
         let n = self.cd_history.len();
         if n == 0 {
-            return 0.0;
+            return None;
         }
         let start = n.saturating_sub(tail);
-        self.cd_history[start..].iter().sum::<f64>() / ((n - start) as f64)
+        Some(self.cd_history[start..].iter().sum::<f64>() / ((n - start) as f64))
     }
 
-    pub fn cl_amplitude_recent(&self, tail: usize) -> f64 {
+    /// Half peak-to-peak lift coefficient over the most recent `tail` samples.
+    /// `None` when no sample has been recorded yet.
+    pub fn cl_amplitude_recent(&self, tail: usize) -> Option<f64> {
         let n = self.cl_history.len();
         if n == 0 {
-            return 0.0;
+            return None;
         }
         let start = n.saturating_sub(tail);
         let max_cl = self.cl_history[start..]
@@ -174,7 +180,7 @@ impl CylinderLiveStepper {
             .iter()
             .map(|x| x.1)
             .fold(f64::INFINITY, f64::min);
-        0.5 * (max_cl - min_cl)
+        Some(0.5 * (max_cl - min_cl))
     }
 
     fn advect_tracers(&mut self, ux: &[f64], uy: &[f64]) {
@@ -244,16 +250,22 @@ impl LiveStepper for CylinderLiveStepper {
 
         self.advect_tracers(&data.ux, &data.uy);
         let q_crit = Self::compute_q_criterion(self.inner.nx, self.inner.ny, &data.ux, &data.uy);
-        let st = self.estimate_strouhal().unwrap_or(0.0);
+        // No estimate yet (fewer than two zero crossings) is reported as an
+        // absent monitor, not as `St = 0`, which would claim steady flow.
+        let st = self.estimate_strouhal();
 
         let monitors = MonitorSample {
             step_index: self.frame_step,
             sim_time_s: self.sim_time_s,
             wall_time_ms: wall_ms,
-            residual_or_error: st,
+            residual_or_error: 0.0,
             primary_metric: data.cd,
             secondary_metric: data.cl,
             mass_or_energy: data.total_mass,
+            aux_metric: st.map(|value| NamedMonitor {
+                name: "strouhal_estimate".to_string(),
+                value,
+            }),
         };
 
         Ok(StepOutput {
@@ -329,5 +341,65 @@ mod tests {
         for line in &streaklines2 {
             assert!(line.len() <= 200);
         }
+    }
+
+    /// `total_mass` must be a real sum of lattice densities over the fluid
+    /// cells, not the old hard-coded `n_cells`. The cylinder occupies
+    /// `r = 6` lattice cells, so the fluid cell count is `nx*ny - solid`.
+    #[test]
+    fn cylinder_total_mass_is_a_real_density_sum() {
+        let nx = 96;
+        let ny = 64;
+        let r = 6.0_f64;
+        let cx = (nx as f64) * 0.25;
+        let cy = (ny as f64) * 0.5;
+        let solid = (0..ny)
+            .flat_map(|y| (0..nx).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                if x == 0 || x == nx - 1 {
+                    false
+                } else {
+                    let dx = x as f64 - cx;
+                    let dy = y as f64 - cy;
+                    dx * dx + dy * dy <= r * r
+                }
+            })
+            .count();
+        let fluid = nx * ny - solid;
+        assert!(solid > 0, "test grid must contain solid cells");
+
+        let mut stepper = CylinderLiveStepper::new(nx, ny, 1, 100.0, 0.05, 10, 0.01).unwrap();
+        let out = stepper.step().unwrap();
+        let mass = out.monitors.mass_or_energy;
+        // Density starts at ~1.0 everywhere; the sum tracks the fluid cell
+        // count to within a couple of percent after a short run.
+        let rel = (mass - fluid as f64).abs() / fluid as f64;
+        assert!(mass > 0.0, "mass must be positive, got {mass}");
+        assert!(
+            rel < 0.02,
+            "total_mass {mass} should be near fluid cell count {fluid} (rel err {rel})"
+        );
+    }
+
+    /// Before enough history exists for an estimate, the monitor must say
+    /// "unknown" (`None`), not report `0.0`, which reads like a measured
+    /// zero-drag / steady-flow result.
+    #[test]
+    fn no_history_means_no_estimate_not_zero() {
+        let mut stepper = CylinderLiveStepper::new(96, 64, 1, 100.0, 0.05, 10, 0.01).unwrap();
+        assert_eq!(stepper.mean_cd_recent(10), None);
+        assert_eq!(stepper.cl_amplitude_recent(10), None);
+        assert_eq!(stepper.estimate_strouhal(), None);
+
+        let out = stepper.step().unwrap();
+        // One sample is a real measurement of Cd and of the lift spread...
+        assert!(stepper.mean_cd_recent(1).is_some());
+        assert!(stepper.cl_amplitude_recent(1).is_some());
+        // ...but one sample is not a shedding period.
+        assert_eq!(stepper.estimate_strouhal(), None);
+        assert!(
+            out.monitors.aux_metric.is_none(),
+            "a Strouhal monitor must be absent, not zero, before shedding is measured"
+        );
     }
 }
