@@ -28,7 +28,7 @@ pub use aircraft::{
 };
 pub use avl::{
     AvlBody, AvlControl, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json,
-    avl_to_vlm_config, emit_avl, parse_avl,
+    avl_to_vlm_config, avl_to_vlm_stations, emit_avl, parse_avl,
 };
 pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
 pub use gust::{DrydenConfig, DrydenGustFilter, GustError, MIN_DRYDEN_AIRSPEED_M_S};
@@ -36,7 +36,9 @@ pub use d2q9_mrt::{
     d2q9_weights, mrt_rates, mrt_viscosity, poiseuille_profile, poiseuille_umax,
     run_d2q9_channel,
 };
-pub use lbm::{LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille_cpu};
+pub use lbm::{
+    LatticeField, LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille_cpu,
+};
 pub use mrt_run::run_mrt_channel;
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
 pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
@@ -52,4 +54,8 @@ pub use verify::{
     run_airfoil_gates, run_canonical_verification, run_scene_verification, AirfoilGateResult,
     VerificationReport,
 };
-pub use vlm::{VlmError, VlmResult, VlmWingConfig, solve_vlm_wing};
+pub use vlm::{
+    VlmError, VlmGust, VlmResult, VlmStation, VlmWingConfig, solve_vlm_wing,
+    solve_vlm_wing_with_gust, solve_vlm_wing_with_station_incidence,
+    solve_vlm_wing_with_stations, stations_from_planform,
+};
