@@ -136,6 +136,15 @@ impl DrydenGustFilter {
         })
     }
 
+    /// Smallest uniform sample Box-Muller is allowed to take.
+    ///
+    /// `ln(0)` is `-inf`, so the transform needs a strictly positive argument. The
+    /// generator is a 53-bit integer divided by `2^53`, so zero has probability
+    /// `2^-53` per draw; this bound truncates the standard-normal tail at
+    /// `sqrt(-2 ln 1e-12) = 7.43` sigma, far outside anything a turbulence filter
+    /// is asked to carry. A *numerical guard*, not a physical cut-off.
+    const BOX_MULLER_U1_MIN: f64 = 1.0e-12;
+
     fn next_normal(&mut self) -> f64 {
         let mut next_u64 = || -> u64 {
             let mut x = self.rng_state;
@@ -145,7 +154,7 @@ impl DrydenGustFilter {
             self.rng_state = x;
             x
         };
-        let u1 = ((next_u64() >> 11) as f64 / (1u64 << 53) as f64).max(1e-12);
+        let u1 = ((next_u64() >> 11) as f64 / (1u64 << 53) as f64).max(Self::BOX_MULLER_U1_MIN);
         let u2 = (next_u64() >> 11) as f64 / (1u64 << 53) as f64;
         (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
     }
