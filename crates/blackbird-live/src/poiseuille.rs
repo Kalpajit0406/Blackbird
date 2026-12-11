@@ -79,6 +79,7 @@ impl LiveStepper for PoiseuilleLiveStepper {
             primary_metric: u_max,
             secondary_metric: l2_err,
             mass_or_energy: total_mass,
+            aux_metric: None,
         };
 
         Ok(StepOutput {
