@@ -262,6 +262,7 @@ impl LiveStepper for NewmarkCantileverStepper {
             primary_metric: tip_uy,
             secondary_metric: max_stress,
             mass_or_energy: strain_energy,
+            aux_metric: None,
         };
 
         Ok(StepOutput {
@@ -300,12 +301,48 @@ impl LiveStepper for NewmarkCantileverStepper {
 }
 
 /// Phase L3 Hertzian two-sphere contact stepper (prescribed slow approach rate).
-/// Returns `(contact_radius_m, peak_sigma_zz_pa, total_force_n)` at current approach `h_m`.
-pub fn hertz_two_spheres_step(r_m: f64, e_pa: f64, nu: f64, h_m: f64) -> (f64, f64, f64) {
+/// Returns `(contact_radius_m, peak_sigma_zz_pa, total_force_n)` at current
+/// approach `h_m`.
+///
+/// Classic Hertz relations for two identical spheres of radius `r_m`:
+/// `E* = E / (2(1 - nu^2))`, `R* = r/2`, `a = sqrt(delta R*)`,
+/// `F = (4/3) E* sqrt(R*) delta^(3/2)`, and `p0 = 3F / (2 pi a^2)`. A negative
+/// or zero approach is no contact: `(0, 0, 0)`, not a negative force.
+pub fn hertz_two_spheres_step(
+    r_m: f64,
+    e_pa: f64,
+    nu: f64,
+    h_m: f64,
+) -> Result<(f64, f64, f64), LiveError> {
+    if !(r_m.is_finite() && r_m > 0.0) {
+        return Err(LiveError::Solver(format!(
+            "Hertz contact needs r_m > 0, got {r_m}"
+        )));
+    }
+    if !(e_pa.is_finite() && e_pa > 0.0) {
+        return Err(LiveError::Solver(format!(
+            "Hertz contact needs e_pa > 0, got {e_pa}"
+        )));
+    }
+    if !(nu.is_finite() && (0.0..0.5).contains(&nu)) {
+        return Err(LiveError::Solver(format!(
+            "Hertz contact needs Poisson ratio in [0, 0.5), got {nu}"
+        )));
+    }
+    if !h_m.is_finite() {
+        return Err(LiveError::Solver(format!(
+            "Hertz contact approach must be finite, got {h_m}"
+        )));
+    }
+    if h_m <= 0.0 {
+        return Ok((0.0, 0.0, 0.0));
+    }
     let e_star = e_pa / (2.0 * (1.0 - nu * nu));
     let r_star = 0.5 * r_m;
-    let a = (h_m * r_star).max(0.0).sqrt();
-    let force = (4.0 / 3.0) * e_star * r_star.sqrt() * h_m.max(0.0).powf(1.5);
-    let sigma_zz = (e_pa / std::f64::consts::PI) * (1.0 / (1.0 - nu * nu)) * (2.0 * h_m / r_m).max(0.0).sqrt();
-    (a, sigma_zz, force)
+    let a = (h_m * r_star).sqrt();
+    let force = (4.0 / 3.0) * e_star * r_star.sqrt() * h_m.powf(1.5);
+    // p0 = 3F / (2 pi a^2). Written this way it is an independent route to the
+    // same number, so a sign or exponent slip in either branch shows up.
+    let sigma_zz = 3.0 * force / (2.0 * std::f64::consts::PI * a * a);
+    Ok((a, sigma_zz, force))
 }
