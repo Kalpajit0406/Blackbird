@@ -28,8 +28,24 @@ pub enum TerrainError {
     },
     #[error("terrain extent must be positive and finite, got {0} m")]
     BadExtent(f64),
+    #[error("terrain hill amplitude must be finite and non-negative, got {0} m")]
+    BadAmplitude(f64),
+    #[error(
+        "terrain hill wavelength must be finite and positive, got {0} m; a zero or negative \
+         wavelength has no wave number"
+    )]
+    BadWavelength(f64),
     #[error("terrain heights contain a non-finite value")]
     NonFiniteHeight,
+    #[error(
+        "ground material field `{field}` must be {reason}, got {value}; a contact model cannot \
+         divide by or scale with this value"
+    )]
+    BadGroundMaterial {
+        field: &'static str,
+        value: f64,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,14 +63,39 @@ pub struct Terrain {
 }
 
 impl Terrain {
-    pub fn analytic(extent_m: f64, nx: usize, ny: usize, amplitude_m: f64, wavelength_m: f64, seed: u64) -> Self {
+    /// Analytic multi-sine hill field over a square domain.
+    ///
+    /// Refuses rather than silently correcting: the old body applied
+    /// `nx.max(2)`, `ny.max(2)` and `wavelength_m.max(0.1)`, so a caller asking
+    /// for a 1x1 grid or a 1 mm wavelength got a different terrain than the one
+    /// it specified and had no way to find out.
+    pub fn analytic(
+        extent_m: f64,
+        nx: usize,
+        ny: usize,
+        amplitude_m: f64,
+        wavelength_m: f64,
+        seed: u64,
+    ) -> Result<Self, TerrainError> {
+        if nx < 2 || ny < 2 {
+            return Err(TerrainError::GridTooSmall { nx, ny });
+        }
+        if !extent_m.is_finite() || extent_m <= 0.0 {
+            return Err(TerrainError::BadExtent(extent_m));
+        }
+        if !amplitude_m.is_finite() || amplitude_m < 0.0 {
+            return Err(TerrainError::BadAmplitude(amplitude_m));
+        }
+        if !wavelength_m.is_finite() || wavelength_m <= 0.0 {
+            return Err(TerrainError::BadWavelength(wavelength_m));
+        }
         let mut t = Terrain {
             extent_m,
-            nx: nx.max(2),
-            ny: ny.max(2),
+            nx,
+            ny,
             heights: Vec::new(),
             hill_amplitude_m: amplitude_m,
-            hill_wavelength_m: wavelength_m.max(0.1),
+            hill_wavelength_m: wavelength_m,
             seed,
         };
         t.heights.resize(t.nx * t.ny, 0.0);
@@ -64,7 +105,7 @@ impl Terrain {
                 t.heights[iy * t.nx + ix] = t.analytic_height(x, y);
             }
         }
-        t
+        Ok(t)
     }
 
     fn analytic_height(&self, x: f64, y: f64) -> f64 {
@@ -185,6 +226,90 @@ pub enum GroundMaterial {
 }
 
 impl GroundMaterial {
+    /// Checks every field the contact laws divide by or scale with.
+    ///
+    /// The Bekker and Janosi laws divide by the patch width and by the shear
+    /// deformation modulus, and the penalty law scales by the stiffness. Those
+    /// three used to be floored inline (`stiffness_n_m.max(1.0)`,
+    /// `shear_modulus_k_m.max(1e-6)`, `patch_width_m.max(1e-6)`), so a material
+    /// with a 0.5 N/m stiffness reported half the sinkage of the one the caller
+    /// asked for. Naming the bad field is the only answer that lets the caller
+    /// fix it.
+    pub fn validate(&self) -> Result<(), TerrainError> {
+        match *self {
+            GroundMaterial::Hard {
+                stiffness_n_m,
+                friction_mu,
+            } => {
+                if !stiffness_n_m.is_finite() || stiffness_n_m <= 0.0 {
+                    return Err(TerrainError::BadGroundMaterial {
+                        field: "stiffness_n_m",
+                        value: stiffness_n_m,
+                        reason: "finite and positive (it is the penalty spring, N/m)",
+                    });
+                }
+                if !friction_mu.is_finite() || friction_mu < 0.0 {
+                    return Err(TerrainError::BadGroundMaterial {
+                        field: "friction_mu",
+                        value: friction_mu,
+                        reason: "finite and non-negative",
+                    });
+                }
+            }
+            GroundMaterial::SoftSoil {
+                k_c,
+                k_phi,
+                exponent_n,
+                cohesion_pa,
+                friction_angle_rad,
+                shear_modulus_k_m,
+            } => {
+                for (field, value, reason) in [
+                    ("k_c", k_c, "finite and non-negative (N/m^(n+1))"),
+                    ("k_phi", k_phi, "finite and non-negative (N/m^(n+2))"),
+                    (
+                        "cohesion_pa",
+                        cohesion_pa,
+                        "finite and non-negative (a negative cohesion is not soil)",
+                    ),
+                ] {
+                    if !value.is_finite() || value < 0.0 {
+                        return Err(TerrainError::BadGroundMaterial {
+                            field,
+                            value,
+                            reason,
+                        });
+                    }
+                }
+                if !exponent_n.is_finite() || exponent_n <= 0.0 {
+                    return Err(TerrainError::BadGroundMaterial {
+                        field: "exponent_n",
+                        value: exponent_n,
+                        reason: "finite and positive (it is the sinkage exponent)",
+                    });
+                }
+                if !friction_angle_rad.is_finite()
+                    || friction_angle_rad < 0.0
+                    || friction_angle_rad >= std::f64::consts::FRAC_PI_2
+                {
+                    return Err(TerrainError::BadGroundMaterial {
+                        field: "friction_angle_rad",
+                        value: friction_angle_rad,
+                        reason: "finite and in [0, pi/2): tan(phi) diverges at pi/2",
+                    });
+                }
+                if !shear_modulus_k_m.is_finite() || shear_modulus_k_m <= 0.0 {
+                    return Err(TerrainError::BadGroundMaterial {
+                        field: "shear_modulus_k_m",
+                        value: shear_modulus_k_m,
+                        reason: "finite and positive (the Janosi law divides by it, m)",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn hard_default() -> Self {
         GroundMaterial::Hard { stiffness_n_m: 200_000.0, friction_mu: 0.7 }
     }
@@ -218,49 +343,141 @@ pub struct ContactResult {
     pub tangential_n: f64,
 }
 
+/// Smallest contact-patch width accepted by the Bekker law [m].
+///
+/// The law divides by the patch width, so a zero-width patch has no pressure.
+/// This is a named geometric bound on the *patch the caller asked for*, checked
+/// with [`TerrainError::BadGroundMaterial`], not a floor on the computed
+/// pressure: 1 mm is the smallest patch that is a patch rather than a line.
+pub const MIN_PATCH_WIDTH_M: f64 = 1e-3;
+
+fn check_patch(field: &'static str, value: f64) -> Result<(), TerrainError> {
+    if !value.is_finite() || value < MIN_PATCH_WIDTH_M {
+        return Err(TerrainError::BadGroundMaterial {
+            field,
+            value,
+            reason: "finite and at least MIN_PATCH_WIDTH_M (0.001 m): the Bekker law divides by \
+                     the contact-patch width",
+        });
+    }
+    Ok(())
+}
+
 /// Bekker pressure at sinkage z for patch width b.
-pub fn bekker_pressure(g: &GroundMaterial, z_m: f64, patch_width_m: f64) -> f64 {
+pub fn bekker_pressure(
+    g: &GroundMaterial,
+    z_m: f64,
+    patch_width_m: f64,
+) -> Result<f64, TerrainError> {
+    g.validate()?;
+    check_patch("patch_width_m", patch_width_m)?;
     match *g {
-        GroundMaterial::SoftSoil { k_c, k_phi, exponent_n, .. } => {
+        GroundMaterial::SoftSoil {
+            k_c,
+            k_phi,
+            exponent_n,
+            ..
+        } => {
+            // Negative sinkage is no penetration, and `z^n` of a negative z is
+            // not a pressure. `0.0` here is the exact answer, not a floor.
             if z_m <= 0.0 {
-                0.0
+                Ok(0.0)
             } else {
-                (k_c / patch_width_m.max(1e-6) + k_phi) * z_m.powf(exponent_n)
+                Ok((k_c / patch_width_m + k_phi) * z_m.powf(exponent_n))
             }
         }
-        GroundMaterial::Hard { .. } => 0.0,
+        GroundMaterial::Hard { .. } => Ok(0.0),
     }
 }
 
 /// Sinkage under a vertical load W on a rectangular patch (b x l):
 /// solves Bekker pressure * area = W for z (bisection, monotone).
-pub fn sinkage_for_load(g: &GroundMaterial, load_n: f64, width_m: f64, length_m: f64) -> f64 {
+pub fn sinkage_for_load(
+    g: &GroundMaterial,
+    load_n: f64,
+    width_m: f64,
+    length_m: f64,
+) -> Result<f64, TerrainError> {
+    g.validate()?;
+    if !load_n.is_finite() {
+        return Err(TerrainError::BadGroundMaterial {
+            field: "load_n",
+            value: load_n,
+            reason: "finite (a non-finite load has no sinkage)",
+        });
+    }
+    check_patch("width_m", width_m)?;
+    check_patch("length_m", length_m)?;
     match *g {
-        GroundMaterial::Hard { stiffness_n_m, .. } => load_n.max(0.0) / stiffness_n_m.max(1.0),
+        GroundMaterial::Hard { stiffness_n_m, .. } => {
+            // A tensile (negative) load lifts the foot clear: no sinkage.
+            if load_n <= 0.0 {
+                Ok(0.0)
+            } else {
+                Ok(load_n / stiffness_n_m)
+            }
+        }
         GroundMaterial::SoftSoil { .. } => {
             if load_n <= 0.0 {
-                return 0.0;
+                return Ok(0.0);
             }
             let area = width_m * length_m;
             let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
             for _ in 0..80 {
                 let mid = 0.5 * (lo + hi);
-                let f = bekker_pressure(g, mid, width_m) * area;
-                if f < load_n { lo = mid; } else { hi = mid; }
+                let f = bekker_pressure(g, mid, width_m)? * area;
+                if f < load_n {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
-            0.5 * (lo + hi)
+            // The bracket is [0, 1] m, so a load the soil cannot carry inside
+            // 1 m of sinkage saturates at the top of the bracket. Say so rather
+            // than returning a number the bisection never found.
+            if hi >= 1.0 {
+                let carried = bekker_pressure(g, 1.0, width_m)? * area;
+                if carried < load_n {
+                    return Err(TerrainError::BadGroundMaterial {
+                        field: "load_n",
+                        value: load_n,
+                        reason: "no more than the soil can carry within 1 m of sinkage; check \
+                                 the material moduli or the contact area",
+                    });
+                }
+            }
+            Ok(0.5 * (lo + hi))
         }
     }
 }
 
 /// Janosi shear traction integrated over shear displacement j (slip path).
-pub fn janosi_traction(g: &GroundMaterial, pressure_pa: f64, shear_disp_m: f64) -> f64 {
+pub fn janosi_traction(
+    g: &GroundMaterial,
+    pressure_pa: f64,
+    shear_disp_m: f64,
+) -> Result<f64, TerrainError> {
+    g.validate()?;
+    if !pressure_pa.is_finite() {
+        return Err(TerrainError::BadGroundMaterial {
+            field: "pressure_pa",
+            value: pressure_pa,
+            reason: "finite (a non-finite pressure has no shear strength)",
+        });
+    }
     match *g {
-        GroundMaterial::SoftSoil { cohesion_pa, friction_angle_rad, shear_modulus_k_m, .. } => {
+        GroundMaterial::SoftSoil {
+            cohesion_pa,
+            friction_angle_rad,
+            shear_modulus_k_m,
+            ..
+        } => {
             let tau_max = cohesion_pa + pressure_pa * friction_angle_rad.tan();
-            tau_max * (1.0 - (-shear_disp_m.max(0.0) / shear_modulus_k_m.max(1e-6)).exp())
+            // A negative shear displacement is the same slip path backwards.
+            let j = shear_disp_m.abs();
+            Ok(tau_max * (1.0 - (-j / shear_modulus_k_m).exp()))
         }
-        GroundMaterial::Hard { .. } => 0.0,
+        GroundMaterial::Hard { .. } => Ok(0.0),
     }
 }
 
@@ -290,29 +507,52 @@ pub fn evaluate_contact(
     length_m: f64,
     slip_m_s: f64,
     slip_path_m: f64,
-) -> ContactResult {
+) -> Result<ContactResult, TerrainError> {
+    g.validate()?;
+    check_patch("width_m", width_m)?;
+    check_patch("length_m", length_m)?;
+    if !point_z.is_finite() || !slip_m_s.is_finite() || !slip_path_m.is_finite() {
+        return Err(TerrainError::BadGroundMaterial {
+            field: "contact inputs",
+            value: point_z,
+            reason: "finite (point_z, slip_m_s and slip_path_m must all be numbers)",
+        });
+    }
     let ground_z = terrain.height_at(x, y);
     let pen = ground_z - point_z; // > 0 means below ground surface
     match *g {
-        GroundMaterial::Hard { stiffness_n_m, friction_mu } => {
+        GroundMaterial::Hard {
+            stiffness_n_m,
+            friction_mu,
+        } => {
+            // `pen <= 0` is no penetration: the exact answer is zero force. This
+            // is a one-sided contact, not a floor on a computed quantity.
             let normal = if pen > 0.0 { stiffness_n_m * pen } else { 0.0 };
             // Regularized Coulomb friction: F = -mu N tanh(v / v_ref).
             // Bounded by mu*N, zero at zero slip, smooth through zero.
             let tangential =
                 -friction_mu * normal * (slip_m_s / FRICTION_REGULARIZATION_M_S).tanh();
-            ContactResult { normal_n: normal, sinkage_m: pen.max(0.0), tangential_n: tangential }
+            Ok(ContactResult {
+                normal_n: normal,
+                sinkage_m: pen.max(0.0),
+                tangential_n: tangential,
+            })
         }
         GroundMaterial::SoftSoil { .. } => {
             // Sinkage sets pressure; contact exists where the pad intersects soil.
             let z = pen.max(0.0);
-            let p = bekker_pressure(g, z, width_m);
+            let p = bekker_pressure(g, z, width_m)?;
             let normal = p * width_m * length_m;
-            let tau = janosi_traction(g, p, slip_path_m.max(0.0));
+            let tau = janosi_traction(g, p, slip_path_m)?;
             // The velocity ramp only removes the zero-slip singularity; the
             // magnitude still comes from the Janosi shear-displacement law.
             let ramp = 1.0 - (-slip_m_s.abs() / SOFT_SOIL_SLIP_RAMP_M_S).exp();
             let tangential = tau * width_m * length_m * ramp * slip_m_s.signum();
-            ContactResult { normal_n: normal, sinkage_m: z, tangential_n: tangential }
+            Ok(ContactResult {
+                normal_n: normal,
+                sinkage_m: z,
+                tangential_n: tangential,
+            })
         }
     }
 }
@@ -322,22 +562,48 @@ mod tests {
     use super::*;
 
     fn flat() -> Terrain {
-        Terrain::analytic(20.0, 21, 21, 0.0, 10.0, 0)
+        Terrain::analytic(20.0, 21, 21, 0.0, 10.0, 0).expect("a 21x21 flat field is valid")
+    }
+
+    #[test]
+    fn terrain_analytic_refuses_instead_of_silently_correcting() {
+        // The old body applied `nx.max(2)`, `ny.max(2)` and `wavelength_m.max(0.1)`,
+        // so each of these returned a terrain the caller had not asked for.
+        assert!(matches!(
+            Terrain::analytic(10.0, 1, 11, 0.2, 5.0, 0),
+            Err(TerrainError::GridTooSmall { nx: 1, ny: 11 })
+        ));
+        assert!(matches!(
+            Terrain::analytic(0.0, 11, 11, 0.2, 5.0, 0),
+            Err(TerrainError::BadExtent(_))
+        ));
+        assert!(matches!(
+            Terrain::analytic(10.0, 11, 11, -1.0, 5.0, 0),
+            Err(TerrainError::BadAmplitude(_))
+        ));
+        assert!(matches!(
+            Terrain::analytic(10.0, 11, 11, 0.2, 0.0, 0),
+            Err(TerrainError::BadWavelength(_))
+        ));
+        // The accepted field keeps the resolution and the wavelength exactly.
+        let t = Terrain::analytic(10.0, 3, 5, 0.2, 4.0, 0).expect("valid");
+        assert_eq!((t.nx, t.ny), (3, 5));
+        assert!((t.hill_wavelength_m - 4.0).abs() < 1e-15);
     }
 
     #[test]
     fn hard_ground_no_sinkage_under_static_load() {
         let g = GroundMaterial::hard_default();
-        let z = sinkage_for_load(&g, 500.0, 0.1, 0.2);
+        let z = sinkage_for_load(&g, 500.0, 0.1, 0.2).expect("valid material and patch");
         if let GroundMaterial::Hard { stiffness_n_m, .. } = g {
             assert!((z - 500.0 / stiffness_n_m).abs() < 1e-12);
         }
         let t = flat();
         // Point exactly at ground height: no penetration, no force.
-        let r = evaluate_contact(&t, &g, 0.0, 0.0, 0.0, 0.1, 0.2, 0.0, 0.0);
+        let r = evaluate_contact(&t, &g, 0.0, 0.0, 0.0, 0.1, 0.2, 0.0, 0.0).expect("valid");
         assert!((r.normal_n).abs() < 1e-9 && r.sinkage_m.abs() < 1e-12);
         // 1 cm penetration gives k*0.01 N.
-        let r2 = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 0.0, 0.0);
+        let r2 = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 0.0, 0.0).expect("valid");
         assert!((r2.normal_n - 2000.0).abs() < 1e-6, "{}", r2.normal_n);
     }
 
@@ -346,7 +612,7 @@ mod tests {
         let g = GroundMaterial::loam_default();
         let (w_n, l_m) = (500.0_f64, 0.12_f64);
         let (b, l) = (0.10_f64, 0.20_f64);
-        let z = sinkage_for_load(&g, w_n, b, l);
+        let z = sinkage_for_load(&g, w_n, b, l).expect("valid material and patch");
         // Analytic inverse: z = (p / (kc/b + kphi))^(1/n), p = W/(b*l).
         if let GroundMaterial::SoftSoil { k_c, k_phi, exponent_n, .. } = g {
             let p = w_n / (b * l);
@@ -361,9 +627,9 @@ mod tests {
     fn janosi_traction_monotone_and_bounded() {
         let g = GroundMaterial::loam_default();
         let p = 50_000.0;
-        let t0 = janosi_traction(&g, p, 0.0);
-        let t1 = janosi_traction(&g, p, 0.025);
-        let t2 = janosi_traction(&g, p, 0.25);
+        let t0 = janosi_traction(&g, p, 0.0).expect("valid material");
+        let t1 = janosi_traction(&g, p, 0.025).expect("valid material");
+        let t2 = janosi_traction(&g, p, 0.25).expect("valid material");
         assert!(t0.abs() < 1e-9);
         assert!(t1 > 0.5 * t2 && t1 < t2);
         if let GroundMaterial::SoftSoil { cohesion_pa, friction_angle_rad, .. } = g {
@@ -374,7 +640,7 @@ mod tests {
 
     #[test]
     fn terrain_bilinear_and_bump() {
-        let t = Terrain::analytic(10.0, 11, 11, 0.3, 5.0, 42);
+        let t = Terrain::analytic(10.0, 11, 11, 0.3, 5.0, 42).expect("valid analytic field");
         let h = t.height_at(0.0, 0.0);
         assert!(h.is_finite() && h.abs() <= 0.3);
         // Grid nodes reproduce exactly.
@@ -391,8 +657,8 @@ mod tests {
     fn soft_contact_sinkage_grows_with_load() {
         let t = flat();
         let g = GroundMaterial::loam_default();
-        let a = evaluate_contact(&t, &g, 0.0, 0.0, -0.02, 0.10, 0.20, 0.0, 0.0);
-        let b = evaluate_contact(&t, &g, 0.0, 0.0, -0.08, 0.10, 0.20, 0.0, 0.0);
+        let a = evaluate_contact(&t, &g, 0.0, 0.0, -0.02, 0.10, 0.20, 0.0, 0.0).expect("valid");
+        let b = evaluate_contact(&t, &g, 0.0, 0.0, -0.08, 0.10, 0.20, 0.0, 0.0).expect("valid");
         assert!(b.normal_n > a.normal_n && a.normal_n > 0.0);
         assert!((a.sinkage_m - 0.02).abs() < 1e-12);
     }
@@ -404,10 +670,10 @@ mod tests {
         let mu = if let GroundMaterial::Hard { friction_mu, .. } = g { friction_mu } else { 0.0 };
         // 1 cm penetration -> 2000 N normal, 1400 N friction bound.
         let n = 2000.0;
-        let idle = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 0.0, 0.0);
+        let idle = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 0.0, 0.0).expect("valid");
         assert!(idle.tangential_n.abs() < 1e-12, "zero slip must give zero traction");
-        let slow = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 0.01, 0.0);
-        let fast = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 5.0, 0.0);
+        let slow = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 0.01, 0.0).expect("valid");
+        let fast = evaluate_contact(&t, &g, 0.0, 0.0, -0.01, 0.1, 0.2, 5.0, 0.0).expect("valid");
         assert!(slow.tangential_n < 0.0 && fast.tangential_n < 0.0, "driving slip resists");
         assert!(slow.tangential_n.abs() < fast.tangential_n.abs(), "monotone in slip");
         assert!(fast.tangential_n.abs() <= mu * n + 1e-9, "bounded by mu*N");
@@ -418,8 +684,94 @@ mod tests {
             fast.tangential_n.abs()
         );
         // No penetration -> no normal force -> no friction, however fast the slip.
-        let airborne = evaluate_contact(&t, &g, 0.0, 0.0, 0.5, 0.1, 0.2, 5.0, 0.0);
+        let airborne = evaluate_contact(&t, &g, 0.0, 0.0, 0.5, 0.1, 0.2, 5.0, 0.0).expect("valid");
         assert!(airborne.normal_n.abs() < 1e-12 && airborne.tangential_n.abs() < 1e-12);
+    }
+
+    /// The contact laws used to floor the material and the patch inline
+    /// (`stiffness_n_m.max(1.0)`, `shear_modulus_k_m.max(1e-6)`,
+    /// `patch_width_m.max(1e-6)`), so a wrong material reported a plausible
+    /// force. Every one of those is now a named refusal.
+    #[test]
+    fn the_contact_laws_refuse_a_bad_material_or_patch() {
+        let t = flat();
+        let soft = GroundMaterial::SoftSoil {
+            k_c: 1.01e4,
+            k_phi: 1.032e6,
+            exponent_n: 1.1,
+            cohesion_pa: 1.04e4,
+            friction_angle_rad: 22.0_f64.to_radians(),
+            shear_modulus_k_m: 0.0,
+        };
+        assert!(matches!(
+            soft.validate(),
+            Err(TerrainError::BadGroundMaterial {
+                field: "shear_modulus_k_m",
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_contact(&t, &soft, 0.0, 0.0, -0.01, 0.1, 0.2, 0.0, 0.0),
+            Err(TerrainError::BadGroundMaterial {
+                field: "shear_modulus_k_m",
+                ..
+            })
+        ));
+        // A material is refused even on the path that never divides by it:
+        // `bekker_pressure` calls `validate` first.
+        assert!(bekker_pressure(&soft, 0.01, 0.1).is_err());
+
+        let zero_stiffness = GroundMaterial::Hard {
+            stiffness_n_m: 0.0,
+            friction_mu: 0.7,
+        };
+        assert!(matches!(
+            zero_stiffness.validate(),
+            Err(TerrainError::BadGroundMaterial {
+                field: "stiffness_n_m",
+                ..
+            })
+        ));
+        assert!(sinkage_for_load(&zero_stiffness, 500.0, 0.1, 0.2).is_err());
+        // A tiny but positive stiffness is a number the caller gave, so it is
+        // used: the old `.max(1.0)` would have reported 500 m instead of 1000 m.
+        let soft_stiffness = GroundMaterial::Hard {
+            stiffness_n_m: 0.5,
+            friction_mu: 0.7,
+        };
+        assert_eq!(
+            sinkage_for_load(&soft_stiffness, 500.0, 0.1, 0.2).expect("positive stiffness"),
+            1000.0
+        );
+
+        let pi_over_2 = GroundMaterial::SoftSoil {
+            k_c: 1.01e4,
+            k_phi: 1.032e6,
+            exponent_n: 1.1,
+            cohesion_pa: 1.04e4,
+            friction_angle_rad: std::f64::consts::FRAC_PI_2,
+            shear_modulus_k_m: 0.025,
+        };
+        assert!(pi_over_2.validate().is_err(), "tan(pi/2) diverges");
+
+        // Patch width and length are refused, not floored, and the dead-band is
+        // smaller than one millimetre.
+        let loam = GroundMaterial::loam_default();
+        for (w, l) in [(0.0_f64, 0.2_f64), (0.1, 0.0), (-0.1, 0.2)] {
+            assert!(
+                matches!(
+                    evaluate_contact(&t, &loam, 0.0, 0.0, -0.01, w, l, 0.0, 0.0),
+                    Err(TerrainError::BadGroundMaterial {
+                        field: "width_m" | "length_m",
+                        ..
+                    })
+                ),
+                "patch {w} x {l} must be refused"
+            );
+        }
+        // A load the soil cannot carry inside the 1 m bisection bracket is
+        // named instead of being reported at the top of the bracket.
+        assert!(sinkage_for_load(&loam, 1e12, 0.1, 0.2).is_err());
     }
 
     #[test]
