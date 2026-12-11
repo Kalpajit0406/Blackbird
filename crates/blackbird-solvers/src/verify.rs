@@ -1,4 +1,4 @@
-//! Canonical CPU verification cases for Phase 0:
+﻿//! Canonical CPU verification cases for Phase 0:
 //! 1. Poiseuille channel flow (analytic parabolic profile)
 //! 2. Flat-plate Blasius skin friction (Cf within 3%)
 //! 3. Lid-driven cavity at Re = 100 (Ghia, Ghia & Shin 1982 centerline tables)
@@ -121,6 +121,7 @@ pub fn run_scene_verification(project_root: &Path) -> VerificationReport {
         check_propwash(project_root),
         check_unsteady(project_root),
         check_rans(project_root),
+        check_rans_poiseuille(),
         check_lbm_cpu(project_root),
         check_missing_airfoil(project_root),
         check_preflight_bad_re(project_root),
@@ -143,6 +144,34 @@ fn fail(name: &str, metric: &str, measured: f64, tol: f64, details: String) -> C
         tolerance: tol,
         details,
     }
+}
+
+/// Reads a numeric gate input out of a solver's results JSON.
+///
+/// A missing or non-numeric key is a *harness* failure, not a physics failure:
+/// reading it as `0.0` made a renamed results field look like a solver that
+/// produced zero lift (the report said `cdi=0.00000 vs lifting-line 0.00000`),
+/// which is exactly the kind of misleading number the gates exist to prevent.
+/// The caller turns the `Err` into a failed case whose details name the key.
+fn gate_input(value: &serde_json::Value, key: &str) -> Result<f64, String> {
+    match value.get(key) {
+        Some(serde_json::Value::Number(n)) => match n.as_f64() {
+            Some(x) if x.is_finite() => Ok(x),
+            Some(x) => Err(format!("`{key}` is {x}, which is not finite")),
+            None => Err(format!("`{key}` is {n}, which does not fit in f64")),
+        },
+        Some(other) => Err(format!(
+            "`{key}` is {other}, which is not a number; the gate cannot read it"
+        )),
+        None => Err(format!(
+            "`{key}` is missing from the results; the solver's result schema and this gate disagree"
+        )),
+    }
+}
+
+/// Runs `gate_input` over several keys, returning the first failure.
+fn gate_inputs(value: &serde_json::Value, keys: &[&str]) -> Result<Vec<f64>, String> {
+    keys.iter().map(|k| gate_input(value, k)).collect()
 }
 
 /// Panel: NACA 0012 at 4 deg. Band 0.35..0.55 from the panel unit test.
@@ -178,9 +207,18 @@ fn check_vlm(root: &Path, tol: f64) -> CaseVerificationResult {
     match run_scene(&sc, root) {
         Ok(out) => {
             let v = &out.results["vlm"];
-            let cl = v["cl"].as_f64().unwrap_or(0.0);
-            let cdi = v["cdi"].as_f64().unwrap_or(0.0);
-            let ar = v["aspect_ratio"].as_f64().unwrap_or(0.0);
+            let (cl, cdi, ar) = match gate_inputs(v, &["cl", "cdi", "aspect_ratio"]) {
+                Ok(vals) => (vals[0], vals[1], vals[2]),
+                Err(why) => {
+                    return fail(
+                        name,
+                        "cdi_rel_error_vs_lifting_line",
+                        f64::INFINITY,
+                        tol,
+                        format!("vlm results are unusable: {why}"),
+                    );
+                }
+            };
             let ll = cl * cl / (std::f64::consts::PI * ar * 0.98);
             let err = if ll > 0.0 { (cdi - ll).abs() / ll } else { f64::INFINITY };
             CaseVerificationResult {
@@ -204,8 +242,25 @@ fn check_propwash(root: &Path) -> CaseVerificationResult {
     match run_scene(&sc, root) {
         Ok(out) => {
             let b = &out.results["propwash"]["bemt"];
-            let slip = b["mean_slipstream_m_s"].as_f64().unwrap_or(0.0);
-            let disk = b["actuator_disk_slipstream_m_s"].as_f64().unwrap_or(0.0);
+            let (slip, disk, thrust) = match gate_inputs(
+                b,
+                &[
+                    "mean_slipstream_m_s",
+                    "actuator_disk_slipstream_m_s",
+                    "thrust_n",
+                ],
+            ) {
+                Ok(vals) => (vals[0], vals[1], vals[2]),
+                Err(why) => {
+                    return fail(
+                        name,
+                        "slipstream_rel_error_vs_actuator_disk",
+                        f64::INFINITY,
+                        0.05,
+                        format!("propwash BEMT results are unusable: {why}"),
+                    );
+                }
+            };
             let err = if disk > 0.0 { (slip - disk).abs() / disk } else { f64::INFINITY };
             let tol = 0.05;
             CaseVerificationResult {
@@ -215,8 +270,7 @@ fn check_propwash(root: &Path) -> CaseVerificationResult {
                 measured_value: err,
                 tolerance: tol,
                 details: format!(
-                    "bemt slipstream={slip:.3} m/s vs actuator disk {disk:.3} m/s, thrust={:.2} N",
-                    b["thrust_n"].as_f64().unwrap_or(0.0)
+                    "bemt slipstream={slip:.3} m/s vs actuator disk {disk:.3} m/s, thrust={thrust:.2} N"
                 ),
             }
         }
@@ -232,8 +286,19 @@ fn check_unsteady(root: &Path) -> CaseVerificationResult {
     match run_scene(&sc, root) {
         Ok(out) => {
             let u = &out.results["unsteady"];
-            let peak = u["peak_cl"].as_f64().unwrap_or(0.0);
-            let hyst = u["hysteresis_delta_cl_at_mean"].as_f64().unwrap_or(0.0);
+            let (peak, hyst) =
+                match gate_inputs(u, &["peak_cl", "hysteresis_delta_cl_at_mean"]) {
+                    Ok(vals) => (vals[0], vals[1]),
+                    Err(why) => {
+                        return fail(
+                            name,
+                            "peak_cl_rel_error_vs_1.95",
+                            f64::INFINITY,
+                            0.12,
+                            format!("unsteady results are unusable: {why}"),
+                        );
+                    }
+                };
             let err = (peak - 1.95).abs() / 1.95;
             let tol = 0.12;
             CaseVerificationResult {
@@ -249,49 +314,170 @@ fn check_unsteady(root: &Path) -> CaseVerificationResult {
     }
 }
 
-/// RANS: separated cells present, drag in the physical band, and the
-/// documented headline rule (cl = cm = 0, attached_flow = false). Metric is
-/// the real final residual; tolerance 1e-5 is the solver stop level, kept in
-/// `details`. Pass does not require reaching the stop level in 60 steps.
+/// RANS, scene path. Runs the backward-facing step at a Reynolds number the
+/// demo mesh resolves to a steady state and checks four independent things:
+/// the solve converged, the wake separates, it reattaches inside the domain at
+/// a physically plausible distance behind the step, and the integrated drag is
+/// in the band the converged solution occupies. It also checks the documented
+/// headline rule (cl = cm = 0, attached_flow = false).
+///
+/// Above roughly Re = 2,000 the wake on this mesh is genuinely unsteady, so a
+/// steady solve has no fixed point; that is why the gate is laminar and why it
+/// reports the residual it actually reached.
 fn check_rans(root: &Path) -> CaseVerificationResult {
-    let name = "Scene RANS Separation and Drag Band";
-    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_rans","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":3000000.0},"solver":{"kind":"rans","rans":{"model":"k_omega_sst","reynolds":3000000.0,"freestream_u":1.0,"iterations":60,"nx":24,"ny":12,"nz":6}}}"#);
+    let name = "Scene RANS Step Separation, Reattachment and Drag";
+    let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_rans","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"rans","rans":{"model":"k_omega_sst","reynolds":1000.0,"freestream_u":1.0,"iterations":800,"nx":40,"ny":20,"nz":2}}}"#);
     match run_scene(&sc, root) {
         Ok(out) => {
             let r = &out.results["rans"];
-            let cd = r["cd_total"].as_f64().unwrap_or(0.0);
-            let sep = r["separated_cells"].as_u64().unwrap_or(0);
+            let (cd, resid, sep) = match gate_inputs(r, &["cd_total", "final_residual", "separated_cells"])
+            {
+                Ok(vals) => (vals[0], vals[1], vals[2]),
+                Err(why) => {
+                    return fail(
+                        name,
+                        "final_residual",
+                        f64::INFINITY,
+                        1e-2,
+                        format!("rans results are unusable: {why}"),
+                    );
+                }
+            };
+            let reattach = r["reattachment_x"].as_f64();
             let h = &out.receipt.headline_coefficients;
             let headline_ok = h.cl == 0.0 && h.cm == 0.0 && !h.attached_flow;
-            let residual_ok = out.residual == r["final_residual"].as_f64().unwrap_or(f64::NAN);
+            let converged = resid.is_finite() && resid < 1e-2;
+            // Reattachment distance measured in step heights behind the step
+            // trailing face (x = 1.4, step height 0.35).
+            let heights = reattach.map(|x| (x - 1.4) / 0.35);
+            let reattach_ok = heights.is_some_and(|d| (2.0..=16.0).contains(&d));
+            let drag_ok = cd.is_finite() && (1.5..=6.0).contains(&cd);
+            let passed = converged && sep > 0.0 && reattach_ok && drag_ok && headline_ok;
             CaseVerificationResult {
                 name: name.to_string(),
-                passed: sep > 0 && (0.01..=1.5).contains(&cd) && headline_ok && residual_ok,
+                passed,
                 metric_name: "final_residual".to_string(),
-                measured_value: out.residual,
-                tolerance: 1e-5,
+                measured_value: resid,
+                tolerance: 1e-2,
                 details: format!(
-                    "cd_total={cd:.4} in 0.01..=1.5, separated_cells={sep} > 0, headline cl=cm=0 attached_flow=false: {headline_ok}; solver stop level 1e-5"
+                    "Re=1000 on 40x20x2: residual={resid:.2e} < 1e-2: {converged}; \
+                     separated_cells={sep:.0} > 0; reattachment={reattach:?} \
+                     ({heights:?} step heights) in 2..=16: {reattach_ok}; \
+                     cd_total={cd:.4} in 1.5..=6.0: {drag_ok}; \
+                     headline cl=cm=0 attached_flow=false: {headline_ok}"
                 ),
             }
         }
-        Err(e) => fail(name, "final_residual", f64::INFINITY, 1e-5, format!("run_scene failed: {e}")),
+        Err(e) => fail(name, "final_residual", f64::INFINITY, 1e-2, format!("run_scene failed: {e}")),
+    }
+}
+
+/// RANS, analytic gate. The periodic channel driven by a uniform body force has
+/// the closed-form solution `u(y) = G y (H - y) / (2 nu)`. This runs the real
+/// solver machinery (`solve_rans_field` on `RansMesh::periodic_channel`) and
+/// measures the L2 error against that parabola, so a RANS result is checked
+/// against mathematics rather than against itself.
+fn check_rans_poiseuille() -> CaseVerificationResult {
+    use crate::rans::{RansConfig, RansMesh, RansModel, solve_rans_field};
+
+    let name = "RANS Periodic Channel vs Poiseuille";
+    let re = 50.0;
+    let u_max_target = 0.05;
+    // The solver defines nu = u_ref * height / Re with height = 1.
+    let nu = u_max_target / re;
+    let force = 8.0 * nu * u_max_target;
+    let mesh = RansMesh::periodic_channel(4, 24, force);
+    let cfg = RansConfig {
+        model: RansModel::SpalartAllmaras,
+        reynolds: re,
+        freestream_u: u_max_target,
+        iterations: 600,
+    };
+    let tol = 0.02;
+    match solve_rans_field(&mesh, &cfg) {
+        Ok((report, u, _p)) => {
+            let (mut es, mut rs) = (0.0f64, 0.0f64);
+            for j in 0..mesh.ny {
+                let y = mesh.cells[mesh.idx(0, j, 0)].center[1];
+                let exact = force / (2.0 * nu) * y * (1.0 - y);
+                es += (u[mesh.idx(0, j, 0)] - exact).powi(2);
+                rs += exact.powi(2);
+            }
+            let err = (es / rs.max(1e-300)).sqrt();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: err < tol && report.final_residual.is_finite(),
+                metric_name: "profile_rel_l2_error".to_string(),
+                measured_value: err,
+                tolerance: tol,
+                details: format!(
+                    "4x24 periodic channel, Re=50, G-driven: L2 error vs analytic \
+                     parabola < 2% (residual {:.2e}), nu_t/nu max = {:.3}",
+                    report.final_residual, report.max_eddy_viscosity_ratio
+                ),
+            }
+        }
+        Err(e) => fail(name, "profile_rel_l2_error", f64::INFINITY, tol, format!("solve failed: {e}")),
     }
 }
 
 /// CPU LBM: profile vs analytic parabola scaled to the measured peak.
 /// Tolerance 3% matches the LBM unit test.
+const LBM_PROFILE_TOL: f64 = 0.03;
+
+/// Reads the LBM profile out of a results array.
+///
+/// A non-numeric sample is a broken result, not a sample to skip: dropping it
+/// would silently shrink the profile this gate compares with the parabola.
+fn parse_lbm_profile(raw: &[serde_json::Value]) -> Result<Vec<f64>, String> {
+    let mut prof = Vec::with_capacity(raw.len());
+    for (j, v) in raw.iter().enumerate() {
+        match v.as_f64() {
+            Some(x) if x.is_finite() => prof.push(x),
+            other => {
+                return Err(format!(
+                    "profile sample {j} is {other:?}, which is not a finite number"
+                ));
+            }
+        }
+    }
+    Ok(prof)
+}
+
 fn check_lbm_cpu(root: &Path) -> CaseVerificationResult {
     let name = "Scene CPU LBM Poiseuille Profile";
     let sc = scene(r#"{"schema_version":"0.1.0","case_name":"verify_lbm","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"lbm_poiseuille_cpu","lbm":{"nx":8,"ny":21,"nz":4,"steps":1500,"omega":1.0,"body_fx":0.00001}}}"#);
     match run_scene(&sc, root) {
         Ok(out) => {
-            let prof: Vec<f64> = out.results["lbm_poiseuille_cpu"]["profile"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
-                .unwrap_or_default();
+            let raw = match out.results["lbm_poiseuille_cpu"]["profile"].as_array() {
+                Some(a) => a,
+                None => {
+                    return fail(
+                        name,
+                        "profile_rel_l2_error",
+                        f64::INFINITY,
+                        LBM_PROFILE_TOL,
+                        "lbm results carry no `profile` array; the solver's result schema and this \
+                         gate disagree"
+                            .to_string(),
+                    );
+                }
+            };
+            // A non-numeric sample is a broken result, not a sample to skip.
+            let prof = match parse_lbm_profile(raw) {
+                Ok(p) => p,
+                Err(why) => {
+                    return fail(
+                        name,
+                        "profile_rel_l2_error",
+                        f64::INFINITY,
+                        LBM_PROFILE_TOL,
+                        format!("lbm profile is unusable: {why}"),
+                    );
+                }
+            };
             let ny = prof.len();
-            let tol = 0.03;
+            let tol = LBM_PROFILE_TOL;
             if ny < 3 || prof[ny / 2] <= 0.0 {
                 return fail(name, "profile_rel_l2_error", f64::INFINITY, tol, format!("bad profile, len={ny}"));
             }
@@ -545,6 +731,45 @@ mod tests {
     fn scene_gate_can_say_no() {
         let c = check_vlm(&root(), 1e-9);
         assert!(!c.passed, "impossible tolerance must fail, got measured={}", c.measured_value);
+    }
+
+    /// A gate input that is absent or not a number is a harness failure with a
+    /// message naming the key. It used to read as `0.0`, so a renamed results
+    /// field surfaced as "cdi=0.00000 vs lifting-line 0.00000" — a physics
+    /// failure that never happened.
+    #[test]
+    fn missing_gate_inputs_are_named_not_read_as_zero() {
+        let v = serde_json::json!({ "cl": 0.9, "cdi": "bad", "aspect_ratio": 6.0 });
+        assert_eq!(gate_input(&v, "cl").unwrap(), 0.9);
+        let err = gate_input(&v, "cdi").unwrap_err();
+        assert!(err.contains("cdi"), "{err}");
+        assert!(err.contains("not a number"), "{err}");
+        let err = gate_input(&v, "cl_max").unwrap_err();
+        assert!(err.contains("cl_max") && err.contains("missing"), "{err}");
+        let nan = serde_json::json!({ "cl": serde_json::Value::Null });
+        let err = gate_input(&nan, "cl").unwrap_err();
+        assert!(err.contains("not a number"), "{err}");
+        // `gate_inputs` reports the first bad key in the requested order.
+        let err = gate_inputs(&v, &["cl", "cdi"]).unwrap_err();
+        assert!(err.contains("cdi"), "{err}");
+    }
+
+    /// The LBM profile gate refuses a broken profile instead of dropping the
+    /// bad samples: a dropped sample would shrink the very profile it checks,
+    /// and the gate would still report a passing L2 error.
+    #[test]
+    fn lbm_gate_refuses_a_broken_profile() {
+        let with_bad = serde_json::json!([0.0, 1.0, "oops", 1.0, 0.0]);
+        let err = parse_lbm_profile(with_bad.as_array().unwrap()).unwrap_err();
+        assert!(err.contains("sample 2"), "{err}");
+        assert!(err.contains("not a finite number"), "{err}");
+        let with_null = serde_json::json!([0.0, null, 1.0]);
+        assert!(parse_lbm_profile(with_null.as_array().unwrap()).is_err());
+        let clean = serde_json::json!([0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(
+            parse_lbm_profile(clean.as_array().unwrap()).unwrap(),
+            vec![0.0, 1.0, 1.0, 0.0]
+        );
     }
 
     #[test]
