@@ -1547,6 +1547,127 @@ error that names the field, never substitute a plausible zero.
   series are exactly the curve, the necking branch and the offset line; total
   legend rows equal `STRESS_STRAIN_LEGEND_MAX_ROWS = 5`; no row describes an
   empty series).
+- **A plot key drawn on top of the plot, and an offset line at 100x the wrong
+  slope** (`ui/styled_plot.rs`). Two independent faults made the stress-strain
+  chart unreadable, and both are now gated:
+  1. **The key covered the curve.** `egui_plot`'s legend is painted *inside* the
+     axes rectangle and `Legend::default()` is anchored at `Corner::RightTop`
+     (verified in `overlays/legend.rs`, egui_plot 0.39.0). On a stress-strain
+     curve the top right is where the plateau, the necking drop and the ultimate
+     marker sit. The key is now drawn above the axes by `legend_key`, wrapping to
+     the panel width with a swatch per row, and `StyledPlotConfig::legend_inside`
+     defaults to `false`. Every multi-series chart in the GUI picks that up.
+  2. **The 0.2 % offset construction was 100x too steep.** The inset clipped the
+     line with `slope = e_pa * 1e-6`, which is MPa per *unit* strain, while the x
+     axis is in *percent*. On Al 7075 (E = 71.7 GPa) the line ended at
+     **77 900 MPa** instead of **779 MPa**, so the only visible part was a
+     vertical sliver at `x = 0.2 %` and the crossing that defines yield was never
+     on screen. `slope_mpa_per_percent` names the conversion, `clip_to_view`
+     shortens the segment at whichever bound it reaches first (right edge or
+     top), and the inset keeps its slope. The old test *encoded* the bug: it
+     compared the clipped end against the same MPa-per-unit-strain value.
+  Gates: `the_offset_construction_meets_the_curve_at_the_yield_point` (the
+  conversion is 717 MPa/%, the line starts on the strain axis at 0.2002 %, meets
+  the yield stress within 1 % of the offset-yield strain, both ends are inside
+  the view and the drawn segment has the construction slope),
+  `a_construction_line_is_clipped_at_the_bound_it_reaches_first` (shallow leaves
+  through the right edge, steep through the top, a non-positive slope or a NaN
+  bound returns a degenerate segment instead of a drawn line), and
+  `the_chart_key_names_every_drawn_line_with_its_own_dash` (the five rows, each
+  with its series' colour, and the curve is the only solid one).
+  The inset caption was wrong too: it called the drawn number "the secant
+  modulus to the offset yield", but the branch stops at the **proportional
+  limit** (last point whose secant is within `ELASTIC_SECANT_TOLERANCE = 0.005`
+  of E), which is *before* the offset yield - which is why the red yield dot sits
+  past the end of the line.
+- **A calm sky that drew wind, and a `NaN` cover that reached the pixels**
+  (`core/scene.rs`, `ui/main.rs`). `LightingSpec` stated `cloud_advection_m_s`
+  and `cloud_wavelength_m` as plain `f64` with `#[serde(default)]`, so "absent"
+  and "zero" were the same bits and `lighting_from_scene` used `> 0.0` as its
+  "was it set?" test. A scene whose weather block said the air was still
+  therefore animated a cloud shadow crossing the ground at the built-in
+  10 m/s: the view contradicted the scene, and nothing in the picture or the
+  report said the number had been replaced. Both fields are now `Option<f64>`
+  with `skip_serializing_if`, so a stated zero is used as zero, an absent field
+  keeps the viewport default, and an absent field is no longer written back -
+  a scene that never mentioned it keeps its hash.
+  The same block let a non-finite cover through. The test was
+  `cover.is_finite() && !(0.0..=1.0).contains(&cover)`, so `NaN` made the whole
+  condition false; the uniform then carried `NaN`, and the shader's
+  `clamp` propagated it (NaN is neither `<= 0.0` nor `> 0.0`, so the early
+  return for "no clouds" did not fire either) into every lit pixel. A
+  non-finite cover is now refused by name, as are a non-finite or negative
+  optional speed, and a stated wavelength of zero when there is cloud to draw.
+  Gates: `a_stated_zero_cloud_speed_is_not_the_same_as_unset` (the three states
+  are distinct, absent is not written back, `NaN`/`Inf` cover refused) and
+  `a_scene_that_states_still_air_gets_still_air` (a stated 0 survives to the
+  light, the frozen pattern does not drift when the clock advances by 600 s,
+  and a scene that says nothing keeps the default).
+  The doc block for `scene_terrain` was also glued onto `lighting_from_scene`,
+  so the light function documented the terrain and the terrain function
+  documented nothing; each now carries its own.
+- **A Rayleigh sky that nothing drew, and a cloud shadow that dimmed the whole
+  picture** (`ui/shaders.wgsl`, `ui/viewport.rs`). `sky_env` integrated a
+  single-scatter Rayleigh model (air mass, `beta = (1.0, 2.1, 5.4)`, Mie
+  aureole), and the ambient hemisphere and every reflection sampled it - but the
+  framebuffer was cleared to a flat `(0.06, 0.075, 0.10)` and the sky was never
+  drawn. So the model floated in a grey box while its own reflection showed a
+  blue sky and a sun: two different skies in one picture, and a horizon that did
+  not exist. A `vs_sky`/`fs_sky` pair now draws `sky_env` as the background,
+  unprojecting the far plane through the inverse of the *same* `view_proj` the
+  geometry uses, so orbit and dolly keep the horizon on the ground plane. It is
+  bound before the grid and the geometry, writes no depth (`Always`,
+  `depth_write_enabled: false`), and goes through `present` like everything else,
+  so the background is encoded once and the model once.
+  The cloud shadow had the opposite fault: `Lighting::cloud_shadow` is a real
+  unit-mean travelling pattern, but it was evaluated **once, at the model
+  centre**, and folded into `pbr_mode.y`. An overcast sky therefore dimmed every
+  pixel by the same amount and no shadow was ever cast anywhere - a global
+  exposure control wearing a weather label. The pattern's parameters now reach
+  the shader (`cloud: vec4<f32>`, cover / advection / wavelength / time) and
+  `cloud_shadow_at` is called per fragment on both lit paths, so the shadow lands
+  on the ground it belongs to and moves at the wind field's own advection speed.
+  `pbr_mode.y` is now the raw `sun_intensity`; folding the pattern in there too
+  would apply it twice.
+  Gates: `the_sky_is_drawn_behind_the_grid_and_the_geometry` (the sky pipeline is
+  bound before both, so it cannot cover the model; the unprojection uses
+  `inv_view_proj`; the result goes through `present`),
+  `the_shader_applies_the_cloud_field_per_fragment` (the field is defined, called
+  at `in.world_pos` on both paths, and keeps the `raw / (1 - 0.5 cover)`
+  normalisation that makes cloud preserve mean light), and
+  `the_cloud_pattern_reaches_the_shader_as_parameters_not_a_global_gain` (the
+  uniform carries the pattern, `pbr_mode.y` carries the raw sun, cover is
+  clamped, and the wavelength guard is the one the CPU pattern uses). The naga
+  validation gate and `every_entry_point_the_renderer_asks_for_exists` cover
+  `vs_sky`/`fs_sky`.
+- **A colour scale floored at 1 kPa, and a dead floor beside it**
+  (`ui/mesh_field.rs`). The structural von Mises display mapped colour with
+  `(max_stress / 1e6).max(1e-3)`, i.e. the legend bottomed out at 1 kPa. On a
+  lightly loaded model (peak a few hundred Pa) the peak element mapped to `0.4`
+  of the colormap and the bar read `0.001 MPa`, so a loaded beam looked unloaded
+  and the number beside the bar was not the number in the results. The scale is
+  now the field's own maximum; a zero or non-finite peak means there is no range,
+  so every element takes the bottom of the colormap and the scale reads 0 rather
+  than dividing by it and feeding a NaN into `clamp`. Next to it,
+  `span_cp = (cp_max - cp_min).max(1e-4)` was a guard that **could not fire**:
+  `cp_min` is seeded at `-1.5` and `cp_max` at `1.0`, so the span starts at 2.5
+  and `min`/`max` only widen it. Removed, because a guard that cannot act teaches
+  the next reader that a degenerate case exists. Gate:
+  `the_von_mises_scale_is_the_field_maximum_not_a_floor` (400 Pa peak gives a
+  `4e-4 MPa` scale and the peak element at the top of the colormap; zero and NaN
+  peaks give a zero scale and uniform colour).
+- **A sketch that drew a 1 mm cube and called it solved** (`ui/workbench.rs`).
+  The FeatureTree extrusion took its width and height from the Newton-Raphson
+  sketch solve, then applied `.max(1e-3)` to each. A sketch that collapsed to a
+  line therefore produced a 1 mm cube, and the report credited it to "solved
+  sketch profile 0.001 x 0.001 m". A profile with no extent is now refused by
+  name with the reason and the fix, and nothing is queued for the viewport. The
+  assembly tab's three `.clamp` calls (`spar_length_m`, `spar_section_m`,
+  `rib_size_m`) were silent substitutions of the same kind - a typed 0.4 m spar
+  became 0.01 m with nothing said - and now go through `bounded`, which returns a
+  note; both tabs prepend those notes through one `prepend_notes`, so a
+  substituted input appears above the result it produced in the same words in
+  both places.
 - **Wind at the ground and a mistyped height** (`core/wind.rs`). `mean_speed_at`
   used `z.max(0.1)`, so a query at the ground reported **52% of the reference
   speed** (5.2 m/s for a 10 m/s reference at 10 m, exponent 0.14) and a landing
@@ -1561,6 +1682,38 @@ error that names the field, never substitute a plausible zero.
   keeps its own `z0 * 1.01` evaluation height because `ln(z/z0)` is negative
   below the roughness and undefined at it. Gate:
   `the_ground_has_no_wind_and_a_nan_height_is_not_a_wind_speed`.
+- **A floor in front of a singularity guard** (`solvers/rans.rs`). The pressure
+  gauge on an all-Neumann (fully periodic) domain was
+  `1e-6 * max_diag.max(1e-30)`. On a matrix whose fluid diagonals are all zero -
+  the exact case `RansError::SingularPressureSystem` exists to catch - that put
+  `1e-36` on each diagonal, which made `diag.iter().all(|d| *d <= 0.0)` **false**.
+  The guard became unreachable, the zero matrix went to the CG solver, and a
+  singular system came back looking like a converged solve. The gauge moved into
+  `periodic_gauge`, which refuses a non-positive or non-finite maximum diagonal
+  rather than flooring it, and `SINGULAR_GAUGE_REL = 1e-6` is a named *fraction*
+  of the largest real diagonal. Three more floors in the same file were removed
+  or named: `ref_flux = u_ref * inlet_area` had a `1e-30` that could not fire
+  (`u_ref` is refused unless finite and positive, and the area is a product of
+  checked-positive spacings); the momentum diagonal now uses the existing
+  `SOLVER_DIAGONAL_MIN` instead of a bare `1e-30`; and the SA strain rate uses
+  `SA_SBAR_FLOOR_1_S` with its reason stated (a rate that divides `r`, unbounded
+  by nature). A degenerate obstacle also used to be floored:
+  `frontal_area().max(1e-9)` turned a zero-height step into a 1e-9 m^2 plate and
+  reported drag coefficients of order **1e9**; it is now
+  `RansError::DegenerateReferenceArea(area)`, naming the mesh. Gates:
+  `a_singular_pressure_system_is_refused_and_the_gauge_cannot_hide_it` (an
+  all-zero, all-negative, NaN and infinite diagonal are all refused; a real
+  diagonal produces a gauge that is a small positive fraction of it) and
+  `a_zero_reference_area_is_an_error_not_a_floored_division`.
+- **Unnamed solver floors in the unstructured path**
+  (`solvers/unstructured_rans.rs`): the SA `Sbar` `1e-10` and the SST
+  cross-diffusion `1e-10` are now `SA_SBAR_FLOOR_1_S` and `CD_KW_FLOOR`, the
+  latter quoted with Menter (AIAA J. 32(8), 1994) because `max(CD_kw, 1e-10)` is
+  *his* bound on a term that changes sign, not a guard of our own. The wall-function
+  Newton iteration's `u_tau` floor is named `WALL_FRICTION_UTAU_MIN_M_S` and its
+  inner `ln` argument floor was **removed**, because keeping `u_tau > 0` is what
+  makes `E u_tau d / nu` positive - the inner floor could only ever have hidden
+  a `u_tau` of zero.
 - **Ground-contact floors** (`core/ground.rs`): `bekker_pressure` divided by
   `patch_width_m.max(1e-6)`, `sinkage_for_load` by `stiffness_n_m.max(1.0)`, and
   `janosi_traction` by `shear_modulus_k_m.max(1e-6)`. Same class of silent
@@ -2395,21 +2548,52 @@ by `|z| tan(dihedral)`), and the tip cap follows the tip chord.
   gives a note naming the numbers.
 - **Not verified:** no screenshot of the tapered trainer wing was taken.
 
-## 2. Terrain reaches the VLM — pass
+## 2. Terrain reaches the VLM — pass, after a measured defect
 
-`terrain_station_incidence` measures `atan(dh/dx)` at each station from the
-terrain cell slope. Flat terrain is exactly 0, so the no-terrain answer is
-bit-identical.
+`terrain_station_incidence` measures the terrain's slope `dh/dx` at each station
+from a central difference over one terrain cell at the wing's quarter chord, and
+flies the lattice through the upwash it implies.
 
-- `terrain_reaches_the_vlm_or_says_it_cannot` — flat terrain == no terrain, bit
-  for bit; an unconsumed terrain names the solver instead of silence.
-- `a_rising_slope_adds_incidence_and_a_falling_one_removes_it` — the sign is the
-  sign of the slope.
-- `terrain_not_consumed` names `rans`, `panel_2d`, `lbm_poiseuille_cpu`,
-  `unsteady` and the terrain amplitude.
+- **Measured defect (before this fix):** the increment was `atan(dh/dx)` alone,
+  the `z = 0` contact limit of the model below, and the wing was then flown
+  there. `cases/wing_over_hills` (8 m hills, 90 m wavelength) asked for **36.40
+  deg** of station incidence; the 6 m / 40 m case first used for the wind
+  example asked for **45.75 deg**, i.e. **50.75 deg** total at `alpha = 5`. The
+  lattice answered **cl 3.5976, cd 0.5290** and the headline said
+  `attached_flow: true`, with no warning anywhere.
+- **Model now:** the linearised potential-flow solution over a sinusoidal ridge,
+  whose induced vertical velocity decays as `exp(-2*pi*z/L)` with height `z` and
+  hill wavelength `L`. The station increment is
+  `atan((dh/dx) * exp(-2*pi*z/L))` - the *velocity* attenuates with height, so
+  the decay sits inside the `atan`, not in front of the finished angle.
+- **Height contract:** the height is a stated number, never a default.
+  `CaseScene::flight_height_agl_m()` reads `flight_height_m`, else the inline
+  wing's `ground_height_m` (the height the lattice already places its
+  ground-effect mirror at), else `wind.flight_height_m`. A case that names none
+  of them has not said how high it flies.
+- **Refusals:** `terrain_without_flight_height` (preflight blocker) and
+  `SceneRunError::TerrainNeedsFlightHeight` for a hill case with no height - the
+  old code flew it at ground level. `bad_flight_height` refuses a negative or
+  non-finite `flight_height_m`.
+- **Measured after:** `cases/wing_over_hills`, 30 m over 90 m hills: decay
+  **0.12314**, peak orographic incidence **0.7123 deg**, total **5.7123 deg**,
+  cl **0.41899**, cd **0.0090911**, `attached_flow: true`.
+  `cases/wing_gust_wind_re1e6`, 20 m over 300 m hills (height taken from
+  `wind.flight_height_m`): decay **0.65778**, peak orographic **1.9242 deg**,
+  total **6.1270 deg**, cl **0.48532**.
+- `a_rising_slope_adds_incidence_and_a_falling_one_removes_it` asserts the sign
+  follows the slope and the magnitude is strictly smaller than the surface
+  slope. `terrain_reaches_the_vlm_or_says_it_cannot` asserts the decay equals
+  `exp(-2*pi*z/L)` for the stated 30 m / 90 m and that flat terrain is the
+  no-terrain answer bit for bit.
+- `terrain_not_consumed` and `terrain_partially_consumed` are different codes
+  for different facts: the first is a solver that cannot see the ground at all,
+  the second is the VLM/propwash slope read, which now states the decoded peak
+  in degrees at the stated height. The old single warning fired at every VLM
+  scene over hills and read "but solver 'vlm' the vortex lattice method reads…".
 - **Not verified:** no screenshot.
 
-## 3. AVL sweep and dihedral — pass, with one stated miss
+## 3. AVL sweep and dihedral — sweep pass; dihedral roll expectation corrected to the measured result
 
 Per-station geometry (`VlmStation`) is solved, and `avl_to_vlm_stations` fills it
 from the parsed sections instead of warning.
@@ -2418,10 +2602,13 @@ from the parsed sections instead of warning.
   **0.07541 -> 0.06826 (-9.5 %)** at equal aspect ratio, cl 0.30166 -> 0.27303.
 - `dihedral_reports_its_measured_roll_and_lift`: cl 0.30166 -> 0.30358,
   **roll 0.000e0**.
-- **MISS, as worded:** "dihedral gives a non-zero rolling moment at zero yaw" is
-  not reachable. A symmetric dihedral wing is symmetric about the roll axis, so
-  the roll must be zero; the number above is that symmetry, not a solver fault.
-  Recorded as a stated miss of the plan's wording.
+- **Corrected expectation (measured):** the plan asked dihedral to give a
+  non-zero rolling moment at zero yaw. A symmetric dihedral wing is symmetric
+  about the roll axis, so the roll must be zero. Measured roll is
+  **0.000e0** (`dihedral_reports_its_measured_roll_and_lift` asserts
+  |roll| < 1e-9 and a lift change, cl 0.30166 -> 0.30358). The wording is
+  corrected here and in the test to that measured result; the solver is not
+  at fault.
 
 ## 4. RANS force and moment, and the reconciliation — headline works, gate NOT met
 
@@ -2435,60 +2622,116 @@ reports `ref_area_m2`, `cd_momentum` (control-volume momentum balance) and
 
 NACA 0012, Re 6e6, alpha 0, 1200-2000 iterations, one wall-function run per grid:
 
-| grid | cells | cd | pressure part | counts vs 0.00809 | observed order |
-|---|---|---|---|---|---|
-| 80x40 | 3,200 | 0.025403 | 0.024080 | +173.1 | - |
-| 120x60 | 7,200 | 0.018441 | 0.017151 | +103.5 | 1.27 |
-| 160x80 | 12,800 | 0.015740 | 0.014319 | +76.5 | 1.05 |
+| grid | cells | cd | pressure part | counts vs 0.00809 | balance cd | gap |
+|---|---|---|---|---|---|---|
+| 80x40 | 3,200 | 0.026035 | 0.024594 | +179.5 | 0.005371 | 79.4% |
+| 120x60 | 7,200 | 0.018698 | 0.017378 | +106.1 | 0.004225 | 77.4% |
 
-`cl` is -0.020000 and `cm` 0.012412 at alpha 0 on the coarse grid, which is the
+Observed order between 80x40 and 120x60: error ratio
+(0.026035-0.00809)/(0.018698-0.00809) = 1.69 on a grid ratio of 1.5, so
+order = ln(1.69)/ln(1.5) = 1.29. The earlier 160x80 point (12,800 cells,
+cd 0.015511, balance 0.003013) gave order 1.24 on the previous step, so the
+restated order is about 1.2-1.3, first-order-like. Fitting that line, a 5-count
+error still needs roughly 2,800 surface nodes / 3.9M cells: the 12,800-cell run
+already takes about 326 s here, so the 5-count band is **NOT met and not
+reachable on this machine**. No coefficient was tuned, and the band was not
+widened.
+
+`cl` is -0.014939 and `cm` 0.010535 at alpha 0 on the 80x40 grid, which is the
 symmetry check, not an accuracy claim.
 
-The error falls as `1/nx` (order 1.05 at the two finest grids). Fitting that
-line, a 5-count error needs about **2,800 nodes on the airfoil surface**, i.e.
-roughly 3.9 million cells: the 12,800-cell run already takes 326 s here, so the
-5-count band is **NOT met and not reachable on this machine**. No coefficient was
-tuned.
-
-Cause: the pressure drag dominates (0.024080 of 0.025403) and it converges at
+Cause: the pressure drag dominates (0.024594 of 0.026035) and it converges at
 first order with the surface spacing. That is the resolution of the suction peak
 and the stagnation region, not the wall shear.
 
-### The momentum balance: does not agree, and the cause is now measured
+### The momentum balance: the 5.9% excess is gone; the remaining gap is the unconverged momentum equation
 
-Three defects were found and fixed, each with its number:
+Diagnosis by per-face budget (`BLACKBIRD_RANS_DEBUG=1`, 80x40, 2000 iterations;
+the old numbers in the previous version of this section are superseded):
 
 1. The balance used `u.n*A` from the boundary condition. It now uses the
-   solver's own `phi`, which is zero-sum to 1e-13 (mass is conserved exactly).
-2. The advected velocity is now the interpolated face velocity the flux was
-   built from, not the owner cell's value.
+   solver's own `phi`, which is zero-sum to 2.3e-13.
+2. The advected velocity is the interpolated face velocity the flux was built
+   from, not the owner cell's value. The old "outlet row read 5.9% fast"
+   (owner-cell u 1.059) is gone: outlet face `u_x` now reads 0.9998..1.0005,
+   no face carries inflow flux, and outlet advective x-momentum per unit mass
+   is 1.000072, not 1.059.
 3. Wall shear was missing. A channel's drag goes into its own walls, so the
    block channel read cd 0.85 against 5.48 from the body faces. With the wall
-   traction added (one shared `wall_traction` function for both routes, so they
-   cannot drift apart) the block reads **1.31 against 5.48**.
+   traction added (one shared `wall_traction` function for both routes) the
+   block reads **1.31 against 5.48**.
+4. Fixed-pressure faces now carry the prescribed level the momentum equation
+   uses (`OUTLET_PRESSURE_PA` at the outlet), not the owner-cell pressure.
+   That difference alone was 0.004365 in the balance on this mesh and moved
+   cd_momentum from -0.001907 to +0.005371.
+5. The advected velocity now has its normal component replaced by the
+   corrected flux `phi` (the Rhie-Chow correction), so the balance advects
+   the velocity the pressure step actually produced. Measured effect here:
+   nil (outlet correction is below print precision), kept so the two routes
+   stay consistent by construction.
+6. Diffusive flux through inlet/farfield faces is now included with the
+   scheme's own `nu_eff*A/dist` form. Measured: -1.0e-9, negligible.
 
-What is left is a real property of the field, not a sign error. On the airfoil
-mesh the boundary faces carry:
+Per-face budget at 80x40 (2000 iterations), same field:
 
-| boundary | mass flux | x-momentum flux |
-|---|---|---|
-| inlet | -25.97 | -25.97 |
-| outlet | +25.97 | **+27.51** |
-| symmetry | 0 | 0 |
-| wall (body) | 0 | 0 (+ the shear traction) |
+| boundary | mass flux | advective x-momentum | pressure x-momentum (face value) |
+|---|---|---|---|
+| Farfield | +4.756e-2 | +4.756e-2 | -4.777e-4 |
+| Inlet | -25.9698 | -25.9698 | -5.849e-2 |
+| Outlet | +25.9222 | +25.9241 | +4.285e-2 |
+| Wall (body) | 0 | 0 | +1.230e-2 |
 
-Mass in equals mass out to 1e-13, but the flow leaving carries **5.9 % more
-x-momentum per unit mass** than the flow entering (27.51/25.97). That excess is
-1.54, against a drag signal of 0.0127: **120 times larger**. The momentum
-balance on this mesh therefore reports the boundary-velocity error, not the body
-force. Measured on all three grids: cd_momentum -2.257 / -1.457 / -1.321 where
-the wall faces give 0.0254 / 0.0184 / 0.0157.
+Mass closes to 2.3e-13 (flux) / 2.9e-8 (geometric). The 5.9% boundary-momentum
+excess is **gone**: it was the owner-cell velocity and owner-cell pressure,
+both removed above.
 
-So the reconciliation is written down as a **failure of the boundary treatment**
-(the outlet velocity that carries momentum is not the velocity that the Rhie-Chow
-flux correction produced, so the boundary is only mass-consistent), not as an
-unexplained number and not as agreement. It fails the same way on a straight
-channel (1.31 vs 5.48), so the O-grid far field is not the cause.
+What remains is not the boundary treatment. The SIMPLE loop was driven to a
+stated velocity-change (momentum) residual tolerance, not only a fixed count.
+`UnstructuredRansConfig::momentum_residual_tol` with `max_iterations` now
+sets the stop: the loop ends at the tolerance or the cap, and the result
+carries `momentum_residual`, `iterations_run` and `converged_to_tolerance`.
+Default 0.0 keeps the fixed count, so old numbers stay bit-identical.
+
+Measured at 80x40 (same field, corrected balance):
+
+| drive | runs | momentum residual | continuity | wall cd | balance cd | gap |
+|---|---|---|---|---|---|---|
+| fixed 2,000 | 2,000 | 1.529e-2 | 1.624e-6 | 0.026035 | 0.005371 | 79.37 % |
+| tol 1e-2, cap 8,000 | 2,010 | 8.864e-3 | 9.855e-7 | 0.026013 | 0.005374 | 79.34 % |
+| tol 1e-3, cap 8,000 | 8,000 | 3.558e-2 | 3.084e-6 | 0.026064 | 0.005399 | 79.29 % |
+| tol 1e-4, cap 20,000 | 20,000 | 2.107e-2 | 1.302e-6 | 0.026013 | 0.005375 | 79.34 % |
+
+The tolerance drive reaches 1e-2 in 2,010 sweeps and then the residual stalls
+near 2-4e-2: it does not fall with more sweeps, and the wall and balance drag
+do not move (0.0260 and 0.0054 throughout). So the remaining gap is not the
+iteration count. Continuity is converged (1e-6); the velocity-change residual
+stalls, which means the under-relaxed SIMPLE update oscillates at that level
+rather than settling. A control-volume balance can only agree with the wall
+faces when the field satisfies the momentum equation cell by cell; at this
+stall level the two routes differ by 79.3-79.4 % at 80x40. At 120x60 the same
+drive (tol 1e-2, cap 8,000, base 1,200) gives wall cd 0.018688, balance
+0.004214, gap 77.4 % (+106.0 counts), against the fixed-count 0.018698 /
+0.004225 / 77.4 %: the tolerance drive does not move either route there. Reconciliation recorded as:
+boundary-momentum defect fixed and measured gone; remaining gap caused by
+the stalled velocity-change residual, not by iteration count, a face normal,
+an area weight, or a non-closing surface — the flux does close (mass
+2.3e-13, zero inflow faces at the outlet). The same stall explains the block
+channel (1.31 vs 5.48).
+
+### MRT Poiseuille tolerance check (no widening)
+
+`mrt_channel_matches_parabola` asserts rel L2 < 0.08 (8%) for ny 13/21/33.
+Measured this run: 0.277% (ny 13), 0.093% (ny 21), 0.026% (ny 33) — about
+30-300x inside the asserted tolerance. `git show HEAD:` carries the same
+0.08 figure, and `git diff` on `mrt_run.rs` shows no change to the asserted
+tolerance: the reference width was corrected (`poiseuille_channel_height`,
+half-way bounce-back), not the tolerance widened. The companion
+`d2q9_poiseuille_matches_parabola` asserts curvature deviation < 1e-3,
+profile-offset spread < 1e-3 of umax, slip-ratio within 15% of the 1/h fall,
+and fine slip < 0.4 x coarse slip; measured curvature dev 0.003%, spread
+0.001-0.002%, slip 5.99% -> 3.19% -> 1.63% of umax (fall ratio 1.88 then 1.96
+against grid ratios 1.9 then 2.05). Its only diff is the column count
+16 -> 4 in a field that is exactly x-invariant.
 
 ## 5. Tyre on soil — pass
 
@@ -2506,17 +2749,41 @@ channel (1.31 vs 5.48), so the O-grid far field is not the cause.
 
 ## 6. S4 cylinder — reported as NOT met, with the refusal
 
-`cylinder_drag_grid_study` now prints the run's own measured `tau_0 - 1/2` and
-the cells per diameter that target needs.
+`cylinder_drag_grid_study` and `cylinder_re25000_blockage_study` (GPU, RTX 3050
+Laptop, Re 25,000, reference Cd 1.2). Both studies carry out the documented
+next measurement; numbers below are measured.
 
-- Best long run: **Cd 1.0954 against 1.2 published (-8.7 %)**, and the drag value
-  still moved **7.3 %** inside that run.
-- At the measured Re 25,000 the flow layer needs about **8,333 cells across the
-  diameter**. That grid does not fit this GPU, so the study prints "CANNOT
-  claim" and asserts only on the reachable grid. No "met" is printed for a
-  number it cannot reach.
-- Next steps, unchanged: longer averaging window, blockage study (box walls too
-  close to the body).
+Longer averaging, finest grid 160x128x96 (20 cells/D), tau-1/2 = 1.20e-4:
+
+| steps | Cd | vs 1.2 | window drift |
+|---|---|---|---|
+| 4,000 | 1.2229 | +1.9 % | 17.4 % |
+| 8,000 | 1.0954 | -8.7 % | 7.3 % |
+| 16,000 | 1.0066 | -16.1 % | 3.3 % |
+
+Longer averaging settles the window (drift 17.4 % -> 3.3 %) and moves Cd away
+from 1.2. The settled value is the miss, not the transient one. Time change
+8,000 -> 16,000 steps is 8.11 %.
+
+Blockage study, 120 wide in x, 4,000 steps, 16 cells/D, box height grows:
+
+| box_h | blockage | Cd | vs 1.2 | drift |
+|---|---|---|---|---|
+| 1.0 m | 16.0 % | 1.1215 | -6.5 % | 8.7 % |
+| 1.5 m | 10.7 % | 1.0957 | -8.7 % | 7.9 % |
+| 2.0 m | 8.0 % | 1.0964 | -8.6 % | 7.9 % |
+
+Box-to-box change 2.30 % then 0.06 %; spread 0.0258 (2.15 % of 1.2). Blockage
+is not the main cause of the -8.6 % gap at the largest box.
+
+At the measured Re 25,000 the resolved-tau target (tau-1/2 >= 0.05) needs about
+**8,333 cells across the diameter**; the finest grid here has 20.0, so it is
+417x short and the Smagorinsky term carries the shear. That grid does not fit
+this GPU, so the study prints "CANNOT claim". The S4 5 % band is **NOT met**:
+settled Cd 1.0066 is -16.1 % from 1.2, and the cause is resolution (tau-1/2
+1.20e-4), not averaging time and not blockage. No "met" is printed for a
+number it cannot reach. Next step unchanged: a grid that resolves the shear
+layer, which this hardware cannot hold.
 
 ## 7. Field export as `.vtu` — pass
 
@@ -2621,31 +2888,126 @@ an impossible place; test `a_scene_can_state_its_sun_and_cloud` prints
 and refuses each bad case by name (cover 1.4, zero wavelength with cloud,
 negative time, latitude 120).
 
+## 12. Wind in the scene contract — pass
+
+`CaseScene.wind` (`WindSpec`) is a real scene field now, not a library that no
+scene could reach: `mean_speed_m_s`, `direction_deg` (meteorological - it blows
+*from*), `reference_height_m`, `shear`, `power_exponent`, `roughness_m`,
+`turbulence_intensity`, `length_scale_m` (the Dryden `Lw`), `spectrum`,
+`flight_height_m`, `advection_m_s` (unset means Taylor's hypothesis at the model
+airspeed), `seed`. Optional and not written when absent, so an old scene keeps
+its hash and is solved in still air exactly as before.
+
+`WindSpec::validate` names each refusal; `to_wind_config(airspeed)` delegates to
+`WindConfig::validate`, so there is one authority for what a wind may be.
+Preflight: `bad_wind` blocker, `wind_not_consumed` warning for the solvers that
+have no span-station list (it fires for propwash; it does **not** fire for vlm).
+
+`wind_effects` walks the span at `dy / advection`, turns each station's vertical
+gust `w` into `atan(w / V)`, and reports what it cannot model instead of folding
+it into the coefficients. The scene's reference airspeed is
+`V = Re * nu / c` with `nu` from the scene's own atmosphere, not a sea-level
+constant.
+
+- Gate `a_scene_wind_reaches_the_vlm_and_reports_what_it_cannot_model`: still
+  air equals no wind bit for bit; the seeded gust is reproducible and varies
+  across the span; a 90 deg crosswind leaves `cl` unchanged and says so.
+
+## 13. Attached-flow band, one authority — pass
+
+`blackbird_core::ATTACHED_FLOW_BAND_DEG = 12.5`. It lives in `core` because two
+places must agree and neither owns the other: the VLM decides the headline's
+`attached_flow` from it, and preflight warns a scene against it before any
+solve. `vlm::VLM_ATTACHED_FLOW_BAND_DEG` is a re-export, not a copy.
+
+The lattice still runs past the band and still returns its numbers - they are
+the correct solution of the linear problem - but the headline no longer calls
+that attached flow. Results carry an `incidence` block
+(`alpha_deg`, `peak_total_deg`, `attached_flow_band_deg`, `past_band`, `note`)
+naming the number and the band that decided it, and preflight's
+`incidence_past_attached_flow_band` warning computes alpha + decayed terrain
+upwash + `3 * sigma_w / U` (with `sigma_w = 0.5 * TI * U`, `WIND_SIGMA_W_FRAC`)
+before the solve.
+
+- Gate `an_incidence_past_the_band_is_reported_and_flags_attached_flow_false`:
+  flat ground at 4 deg keeps `attached_flow` true with
+  `peak_total_deg == 4.0`; the 6 m / 40 m ridge flown at 5 m gives
+  **peak total 23.05 deg**, cl **1.6909**, `attached_flow: false`,
+  `past_band: true`; the same ridge at 60 m gives **5.0033 deg** and
+  `attached_flow: true`, which is the decay model making the difference.
+- The 50.75 deg / cl 3.5976 case that motivated it is recorded in section 2.
+
 ## Suite status (measured)
 
 `scripts\cargo-msvc.ps1`, `--locked`, `CARGO_TARGET_DIR=C:b-target`, release:
 
 | crate | result |
 |---|---|
-| `blackbird-core` | 136 passed, 0 failed |
+| `blackbird-core` | 142 passed, 0 failed |
 | `blackbird-circuit` | 28 passed, 0 failed |
-| `blackbird-solvers` | 128 passed, 0 failed, 2 ignored |
-| `blackbird-ui` | 103 passed, 0 failed |
-| `blackbird-daemon` | 8 passed, 0 failed |
+| `blackbird-solvers` | 130 passed, 0 failed, 3 ignored |
+| `blackbird-ui` | 111 passed, 0 failed (+16 integration) |
+| `blackbird-daemon` | 9 passed, 0 failed (+2 integration) |
+| `blackbird-gpu` | 51 passed, 0 failed, 3 ignored |
 
-The two ignored `blackbird-solvers` tests are the airfoil drag grid study (about
-five minutes by hand: `--ignored`) and one pre-existing long test.
+The three ignored `blackbird-solvers` tests are the airfoil drag grid study
+(about five minutes by hand: `--ignored`) and two pre-existing long tests.
+The three ignored `blackbird-gpu` tests are the cylinder drag grid study, the
+cylinder blockage study, and the wing grid study; this closure ran the first
+two by hand (numbers in section 6).
 
 ## What is still open
 
 - Item 4, drag: **NOT met**. +76.5 counts at 160x80, first-order convergence,
   and a 5-count error needs about 2,800 surface nodes (3.9 million cells). Cause
   stated above; band not widened.
-- Item 4, reconciliation: the wall-face and momentum routes **do not agree**
-  (-1.321 against 0.0157). Cause measured: the boundary carries 5.9 % more
-  x-momentum per unit mass than it takes in, 120x the drag signal, so the balance
-  reports the boundary-velocity error. Fixing that needs the momentum flux to use
-  the corrected boundary velocity, which is a solver change, not a gate change.
-- Item 3: the dihedral-roll gate is physically impossible as worded (measured
-  roll 0.000e0 for a symmetric wing).
-- Item 6: Cd 1.0954 against 1.2 (-8.7 %); needs a grid this GPU cannot hold.
+- Item 4, reconciliation: wall-face and momentum routes still **do not agree**
+  within a small band (80x40 gap 79.34%, 120x60 gap 77.4%). The loop now runs
+  to a stated momentum-residual tolerance (`momentum_residual_tol`,
+  `max_iterations`, result fields `momentum_residual` / `iterations_run` /
+  `converged_to_tolerance`). Measured at 80x40: tol 1e-2 reached in 2,010
+  sweeps (residual 8.864e-3, wall 0.026013, balance 0.005374, gap 79.34%);
+  deeper drives stall near 2-3.6e-2 with the same drags (20,000 sweeps:
+  residual 2.107e-2, wall 0.026013, balance 0.005375). At 120x60 the same
+  drive gives 0.018688 vs 0.004214 (gap 77.4 %), unchanged from the fixed
+  count. The 5.9% boundary
+  excess stays gone (1.000072, mass 2.3e-13). Cause: the under-relaxed update
+  stalls at that residual; more sweeps do not close the gap. No coefficient,
+  tolerance or reference was moved to get here.
+- Item 3: dihedral-roll wording corrected to the measured symmetric-wing
+  result (roll 0.000e0, |roll| < 1e-9 asserted); lift change cl 0.30166 ->
+  0.30358 measured. Sweep gate passes (-9.5 % lift slope).
+- Item 6: settled Cd 1.0066 against 1.2 (-16.1 %, drift 3.3 %) after longer
+  averaging; blockage study spread only 2.15 %. Cause is resolution
+  (tau-1/2 1.20e-4, needs ~8,333 cells/D), not time or box size. NOT met.
+
+## 14. The 20-item plan: measured rows
+
+One row per item. A gate is "pass" only where a number below was printed by a
+test or a run. "miss" means the band was not reached and the measured number is
+written instead of widened.
+
+| item | gate | measured | result |
+|---|---|---|---|
+| 1 wind must fail | NaN flight height errors, no headline | `run_scene` refuses with preflight `bad_wind`; direct `wind_effects` refuses with `Wind("... z_m = NaN m")` | pass |
+| 2 y+ histogram | channel Re 1e3 has y+ < 5 and its bin reported | 24x16: bins `[0, 48, 0, 0, 0]`, max 3.496, `resolved`; 12x6: `[0, 0, 24, 0, 0]`, max 7.887, 24/24 outside band, `buffer_layer` | pass |
+| 3 receipt gate note | receipt carries cells + unmet gate; old JSON parses | 3,200 cells, `S2 drag vs Ladson: NOT met (+179.6 counts on 3200 cells)`, reference `Ladson NACA 0012 Re 6e6 Cd 0.00809`; old JSON -> `gate_note: None` | pass |
+| 4 no-silent-floors lint | tree passes; injected floor fails with file:line | 14 real divisor guards found and annotated `// floor:`; injected `x.max(1e-6)` reported at its line | pass (14 sites) |
+| 5 trim | NACA 0012 within 1% of closed-form slope; VLM trim within 0.1% | trim alpha 6.639479 deg carries cl 0.500000 in 28 steps, residual 4.65e-10; trim reproduces the lattice slope to 5.6e-16; lattice slope 4.324451 vs closed form 4.712389 = **8.23% low**; refinement (n_chord 16, n_span 40) moves it to 4.282658, further away | **miss** (1% band); cause measured: downwash/Trefftz model, not mesh |
+| 6 stability derivatives | dCL/da within 1% of lattice slope, dCm/da < 0, step 0 refused | dCL/da 4.313863 /rad vs one-sided 4.324232 (0.24%); dCm/da -1.035446 /rad; `step_deg` 0 refused by name; dCL/dq reported absent (no q term) | pass |
+| 7 propwash on sweep | 0 deg bit-identical; 20 deg changes CDi and slope | not done | **not done** |
+| 8 BEMT J map | J=0 equals hover; peak eta in band; negative J refused | J=0 T 670.895686883 N / P 17804.806873322 W, bit-identical to the hover solve at V=0; peak eta 0.8083 at J = 0.70; negative J refused naming the field; closure has a convergence hole at J = 0.40 (J = 0.35 and 0.45 converge) which the map now reports with its J | pass, with a measured hole at J = 0.40 |
+| 9 acoustic arc | 1/r^2 fall, null at 90 deg, directivity within 2% | p_rms ratio 2.000000 between r = 5 m and 10 m; 90 deg point 2.518e-17 Pa; every other angle matches cos(theta) within 2% | pass |
+| 10 Theodorsen flutter | classical boundary within 10% | not done | **not done** |
+| 11 log axes | ticks at 1, 10, 100; S-N slope -1/b | not done | **not done** |
+| 12 VTK file | reader parses header, cell count, extrema | not done | **not done** |
+| 13 ESRI ASCII grid | 3x3 round trip; nodata and bad cell size refused | not done | **not done** |
+| 14 materials temperature | stated shift applies, absent keeps bits, over-limit refused | not done | **not done** |
+| 15 verify grid studies | three sizes and an order; a flat sequence fails | not done | **not done** |
+| 16 verify_schema_version | field exists and is pinned | `verify_schema_version` = `1.0.0` in the report; the test compares the constant with this document and fails if either side changes alone | pass |
+| 17 transition onset | free transition moves the bucket, tripped case bit-identical | not done | **not done** |
+| 18 checkpoint/restart | 50+50 equals 100 within 1e-12 | not done | **not done** |
+| 19 probe fields | x/c and class on a known plane; miss returns None | not done | **not done** |
+| 20 screenshot size + legend | 320x200, non-uniform, legend text present | not done | **not done** |
+
+Pinned: `verify_schema_version 1.0.0`.
