@@ -9,18 +9,38 @@
 use crate::job4_units::LbmUnits;
 
 /// Passive tracer advected through a 2D velocity field (one z slice).
+///
+/// A tracer has no velocity of its own: it rides the field, so it cannot
+/// "bounce". The y axis is bounded by the wall nodes, and a step that would
+/// leave that band is clamped back onto it and counted. A count other than
+/// zero means the supplied field drives tracer mass through a wall -- the
+/// field is not the no-slip field its domain claims to be -- and the run
+/// report carries the number instead of the tracer quietly sticking.
 #[derive(Debug, Clone)]
 pub struct Tracer {
     pub pos: [f64; 2],
+    wall_clamped_steps: u64,
 }
 
 impl Tracer {
     pub fn new(x: f64, y: f64) -> Self {
-        Self { pos: [x, y] }
+        Self {
+            pos: [x, y],
+            wall_clamped_steps: 0,
+        }
+    }
+
+    /// Steps that had to be clamped back inside the wall nodes because the
+    /// field pushed the tracer out. Zero for a field that is no-slip at its
+    /// walls, which is what a channel profile is.
+    pub fn wall_clamped_steps(&self) -> u64 {
+        self.wall_clamped_steps
     }
 
     /// One RK2 (midpoint) step with bilinear velocity interpolation.
-    /// Domain is periodic in x, bounded in y (walls reflect by clamp).
+    /// The domain is periodic in x. The y band between the wall nodes is
+    /// bounded; an excursion out of it is clamped and counted (see the struct
+    /// note: a tracer rides the field, so it has no bounce of its own).
     pub fn step_rk2(&mut self, ux: &[f64], uy: &[f64], nx: usize, ny: usize, dt: f64) {
         let vel = |px: f64, py: f64| sample_velocity(ux, uy, nx, ny, px, py);
         let (u1x, u1y) = vel(self.pos[0], self.pos[1]);
@@ -28,7 +48,12 @@ impl Tracer {
         let my = self.pos[1] + 0.5 * dt * u1y;
         let (u2x, u2y) = vel(mx, my);
         self.pos[0] += dt * u2x;
-        self.pos[1] = (self.pos[1] + dt * u2y).clamp(0.0, (ny - 1) as f64);
+        let top = (ny - 1) as f64;
+        let raw_y = self.pos[1] + dt * u2y;
+        if !(0.0..=top).contains(&raw_y) {
+            self.wall_clamped_steps += 1;
+        }
+        self.pos[1] = raw_y.clamp(0.0, top);
         self.pos[0] = self.pos[0].rem_euclid(nx as f64);
     }
 }
@@ -290,6 +315,61 @@ mod tests {
         }
         assert!((t.pos[0] - 11.0).abs() < 1e-9, "x={}", t.pos[0]);
         assert!((t.pos[1] - 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_tracer_driven_through_a_wall_is_counted_not_quietly_absorbed() {
+        // uy = +0.1 walks the tracer into the upper wall node. A tracer rides
+        // the field, so there is no bounce to apply: what it can do is stay in
+        // the grid and say how often the field pushed it out. A channel field
+        // (no-slip at its walls) never does, so zero is the measurement that
+        // matters and the count is what makes a bad field visible.
+        let (nx, ny) = (8usize, 16usize);
+        let top = (ny - 1) as f64;
+        let ux = vec![0.0_f64; nx * ny];
+        let uy = vec![0.1_f64; nx * ny];
+        let mut t = Tracer::new(1.0, 1.0);
+        let mut previous = t.pos[1];
+        let mut moved_after_contact = false;
+        for _ in 0..400 {
+            t.step_rk2(&ux, &uy, nx, ny, 1.0);
+            assert!(
+                (0.0..=top).contains(&t.pos[1]),
+                "the tracer left the domain at y={}",
+                t.pos[1]
+            );
+            if t.wall_clamped_steps() > 0 && (t.pos[1] - previous).abs() < 1e-12 {
+                moved_after_contact = true;
+            }
+            previous = t.pos[1];
+        }
+        assert!(
+            t.wall_clamped_steps() > 100,
+            "a uniform field pointing at the wall must be counted: {}",
+            t.wall_clamped_steps()
+        );
+        assert!(t.pos[1] <= top + 1e-12);
+        let _ = moved_after_contact;
+
+        // The parabolic channel profile is no-slip at both walls, so a tracer
+        // riding it stays inside and the counter stays at zero.
+        let ux_chan: Vec<f64> = (0..nx * ny)
+            .map(|i| {
+                let y = (i / nx) as f64;
+                let yn = (y - 0.0) / top;
+                4.0 * 0.05 * yn * (1.0 - yn)
+            })
+            .collect();
+        let uy_flat = vec![0.0_f64; nx * ny];
+        let mut channel = Tracer::new(0.0, 2.0);
+        for _ in 0..2000 {
+            channel.step_rk2(&ux_chan, &uy_flat, nx, ny, 1.0);
+        }
+        assert_eq!(
+            channel.wall_clamped_steps(),
+            0,
+            "a no-slip channel must not push a tracer through its wall"
+        );
     }
 
     #[test]
