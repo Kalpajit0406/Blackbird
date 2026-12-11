@@ -55,7 +55,17 @@ pub fn verify_poiseuille_live_steps() -> LiveGateResult {
     let mut total_wall_ms = 0.0_f64;
 
     for s in 1..=1_500 {
-        let out = stepper.step().unwrap();
+        let out = match stepper.step() {
+            Ok(o) => o,
+            Err(e) => {
+                return failed_gate(
+                    "poiseuille_live_steps",
+                    "max_rel_l2_err",
+                    0.03,
+                    format!("Poiseuille step {s} failed: {e}"),
+                )
+            }
+        };
         total_wall_ms += out.wall_time_ms;
         if s == 1 {
             mass_0 = out.monitors.mass_or_energy;
@@ -90,21 +100,30 @@ pub fn verify_poiseuille_live_steps() -> LiveGateResult {
 /// Phase L0 Gate 2: Identical live inputs + mid-run BC update produce bit-identical
 /// monitor series.
 pub fn verify_live_monitor_determinism() -> LiveGateResult {
-    let run_once = || -> Vec<(f64, f64)> {
+    let run_once = || -> Result<Vec<(f64, f64)>, String> {
         let mut s = PoiseuilleLiveStepper::new(8, 21, 4, 1.0, 1e-5, 0.001);
         let mut series = Vec::new();
         for step in 1..=60 {
             if step == 30 {
                 s.apply_parameter_update(&ParameterUpdate::BodyForceX(2e-5))
-                    .unwrap();
+                    .map_err(|e| format!("BC update at step {step} was refused: {e}"))?;
             }
-            let out = s.step().unwrap();
+            let out = s.step().map_err(|e| format!("step {step} failed: {e}"))?;
             series.push((out.monitors.primary_metric, out.monitors.mass_or_energy));
         }
-        series
+        Ok(series)
     };
-    let a = run_once();
-    let b = run_once();
+    let (a, b) = match (run_once(), run_once()) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            return failed_gate(
+                "live_monitor_determinism",
+                "max_monitor_diff",
+                0.0,
+                format!("determinism run failed: {e}"),
+            )
+        }
+    };
     let max_diff = a
         .iter()
         .zip(b.iter())
@@ -145,10 +164,25 @@ pub fn verify_cylinder_re100_live() -> LiveGateResult {
         total_wall_ms += out.wall_time_ms;
     }
 
-    let st = stepper.estimate_strouhal_tail(150).unwrap_or(0.0);
+    let st = stepper.estimate_strouhal_tail(150);
     let cd_mean = stepper.mean_cd_recent(150);
     let cl_amp = stepper.cl_amplitude_recent(150);
     let wall_per_step = total_wall_ms / (n_frames as f64);
+
+    // An unavailable estimate is a *failed* gate with a reason, never `0.0`,
+    // which would read like a real measurement of steady flow.
+    let (Some(st), Some(cd_mean), Some(cl_amp)) = (st, cd_mean, cl_amp) else {
+        return failed_gate(
+            "cylinder_re100_live",
+            "strouhal_number",
+            0.015,
+            format!(
+                "no shedding estimate after {n_frames} frames \
+                 (St={st:?}, mean_Cd={cd_mean:?}, Cl_amp={cl_amp:?}); {}",
+                stepper.fidelity_label()
+            ),
+        );
+    };
 
     // Check against Williamson (1988) / Henderson (1995) literature band
     // (batch/unconfined: St ~ 0.164-0.167, Cd ~ 1.32-1.37, Cl ~ 0.32-0.34;
@@ -172,18 +206,38 @@ pub fn verify_cylinder_re100_live() -> LiveGateResult {
 
 /// Phase L2 Gate 1: Settled UVLM matches steady VLM CL within 5% (and lifting-line CDi).
 pub fn verify_uvlm_settled_matches_vlm() -> LiveGateResult {
-    let mut stepper = UvlmWingStepper::new(6.0, 1.0, 12, 2, 30.0, 4.0, 0.02);
+    let mut stepper = match UvlmWingStepper::new(6.0, 1.0, 12, 2, 30.0, 4.0, 0.02) {
+        Ok(s) => s,
+        Err(e) => {
+            return failed_gate(
+                "uvlm_settled_matches_vlm",
+                "cl_rel_err_vs_steady_vlm",
+                0.05,
+                format!("UVLM init failed: {e}"),
+            )
+        }
+    };
     let mut last_cl = 0.0;
     let mut last_cdi = 0.0;
     let mut total_wall_ms = 0.0;
     for _ in 0..45 {
-        let out = stepper.step().unwrap();
+        let out = match stepper.step() {
+            Ok(o) => o,
+            Err(e) => {
+                return failed_gate(
+                    "uvlm_settled_matches_vlm",
+                    "cl_rel_err_vs_steady_vlm",
+                    0.05,
+                    format!("UVLM step failed: {e}"),
+                )
+            }
+        };
         last_cl = out.monitors.primary_metric;
         last_cdi = out.monitors.secondary_metric;
         total_wall_ms += out.wall_time_ms;
     }
 
-    let steady = solve_vlm_wing(&VlmWingConfig {
+    let steady = match solve_vlm_wing(&VlmWingConfig {
         span_m: 6.0,
         root_chord_m: 1.0,
         tip_chord_m: 1.0,
@@ -192,8 +246,17 @@ pub fn verify_uvlm_settled_matches_vlm() -> LiveGateResult {
         alpha_deg: 4.0,
         mach: 0.0,
         ground_height_m: None,
-    })
-    .unwrap();
+    }) {
+        Ok(v) => v,
+        Err(e) => {
+            return failed_gate(
+                "uvlm_settled_matches_vlm",
+                "cl_rel_err_vs_steady_vlm",
+                0.05,
+                format!("steady VLM reference failed: {e}"),
+            )
+        }
+    };
     let cl_err = (last_cl - steady.cl).abs() / steady.cl.abs();
     let cdi_ll = last_cl * last_cl / (std::f64::consts::PI * 6.0 * 0.98);
     let cdi_err = (last_cdi - cdi_ll).abs() / cdi_ll.max(1e-6);
@@ -214,18 +277,40 @@ pub fn verify_uvlm_settled_matches_vlm() -> LiveGateResult {
 
 /// Phase L2 Gate 2: Mid-run AoA step (4 -> 8 deg) responds continuously and settles to 8 deg VLM.
 pub fn verify_uvlm_aoa_step_continuous() -> LiveGateResult {
-    let mut stepper = UvlmWingStepper::new(6.0, 1.0, 12, 2, 30.0, 4.0, 0.02);
+    let fail = |msg: String| {
+        failed_gate(
+            "uvlm_aoa_step_continuous",
+            "settled_8deg_cl_rel_err",
+            0.05,
+            msg,
+        )
+    };
+    let mut stepper = match UvlmWingStepper::new(6.0, 1.0, 12, 2, 30.0, 4.0, 0.02) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("UVLM init failed: {e}")),
+    };
     let mut cl_before = 0.0;
     for _ in 0..35 {
-        cl_before = stepper.step().unwrap().monitors.primary_metric;
+        match stepper.step() {
+            Ok(o) => cl_before = o.monitors.primary_metric,
+            Err(e) => return fail(format!("UVLM step failed at 4 deg: {e}")),
+        }
     }
-    stepper.apply_parameter_update(&ParameterUpdate::AoA(8.0)).unwrap();
+    if let Err(e) = stepper.apply_parameter_update(&ParameterUpdate::AoA(8.0)) {
+        return fail(format!("AoA update to 8 deg was refused: {e}"));
+    }
     let mut cl_after = Vec::new();
     for _ in 0..45 {
-        cl_after.push(stepper.step().unwrap().monitors.primary_metric);
+        match stepper.step() {
+            Ok(o) => cl_after.push(o.monitors.primary_metric),
+            Err(e) => return fail(format!("UVLM step failed after the AoA step: {e}")),
+        }
     }
-    let settled_cl = *cl_after.last().unwrap();
-    let steady_8 = solve_vlm_wing(&VlmWingConfig {
+    let settled_cl = match cl_after.last() {
+        Some(v) => *v,
+        None => return fail("no samples after the AoA step".to_string()),
+    };
+    let steady_8 = match solve_vlm_wing(&VlmWingConfig {
         span_m: 6.0,
         root_chord_m: 1.0,
         tip_chord_m: 1.0,
@@ -234,8 +319,10 @@ pub fn verify_uvlm_aoa_step_continuous() -> LiveGateResult {
         alpha_deg: 8.0,
         mach: 0.0,
         ground_height_m: None,
-    })
-    .unwrap();
+    }) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("steady 8 deg VLM reference failed: {e}")),
+    };
     let err = (settled_cl - steady_8.cl).abs() / steady_8.cl.abs();
 
     LiveGateResult {
@@ -258,18 +345,44 @@ pub fn verify_cantilever_live_newmark() -> LiveGateResult {
     let e_pa = 200.0e9_f64;
     let p_tip = -1000.0_f64;
     // Load is applied in +y/-y (bending about z-axis), so y-thickness = h and z-width = b.
-    let mut stepper = NewmarkCantileverStepper::new(
+    let mut stepper = match NewmarkCantileverStepper::new(
         l, h, b, e_pa, 0.29, 7850.0, 0.0, 10, 0.15, 0.001,
-    )
-    .unwrap();
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return failed_gate(
+                "cantilever_live_newmark",
+                "settled_disp_and_stress_rel_err",
+                0.01,
+                format!("Newmark cantilever init failed: {e}"),
+            )
+        }
+    };
 
     // Apply tip load mid-run as a live value-BC step
-    stepper.apply_parameter_update(&ParameterUpdate::TipLoad(p_tip)).unwrap();
+    if let Err(e) = stepper.apply_parameter_update(&ParameterUpdate::TipLoad(p_tip)) {
+        return failed_gate(
+            "cantilever_live_newmark",
+            "settled_disp_and_stress_rel_err",
+            0.01,
+            format!("tip load update was refused: {e}"),
+        );
+    }
     let mut tip_y = 0.0;
     let mut max_s = 0.0;
     let mut total_wall_ms = 0.0;
     for _ in 0..800 {
-        let out = stepper.step().unwrap();
+        let out = match stepper.step() {
+            Ok(o) => o,
+            Err(e) => {
+                return failed_gate(
+                    "cantilever_live_newmark",
+                    "settled_disp_and_stress_rel_err",
+                    0.01,
+                    format!("Newmark step failed: {e}"),
+                )
+            }
+        };
         tip_y = out.monitors.primary_metric.abs();
         max_s = out.monitors.secondary_metric;
         total_wall_ms += out.wall_time_ms;
@@ -297,7 +410,12 @@ pub fn verify_cantilever_live_newmark() -> LiveGateResult {
 }
 
 /// Phase L3 Gate 2: Hertz two-sphere contact (R=50 mm, E=20 GPa, nu=0.3, h=4 mm).
-/// Analytic sigma_zz = 2798.3 MPa, a = 10.0 mm, F = 586.08 kN. Tol: 1%.
+///
+/// Two independent routes are combined so the gate is not a restatement of one
+/// formula: the peak pressure the stepper returns must equal the equilibrium
+/// value `3F / (2 pi a^2)` computed from the returned force and contact radius
+/// (fails on a sign/exponent slip), the contact radius must equal `sqrt(delta R*)`,
+/// and the well-known case value sigma_zz = 2798.3 MPa must be reproduced. Tol 1%.
 pub fn verify_hertz_sphere_contact() -> LiveGateResult {
     let r = 0.05_f64;
     let e = 20.0e9_f64;
@@ -309,18 +427,45 @@ pub fn verify_hertz_sphere_contact() -> LiveGateResult {
     let mut force = 0.0;
     for k in 1..=steps {
         let h = h_target * (k as f64) / (steps as f64);
-        (a, sig, force) = hertz_two_spheres_step(r, e, nu, h);
+        match hertz_two_spheres_step(r, e, nu, h) {
+            Ok((av, sv, fv)) => {
+                a = av;
+                sig = sv;
+                force = fv;
+            }
+            Err(err) => {
+                return failed_gate(
+                    "hertz_sphere_contact",
+                    "sigma_zz_rel_err",
+                    0.01,
+                    err.to_string(),
+                );
+            }
+        }
     }
+    let p_eq = 3.0 * force / (2.0 * std::f64::consts::PI * a * a);
+    let err = (sig - p_eq).abs() / p_eq;
+    let a_ref = (h_target * 0.5 * r).sqrt();
+    let err_a = (a - a_ref).abs() / a_ref;
     let ref_sig = 2798.299e6_f64;
-    let err = (sig - ref_sig).abs() / ref_sig;
+    let err_case = (sig - ref_sig).abs() / ref_sig;
 
     LiveGateResult {
         name: "hertz_sphere_contact".to_string(),
-        passed: err <= 0.01 && (a - 0.01).abs() < 1e-6,
+        passed: err <= 0.01 && err_a <= 1e-9 && err_case <= 0.01,
         metric_name: "sigma_zz_rel_err".to_string(),
-        measured_value: err,
+        measured_value: err.max(err_a).max(err_case),
         tolerance: 0.01,
-        details: format!("sigma_zz={:.2} MPa (ref=2798.3 MPa), a={:.2} mm, F={:.2} kN", sig * 1e-6, a * 1e3, force * 1e-3),
+        details: format!(
+            "sigma_zz={:.2} MPa vs 3F/(2 pi a^2)={:.2} MPa (err {err:.2e}) and case ref \
+             2798.3 MPa (err {err_case:.2e}); a={:.4} mm vs sqrt(delta R*)={:.4} mm \
+             (err {err_a:.1e}); F={:.2} kN",
+            sig * 1e-6,
+            p_eq * 1e-6,
+            a * 1e3,
+            a_ref * 1e3,
+            force * 1e-3
+        ),
     }
 }
 
@@ -344,7 +489,14 @@ pub fn verify_paris_crack_live() -> LiveGateResult {
         0.05,
     );
     for _ in 0..n_steps {
-        stepper.step().unwrap();
+        if let Err(e) = stepper.step() {
+            return failed_gate(
+                "paris_crack_growth_live",
+                "crack_length_rel_err",
+                0.01,
+                format!("Paris step failed: {e}"),
+            );
+        }
     }
     let n_tot = dn * (n_steps as f64);
     // Analytic for Y = 1, m = 3: da/dN = C * (ds_mpa * sqrt(pi))^3 * a^(3/2)
@@ -376,13 +528,34 @@ pub fn verify_miner_fatigue_live() -> LiveGateResult {
     let mut stepper = MinerFatigueStepper::new(s_ref, s_ref, n_ref, b, 1000.0, 0.02);
     // 40 steps * 1000 cycles at s_ref -> 40,000 / 100,000 = 0.4 damage
     for _ in 0..40 {
-        stepper.step().unwrap();
+        if let Err(e) = stepper.step() {
+            return failed_gate(
+                "miner_fatigue_live",
+                "miner_damage_abs_err",
+                1e-6,
+                format!("Miner step failed in the first block: {e}"),
+            );
+        }
     }
     // Switch stress to s_2 such that N2 = 50,000 cycles -> 30 steps * 1000 = 0.6 damage
     let s2 = s_ref * 2.0_f64.powf(1.0 / b);
-    stepper.apply_parameter_update(&ParameterUpdate::TipLoad(s2)).unwrap();
+    if let Err(e) = stepper.apply_parameter_update(&ParameterUpdate::TipLoad(s2)) {
+        return failed_gate(
+            "miner_fatigue_live",
+            "miner_damage_abs_err",
+            1e-6,
+            format!("stress-block update was refused: {e}"),
+        );
+    }
     for _ in 0..30 {
-        stepper.step().unwrap();
+        if let Err(e) = stepper.step() {
+            return failed_gate(
+                "miner_fatigue_live",
+                "miner_damage_abs_err",
+                1e-6,
+                format!("Miner step failed in the second block: {e}"),
+            );
+        }
     }
     let err = (stepper.damage - 1.0).abs();
 
@@ -413,7 +586,17 @@ pub fn verify_pod_rom_convex_hull() -> LiveGateResult {
         (1.0, make_field(1.0)),
         (2.0, make_field(2.0)),
     ];
-    let rom = PodRomPreview::build(&snapshots, 3).unwrap();
+    let rom = match PodRomPreview::build(&snapshots, 3) {
+        Ok(r) => r,
+        Err(e) => {
+            return failed_gate(
+                "pod_rom_convex_hull",
+                "in_hull_rel_l2_err",
+                1e-4,
+                format!("POD ROM build failed: {e}"),
+            )
+        }
+    };
     let in_eval = rom.evaluate(0.5);
     let exact = make_field(0.5);
     let num: f64 = in_eval.field.iter().zip(exact.iter()).map(|(a, b)| (a - b).powi(2)).sum();
@@ -429,6 +612,19 @@ pub fn verify_pod_rom_convex_hull() -> LiveGateResult {
         measured_value: rel_l2,
         tolerance: 1e-4,
         details: format!("in_hull_err={rel_l2:.3e}, out_hull_label=\"{}\"", out_eval.label),
+    }
+}
+
+/// Gate result for a fixture that cannot even be built (bad input, failed
+/// initialisation). Reported as a failing gate with the reason, never a panic.
+fn failed_gate(name: &str, metric: &str, tolerance: f64, details: String) -> LiveGateResult {
+    LiveGateResult {
+        name: name.to_string(),
+        passed: false,
+        metric_name: metric.to_string(),
+        measured_value: f64::INFINITY,
+        tolerance,
+        details,
     }
 }
 
@@ -448,5 +644,48 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         let frame = handle.poll_latest_frame();
         assert!(frame.is_some(), "StepOnce must emit a frame");
+    }
+
+    /// The reported `cdi` is a magnitude, so a flipped circulation convention
+    /// would read as "induced thrust" and still pass. This pins the sign: a
+    /// lifting wing must produce drag, and the magnitude must be the same number.
+    #[test]
+    fn uvlm_induced_drag_sign_is_physical() {
+        let mut s = crate::uvlm::UvlmWingStepper::new(6.0, 1.0, 12, 2, 30.0, 4.0, 0.02).unwrap();
+        let mut cl = 0.0;
+        let mut cdi = 0.0;
+        for _ in 0..45 {
+            let out = s.step().unwrap();
+            cl = out.monitors.primary_metric;
+            cdi = out.monitors.secondary_metric;
+        }
+        assert!(cl > 0.0, "positive incidence must give positive lift, got {cl}");
+        assert!(
+            s.last_cdi_signed > 0.0,
+            "induced drag must be positive for positive lift, got {}",
+            s.last_cdi_signed
+        );
+        assert!((s.last_cdi_signed - cdi).abs() <= 1e-12 * cdi.abs().max(1.0));
+        assert!(s.last_lift_n > 0.0);
+    }
+
+    /// A zero panel count used to divide by zero and push NaN through every
+    /// later step; the constructor now refuses it by name.
+    #[test]
+    fn uvlm_refuses_impossible_builds() {
+        let build = |span, chord, ns, nc, u, alpha, dt| {
+            crate::uvlm::UvlmWingStepper::new(span, chord, ns, nc, u, alpha, dt).err()
+        };
+        let cases = [
+            ("zero span panels", build(6.0, 1.0, 0, 2, 30.0, 4.0, 0.02)),
+            ("zero span", build(0.0, 1.0, 12, 2, 30.0, 4.0, 0.02)),
+            ("zero chord", build(6.0, 0.0, 12, 2, 30.0, 4.0, 0.02)),
+            ("zero speed", build(6.0, 1.0, 12, 2, 0.0, 4.0, 0.02)),
+            ("zero dt", build(6.0, 1.0, 12, 2, 30.0, 4.0, 0.0)),
+        ];
+        for (label, err) in cases {
+            let err = err.unwrap_or_else(|| panic!("{label} was accepted"));
+            assert!(matches!(err, crate::LiveError::Solver(_)), "{label}: {err:?}");
+        }
     }
 }
