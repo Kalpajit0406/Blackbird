@@ -201,6 +201,40 @@ impl Terrain {
     }
 }
 
+/// Fraction of a ridge's surface slope that is still present at height `z` [m],
+/// over a ridge of wavelength `wavelength_m`.
+///
+/// Flow over a sinusoidal ridge is the textbook small-perturbation problem: the
+/// induced vertical velocity decays as `exp(-2*pi*z/L)`, so the slope is the
+/// `z = 0` (contact) limit, not the airspeed a wing at altitude sees.
+///
+/// It lives here because three callers must agree and none owns the others: the
+/// VLM turns a station's slope into incidence, preflight predicts the peak
+/// before the solve runs, and the view prints the number the solve will apply.
+/// A second copy of the exponent would eventually disagree with this one, and a
+/// viewer that disagrees with the solver is worse than a viewer that says
+/// nothing.
+///
+/// Returns `1.0` for an unusable wavelength (a decay is not a division, so there
+/// is nothing to guard here beyond the intent of the caller) - the terrain
+/// itself refuses a zero wavelength, so this is only ever reached by a caller
+/// holding a number it did not validate.
+pub fn orographic_slope_decay(height_m: f64, wavelength_m: f64) -> f64 {
+    if !wavelength_m.is_finite() || wavelength_m <= 0.0 {
+        return 1.0;
+    }
+    (-std::f64::consts::TAU * height_m / wavelength_m).exp()
+}
+
+/// Incidence a span station sees over ground of slope `slope`, at height `z` [m]
+/// and ridge wavelength `wavelength_m`, in radians.
+///
+/// `slope` is a dimensionless `dh/dx`. The *velocity* attenuates with height, so
+/// the decay sits inside the `atan`, not in front of the finished angle.
+pub fn orographic_incidence_rad(slope: f64, height_m: f64, wavelength_m: f64) -> f64 {
+    (slope * orographic_slope_decay(height_m, wavelength_m)).atan()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum GroundMaterial {
     Hard {
@@ -563,6 +597,44 @@ mod tests {
 
     fn flat() -> Terrain {
         Terrain::analytic(20.0, 21, 21, 0.0, 10.0, 0).expect("a 21x21 flat field is valid")
+    }
+
+    /// The decay is one function because three callers must agree: the VLM
+    /// turns a station slope into incidence, preflight predicts the peak, and
+    /// the view prints the number the solve will apply. It used to be in two
+    /// places and the view did not have it at all - it printed the ground-level
+    /// slope (30.73 deg on the 8 m / 90 m case) as what the wing saw, when the
+    /// solver applied 0.71 deg at 30 m.
+    #[test]
+    fn orographic_decay_is_the_linear_ridge_solution() {
+        // exp(-2*pi*z/L): one wavelength up the decay has gone as e^-2pi.
+        let decay = orographic_slope_decay(90.0, 90.0);
+        assert!((decay - (-std::f64::consts::TAU).exp()).abs() < 1e-15);
+        // At the surface the surface slope is what a wheel feels.
+        assert_eq!(orographic_slope_decay(0.0, 90.0), 1.0);
+        // Height and wavelength enter only through z/L.
+        assert!(
+            (orographic_slope_decay(30.0, 90.0) - orographic_slope_decay(60.0, 180.0)).abs()
+                < 1e-15
+        );
+        // Decay falls monotonically with height: nothing wings do makes the
+        // ground's upwash grow as you climb.
+        let mut prev = orographic_slope_decay(0.0, 40.0);
+        for k in 1..40 {
+            let d = orographic_slope_decay(k as f64, 40.0);
+            assert!(d < prev, "decay grew at z={k}: {d} vs {prev}");
+            prev = d;
+        }
+        // The incidence is `atan(slope*decay)`, not `decay*atan(slope)`: the
+        // velocity attenuates, not the angle. A 45 deg slope at 30 m over a
+        // 90 m ridge is a little over 7 deg, not 5.5 deg.
+        let inc = orographic_incidence_rad(1.0, 30.0, 90.0).to_degrees();
+        assert!((inc - 7.0).abs() < 0.1, "45 deg slope at 30 m/90 m gave {inc} deg");
+        let wrong = orographic_slope_decay(30.0, 90.0) * 45.0;
+        assert!(inc > wrong, "the decay belongs inside the atan: {inc} vs {wrong}");
+        // An unusable wavelength cannot decay: the caller validated it already,
+        // and returning 1.0 is the statement that the slope is the slope.
+        assert_eq!(orographic_slope_decay(10.0, 0.0), 1.0);
     }
 
     #[test]
