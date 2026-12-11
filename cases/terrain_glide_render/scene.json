@@ -16,6 +16,7 @@
       "n_chord": 4
     }
   },
+  "flight_height_m": 35.0,
   "terrain": {
     "extent_m": 90.0,
     "nx": 48,
