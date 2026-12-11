@@ -73,6 +73,15 @@ pub struct UvlmWingStepper {
     pub last_cdi_signed: f64,
     /// Lift force (N) from the last step.
     pub last_lift_n: f64,
+    /// Optional 3-component atmospheric wind field (Job C). When set, each
+    /// step samples its fluctuation at `wind_height_m` and adds it to the
+    /// inflow; the mean profile is NOT added (the stepper already flies at
+    /// `u_inf`). `None` reproduces the exact pre-wind behaviour.
+    wind: Option<blackbird_core::WindField>,
+    /// Height at which the wind field is sampled [m].
+    pub wind_height_m: f64,
+    /// Wind fluctuation applied on the last step, [u, v, w] in m/s.
+    pub last_wind_fluctuation_mps: [f64; 3],
 }
 
 fn biot_savart_segment(
@@ -225,6 +234,9 @@ impl UvlmWingStepper {
             rho_kg_m3: UVLM_DEFAULT_RHO_KG_M3,
             last_cdi_signed: 0.0,
             last_lift_n: 0.0,
+            wind: None,
+            wind_height_m: 10.0,
+            last_wind_fluctuation_mps: [0.0; 3],
         })
     }
 
@@ -236,6 +248,41 @@ impl UvlmWingStepper {
     /// Wing aspect ratio `b^2 / S`.
     pub fn aspect_ratio(&self) -> f64 {
         self.span_m / self.chord_m
+    }
+
+    /// Attach a 3-component wind field. The deterministic seed in `cfg`
+    /// reproduces the same gust sequence for the same step size.
+    pub fn set_wind_field(&mut self, cfg: blackbird_core::WindConfig) {
+        self.wind = Some(blackbird_core::WindField::new(cfg));
+        self.last_wind_fluctuation_mps = [0.0; 3];
+    }
+
+    /// Detach the wind field; the manual `gust_w_mps` BC then acts alone.
+    pub fn clear_wind_field(&mut self) {
+        self.wind = None;
+        self.last_wind_fluctuation_mps = [0.0; 3];
+    }
+
+    /// Sample height for the wind field [m] (clamped above the roughness).
+    pub fn set_wind_height_m(&mut self, z_m: f64) {
+        if z_m.is_finite() {
+            self.wind_height_m = z_m.max(0.1);
+        }
+    }
+
+    /// Advance the wind field one step and return its fluctuation [u, v, w]
+    /// in m/s (mean profile removed). Zero when no field is attached.
+    fn advance_wind(&mut self) -> [f64; 3] {
+        let fluct = match self.wind.as_mut() {
+            Some(wf) => {
+                let s = wf.sample(self.wind_height_m, self.dt_s);
+                let mean = wf.config().mean_speed_at(self.wind_height_m);
+                [s[0] - mean, s[1], s[2]]
+            }
+            None => [0.0; 3],
+        };
+        self.last_wind_fluctuation_mps = fluct;
+        fluct
     }
 }
 
@@ -260,10 +307,13 @@ impl LiveStepper for UvlmWingStepper {
     fn step(&mut self) -> Result<StepOutput, LiveError> {
         let t0 = Instant::now();
         let a_rad = self.alpha_deg.to_radians();
+        // Wind fluctuation (Job C) adds to the inflow on all three axes;
+        // the manual gust BC remains an additive vertical offset.
+        let wind_fluct = self.advance_wind();
         let v_inf = [
-            self.u_inf * a_rad.cos(),
-            0.0,
-            self.u_inf * a_rad.sin() + self.gust_w_mps,
+            self.u_inf * a_rad.cos() + wind_fluct[0],
+            wind_fluct[1],
+            self.u_inf * a_rad.sin() + self.gust_w_mps + wind_fluct[2],
         ];
 
         // 1. RHS = -(V_inf + V_wake) . normal
@@ -454,6 +504,54 @@ impl LiveStepper for UvlmWingStepper {
                 }])
             }
             _ => Err(LiveError::UnsupportedParameter(format!("{upd:?}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LiveStepper;
+
+    fn test_wind_cfg() -> blackbird_core::WindConfig {
+        blackbird_core::WindConfig {
+            mean_speed_m_s: 12.0,
+            turbulence_intensity: 0.2,
+            seed: 5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wind_field_drives_gust_bc_and_is_deterministic() {
+        let lift_trace = |with_wind: bool| -> Vec<f64> {
+            let mut st = UvlmWingStepper::new(2.0, 0.3, 8, 3, 12.0, 2.0, 0.005).unwrap();
+            if with_wind {
+                st.set_wind_field(test_wind_cfg());
+            }
+            (0..120).map(|_| st.step().unwrap().monitors.primary_metric).collect()
+        };
+        let windy = lift_trace(true);
+        let windy_again = lift_trace(true);
+        let still = lift_trace(false);
+        assert_eq!(windy, windy_again, "same seed must reproduce the gust trace");
+        assert_ne!(windy, still, "wind must change the lift trace");
+        let spread = windy.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+            - windy.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(spread > 1e-6, "windy lift spread {spread}");
+    }
+
+    #[test]
+    fn wind_clear_restores_still_air_trace() {
+        let mut with = UvlmWingStepper::new(2.0, 0.3, 8, 3, 12.0, 2.0, 0.005).unwrap();
+        let mut still = UvlmWingStepper::new(2.0, 0.3, 8, 3, 12.0, 2.0, 0.005).unwrap();
+        with.set_wind_field(test_wind_cfg());
+        with.clear_wind_field();
+        for _ in 0..30 {
+            assert_eq!(
+                with.step().unwrap().monitors.primary_metric,
+                still.step().unwrap().monitors.primary_metric
+            );
         }
     }
 }
