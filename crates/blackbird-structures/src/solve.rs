@@ -36,6 +36,12 @@ pub enum SolveError {
          as a 0 Hz frequency would look like a valid mode"
     )]
     IndefiniteStiffness { mode: usize, eigenvalue: f64 },
+    #[error(
+        "eigenvector {mode} cannot be normalized: the back-substitution gave an all-zero mode \
+         shape (largest free-DOF component {max_component}), so no shape can be reported for it. \
+         Scaling that against a floor would print a 1e18-sized 'mode' that looks real"
+    )]
+    ZeroModeShape { mode: usize, max_component: f64 },
     #[error("vector '{name}' must hold n = {n} entries, got {got}")]
     LengthMismatch {
         name: &'static str,
@@ -253,7 +259,15 @@ pub fn solve_generalized_eigen(
             }
             phi_f[i] = sum / l[(i, i)];
         }
-        let max_a = phi_f.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1e-18);
+        let max_a = phi_f.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if max_a <= 0.0 || !max_a.is_finite() {
+            // An all-zero back-substitution cannot be normalized. The old
+            // `max(1e-18)` scaled it to 1e18 and reported that as a mode shape.
+            return Err(SolveError::ZeroModeShape {
+                mode: mode_shapes.len(),
+                max_component: max_a,
+            });
+        }
         let mut phi_full = vec![0.0_f64; n_dof];
         for (idx, &gi) in free_dofs.iter().enumerate() {
             phi_full[gi] = phi_f[idx] / max_a;
