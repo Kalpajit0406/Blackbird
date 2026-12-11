@@ -4,6 +4,15 @@
 //! labels with units, a readable grid, a legend that lists only real series,
 //! and a numeric readout under the plot.
 //!
+//! ## Why the key is drawn above the plot, not inside it
+//!
+//! `egui_plot`'s legend is painted *inside* the axes box and defaults to
+//! `Corner::RightTop` (verified in `overlays/legend.rs` 0.39.0). On a
+//! stress-strain curve the top-right corner is exactly where the curve reaches
+//! the ultimate stress and turns over into the necking branch, so the legend
+//! covered the part of the plot it was labelling. [`legend_key`] draws the same
+//! rows above the axes, wrapped to the panel width, where they cover nothing.
+//!
 //! ## The grid density bug this module used to have
 //!
 //! `Plot::grid_spacing` is measured in **points (pixels)**, not in data units.
@@ -72,6 +81,13 @@ pub struct StyledPlotConfig {
     pub x_unit: &'static str,
     /// Unit for the peak readout in y. Non-empty selects SI prefixing.
     pub y_unit: &'static str,
+    /// Draw `egui_plot`'s own legend inside the axes box.
+    ///
+    /// `Legend::default()` is anchored at `Corner::RightTop`, inside the plot,
+    /// so on a curve that rises to its peak in that corner it hides the data.
+    /// A chart with a fuller key sets this `false` and calls [`legend_key`]
+    /// above the plot instead.
+    pub legend_inside: bool,
 }
 
 impl Default for StyledPlotConfig {
@@ -85,6 +101,7 @@ impl Default for StyledPlotConfig {
             include_zero_y: true,
             x_unit: "",
             y_unit: "",
+            legend_inside: true,
         }
     }
 }
@@ -119,6 +136,66 @@ impl StyledSeries {
             dashed: true,
         }
     }
+}
+
+/// One entry of a chart key: a coloured swatch and the name it stands for.
+///
+/// Returned as data so the chart, the painter and the tests read one list, and
+/// so the key can be drawn outside the axes where it covers nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyledLegendRow {
+    pub label: String,
+    pub color: egui::Color32,
+    /// Draw the swatch as dashes, matching a dashed series.
+    pub dashed: bool,
+}
+
+impl StyledLegendRow {
+    pub fn new(label: impl Into<String>, color: egui::Color32, dashed: bool) -> Self {
+        Self {
+            label: label.into(),
+            color,
+            dashed,
+        }
+    }
+}
+
+/// Draw `rows` as a wrapping key **above** a plot.
+///
+/// `egui_plot`'s own legend lives inside the axes box, and its default corner is
+/// the top right — on a stress-strain curve that is the plateau. This key wraps
+/// to the panel width, keeps each colour beside its name, and covers no data.
+pub fn legend_key(ui: &mut egui::Ui, rows: &[StyledLegendRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for row in rows {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 9.0), egui::Sense::hover());
+            let painter = ui.painter();
+            if row.dashed {
+                // Three dashes, so a dashed series is not read as a solid one.
+                let dash = 4.0_f32;
+                let gap = 2.0_f32;
+                let mut x = rect.left();
+                for _ in 0..3 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(x, rect.center().y - 0.75),
+                            egui::vec2(dash, 1.5),
+                        ),
+                        0.0,
+                        row.color,
+                    );
+                    x += dash + gap;
+                }
+            } else {
+                painter.rect_filled(rect, 1.0, row.color);
+            }
+            ui.label(egui::RichText::new(&row.label).small().color(row.color));
+        }
+    });
 }
 
 /// Format a number with an SI prefix, e.g. `572.0 MPa` or `71.70 GPa`.
@@ -209,9 +286,11 @@ fn base_plot<'a>(id: &'a str, x_label: &str, y_label: &str, cfg: &StyledPlotConf
         .min_size(plot_min_size())
         .x_axis_label(x_label)
         .y_axis_label(y_label)
-        .legend(Legend::default())
         .grid_spacing(plot_grid_points())
         .set_margin_fraction(egui::vec2(0.02, 0.04));
+    if cfg.legend_inside {
+        plot = plot.legend(Legend::default());
+    }
     if cfg.include_zero_y {
         plot = plot.include_y(0.0);
     }
@@ -313,11 +392,48 @@ pub fn styled_multi_line_plot(
 ///
 /// The chart once produced **seven**: the curve, the necking branch, the 0.2%
 /// offset construction line, two named datum dots and two named reference
-/// lines. In a 240 px box the legend covered the curve. Five rows (three named
-/// series plus the yield and ultimate reference lines) is the full set that
-/// carries information; the datum dots stay unnamed because the reference lines
-/// already name those levels.
+/// lines. Five rows (three named series plus the yield and ultimate reference
+/// lines) is the full set that carries information; the datum dots stay
+/// unnamed because the reference lines already name those levels. The rows are
+/// drawn above the axes by [`legend_key`], so the count is a cap on clutter and
+/// no longer a statement about how much of the data a legend hides.
 pub const STRESS_STRAIN_LEGEND_MAX_ROWS: usize = 5;
+
+/// Slope of a `0.2 %` offset construction line, in MPa of stress per **percent**
+/// of engineering strain — the units this module plots in.
+///
+/// `1 %` is `0.01` strain and `1 Pa` is `1e-6 MPa`, so
+/// `E[MPa/%] = E[Pa] * 1e-6 * 1e-2`. It is written as a function because the
+/// percent factor was once dropped: the inset built the line at `e_pa * 1e-6`,
+/// which is MPa per *unit* strain, so on Al 7075 the line ended at 77 900 MPa
+/// instead of 779 and its visible part was a vertical sliver at `x = 0.2 %`
+/// that never came near the yield point it exists to locate.
+pub fn slope_mpa_per_percent(e_pa: f64) -> f64 {
+    e_pa * 1.0e-6 * 1.0e-2
+}
+
+/// Clip a straight construction line `y = slope * (x - start.0) + start.1` to the
+/// view `[0, x_hi] x [0, y_hi]`.
+///
+/// The line starts on the strain axis and runs up and to the right, so it can
+/// only leave through the right edge (`x_hi`) or the top (`y_hi`). Ending at
+/// whichever it reaches first keeps the drawn segment collinear with the true
+/// line and inside the view, so the crossing with the curve stays visible.
+pub fn clip_to_view(start: (f64, f64), slope: f64, x_hi: f64, y_hi: f64) -> [(f64, f64); 2] {
+    if !(slope > 0.0) || !(x_hi > start.0) || start.1 > y_hi {
+        return [start, start];
+    }
+    let y_at_x_hi = start.1 + slope * (x_hi - start.0);
+    if y_at_x_hi <= y_hi {
+        return [start, (x_hi, y_at_x_hi)];
+    }
+    let x_at_y_hi = start.0 + (y_hi - start.1) / slope;
+    if x_at_y_hi > start.0 && x_at_y_hi <= x_hi {
+        [start, (x_at_y_hi, y_hi)]
+    } else {
+        [start, (x_hi, y_at_x_hi)]
+    }
+}
 
 /// The elastic region at its own scale, drawn as a second, smaller plot.
 ///
@@ -373,10 +489,27 @@ pub struct StressStrainChart {
 }
 
 impl StressStrainChart {
-    /// Legend rows this chart produces: named series plus the two reference
-    /// lines the painter adds.
+    /// The key this chart needs: one row per named thing the painter draws.
+    ///
+    /// Returned as data, not painted in place, so [`legend_key`] can draw it
+    /// above the axes and a test can pin the set without a `Ui`. The two
+    /// reference lines are appended because the painter draws them as named
+    /// `HLine`s, one for the yield stress and one for the ultimate.
+    pub fn legend_data(&self) -> Vec<StyledLegendRow> {
+        let mut rows: Vec<StyledLegendRow> = self
+            .series
+            .iter()
+            .filter(|s| !s.name.is_empty())
+            .map(|s| StyledLegendRow::new(s.name.clone(), s.color, s.dashed))
+            .collect();
+        rows.push(StyledLegendRow::new("yield", STYLED_REF, true));
+        rows.push(StyledLegendRow::new("ultimate", STYLED_PEAK, true));
+        rows
+    }
+
+    /// Legend rows this chart produces.
     pub fn legend_rows(&self) -> usize {
-        self.series.iter().filter(|s| !s.name.is_empty()).count() + 2
+        self.legend_data().len()
     }
 }
 
@@ -450,16 +583,12 @@ pub fn stress_strain_chart(curve: &StressStrainCurve) -> StressStrainChart {
         // short enough that the branch is still the dominant feature.
         let x_hi = (offset_start + yield_strain_pct * 1.2).max(yield_strain_pct * 1.25);
         let y_hi = curve.yield_pa * 1.0e-6 * 1.25;
-        // Clip the construction line to the inset's right edge. The line is
-        // straight, so one interpolation is exact; the clipped end is a point on
-        // the same line the main chart draws, not a second fit.
-        let slope = curve.e_pa * 1.0e-6; // MPa per strain unit
-        let y_at_xhi = (x_hi - offset_start) * slope;
-        let offset_clipped = if y_at_xhi > 0.0 {
-            [offset[0], (x_hi, y_at_xhi)]
-        } else {
-            offset
-        };
+        // Clip the construction line to the inset's view. It is straight, so one
+        // interpolation is exact; the clipped end is a point on the same line,
+        // not a second fit. The slope is in MPa per *percent*, the axis's own
+        // unit — see `slope_mpa_per_percent`.
+        let slope = slope_mpa_per_percent(curve.e_pa);
+        let offset_clipped = clip_to_view(offset[0], slope, x_hi, y_hi);
         // Secant modulus over the drawn elastic points, so the number printed
         // beside the inset is measured from the same data the line shows.
         let (x1, y1) = elastic_branch[elastic_branch.len() - 1];
@@ -517,8 +646,9 @@ pub fn stress_strain_plot(
     let mut local = *cfg;
     local.show_peak = false;
     local.include_zero_y = true;
-    local.reference_y = Some(curve.yield_pa * 1.0e-6);
-    local.reference_label = "yield";
+    // The yield and ultimate reference lines are named `HLine`s drawn below and
+    // listed in the key above the plot; `base_plot` does not paint `reference_y`,
+    // so setting it here only looked as if it drew a line.
     local.x_unit = "%";
     local.y_unit = "Pa";
 
@@ -527,6 +657,10 @@ pub fn stress_strain_plot(
     // size inside an auto-sized window, so the chart was a narrow box with a
     // legend wider than the curve.
     ui.set_min_width(PLOT_MIN_WIDTH_PX);
+    // The key goes above the axes: egui_plot's legend is anchored inside the plot
+    // box and its default corner is the top right, which on this curve is where
+    // the plateau, the necking branch and the ultimate marker are.
+    legend_key(ui, &chart.legend_data());
     let mut plot = base_plot(id, "engineering strain (%)", "engineering stress (MPa)", &local);
     plot = plot
         .include_x(0.0)
@@ -607,13 +741,29 @@ pub fn stress_strain_plot(
     // construction cannot be seen at all.
     if let Some(inset) = &chart.elastic {
         let inset_cfg = StyledPlotConfig {
-            height: 150.0,
+            height: 170.0,
+            legend_inside: false,
             ..*cfg
         };
+        // The number the slope of this inset represents is a *chord* modulus, not
+        // `E`: it runs from the origin to the 0.2 % offset yield, and Ramberg-
+        // Osgood puts 0.002 of plastic strain inside that span. Calling it "the
+        // secant modulus" beside a readout that says `E = 71.7 GPa` read as if
+        // the plot disagreed with the material.
         ui.label(format!(
-            "Elastic region at its own scale (secant modulus {:.1} GPa over the drawn branch)",
-            inset.modulus_gpa
+            "Elastic region at its own scale: chord modulus {:.1} GPa from 0 to the offset \
+             yield. E = {} is the initial tangent; the 0.2 % plastic offset is inside that strain.",
+            inset.modulus_gpa,
+            format_si(curve.e_pa, "Pa"),
         ));
+        legend_key(
+            ui,
+            &[
+                StyledLegendRow::new("elastic branch", STYLED_LINE, false),
+                StyledLegendRow::new("0.2% offset construction", STYLED_ELASTIC, true),
+                StyledLegendRow::new("yield", STYLED_REF, false),
+            ],
+        );
         base_plot(
             &format!("{id}_elastic"),
             "engineering strain (%)",
@@ -1006,6 +1156,136 @@ mod tests {
         assert_eq!(STRESS_STRAIN_LEGEND_MAX_ROWS - named.len(), 2);
         // Every line carries points, so no legend row describes an empty series.
         assert!(chart.series.iter().all(|s| !s.points.is_empty()));
+    }
+
+    /// The 0.2 % offset construction has one job: meet the curve at the yield
+    /// point. Its slope used to be `E[Pa] * 1e-6`, which is MPa per *unit*
+    /// strain while the axis is in *percent*, so the inset built the line 100x
+    /// too steep — 77 900 MPa at the right edge on Al 7075 instead of 779 — and
+    /// the visible part was a vertical dashed sliver at `x = 0.2 %`, nowhere near
+    /// the yield dot. This pins the conversion, the crossing and the clipping.
+    #[test]
+    fn the_offset_construction_meets_the_curve_at_the_yield_point() {
+        let curve = StressStrainCurve::from_numbers(71.7e9, 503e6, 572e6, Some(0.11), 160).unwrap();
+        let chart = stress_strain_chart(&curve);
+        let inset = chart.elastic.expect("Al 7075 has an elastic branch");
+
+        // 71.7 GPa is 717 MPa per 1 % of strain.
+        assert!((slope_mpa_per_percent(curve.e_pa) - 717.0).abs() < 1.0e-9);
+
+        // The line starts on the strain axis at the 0.2 % offset…
+        assert_eq!(inset.offset[0].1, 0.0);
+        assert!(
+            (inset.offset[0].0 - 0.2002).abs() < 1.0e-3,
+            "offset intercept {}",
+            inset.offset[0].0
+        );
+        // …and reaches the yield stress at the offset yield strain. Ramberg-Osgood
+        // states the offset in *true* strain, so the curve's engineering crossing
+        // is `exp(sigma_y/E + 0.002) - 1` while the straight line crosses at the
+        // linear `sigma_y/E + 0.002`; they differ by the exp, second order here.
+        let slope = slope_mpa_per_percent(curve.e_pa);
+        let x_cross = inset.offset[0].0 + curve.yield_pa * 1.0e-6 / slope;
+        let x_yield = curve.yield_offset_strain() * 100.0;
+        assert!(
+            (x_cross - x_yield).abs() / x_yield < 0.01,
+            "the construction line crosses yield at {x_cross} %, the curve at {x_yield} %"
+        );
+
+        // Both ends are inside the view, and the drawn segment has the slope the
+        // construction is defined by — not a different one stitched on.
+        for (x, y) in inset.offset {
+            assert!(
+                (0.0..=inset.x_hi).contains(&x),
+                "x {x} outside 0..{}",
+                inset.x_hi
+            );
+            assert!(
+                (0.0..=inset.y_hi).contains(&y),
+                "y {y} outside 0..{}",
+                inset.y_hi
+            );
+        }
+        let drawn = (inset.offset[1].1 - inset.offset[0].1)
+            / (inset.offset[1].0 - inset.offset[0].0);
+        assert!((drawn - slope).abs() < 1.0e-9, "drawn slope {drawn}");
+
+        // The line runs past the yield crossing, so the intersection is visible
+        // instead of being the segment's own endpoint, and it stops at the top of
+        // the view rather than thousands of MPa above it.
+        assert!(
+            inset.offset[1].0 > x_yield,
+            "the segment ends at {} % before the yield crossing at {x_yield} %",
+            inset.offset[1].0
+        );
+        assert!(
+            (inset.offset[1].1 - inset.y_hi).abs() < 1.0e-6,
+            "the segment should stop at the top of the view, got {} vs {}",
+            inset.offset[1].1,
+            inset.y_hi
+        );
+    }
+
+    /// `clip_to_view` must shorten the line at whichever bound it reaches first,
+    /// keep the slope, and never return a segment that leaves the view.
+    #[test]
+    fn a_construction_line_is_clipped_at_the_bound_it_reaches_first() {
+        // Shallow: it leaves through the right edge.
+        let right = clip_to_view((0.2, 0.0), 100.0, 5.0, 1_000.0);
+        assert!((right[1].0 - 5.0).abs() < 1.0e-12);
+        assert!((right[1].1 - 480.0).abs() < 1.0e-9);
+        // Steep: it leaves through the top.
+        let top = clip_to_view((0.2, 0.0), 717.0, 5.0, 629.0);
+        assert!((top[1].1 - 629.0).abs() < 1.0e-12);
+        assert!((top[1].0 - (0.2 + 629.0 / 717.0)).abs() < 1.0e-12);
+        // A line that already starts above the top, or a non-positive slope, is
+        // returned degenerate rather than drawn backwards.
+        assert_eq!(
+            clip_to_view((0.2, 5_000.0), 717.0, 5.0, 629.0),
+            [(0.2, 5_000.0), (0.2, 5_000.0)]
+        );
+        assert_eq!(
+            clip_to_view((0.2, 0.0), 0.0, 5.0, 629.0),
+            [(0.2, 0.0), (0.2, 0.0)]
+        );
+    }
+
+    /// The key above the plot lists exactly the named things the plot draws.
+    ///
+    /// `Legend::default()` is anchored at `Corner::RightTop`, inside the axes, so
+    /// the previous legend sat on the plateau and the ultimate marker. The rows
+    /// are now drawn outside; this pins their content and their dash pattern so
+    /// a dashed reference line cannot be advertised as a solid one.
+    #[test]
+    fn the_chart_key_names_every_drawn_line_with_its_own_dash() {
+        let curve = StressStrainCurve::from_numbers(71.7e9, 503e6, 572e6, Some(0.11), 160).unwrap();
+        let chart = stress_strain_chart(&curve);
+        let rows = chart.legend_data();
+        assert_eq!(rows.len(), chart.legend_rows());
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "stress-strain",
+                "necking (model, not measured)",
+                "0.2% offset",
+                "yield",
+                "ultimate"
+            ]
+        );
+        // The curve is solid; the necking branch, the offset construction and both
+        // reference lines are dashed.
+        assert!(!rows[0].dashed, "the curve is a solid line");
+        assert!(rows[1..].iter().all(|r| r.dashed));
+        // Each row carries the colour of the line it names, so the key and the
+        // plot cannot drift apart.
+        assert_eq!(rows[0].color, STYLED_LINE);
+        assert_eq!(rows[1].color, STYLED_NECKING);
+        assert_eq!(rows[2].color, STYLED_ELASTIC);
+        assert_eq!(rows[3].color, STYLED_REF);
+        assert_eq!(rows[4].color, STYLED_PEAK);
+        // And the key is a subset of the cap that stopped it covering the curve.
+        assert!(rows.len() <= STRESS_STRAIN_LEGEND_MAX_ROWS);
     }
 
     /// A plot that can shrink to 120 px is the state the materials panel showed
