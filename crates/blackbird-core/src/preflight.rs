@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aircraft::ComponentKind;
 use crate::named_selection::{selection_target_problem, SelectionTarget};
-use crate::scene::{AirfoilSource, CaseScene, SolverChoice};
+use crate::scene::{AirfoilSource, CaseScene, SolverChoice, ATTACHED_FLOW_BAND_DEG};
 
 /// Highest Mach the 2D panel solver will evaluate.
 ///
@@ -97,6 +97,19 @@ fn check_wing_planform(
             });
         }
     }
+}
+
+/// Peak orographic upwash a hill field presents at a stated height, degrees.
+///
+/// Flow over a sinusoidal ridge induces a vertical velocity that decays as
+/// `exp(-2*pi*z/L)` with height `z`, so the steepest surface slope
+/// `2*pi*A/L` is the `z = 0` (contact) limit, not what a flying wing sees. The
+/// decay and the `atan` come from [`crate::ground::orographic_incidence_rad`],
+/// which the VLM also uses per station, so preflight cannot warn about a scene
+/// the solver answers differently.
+fn orographic_peak_deg(amplitude_m: f64, wavelength_m: f64, height_m: f64) -> f64 {
+    let slope = std::f64::consts::TAU * amplitude_m / wavelength_m;
+    crate::ground::orographic_incidence_rad(slope, height_m, wavelength_m).to_degrees()
 }
 
 /// Inspect a parsed scene and report blockers, warnings, and a plain-words summary.
@@ -355,6 +368,55 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
         }
     }
 
+    // The air a case is solved in. A wind block that cannot build a field is a
+    // blocker here so `scene validate` and `run` agree, and a solver that does
+    // not read wind says so instead of returning the still-air answer under a
+    // scene that claims weather.
+    if let Some(spec) = scene.wind.as_ref() {
+        match spec.validate() {
+            Err(e) => blockers.push(PreflightIssue {
+                code: "bad_wind".to_string(),
+                message: format!(
+                    "the case states a wind that cannot be built: {e}; fix the field the \
+                     message names in `wind`, or remove `wind` to solve in still air"
+                ),
+            }),
+            Ok(()) => {
+                // Only the VLM path has a station list to put a per-station
+                // incidence on. Propwash wraps the flat sheet, so it cannot take
+                // one - claiming otherwise here would be the same silent
+                // substitution this checker exists to prevent.
+                if !matches!(scene.solver, SolverChoice::Vlm { .. }) {
+                    warnings.push(PreflightIssue {
+                        code: "wind_not_consumed".to_string(),
+                        message: format!(
+                            "the case states a wind, but solver '{}' does not read it: the run \
+                             is the still-air answer. The solver that consumes wind is vlm \
+                             (frozen gust as a per-station incidence; the mean wind's axial \
+                             and lateral components and the sideslip are reported, not solved)",
+                            scene.solver.name()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // The height the model flies at is read by the terrain upwash and by the
+    // wind shear, so a height that is not a height stops the scene here.
+    if let Some(h) = scene.flight_height_m {
+        if !h.is_finite() || h < 0.0 {
+            blockers.push(PreflightIssue {
+                code: "bad_flight_height".to_string(),
+                message: format!(
+                    "flight_height_m {h} is not a non-negative number; it is the height above \
+                     the ground the model flies at, and the orographic upwash decays with it. \
+                     Set a height in metres, or remove the field"
+                ),
+            });
+        }
+    }
+
     // A ground description the contact model cannot build must stop the run
     // before any solve: the display would draw a plane and the contact case
     // would refuse later, so `scene validate` and `run` would disagree.
@@ -370,37 +432,130 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
                      ground"
                 ),
             }),
-            // A ground a solver cannot see is not an error, but it is a fact the
-            // run must state: otherwise a wing over 8 m hills returns exactly
-            // the flat-ground answer and nothing says so.
-            Ok(_) if spec.hill_amplitude_m.abs() > 0.0 => {
-                let consumer = match &scene.solver {
-                    SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {
-                        "the vortex lattice method reads the terrain slope as a per-station \
-                         upwash; the ground surface itself is not solved"
+            // Two different facts, and they deserve two different codes.
+            //
+            // A solver that cannot see the ground at all returns the
+            // flat-ground answer, and nothing else in the scene says so - that
+            // is `terrain_not_consumed`. A solver that reads the slope gets a
+            // real, different answer, so labelling it "not consumed" was wrong
+            // even though the message then went on to describe the consumption.
+            // That warning fired for every VLM scene over hills and read
+            // "but solver 'vlm' the vortex lattice method reads...", a sentence
+            // that contradicts its own code and its own grammar.
+            Ok(_) if spec.hill_amplitude_m.abs() > 0.0 => match &scene.solver {
+                SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {
+                    // The upwash decays with height, so a hill case has to say how
+                    // high it flies before a number exists at all. The solver
+                    // refuses without a height; refusing here means
+                    // `scene validate` says so instead of the run failing later.
+                    match scene.flight_height_agl_m() {
+                        Some(height_m) => {
+                            let peak = orographic_peak_deg(
+                                spec.hill_amplitude_m,
+                                spec.hill_wavelength_m,
+                                height_m,
+                            );
+                            warnings.push(PreflightIssue {
+                                code: "terrain_partially_consumed".to_string(),
+                                message: format!(
+                                    "the case names a terrain with {:.3} m hills; solver '{}' reads \
+                                     its slope as a per-station upwash at the quarter chord and at \
+                                     the stated {height_m:.1} m height that is up to {peak:.2} deg, \
+                                     but the ground surface itself is not solved and the flow \
+                                     near it is not computed",
+                                    spec.hill_amplitude_m,
+                                    scene.solver.name()
+                                ),
+                            });
+                        }
+                        None => blockers.push(PreflightIssue {
+                            code: "terrain_without_flight_height".to_string(),
+                            message: format!(
+                                "the case names {:.3} m hills with a {:.3} m wavelength but does \
+                                 not say how high the wing flies, so the orographic upwash cannot \
+                                 be computed: it decays as exp(-2*pi*z/L) with height z, and the \
+                                 surface slope is the z = 0 limit, not the airspeed a flying wing \
+                                 sees. Set solver.{}.wing.ground_height_m, or wind.flight_height_m",
+                                spec.hill_amplitude_m,
+                                spec.hill_wavelength_m,
+                                scene.solver.name()
+                            ),
+                        }),
                     }
-                    SolverChoice::Panel2d
-                    | SolverChoice::Unsteady { .. }
-                    | SolverChoice::Rans { .. }
-                    | SolverChoice::LbmPoiseuilleCpu { .. }
-                    | SolverChoice::GpuLbmBench { .. } => {
-                        "this solver does not consume terrain: the run is against a flat \
-                         ground, and results are the flat-ground answer"
-                    }
-                };
-                warnings.push(PreflightIssue {
-                    code: "terrain_not_consumed".to_string(),
-                    message: format!(
-                        "the case names a terrain with {:.3} m hills, but solver '{}' {}; \
-                         solvers that consume terrain: vlm and propwash (orographic upwash \
-                         from the slope at each span station)",
-                        spec.hill_amplitude_m,
-                        scene.solver.name(),
-                        consumer
-                    ),
-                });
-            }
+                }
+                SolverChoice::Panel2d
+                | SolverChoice::Unsteady { .. }
+                | SolverChoice::Rans { .. }
+                | SolverChoice::LbmPoiseuilleCpu { .. }
+                | SolverChoice::GpuLbmBench { .. } => {
+                    warnings.push(PreflightIssue {
+                        code: "terrain_not_consumed".to_string(),
+                        message: format!(
+                            "the case names a terrain with {:.3} m hills, but solver '{}' does \
+                             not read it: the run is the flat-ground answer; solvers that \
+                             consume terrain: vlm and propwash (orographic upwash from the \
+                             slope at each span station, decayed with height)",
+                            spec.hill_amplitude_m,
+                            scene.solver.name()
+                        ),
+                    });
+                }
+            },
+            // Flat ground: the solve is the flat-ground solve, so there is
+            // nothing to report.
             Ok(_) => {}
+        }
+    }
+
+    // An attached-flow method cannot answer past its band, and the scene
+    // already knows two of the three things that decide whether it will be
+    // asked to. The lattice is still run - the numbers are the correct solution
+    // of the linear problem - but a case that states 8 m/s of turbulence, or
+    // hills steep enough to bend the flow, is warned here rather than
+    // discovering it in the results with `attached_flow: false` and no reason.
+    if matches!(scene.solver, SolverChoice::Vlm { .. })
+        && op.angle_of_attack_deg.is_finite()
+    {
+        let alpha = op.angle_of_attack_deg.abs();
+        // Terrain: the same decayed orographic peak the solver computes, at the
+        // same height. An unstated height is a blocker above, so it contributes
+        // nothing here rather than a number no solve would use.
+        let terrain_peak_deg = match (scene.terrain.as_ref(), scene.flight_height_agl_m()) {
+            (Some(t), Some(height_m))
+                if t.hill_amplitude_m.abs() > 0.0 && t.hill_wavelength_m > 0.0 =>
+            {
+                orographic_peak_deg(t.hill_amplitude_m, t.hill_wavelength_m, height_m)
+            }
+            _ => 0.0,
+        };
+        // Wind: the stochastic gust is bounded in practice by a few sigma, and
+        // the stated amplitude of a discrete gust is exact. Take the turbulence
+        // as `3 sigma_u / U` at the flight height - a 0.3% exceedance of a
+        // Gaussian - because a single standard deviation would miss most of the
+        // excursions a run will actually sample.
+        let gust_peak_deg = scene
+            .wind
+            .as_ref()
+            .filter(|w| w.turbulence_intensity > 0.0)
+            .map(|w| {
+                let sigma_w_over_u = w.turbulence_intensity * crate::scene::WIND_SIGMA_W_FRAC;
+                (3.0 * sigma_w_over_u).atan().to_degrees()
+            })
+            .unwrap_or(0.0);
+        let worst = alpha + terrain_peak_deg + gust_peak_deg;
+        if worst > ATTACHED_FLOW_BAND_DEG {
+            warnings.push(PreflightIssue {
+                code: "incidence_past_attached_flow_band".to_string(),
+                message: format!(
+                    "angle of attack {:.2} deg plus up to {:.2} deg of terrain upwash and \
+                     {:.2} deg of gust puts a station near {:.2} deg, past the \
+                     {ATTACHED_FLOW_BAND_DEG} deg band where an attached-flow lattice describes \
+                     a wing; the solve runs and its coefficients are the linear answer, but the \
+                     headline's attached_flow will be false. Reduce the hill slope (amplitude \
+                     per wavelength), the turbulence intensity, or the angle of attack",
+                    op.angle_of_attack_deg, terrain_peak_deg, gust_peak_deg, worst
+                ),
+            });
         }
     }
 
@@ -579,6 +734,97 @@ mod tests {
         );
         let report = preflight(&calm);
         assert!(report.ok, "a gust-free case was blocked: {:?}", report.blockers);
+    }
+
+    /// A wind the solver cannot build stops the run; a wind the solver does not
+    /// read is stated, not silently dropped.
+    ///
+    /// Both halves matter. Without the blocker, `scene validate` would pass a
+    /// scene whose wind refuses to build and `run` would then silently fall back
+    /// to still air (the consumer's `?` on a bad config), so the two commands
+    /// would disagree. Without the warning, a panel scene carrying weather would
+    /// return the still-air answer under a case that claims 8 m/s of sheared,
+    /// turbulent air - and nothing in the picture or the report would say so.
+    #[test]
+    fn a_wind_the_solver_cannot_build_is_a_blocker_and_an_unread_one_warns() {
+        let vlm_base = r#""schema_version":"0.1.0","case_name":"w",
+            "operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},
+            "solver":{"kind":"vlm","wing":{"span_m":6.0,"root_chord_m":1.0,
+            "tip_chord_m":1.0,"n_span":12,"n_chord":4}},"#;
+
+        // VLM reads wind: a good block is admitted with no issue about wind.
+        let good: CaseScene = serde_json::from_str(&format!(
+            r#"{{{vlm_base}"wind":{{"mean_speed_m_s":8.0,"flight_height_m":10.0,
+               "turbulence_intensity":0.1,"length_scale_m":100.0,"seed":3}}}}"#
+        ))
+        .unwrap();
+        let report = preflight(&good);
+        assert!(report.blockers.is_empty(), "blockers: {:?}", report.blockers);
+        assert!(
+            !report.warnings.iter().any(|w| w.code.starts_with("wind")),
+            "a consumed wind must not warn: {:?}",
+            report.warnings
+        );
+
+        // A negative length scale cannot build a filter: blocker naming the code.
+        let bad: CaseScene = serde_json::from_str(&format!(
+            r#"{{{vlm_base}"wind":{{"mean_speed_m_s":8.0,"flight_height_m":10.0,
+               "length_scale_m":-5.0}}}}"#
+        ))
+        .unwrap();
+        let report = preflight(&bad);
+        let codes: Vec<&str> = report.blockers.iter().map(|b| b.code.as_str()).collect();
+        assert!(
+            codes.contains(&"bad_wind"),
+            "expected bad_wind, got {codes:?}"
+        );
+        println!(
+            "wind blocker: {}",
+            report
+                .blockers
+                .iter()
+                .find(|b| b.code == "bad_wind")
+                .map(|b| b.message.as_str())
+                .unwrap_or("")
+        );
+
+        // A panel scene cannot see wind, so it must say so.
+        let panel: CaseScene = serde_json::from_str(
+            r#"{"schema_version":"0.1.0","case_name":"p",
+                "airfoil":{"kind":"naca4","code":"0012"},
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},
+                "wind":{"mean_speed_m_s":8.0,"flight_height_m":0.0}}"#,
+        )
+        .unwrap();
+        let report = preflight(&panel);
+        assert!(
+            report.warnings.iter().any(|w| w.code == "wind_not_consumed"),
+            "a panel scene with weather must warn: {:?}",
+            report.warnings
+        );
+        assert!(report.blockers.is_empty(), "it is a warning, not a blocker");
+
+        // Propwash wraps the flat sheet and cannot take a per-station
+        // incidence, so it must warn rather than be credited with a wind it
+        // never reads. This is the half that keeps the checker honest about its
+        // own solver list.
+        let pw: CaseScene = serde_json::from_str(
+            r#"{"schema_version":"0.1.0","case_name":"pw",
+                "operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},
+                "solver":{"kind":"propwash","wing":{"span_m":6.0,"root_chord_m":1.0,
+                "tip_chord_m":1.0,"n_span":12,"n_chord":2},
+                "propeller":{"radius_m":0.45,"hub_radius_m":0.08,"num_blades":2,
+                "rpm":4500.0,"pitch_deg_at_75pct":22.0,"chord_m":0.06,"freestream_m_s":25.0,
+                "rho_kg_m3":1.225,"y_center_m":0.0}},
+                "wind":{"mean_speed_m_s":8.0,"flight_height_m":5.0}}"#,
+        )
+        .unwrap();
+        let report = preflight(&pw);
+        assert!(
+            report.warnings.iter().any(|w| w.code == "wind_not_consumed"),
+            "propwash has no station list, so it must warn: {:?}",
+            report.warnings
+        );
     }
 
     #[test]
