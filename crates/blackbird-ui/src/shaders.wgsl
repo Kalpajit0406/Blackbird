@@ -8,6 +8,12 @@ struct Uniforms {
     // x = apply the sRGB OETF (1) or not (0), y = environment fine frequency
     output: vec4<f32>,
     tex: vec4<f32>, // x = model coarse freq (cycles/m), y = model fine freq, z = model extent (m), w = env coarse freq
+    // x = cloud cover (0..1), y = advection m/s, z = wavelength m, w = time s
+    cloud: vec4<f32>,
+    // Inverse of `view_proj`. The sky needs it to turn a screen position back
+    // into the direction the eye looked, which is the inverse of exactly the
+    // projection the geometry used.
+    inv_view_proj: mat4x4<f32>,
 };
 
 @group(0) @binding(0)
@@ -308,6 +314,32 @@ fn shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
     return lit / 9.0;
 }
 
+// --- moving cloud shadow -------------------------------------------------
+//
+// The same pattern as `Lighting::cloud_shadow` on the Rust side, which carries
+// the tests: a plane wave of wavelength `u.cloud.z` whose phase travels at the
+// wind field's own advection speed, scaled by cover and divided by its own mean
+// so cloud changes *where* the light lands and not how much there is.
+//
+// It is evaluated here, per fragment, rather than once at the model centre. The
+// old code folded a single centre sample into the sun intensity uniform, so an
+// overcast sky dimmed the whole picture evenly and the ground never showed a
+// shadow. Clouds are modelled as an infinite sheet overhead rather than as
+// discrete masses, so this is a light field, not a projected cloud: projecting
+// one would need a cloud height and a sun-elevation displacement the scene does
+// not carry.
+fn cloud_shadow_at(p: vec3<f32>) -> f32 {
+    let cover = clamp(u.cloud.x, 0.0, 1.0);
+    if cover <= 0.0 {
+        return 1.0;
+    }
+    let k = 6.28318530718 / max(u.cloud.z, 1.0);
+    let omega = k * u.cloud.y;
+    let phase = k * p.x + 0.5 * k * p.z - omega * u.cloud.w;
+    let raw = 1.0 - cover * (0.5 + 0.5 * sin(phase));
+    return raw / (1.0 - 0.5 * cover);
+}
+
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     if u.flags.z > 0.5 && in.world_pos.z > u.flags.w {
@@ -333,7 +365,10 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     if in.pbr.w > 0.5 {
         let key = normalize(u.sun_dir.xyz);
         let nl = max(dot(n, key), 0.0);
-        let shade = 0.55 + 0.45 * nl;
+        // The same moving cloud field the BRDF path uses, so a contour on the
+        // ground is lit by the sky it is actually under. It is still only a
+        // brightness multiplier: the hue is exactly the bar's colour.
+        let shade = clamp(0.55 + 0.45 * nl * cloud_shadow_at(in.world_pos), 0.0, 1.0);
         // Deliberately *not* run through `present`: a field colour arrives from
         // the Rust side already in display space (a colormap sample), and this
         // branch only scales its brightness. Encoding it again would brighten
@@ -394,7 +429,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let spec_brdf = d_ggx * g_smith * fres / denom;
     let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
     let shadow = mix(1.0, shadow_pcf(in.world_pos, n), u.pbr_mode.w);
-    let sun_col = sun_radiance() * u.pbr_mode.y;
+    let sun_col = sun_radiance() * u.pbr_mode.y * cloud_shadow_at(in.world_pos);
     var col = (kd * albedo / 3.14159265 + spec_brdf) * sun_col * nl * shadow;
     // Environment: the same analytic sky the reflection sees, plus a hemisphere
     // term built from that sky's own zenith and horizon colours, so the ambient
@@ -446,6 +481,48 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4<f32> {
         discard;
     }
     return in.color;
+}
+
+// --- sky background -------------------------------------------------------
+//
+// The sky was computed by `sky_env` for reflections and for the ambient
+// hemisphere, but the picture itself sat on a flat dark clear colour, so a model
+// floated in a grey box while its own reflections showed a blue sky and a sun.
+// This draws `sky_env` as the background: one full-screen triangle, no depth
+// write, depth test `Always`, so it fills every pixel the geometry leaves.
+
+struct SkyOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
+    // (-1,-1), (3,-1), (-1,3): one triangle that covers the viewport.
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: SkyOut;
+    let p = pts[vid];
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    // Unproject the far plane and take the direction away from the eye. Using
+    // the uploaded inverse means the background is the exact inverse of the
+    // projection the geometry used: zoom, dolly and orbit all keep the horizon
+    // in step with the ground plane instead of drifting off it.
+    let far = u.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let delta = far.xyz / far.w - u.eye_pos.xyz;
+    let ray = select(vec3<f32>(0.0, 1.0, 0.0), normalize(delta), length(delta) > 1e-9);
+    // `sky_env` is linear, like every other shading result, so it goes through
+    // the same transfer function and dither as the geometry.
+    return vec4<f32>(present(sky_env(ray), in.clip_pos.xy), 1.0);
 }
 
 @group(1) @binding(0)
