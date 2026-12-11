@@ -119,7 +119,11 @@ impl VramBudget {
     /// with a single-run cap of `min(12.5% RAM, 4096 MB)` so 16 GB machines cap at 2,048 MB).
     pub fn for_integrated_gpu(system_ram_mb: u64, max_storage_binding_bytes: u64) -> Self {
         let pool_mb = (system_ram_mb / 4).min(4_096);
-        let single_run_mb = (system_ram_mb / 8).min(pool_mb).max(256);
+        // No minimum single-run cap. The old `.max(256)` claimed 256 MB on a
+        // machine whose whole pool was 128 MB, so the hard limit exceeded the
+        // pool it comes from -- a budget for memory that does not exist. `min`
+        // against the pool is the only bound the measurement supports.
+        let single_run_mb = (system_ram_mb / 8).min(pool_mb);
         Self {
             tier: HardwareTier::IntegratedGpu,
             usable_vram_mb: pool_mb,
@@ -140,7 +144,14 @@ impl VramBudget {
     }
 
     pub fn for_cpu_fallback(system_ram_mb: u64) -> Self {
-        let cap = (system_ram_mb / 4).clamp(512, 4_096);
+        // A quarter of measured RAM, capped at the documented 4 GB planning
+        // figure and **not** floored. `.clamp(512, 4_096)` handed a machine that
+        // reported less than 2 GB (or that could not be measured at all) a 512 MB
+        // budget -- more than a quarter of its memory -- and the governor would
+        // then admit a lattice the machine cannot hold. A small honest number is
+        // better than a large invented one: `check_lattice` refuses what does not
+        // fit and names the largest cube that does.
+        let cap = (system_ram_mb / 4).min(4_096);
         Self {
             tier: HardwareTier::CpuFallback,
             usable_vram_mb: cap,
@@ -299,6 +310,44 @@ mod tests {
         assert!(after < before);
         gov.release_allocation(4_000 * 1024 * 1024);
         assert_eq!(gov.largest_fitting_cubic(55), before);
+    }
+
+    /// A budget is a fraction of the memory that exists, at every size. The old
+    /// floors made a small machine's budget larger than its RAM and made the
+    /// integrated GPU's hard limit larger than the pool it is drawn from.
+    #[test]
+    fn budgets_never_exceed_the_memory_they_are_drawn_from() {
+        for ram in [0_u64, 64, 256, 1_024, 2_048, 4_096, 8_192, 16_384, 65_536] {
+            let cpu = VramBudget::for_cpu_fallback(ram);
+            assert!(
+                cpu.usable_vram_mb <= ram / 4,
+                "cpu budget {} MB exceeds a quarter of {ram} MB",
+                cpu.usable_vram_mb
+            );
+            assert_eq!(cpu.usable_vram_mb, cpu.hard_limit_mb);
+            assert!(cpu.usable_vram_mb <= 4_096);
+
+            let igpu = VramBudget::for_integrated_gpu(ram, 128 * 1024 * 1024);
+            assert!(
+                igpu.usable_vram_mb <= ram / 4,
+                "igpu pool {} MB exceeds a quarter of {ram} MB",
+                igpu.usable_vram_mb
+            );
+            assert!(
+                igpu.hard_limit_mb <= igpu.usable_vram_mb,
+                "igpu hard limit {} MB exceeds its own pool {} MB at {ram} MB RAM",
+                igpu.hard_limit_mb,
+                igpu.usable_vram_mb
+            );
+        }
+        // The measured reference machine is unchanged: 16 GB RAM still budgets
+        // 4 GB usable and 2 GB per run.
+        let reference = VramBudget::for_integrated_gpu(16_384, 128 * 1024 * 1024);
+        assert_eq!(reference.usable_vram_mb, 4_096);
+        assert_eq!(reference.hard_limit_mb, 2_048);
+        assert_eq!(VramBudget::for_cpu_fallback(16_384).usable_vram_mb, 4_096);
+        // With nothing measured there is nothing to spend.
+        assert_eq!(VramBudget::for_cpu_fallback(0).hard_limit_mb, 0);
     }
 
     #[test]
