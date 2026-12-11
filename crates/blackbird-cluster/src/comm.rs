@@ -96,8 +96,18 @@ pub struct ThreadRankTeam {
 }
 
 impl ThreadRankTeam {
+    /// Builds exactly `size` ranks that share one bus.
+    ///
+    /// `size` is returned as asked: a request for 0 ranks gives an empty team, not
+    /// a silent one-rank team. A one-rank team is a legal single-process
+    /// communicator (every collective is a local reduction), so the distinction
+    /// matters when a decomposition came back with fewer slabs than ranks were
+    /// asked for.
     pub fn new_team(size: usize) -> Vec<Self> {
-        let n = size.max(1);
+        if size == 0 {
+            return Vec::new();
+        }
+        let n = size;
         let mailboxes = (0..n).map(|_| Mutex::new(Vec::new())).collect();
         let bus = Arc::new(SharedBus {
             size: n,
@@ -341,6 +351,15 @@ mod tests {
             }
             other => panic!("expected MailboxFull, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_zero_rank_team_is_empty_rather_than_silently_one_rank() {
+        // `size.max(1)` used to answer a request for 0 ranks with a 1-rank team,
+        // which is a different communicator than the caller asked for.
+        assert!(ThreadRankTeam::new_team(0).is_empty());
+        assert_eq!(ThreadRankTeam::new_team(1).len(), 1);
+        assert_eq!(ThreadRankTeam::new_team(3).len(), 3);
     }
 
     #[test]
