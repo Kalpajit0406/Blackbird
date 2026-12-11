@@ -55,6 +55,10 @@ pub enum SceneRunError {
     RansInvalidGrid { nx: usize, ny: usize, nz: usize },
     #[error("lbm_poiseuille_cpu solve failed: grid {nx}x{ny}x{nz} is invalid")]
     LbmInvalidGrid { nx: u32, ny: u32, nz: u32 },
+    #[error("lbm_poiseuille_cpu solve failed: {0}")]
+    LbmSolve(String),
+    #[error("rans solve failed: {0}")]
+    RansSolve(String),
     #[error("gpu_lbm_bench is handled by the adapter (blackbird-gpu), not by run_scene")]
     GpuHandledByAdapter,
     #[error("result serialization failed: {0}")]
@@ -302,7 +306,8 @@ where
                 }
                 None => (to_vlm_config(wing, scene), to_propeller_config(propeller)),
             };
-            let res = solve_propwash_vlm(&prop_cfg, &wing_cfg);
+            let res = solve_propwash_vlm(&prop_cfg, &wing_cfg)
+                .map_err(|e| SceneRunError::Propwash(e.to_string()))?;
             let headline = HeadlineCoefficients {
                 cl: res.propwash_cl,
                 cd: 0.0,
@@ -332,7 +337,8 @@ where
                     "steps_per_cycle and cycles must be non-zero".to_string(),
                 ));
             }
-            let res = solve_unsteady_pitch_gust(&cfg);
+            let res = solve_unsteady_pitch_gust(&cfg)
+                .map_err(|e| SceneRunError::Unsteady(e.to_string()))?;
             let headline = HeadlineCoefficients {
                 cl: res.peak_cl,
                 cd: 0.0,
@@ -366,7 +372,11 @@ where
                 freestream_u: rans.freestream_u,
                 iterations: rans.iterations,
             };
-            let res = solve_rans_3d(&cfg, rans.nx, rans.ny, rans.nz);
+            // A failed RANS solve is an error. It used to come back as a
+            // zeroed report (`cd_total: 0.0`, `separated_cells: 0`), which
+            // reads as an attached frictionless body rather than a failure.
+            let res = solve_rans_3d(&cfg, rans.nx, rans.ny, rans.nz)
+                .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
             // RANS here returns drag only. Headline CL/CM stay zero by design.
             let headline = HeadlineCoefficients {
                 cl: 0.0,
@@ -388,6 +398,8 @@ where
                     nz: lbm.nz,
                 });
             }
+            // A diverged lattice has no profile: it used to come back as
+            // whatever the collapse produced and was written to results.
             let profile = crate::lbm::solve_lbm_poiseuille_cpu(
                 lbm.nx as usize,
                 lbm.ny as usize,
@@ -395,7 +407,8 @@ where
                 lbm.steps as usize,
                 lbm.omega as f64,
                 lbm.body_fx as f64,
-            );
+            )
+            .map_err(|e| SceneRunError::LbmSolve(e.to_string()))?;
             let u_max = profile.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             // A periodic Poiseuille channel has no body and no angle of attack,
             // so it has no lift, drag or moment. This used to report
