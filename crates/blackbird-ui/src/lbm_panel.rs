@@ -31,12 +31,18 @@ fn channel_case(steps: u32) -> LbmCase {
 /// Returns the surface mesh for the 3D view.
 pub fn run_voxel_and_surface() -> PanelAction {
     let (center, radius) = ([1.6_f64, 1.6, 1.6], 0.5_f64);
-    let (pos, tris) = sphere_mesh(center, radius, 24, 32);
+    let (pos, tris) = match sphere_mesh(center, radius, 24, 32) {
+        Ok(mesh) => mesh,
+        Err(e) => return (format!("sphere mesh: {e}"), None),
+    };
     let domain_min = [0.8_f64, 0.8, 0.8];
     let domain_max = [2.4_f64, 2.4, 2.4];
     let (nx, ny, nz) = (48usize, 40usize, 40usize);
 
-    let cpu = voxelize_mesh_to_grid(&pos, &tris, domain_min, domain_max, nx, ny, nz);
+    let cpu = match voxelize_mesh_to_grid(&pos, &tris, domain_min, domain_max, nx, ny, nz) {
+        Ok(g) => g,
+        Err(e) => return (format!("CPU voxelizer refused the input: {e}"), None),
+    };
     let gpu = match voxelize_mesh_gpu(&pos, &tris, domain_min, domain_max, nx, ny, nz) {
         Ok(g) => g,
         Err(e) => {
@@ -81,7 +87,7 @@ pub fn run_voxel_and_surface() -> PanelAction {
     }
     let (mc_pos, _mc_normals) = marching_cubes_mesh(&sdf, nx, ny, nz, domain_min, [dx, dy, dz], 0.0);
     let mut mc_tris: Vec<[usize; 3]> = Vec::with_capacity(mc_pos.len() / 3);
-    for _t in mc_pos.chunks_exact(3) {
+    for _t in mc_pos.as_chunks::<3>().0 {
         let b = mc_tris.len() * 3;
         mc_tris.push([b, b + 1, b + 2]);
     }
@@ -141,8 +147,8 @@ pub fn run_checkpoint_gate() -> PanelAction {
     let (_first_result, _first_f, ckpt) = first;
     let mid_hash = ckpt.state_hash();
 
-    let mut second_case = channel_case(steps_total - split);
-    let second = match run_lbm_case_from_checkpoint(&mut second_case, &ckpt) {
+    let second_case = channel_case(steps_total - split);
+    let second = match run_lbm_case_from_checkpoint(&second_case, &ckpt) {
         Ok(v) => v,
         Err(e) => return (format!("restart run failed: {e}"), None),
     };
@@ -192,11 +198,13 @@ pub fn run_checkpoint_gate() -> PanelAction {
     (report, None)
 }
 
-/// Job 9 action: run the slab report and export an analytic field as
-/// VTK text. Also writes `job9_field.vtk` in the working folder.
-/// Returns no mesh.
-pub fn run_slab_and_export() -> PanelAction {
-    let report = run_job9_report();
+/// Job 9 action: run the slab report and build an analytic field as VTK
+/// text. Pure: the caller decides where (or whether) to write it.
+///
+/// The field is a synthetic `sin` density, not a solved flow field; the
+/// report labels it so.
+pub fn build_slab_and_export() -> Result<(String, String), String> {
+    let report = run_job9_report().map_err(|e| e.to_string())?;
     let slab = &report.slab;
     let text = format!(
         "JOB9 slab + export\n\
@@ -222,7 +230,8 @@ pub fn run_slab_and_export() -> PanelAction {
         report.su2_cfg_present,
     );
 
-    // Export one analytic density-like field as VTK legacy text.
+    // Export one analytic density-like field as VTK legacy text. It is a
+    // synthetic `1 + 0.1 sin(2 pi x)` field used to exercise the writer.
     let (tx, ty, tz) = (24usize, 16usize, 10usize);
     let mut field = vec![0.0_f64; tx * ty * tz];
     for z in 0..tz {
@@ -234,23 +243,41 @@ pub fn run_slab_and_export() -> PanelAction {
         }
     }
     let vtk = export_field_vtk(
-        "Blackbird LBM field (Job 9 panel export)",
+        "Blackbird synthetic sin field (Job 9 writer check, not a solve)",
         tx, ty, tz,
         [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0],
         "rho",
         &field,
-    );
-    let note = match std::fs::write("job9_field.vtk", &vtk) {
-        Ok(()) => "wrote job9_field.vtk".to_string(),
-        Err(e) => format!("VTK write error: {e}"),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((
+        format!("{text}\nfield: synthetic sin(x) writer check, {tx}x{ty}x{tz} cells"),
+        vtk,
+    ))
+}
+
+/// Job 9 action: build the report and write the VTK file into `out_dir`.
+/// Returns no mesh.
+pub fn run_slab_and_export(out_dir: &std::path::Path) -> PanelAction {
+    let (report, vtk) = match build_slab_and_export() {
+        Ok(pair) => pair,
+        Err(e) => return (format!("JOB9 refused: {e}"), None),
     };
-    (format!("{text}\n{note}"), None)
+    let path = out_dir.join("job9_field.vtk");
+    let note = match std::fs::write(&path, &vtk) {
+        Ok(()) => format!("wrote {}", path.display()),
+        Err(e) => format!("VTK write error at {}: {e}", path.display()),
+    };
+    (format!("{report}\n{note}"), None)
 }
 
 /// Job 10 action: run the truth sweep and list every row label.
 pub fn run_truth_panel() -> PanelAction {
-    let t = run_truth_sweep();
+    let t = match run_truth_sweep() {
+        Ok(t) => t,
+        Err(e) => return (format!("JOB10 truth sweep refused: {e}"), None),
+    };
     let mut out = format!(
         "JOB10 truth sweep (GPU gates are named, not re-run here: {})\n\
          slab max diff: {:.3e}\n\
@@ -298,10 +325,12 @@ mod tests {
 
     #[test]
     fn job9_action_reports_slab_and_export() {
-        let (report, mesh) = run_slab_and_export();
-        assert!(mesh.is_none());
+        let (report, vtk) = build_slab_and_export().expect("job9 build");
         assert!(report.contains("max diff vs serial:"), "report:\n{report}");
         assert!(report.contains("VTK round-trip max err:"), "report:\n{report}");
+        assert!(report.contains("synthetic"), "the report must label the field");
+        assert!(vtk.contains("rho"), "vtk text:\n{vtk}");
+        assert!(vtk.contains("synthetic"), "the VTK title must not claim a solve");
     }
 
     #[test]
