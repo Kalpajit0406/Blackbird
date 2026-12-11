@@ -183,6 +183,25 @@ pub enum Element {
     MosfetP { d: NodeId, g: NodeId, s: NodeId, k: f64, vth_v: f64, lambda: f64 },
     /// out, +in, -in. Gain A, supplies clamp.
     OpAmp { out: NodeId, p: NodeId, n: NodeId, gain: f64, vss: f64, vdd: f64 },
+    /// Coupled inductors: `first` and `second` are indices into `elements` of the
+    /// two `Inductor` branches, and `henrys_m` is the mutual inductance.
+    ///
+    /// The dot convention is the branch's own reference direction: current
+    /// enters node `a` of an inductor on its dotted terminal. So the coupling is
+    /// positive when the two `a` nodes are both dotted (`reverse_dot = false`)
+    /// and negative when the second inductor's dot is at its `b` node.
+    ///
+    /// A transformer or a coupled choke cannot be built without this: `L` alone
+    /// is a standalone branch, so two windings on one core were two unrelated
+    /// inductors. `|M| < sqrt(L1 * L2)` is required; anything larger is not a
+    /// passive network and is refused by name.
+    Mutual {
+        first: usize,
+        second: usize,
+        henrys_m: f64,
+        #[serde(default)]
+        reverse_dot: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +354,10 @@ impl Circuit {
   node_ok(i, "p", *p)?;
   node_ok(i, "n", *n)?;
                 }
+                // A coupling is a relation between two existing branches, so it
+                // adds no node of its own; the pair and the passivity bound are
+                // checked in the value pass below.
+                Element::Mutual { .. } => {}
             }
             match e {
                 Element::Resistor { ohms, .. } => {
@@ -379,6 +402,48 @@ impl Circuit {
   positive(i, "k", *k)?;
   finite(i, "vth_v", *vth_v)?;
   non_negative(i, "lambda", *lambda)?;
+                }
+                Element::Mutual {
+                    first,
+                    second,
+                    henrys_m,
+                    ..
+                } => {
+                    finite(i, "henrys_m", *henrys_m)?;
+                    let l_of = |idx: usize, which: &str| -> Result<f64, CircuitError> {
+                        match self.elements.get(idx) {
+                            Some(Element::Inductor { henrys, .. }) => Ok(*henrys),
+                            Some(_) => Err(CircuitError::Invalid(format!(
+                                "element {i} (mutual.{which}) points at element {idx}, which is \
+                                 not an Inductor; a mutual inductance couples two inductors"
+                            ))),
+                            None => Err(CircuitError::Invalid(format!(
+                                "element {i} (mutual.{which}) points at element {idx}, but the \
+                                 circuit has {} element(s)",
+                                self.elements.len()
+                            ))),
+                        }
+                    };
+                    let l1 = l_of(*first, "first")?;
+                    let l2 = l_of(*second, "second")?;
+                    if *first == *second {
+                        return Err(CircuitError::Invalid(format!(
+                            "element {i} (mutual) couples element {first} to itself; the coupling \
+                             coefficient of one winding with itself is its own inductance, not a \
+                             mutual term"
+                        )));
+                    }
+                    // A coupling larger than the geometric mean of the two
+                    // inductances has k > 1, which no passive pair of windings
+                    // can have.
+                    let limit = (l1 * l2).sqrt();
+                    if henrys_m.abs() >= limit {
+                        return Err(CircuitError::Invalid(format!(
+                            "element {i} (mutual.henrys_m) is {henrys_m} H, but |M| must be below \
+                             sqrt(L1*L2) = {limit:.6} H for the pair to be a passive network \
+                             (coupling coefficient below 1)"
+                        )));
+                    }
                 }
                 Element::OpAmp { gain, vss, vdd, .. } => {
   positive(i, "gain", *gain)?;
@@ -632,7 +697,60 @@ impl Circuit {
                         z[r] = -i_hist / geq;
                     }
                 }
+                Element::Mutual { .. } => {
+                    // Stamped after the loop: a coupling needs the companion
+                    // conductance of *both* inductors, and the second one may be
+                    // later in the element list than this entry.
+                }
                 _ => {}
+            }
+        }
+
+        // Mutual inductance in the transient companion model. An inductor's own
+        // row is `v - i/geq = -i_hist/geq`, and coupling adds
+        // `-(M/L)/geq * i_other` to that row with `+(M/L)/geq * i_other_prev`
+        // moved to the right-hand side.
+        //
+        // DC is not touched: both branches are 0 V shorts there, so the
+        // derivative terms carry no direct current and the coupling drops out.
+        if mode != 0 {
+            for e in &self.elements {
+                let Element::Mutual {
+                    first,
+                    second,
+                    henrys_m,
+                    reverse_dot,
+                } = *e
+                else {
+                    continue;
+                };
+                let sign = if reverse_dot { -1.0 } else { 1.0 };
+                let row_of = |idx: usize| -> Option<(usize, f64, f64)> {
+                    let Element::Inductor { henrys, .. } = self.elements[idx] else {
+                        return None;
+                    };
+                    let geq = match method {
+                        Integration::BackwardEuler => dt / henrys,
+                        Integration::Trapezoidal => dt / (2.0 * henrys),
+                    };
+                    let i_prev = inds.get(&idx).copied().unwrap_or((0.0, 0.0)).0;
+                    Some((branch_row(idx, self), henrys * geq, i_prev))
+                };
+                let (Some((r1, l_geq1, i1_prev)), Some((r2, l_geq2, i2_prev))) =
+                    (row_of(first), row_of(second))
+                else {
+                    continue;
+                };
+                // k = M / (L * geq) is the coupling in the same units as the
+                // branch current: M/dt for backward Euler, 2M/dt for
+                // trapezoidal, because that inductor's own diag is scaled the
+                // same way.
+                let k1 = sign * henrys_m / l_geq1;
+                let k2 = sign * henrys_m / l_geq2;
+                am[r1][r2] -= k1;
+                z[r1] -= k1 * i2_prev;
+                am[r2][r1] -= k2;
+                z[r2] -= k2 * i1_prev;
             }
         }
 
@@ -895,6 +1013,24 @@ impl Circuit {
                     if let Some(j) = self.idx(nb) { am[j][r].0 -= 1.0; am[r][j].0 -= 1.0; }
                     am[r][r] = (0.0, -omega * henrys);
                 }
+                Element::Mutual {
+                    first,
+                    second,
+                    henrys_m,
+                    reverse_dot,
+                } => {
+                    // v1 = jw L1 i1 + jw M i2, so each inductor's own branch row
+                    // gains an off-diagonal jw M at the other branch's column.
+                    // The sign is the dot convention: the reference direction
+                    // enters node `a`, so the coupling is positive when both
+                    // `a` nodes are dotted.
+                    let r1 = brow(first, &branches, nn);
+                    let r2 = brow(second, &branches, nn);
+                    let sign = if reverse_dot { -1.0 } else { 1.0 };
+                    let jw_m = (0.0, -sign * omega * henrys_m);
+                    am[r1][r2] = (am[r1][r2].0 + jw_m.0, am[r1][r2].1 + jw_m.1);
+                    am[r2][r1] = (am[r2][r1].0 + jw_m.0, am[r2][r1].1 + jw_m.1);
+                }
                 Element::VoltageSource { a: na, b: nb, ac_v, .. } => {
                     let r = brow(ei, &branches, nn);
                     if let Some(i) = self.idx(na) { am[i][r].0 += 1.0; am[r][i].0 += 1.0; }
@@ -1048,8 +1184,15 @@ impl PartialEq for Event { fn eq(&self, o: &Self) -> bool { self.time == o.time 
 impl Eq for Event {}
 impl PartialOrd for Event { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
 impl Ord for Event {
+    /// Total order on `(time desc, seq desc)`.
+    ///
+    /// `total_cmp` rather than `partial_cmp(..).unwrap_or(Equal)`: a heap's
+    /// ordering must be total, and a NaN time compared equal to every other time
+    /// breaks the invariant, so events could pop out of order. `DigitalCircuit::validate`
+    /// refuses a non-finite delay, so a NaN cannot get here from a validated
+    /// circuit; the order still does not depend on it.
     fn cmp(&self, o: &Self) -> Ordering {
-        o.time.partial_cmp(&self.time).unwrap_or(Ordering::Equal).then(o.seq.cmp(&self.seq))
+        o.time.total_cmp(&self.time).then(o.seq.cmp(&self.seq))
     }
 }
 
@@ -1179,7 +1322,7 @@ impl DigitalCircuit {
                 // Account for already-pending event for this output.
                 let scheduled = self.pending.iter()
                     .filter(|e| e.signal == g.output)
-                    .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal))
+                    .max_by(|a, b| a.time.total_cmp(&b.time))
                     .map(|e| e.value);
                 let effective = scheduled.unwrap_or_else(|| self.level(&g.output));
                 if want != effective {
@@ -1613,7 +1756,12 @@ mod tests {
         let c = rc_circuit();
         let tau = 1000.0 * 1e-6;
         let (times, sols) = c.run_transient(5.0 * tau, tau / 50.0, Integration::Trapezoidal).unwrap();
-        let idx = times.iter().position(|&t| (t - tau).abs() < 1e-12).unwrap_or(50);
+        // The sample at tau must exist: silently checking sample 50 would let a
+        // wrong time base pass.
+        let idx = times
+            .iter()
+            .position(|&t| (t - tau).abs() < 1e-12)
+            .expect("the transient must contain a sample at tau");
         let v = c.node_voltage(&sols[idx], 2);
         let expect = 5.0 * (1.0 - (-1.0_f64).exp());
         assert!((v - expect).abs() / expect < 0.03, "v(tau)={v} expect {expect}");
@@ -1626,7 +1774,10 @@ mod tests {
         let c = rc_circuit();
         let tau = 1e-3;
         let (times, sols) = c.run_transient(5.0 * tau, tau / 100.0, Integration::BackwardEuler).unwrap();
-        let idx = times.iter().position(|&t| (t - tau).abs() < 1e-12).unwrap_or(100);
+        let idx = times
+            .iter()
+            .position(|&t| (t - tau).abs() < 1e-12)
+            .expect("the transient must contain a sample at tau");
         let v = c.node_voltage(&sols[idx], 2);
         let expect = 5.0 * (1.0 - (-1.0_f64).exp());
         assert!((v - expect).abs() / expect < 0.03, "BE v(tau)={v} expect {expect}");
@@ -2254,6 +2405,160 @@ mod tests {
         amp.add(Element::Resistor { a: 2, b: 1, ohms: 1000.0 });
   amp.validate_elements().expect("a sane op-amp is valid");
 }
+
+    /// Mutual inductance: the turns ratio is measurable from the open-circuit
+    /// secondary voltage, and the loaded input impedance matches the
+    /// transformer's own T-model. Before the `Mutual` stamp the second winding
+    /// was an unrelated inductor, so both numbers were wrong.
+    #[test]
+    fn coupled_inductors_give_the_turns_ratio_and_the_reflected_impedance() {
+        // (re, im) helpers: the AC solution is complex and there is no complex
+        // type in this crate.
+        fn add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            (a.0 + b.0, a.1 + b.1)
+        }
+        fn mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+        }
+        fn div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            let d = b.0 * b.0 + b.1 * b.1;
+            ((a.0 * b.0 + a.1 * b.1) / d, (a.1 * b.0 - a.0 * b.1) / d)
+        }
+
+        for turns in [1.0_f64, 2.0] {
+            let l1 = 1.0e-2;
+            let l2 = l1 * turns * turns;
+            // A real coupling: k just below 1, so |M| < sqrt(L1 L2) holds.
+            let k = 0.9999;
+            let m = k * (l1 * l2).sqrt();
+            let freq = 1.0e3;
+            let omega = std::f64::consts::TAU * freq;
+
+            // Loaded secondary: the input impedance must match the T-model
+            //   Zin = jw(L1 - M) + (jwM) || (j.w(L2 - M) + R),
+            // and the secondary voltage must follow from that same model.
+            let r_load = 50.0;
+            // A series resistance is not decoration: a voltage source directly
+            // across an inductor is a short at DC and the operating point is
+            // singular, which is a property of the circuit and not of the
+            // coupling.
+            let r_series = 1.0;
+            let mut loaded = Circuit::new(4);
+            loaded.add(Element::VoltageSource {
+                a: 3,
+                b: GND,
+                dc_v: 0.0,
+                wave: SourceWave::Dc,
+                ac_v: 1.0,
+            });
+            loaded.add(Element::Resistor {
+                a: 3,
+                b: 1,
+                ohms: r_series,
+            });
+            loaded.add(Element::Inductor { a: 1, b: GND, henrys: l1 });
+            loaded.add(Element::Inductor { a: 2, b: GND, henrys: l2 });
+            loaded.add(Element::Mutual {
+                first: 2,
+                second: 3,
+                henrys_m: m,
+                reverse_dot: false,
+            });
+            loaded.add(Element::Resistor {
+                a: 2,
+                b: GND,
+                ohms: r_load,
+            });
+            let sols = loaded.ac_sweep(&[freq]).unwrap();
+            let x = &sols[0];
+            // The sweep returns node voltages (ground omitted): v1 = x[0],
+            // v2 = x[1], source node = x[2]. The input current is the drop across
+            // the series resistor, so the coupling is measured, not assumed.
+            let v1 = x[0];
+            let v2_measured = x[1];
+            let v3 = x[2];
+            let i_in = div(add(v3, (-v1.0, -v1.1)), (r_series, 0.0));
+            let v_in = (1.0, 0.0);
+            let z_total = div(v_in, i_in);
+            let z_in = add(z_total, (-r_series, 0.0));
+
+            let jw = (0.0, omega);
+            let z_m = mul(jw, (m, 0.0));
+            let z1 = mul(jw, (l1 - m, 0.0));
+            let z2 = mul(jw, (l2 - m, 0.0));
+            let branch = add(z2, (r_load, 0.0));
+            let parallel = div(mul(z_m, branch), add(z_m, branch));
+            let expected = add(z1, parallel);
+            // Secondary voltage from the same model: the coupled source feeds a
+            // divider between j.w(L2 - M) and the load.
+            let i1 = div((1.0, 0.0), add((r_series, 0.0), expected));
+            // Current division: the coupled source feeds the parallel pair of
+            // the magnetising branch and the secondary branch.
+            let i2 = div(mul(i1, z_m), add(z_m, branch));
+            let v2_expected = mul(i2, (r_load, 0.0));
+            let v2_err = ((v2_measured.0 - v2_expected.0).powi(2)
+                + (v2_measured.1 - v2_expected.1).powi(2))
+                .sqrt()
+                / (v2_expected.0 * v2_expected.0 + v2_expected.1 * v2_expected.1).sqrt();
+            println!(
+                "mutual: turns {turns}: secondary voltage {:.4} vs model {:.4} ({:.4}%)",
+                (v2_measured.0 * v2_measured.0 + v2_measured.1 * v2_measured.1).sqrt(),
+                (v2_expected.0 * v2_expected.0 + v2_expected.1 * v2_expected.1).sqrt(),
+                100.0 * v2_err
+            );
+            assert!(
+                v2_err < 0.01,
+                "turns {turns}: secondary voltage is {v2_err:.4} from the model"
+            );
+            let err = ((z_in.0 - expected.0).powi(2) + (z_in.1 - expected.1).powi(2)).sqrt()
+                / (expected.0 * expected.0 + expected.1 * expected.1).sqrt();
+            println!(
+                "mutual: turns {turns}: Zin {:.4}{:+.4}j, T-model {:.4}{:+.4}j, error \
+                 {:.4}%",
+                z_in.0,
+                z_in.1,
+                expected.0,
+                expected.1,
+                100.0 * err
+            );
+            assert!(
+                err < 0.01,
+                "turns {turns}: input impedance is {err:.4} from the T-model"
+            );
+        }
+    }
+
+    /// A coupling above the geometric mean is not a passive network.
+    #[test]
+    fn a_coupling_past_the_geometric_mean_is_refused_by_name() {
+        let mut c = Circuit::new(3);
+        c.add(Element::Inductor { a: 1, b: GND, henrys: 1.0e-3 });
+        c.add(Element::Inductor { a: 2, b: GND, henrys: 4.0e-3 });
+        c.add(Element::Mutual {
+            first: 0,
+            second: 1,
+            henrys_m: 2.5e-3, // sqrt(1e-3 * 4e-3) = 2e-3
+            reverse_dot: false,
+        });
+        let err = c.validate_elements().unwrap_err().to_string();
+        assert!(
+            err.contains("mutual.henrys_m") && err.contains("passive"),
+            "error was: {err}"
+        );
+
+        // A coupling that names something other than an inductor is refused too.
+        let mut bad = Circuit::new(3);
+        bad.add(Element::Resistor { a: 1, b: GND, ohms: 10.0 });
+        bad.add(Element::Inductor { a: 2, b: GND, henrys: 1.0e-3 });
+        bad.add(Element::Mutual {
+            first: 0,
+            second: 1,
+            henrys_m: 1.0e-4,
+            reverse_dot: false,
+        });
+        let err = bad.validate_elements().unwrap_err().to_string();
+        assert!(err.contains("not an Inductor"), "error was: {err}");
+    }
 
     /// A negative sweep frequency used to be swept as `|f|` with no warning.
     #[test]
