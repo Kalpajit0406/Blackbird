@@ -16,6 +16,7 @@ pub mod preferences;
 pub mod project;
 pub mod reference_data;
 pub mod scene;
+pub mod solar;
 pub mod suspension;
 pub mod verify_groups;
 pub mod wind;
@@ -45,8 +46,9 @@ pub use reference_data::{
 pub use scene::{sha256_hex, AirfoilSource};
 pub use scene::{
     CaseScene, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup, MeshSizeField,
-    MeshSpec, OperatingPoint, PropellerParams, RansModelChoice, RansParams, RunReceipt,
-    SceneError, SolverChoice, UnsteadyParams, WingConfig,
+    LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry, RansModelChoice,
+    RansParams, RunReceipt,
+    SceneError, SolverChoice, TerrainSpec, UnsteadyParams, WingConfig,
 };
 pub use verify_groups::VerifyGroup;
 pub use wind::{ShearLaw, Spectrum, WindConfig, WindField};
