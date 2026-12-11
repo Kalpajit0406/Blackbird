@@ -377,7 +377,7 @@ pub fn solve_cg_jacobi_warm(
             z[i] = inv_diag[i] * r[i];
         }
         let rz_new: f64 = r.iter().zip(z.iter()).map(|(ri, zi)| ri * zi).sum();
-        let beta = rz_new / rz_old.max(1e-30);
+        let beta = rz_new / rz_old.max(1e-30); // floor: CG beta at an exactly-converged residual; rz_old == 0 ends the iteration
         for i in 0..n {
             p[i] = z[i] + beta * p[i];
         }
