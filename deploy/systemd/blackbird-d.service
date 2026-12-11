@@ -2,12 +2,23 @@
 Description=Blackbird Headless Physics Simulation Daemon
 After=network-online.target
 
+# Install (the ExecStart below must be the path the build produces):
+#   cargo build --release -p blackbird-daemon
+#   install -Dm755 target/release/blackbird-d ~/.local/bin/blackbird-d
+#   install -Dm644 deploy/systemd/blackbird-d.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now blackbird-d
+#
+# Without the --listen flag the daemon speaks JSON-RPC on stdio, which a user
+# service has no client for; the unit therefore starts the HTTP transport on the
+# daemon's own default address (127.0.0.1:7840).
+
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/blackbird-d
+ExecStart=%h/.local/bin/blackbird-d --listen 127.0.0.1:7840
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info
+WorkingDirectory=%h
 
 [Install]
 WantedBy=default.target
