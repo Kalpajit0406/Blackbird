@@ -35,8 +35,8 @@ use blackbird_ui::gizmo::{
     projected_axis_ends,
 };
 use blackbird_ui::mesh_field::{
-    ColorMap, DisplaySnapshot, PickHit, ScalarRange, build_display_snapshot, build_live_snapshot,
-    build_triangle_mesh_snapshot, pick_mesh,
+    ColorMap, DisplaySnapshot, PickHit, PickQuantity, ScalarRange, build_display_snapshot,
+    build_live_snapshot, build_triangle_mesh_snapshot, pick_mesh,
 };
 use blackbird_ui::measures::{MeasuredValue, rel_err};
 use blackbird_ui::run_file::{
@@ -45,7 +45,7 @@ use blackbird_ui::run_file::{
 };
 use blackbird_ui::viewport::{ViewportCallback, ViewportRenderResources};
 use eframe::egui;
-use egui_plot::{Line, Plot, PlotPoints};
+
 
 /// One row of the Named Selections panel (F12): the display fields
 /// for a scene's named selection. Pure data, no egui: the panel
@@ -101,6 +101,17 @@ fn named_selection_rows(scene: &CaseScene) -> Vec<NamedSelectionRow> {
 /// Text the Named Selections panel shows when the loaded scene has
 /// no selections (no empty table, no fake rows).
 const SELECTIONS_EMPTY_TEXT: &str = "No named selections in this scene.";
+
+/// Readout text for a picked point. A pressure coefficient also reports the
+/// local speed ratio through Bernoulli; a generic scalar reports only itself.
+fn pick_readout(hit: &PickHit) -> String {
+    match (hit.quantity, hit.speed_ratio) {
+        (PickQuantity::PressureCoefficient, Some(ratio)) => {
+            format!("Pick Cp = {:.3} | |V|/Vinf = {:.3}", hit.value, ratio)
+        }
+        _ => format!("Pick = {:.4}", hit.value),
+    }
+}
 
 /// Project colormap string for a UI `ColorMap`.
 fn colormap_to_project_str(colormap: ColorMap) -> &'static str {
@@ -1637,8 +1648,15 @@ impl BlackbirdApp {
                 }
             }
             LiveSimMode::UvlmWing => {
-                let stepper = UvlmWingStepper::new(6.0, 1.0, 10, 4, self.live_aoa_deg, 20.0, 0.02);
-                self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
+                match UvlmWingStepper::new(6.0, 1.0, 10, 4, self.live_aoa_deg, 20.0, 0.02) {
+                    Ok(stepper) => {
+                        self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
+                    }
+                    Err(e) => {
+                        self.logs.push(format!("Failed to start live UVLM wing: {e}"));
+                        self.live_running = false;
+                    }
+                }
             }
             LiveSimMode::NewmarkCantilever => {
                 match NewmarkCantileverStepper::new(
@@ -2144,16 +2162,20 @@ impl eframe::App for BlackbirdApp {
                     }
                 }
                 if !self.live_monitors.is_empty() {
-                    let pts: PlotPoints = self
+                    let pts: Vec<(f64, f64)> = self
                         .live_monitors
                         .iter()
-                        .map(|m| [m.sim_time_s, m.primary_metric])
+                        .map(|m| (m.sim_time_s, m.primary_metric))
                         .collect();
-                    Plot::new("live_monitor_plot")
-                        .height(105.0)
-                        .show(ui, |plot_ui| {
-                            plot_ui.line(Line::new("primary", pts));
-                        });
+                    blackbird_ui::styled_plot::styled_line_plot(
+                        ui,
+                        "live_monitor_plot",
+                        "primary metric",
+                        &pts,
+                        "sim time (s)",
+                        "primary metric",
+                        &blackbird_ui::styled_plot::StyledPlotConfig { height: 105.0, ..Default::default() },
+                    );
                     ui.label("Live trace (primary metric vs sim time). No reference — live values are not gated.");
                 }
             }
@@ -2268,7 +2290,7 @@ impl eframe::App for BlackbirdApp {
             ui.label(format!("Frame: {:.1} ms (scale {:.2}x)", self.last_frame_ms, self.render_scale));
             if let Some(hit) = &self.hover_hit {
                 ui.separator();
-                ui.label(format!("Pick Cp = {:.3} | |V|/Vinf = {:.3}", hit.cp, hit.speed));
+                ui.label(pick_readout(hit));
             }
         });
 
@@ -2278,11 +2300,17 @@ impl eframe::App for BlackbirdApp {
                 if self.show_contour {
                     match &self.run {
                         Some(run) if !run.cp_surface.is_empty() => {
-                            let pts: PlotPoints<'_> =
-                                run.cp_surface.iter().map(|p| [p.x, p.cp]).collect();
-                            Plot::new("cp_plot").height(135.0).show(&mut cols[0], |plot_ui| {
-                                plot_ui.line(Line::new("Cp", pts));
-                            });
+                            let pts: Vec<(f64, f64)> =
+                                run.cp_surface.iter().map(|p| (p.x, p.cp)).collect();
+                            blackbird_ui::styled_plot::styled_line_plot(
+                                &mut cols[0],
+                                "cp_plot",
+                                "Cp",
+                                &pts,
+                                "x (m)",
+                                "Cp (-)",
+                                &blackbird_ui::styled_plot::StyledPlotConfig { height: 135.0, ..Default::default() },
+                            );
                             // No Cp reference curve exists in any stored
                             // table (they hold Cl/Cd points only), so no
                             // reference curve is drawn here; Cl/Cd are
@@ -2497,7 +2525,7 @@ impl eframe::App for BlackbirdApp {
                     egui::PopupAnchor::Pointer,
                 )
                 .show(|ui| {
-                    ui.label(format!("Cp = {:.3}\n|V|/Vinf = {:.3}", hit.cp, hit.speed));
+                    ui.label(pick_readout(hit));
                 });
             }
         });
