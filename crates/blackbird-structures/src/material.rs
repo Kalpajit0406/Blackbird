@@ -35,6 +35,11 @@ pub enum MaterialError {
         property: &'static str,
         reason: String,
     },
+    #[error("cannot build a stress-strain curve: '{field}': {message}")]
+    ConstitutiveFit {
+        field: &'static str,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -55,6 +60,13 @@ pub struct OrthotropicElastic {
 pub struct IsotropicStrength {
     pub yield_pa: f64,
     pub ultimate_pa: f64,
+    /// Engineering strain at fracture as a fraction (`0.11` = 11% elongation).
+    ///
+    /// Optional because not every catalogue entry records it. When absent, no
+    /// stress-strain curve is drawn past the ultimate point: the curve stops
+    /// there rather than inventing a fracture strain.
+    #[serde(default)]
+    pub elongation: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -178,33 +190,126 @@ impl MaterialRecord {
     }
 
     pub fn require_strength(&self) -> Result<IsotropicStrength, MaterialError> {
-        self.strength.ok_or_else(|| MaterialError::MissingProperty {
+        let st = self.strength.ok_or_else(|| MaterialError::MissingProperty {
             name: self.name.clone(),
             property: "strength",
-        })
+        })?;
+        for (field, v) in [
+            ("yield_pa", st.yield_pa),
+            ("ultimate_pa", st.ultimate_pa),
+        ] {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "strength",
+                    reason: format!("{field} must be finite and positive, got {v}"),
+                });
+            }
+        }
+        Ok(st)
     }
 
     pub fn require_thermal(&self) -> Result<ThermalProperties, MaterialError> {
-        self.thermal.ok_or_else(|| MaterialError::MissingProperty {
+        let th = self.thermal.ok_or_else(|| MaterialError::MissingProperty {
             name: self.name.clone(),
             property: "thermal",
-        })
+        })?;
+        // A negative CTE is physical (some directions in composites, some
+        // ceramics), so `alpha_per_k` only has to be finite.
+        if !th.alpha_per_k.is_finite() {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "thermal",
+                reason: format!("alpha_per_k must be finite, got {}", th.alpha_per_k),
+            });
+        }
+        for (field, v) in [
+            ("k_w_mk", th.k_w_mk),
+            ("cp_j_kgk", th.cp_j_kgk),
+        ] {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "thermal",
+                    reason: format!(
+                        "{field} must be finite and positive (the solver divides by it), got {v}"
+                    ),
+                });
+            }
+        }
+        Ok(th)
     }
 
     pub fn require_orthotropic_elastic(&self) -> Result<OrthotropicElastic, MaterialError> {
-        self.orthotropic_elastic
+        let el = self
+            .orthotropic_elastic
             .ok_or_else(|| MaterialError::MissingProperty {
                 name: self.name.clone(),
                 property: "orthotropic_elastic",
-            })
+            })?;
+        // CLT builds `Q` from these numbers, so a zero or negative modulus is
+        // not a small error: `reduced_q` divides by `1 - nu12 nu21` and the
+        // whole laminate comes out with the wrong stiffness.
+        for (field, v) in [
+            ("e1_pa", el.e1_pa),
+            ("e2_pa", el.e2_pa),
+            ("g12_pa", el.g12_pa),
+        ] {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "orthotropic_elastic",
+                    reason: format!("{field} must be finite and positive, got {v}"),
+                });
+            }
+        }
+        if !el.nu12.is_finite() || el.nu12.abs() >= 1.0 {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "orthotropic_elastic",
+                reason: format!("nu12 must be finite and |nu12| < 1, got {}", el.nu12),
+            });
+        }
+        let nu21 = el.nu12 * el.e2_pa / el.e1_pa;
+        if el.nu12 * nu21 >= 1.0 {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "orthotropic_elastic",
+                reason: format!(
+                    "nu12*nu21 = {:.6} must be < 1 (a symmetric stiffness needs \
+                     nu12^2 * e2/e1 < 1)",
+                    el.nu12 * nu21
+                ),
+            });
+        }
+        Ok(el)
     }
 
     pub fn require_orthotropic_strength(&self) -> Result<OrthotropicStrength, MaterialError> {
-        self.orthotropic_strength
+        let st = self
+            .orthotropic_strength
             .ok_or_else(|| MaterialError::MissingProperty {
                 name: self.name.clone(),
                 property: "orthotropic_strength",
-            })
+            })?;
+        for (field, v) in [
+            ("xt_pa", st.xt_pa),
+            ("xc_pa", st.xc_pa),
+            ("yt_pa", st.yt_pa),
+            ("yc_pa", st.yc_pa),
+            ("s12_pa", st.s12_pa),
+        ] {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "orthotropic_strength",
+                    reason: format!(
+                        "{field} must be finite and positive (failure indices divide by it), got {v}"
+                    ),
+                });
+            }
+        }
+        Ok(st)
     }
 
     pub fn require_sn_curve(&self) -> Result<&[SnPoint], MaterialError> {
@@ -221,6 +326,44 @@ impl MaterialRecord {
                 property: "sn_curve",
                 reason: "must contain at least one point".to_string(),
             });
+        }
+        for (i, p) in pts.iter().enumerate() {
+            if !p.cycles.is_finite() || p.cycles <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "sn_curve",
+                    reason: format!(
+                        "point {i} cycles must be finite and positive, got {}",
+                        p.cycles
+                    ),
+                });
+            }
+            if !p.stress_amplitude_pa.is_finite() || p.stress_amplitude_pa <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "sn_curve",
+                    reason: format!(
+                        "point {i} stress_amplitude_pa must be finite and positive, got {}",
+                        p.stress_amplitude_pa
+                    ),
+                });
+            }
+        }
+        // Interpolation walks the curve in file order; a decreasing `cycles`
+        // column would silently pick the wrong bracket.
+        for (i, w) in pts.windows(2).enumerate() {
+            if w[1].cycles <= w[0].cycles {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "sn_curve",
+                    reason: format!(
+                        "point {} cycles ({}) must exceed point {i} cycles ({})",
+                        i + 1,
+                        w[1].cycles,
+                        w[0].cycles
+                    ),
+                });
+            }
         }
         Ok(pts)
     }
@@ -245,15 +388,27 @@ pub fn load_material(name: &str, materials_dir: Option<&Path>) -> Result<Materia
     }
 
     if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut first_unreadable: Option<MaterialError> = None;
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(rec) = MaterialRecord::load_from_file(&p) {
-                    if normalize_key(&rec.name) == target_key {
-                        return Ok(rec);
+                match MaterialRecord::load_from_file(&p) {
+                    Ok(rec) => {
+                        if normalize_key(&rec.name) == target_key {
+                            return Ok(rec);
+                        }
+                    }
+                    // A broken file that might hold this material must not be
+                    // reported as "unknown material": that names the wrong
+                    // problem and the wrong fix.
+                    Err(e) => {
+                        first_unreadable.get_or_insert(e);
                     }
                 }
             }
+        }
+        if let Some(e) = first_unreadable {
+            return Err(e);
         }
     }
 
@@ -386,6 +541,68 @@ mod tests {
                 assert_eq!(property, "appearance")
             }
             other => panic!("expected InvalidProperty for appearance, got {other:?}"),
+        }
+    }
+
+    fn inline(extra: &str) -> MaterialRecord {
+        let raw = format!(
+            r#"{{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,{extra}}}"#
+        );
+        MaterialRecord::from_json_str(&raw, "inline").expect("inline record must parse")
+    }
+
+    /// Every property block that a solver consumes is checked where it is
+    /// handed out. A zero modulus, zero strength or zero conductivity is not
+    /// small: the consumers divide by these numbers.
+    #[test]
+    fn rejects_non_physical_property_blocks() {
+        let rec = inline(r#""orthotropic_elastic":{"e1_pa":0.0,"e2_pa":1e10,"g12_pa":1e9,"nu12":0.3}"#);
+        assert!(rec.require_orthotropic_elastic().is_err(), "E1 = 0 must be refused");
+
+        let rec = inline(r#""orthotropic_elastic":{"e1_pa":1e10,"e2_pa":1e10,"g12_pa":1e9,"nu12":1.0}"#);
+        let err = rec.require_orthotropic_elastic().unwrap_err();
+        assert!(err.to_string().contains("nu12"), "unexpected: {err}");
+
+        let rec = inline(
+            r#""orthotropic_strength":{"xt_pa":1e9,"xc_pa":1e9,"yt_pa":0.0,"yc_pa":1e8,"s12_pa":1e8}"#,
+        );
+        assert!(rec.require_orthotropic_strength().is_err());
+
+        let rec = inline(r#""thermal":{"alpha_per_k":1e-5,"k_w_mk":0.0,"cp_j_kgk":900.0}"#);
+        assert!(rec.require_thermal().is_err());
+
+        let rec = inline(r#""strength":{"yield_pa":0.0,"ultimate_pa":1e9}"#);
+        assert!(rec.require_strength().is_err());
+
+        let rec = inline(
+            r#""sn_curve":[{"cycles":1e5,"stress_amplitude_pa":1.0e8},{"cycles":1e4,"stress_amplitude_pa":1.5e8}]"#,
+        );
+        let err = rec.require_sn_curve().unwrap_err();
+        assert!(err.to_string().contains("cycles"), "unexpected: {err}");
+    }
+
+    /// The shipped database must pass the same checks it is served through.
+    #[test]
+    fn baseline_materials_pass_their_own_property_checks() {
+        for mat in list_materials(Some(&workspace_materials_dir())).expect("baseline materials") {
+            if mat.elastic.is_some() {
+                mat.require_isotropic_elastic().expect("elastic block");
+            }
+            if mat.orthotropic_elastic.is_some() {
+                mat.require_orthotropic_elastic().expect("orthotropic elastic block");
+            }
+            if mat.strength.is_some() {
+                mat.require_strength().expect("strength block");
+            }
+            if mat.orthotropic_strength.is_some() {
+                mat.require_orthotropic_strength().expect("orthotropic strength block");
+            }
+            if mat.thermal.is_some() {
+                mat.require_thermal().expect("thermal block");
+            }
+            if mat.sn_curve.is_some() {
+                mat.require_sn_curve().expect("S-N curve");
+            }
         }
     }
 }
