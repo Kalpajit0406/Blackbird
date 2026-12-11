@@ -20,7 +20,15 @@ pub struct CoupledRunResult {
     pub particle_vel_final: [f64; 3],
     pub particle_impulse_final: [f64; 3],
     pub fluid_impulse_injected: [f64; 3],
-    pub momentum_residual: f64,
+    /// Change in the lattice's own momentum, summed over fluid cells, between
+    /// the first block boundary and the final state. This is the measured
+    /// response to the injected impulse plus whatever the boundaries and the
+    /// driving body force did over the run.
+    pub fluid_momentum_change_lbm: [f64; 3],
+    /// `|injected - sum(block average * block)|` for the host-side coupling.
+    /// An arithmetic identity on the block averaging, not a fluid momentum
+    /// balance: it can only catch a bookkeeping slip, never a physics error.
+    pub block_impulse_accounting_residual: f64,
     pub max_speed: f64,
     pub finite: bool,
 }
@@ -58,7 +66,7 @@ pub fn run_blocked_coupled_case(
 
     // Particle at the domain centre cell.
     let (px, py, pz) = (8u32, 6u32, 2u32);
-    let cell_idx = (pz * nx * ny + py * nx + px) as u32;
+    let cell_idx = pz * nx * ny + py * nx + px;
     let mut particle = CoupledParticle::new([px as f64, py as f64, pz as f64], 1.5, 1.0);
     let nu_lbm = (1.0 / case.omega - 0.5) / 3.0;
 
@@ -137,8 +145,7 @@ pub fn run_blocked_coupled_case(
     });
 
     let make_uni = |parity: u32, force: [f32; 3], on: u32| {
-        let p = crate::lbm::make_params_for_coupled(&case, parity, cell_idx, force, on);
-        p
+        crate::lbm::make_params_for_coupled(&case, parity, cell_idx, force, on)
     };
     let mk_bg = |u: &wgpu::Buffer| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -196,7 +203,7 @@ pub fn run_blocked_coupled_case(
                 let _ = tx.send(r);
             });
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            let _ = rx.recv().expect("map callback").expect("map read");
+            rx.recv().expect("map callback").expect("map read");
             let view = slice.get_mapped_range().expect("mapped range");
             let out: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
             drop(view);
@@ -241,8 +248,24 @@ pub fn run_blocked_coupled_case(
     let mut step_global: u32 = 0;
     let mut ux_start = 0.0_f64;
     let mut fluid_impulse_injected = [0.0_f64; 3];
+    let mut momentum_first: Option<[f64; 3]> = None;
     let mut max_speed = 0.0_f64;
     let mut finite = true;
+
+    // Lattice momentum summed over non-solid cells, in lattice units.
+    let fluid_momentum = |f: &[f32], odd: bool| -> [f64; 3] {
+        let mut m = [0.0_f64; 3];
+        for idx in 0..n_cells as usize {
+            if case.flags[idx] == 1 || case.flags[idx] == 2 {
+                continue;
+            }
+            let (rho, u) = moments_at(f, idx, odd);
+            for i in 0..3 {
+                m[i] += rho * u[i];
+            }
+        }
+        m
+    };
 
     while step_global < case_steps {
         let block = block_steps.min(case_steps - step_global);
@@ -256,6 +279,7 @@ pub fn run_blocked_coupled_case(
             let (_rho, u) = moments_at(&f, cell_idx as usize, odd);
             if step_global == block_steps {
                 ux_start = u[0];
+                momentum_first = Some(fluid_momentum(&f, odd));
             }
             u
         };
@@ -322,11 +346,21 @@ pub fn run_blocked_coupled_case(
         max_speed = max_speed.max(sp);
     }
 
-    // Momentum balance: injected fluid impulse vs booked fluid impulse.
-    // In the coupled run both track the same reaction; residual is their gap.
+    // Host-side coupling accounting: what the block-average scheme injected
+    // versus what the particle booked. Same quantity, so this only catches a
+    // bookkeeping slip; the measured fluid response is `fluid_momentum_change`.
     let residual = (0..3)
         .map(|i| (fluid_impulse_injected[i] - particle.fluid_impulse[i]).abs())
         .fold(0.0_f64, f64::max);
+    let momentum_last = fluid_momentum(&f_final, odd_final);
+    let fluid_momentum_change_lbm = match momentum_first {
+        Some(first) => [
+            momentum_last[0] - first[0],
+            momentum_last[1] - first[1],
+            momentum_last[2] - first[2],
+        ],
+        None => [0.0; 3],
+    };
 
     Ok(CoupledRunResult {
         adapter_name,
@@ -336,7 +370,8 @@ pub fn run_blocked_coupled_case(
         particle_vel_final: particle.vel,
         particle_impulse_final: particle.particle_impulse,
         fluid_impulse_injected,
-        momentum_residual: residual,
+        fluid_momentum_change_lbm,
+        block_impulse_accounting_residual: residual,
         max_speed,
         finite: finite && particle.vel.iter().all(|v| v.is_finite()),
     })
