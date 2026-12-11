@@ -6,40 +6,42 @@ Project Blackbird embeds **Rune (`rune = "=0.14.2"`, `MIT OR Apache-2.0`)** as i
 
 Scripts use standard Rune syntax (Rust-like `fn`, `let`, `if/else`, `for`, `loop`, structs/objects `#{ ... }`, template strings `` `...` ``).
 - Entry point: `pub fn main() { ... }`.
-- **Blocked at admission check**: `std::fs`, `std::process`, `std::net`, environment variables, FFI, and raw GPU/WGSL buffers.
+- **Blocked at admission check**: `std::fs`, `std::process`, `std::net`, environment variables, FFI, and raw GPU/WGSL buffers. These modules simply do not exist in the Rune runtime Blackbird links, so referencing them is a compile error rather than a runtime guard.
+- **Raw stdout is blocked too**: the context is built with `Context::with_config(false)`, so `std::io::print`, `std::io::println` and `std::io::dbg` are not installed. stdout carries the JSON result only. Use `log::info` / `log::warn`, which are captured in `ScriptOutcome.logs`.
 
 ## 2. Exposed Module Reference
 
 | Module | Function | Description |
 |--------|----------|-------------|
-| `scene` | `scene::load(path)` | Loads & validates a project-relative `CaseScene` JSON (rejects `..` escapes). |
+| `scene` | `scene::load(path)` | Loads & validates a project-relative `CaseScene` JSON (rejects `..` escapes and symlinked escapes). |
 | `scene` | `scene::get(pointer)` | Reads a JSON-pointer field from the active scene. |
 | `scene` | `scene::set(pointer, value)` | Patches a JSON-pointer field, re-validates, logs journal entry, returns new `scene_hash`. |
 | `scene` | `scene::validate()` | Validates the active scene and ISA atmosphere; returns `{ valid, scene_hash, density_kg_m3 }`. |
-| `run` | `run::submit(scene)` | Enqueues a run through the daemon queue (1 GPU job at a time, VRAM governor enforced); returns `run_id`. |
+| `run` | `run::submit(scene)` | Runs the scene through `blackbird_solvers::run_scene` **synchronously in the script host** (preflight first, then one CPU solver); returns `run_id`. It does not use the daemon queue. |
 | `run` | `run::status(id)` | Returns `"completed"`, `"cancelled"`, or `"not_found"`. |
-| `run` | `run::results(id)` | Returns `{ receipt, results }` for a finished run. |
-| `run` | `run::cancel(id)` | Cancels a run by `run_id`. |
-| `sweep` | `sweep::polar(scene, aoa_start, aoa_end, step)` | Runs a parametric α-sweep and returns `{ airfoil, results_hash, cl_max, alpha_at_cl_max, cd_min, points }`. |
-| `data` | `data::weather(lat, lon, time_iso)` | Returns frozen weather provenance & surface state (never a live API call during solve). |
+| `run` | `run::results(id)` | Returns `{ receipt, results }` for a stored run; fails loudly if the run was cancelled. |
+| `run` | `run::cancel(id)` | Marks a run cancelled and **releases its results** (nothing is executing, so this is a discard, not an interrupt); returns `false` for an unknown id. |
+| `sweep` | `sweep::polar(scene, aoa_start, aoa_end, step)` | Runs a parametric α-sweep and returns `{ airfoil, results_hash, cl_max, alpha_at_cl_max, cd_min, points }`. Panel solver only, by design. |
+| `data` | `data::weather(lat, lon, time_iso)` | Returns a frozen weather record within 0.05° of the request, plus `requested_time_iso`. If none exists it tries one live Open-Meteo import and freezes it; if that fails the call errors naming the fix. No invented numbers. |
 | `log` | `log::info(msg)` / `log::warn(msg)` | Bridged into `tracing` and captured in `ScriptOutcome.logs`. |
 | `math` | `min`, `max`, `clamp`, `lerp`, `ln` | Minimal scalar math helpers for driver/profile expressions. |
 
 ## 3. Budgets, Timeouts, and Sandbox Limits
 
 Defaults in `ScriptConfig` (`DaemonConfig.scripts`):
-- `instruction_budget`: **`10,000,000`** VM instructions
-- `memory_limit_bytes`: **`16 MiB`** (`16 * 1024 * 1024` bytes)
-- `wall_clock_timeout_ms`: **`5,000 ms`**
-- `seed`: **`0`** (deterministic by default)
+- `instruction_budget`: **`10,000,000`** VM instructions, enforced by `rune::runtime::budget::with`.
+- `memory_limit_bytes`: **`16 MiB`** (`16 * 1024 * 1024` bytes), enforced twice: by `rune::alloc::limit::with` on the Rune heap, and by the host on the stored run results and captured logs (`ScriptHostState::stored_run_bytes`, a measured byte count).
+- `wall_clock_timeout_ms`: **`5,000 ms`**, enforced by `recv_timeout` on the worker result channel plus `check_deadline` inside every native function.
+- `seed`: **`0`** (deterministic by default).
 - `DaemonConfig.scripts.enabled`: **`true`** for local use (set `false` on multi-tenant network deployments).
 
 > [!WARNING]
 > **Honest Sandbox Limitation**
 > Rune's own untrusted-code sandbox is unfinished: limits hold only where the host VM budget and native functions cooperate. Blackbird enforces safety via:
-> 1. **Admission check** (`blackbird script check`): compiles against the vetted context without executing; unexposed modules (`std::fs`, `std::net`, `std::process`) fail at compile time.
-> 2. **Path-scoping**: `scene::load` rejects absolute paths and `..` escapes.
-> 3. **Instruction + wall-clock budgets**: VM runs on an isolated worker thread wrapped in `rune::runtime::budget::with(...)` and bounded by `recv_timeout` + deadline checks in native functions.
+> 1. **Admission check** (`blackbird script check`): compiles against the vetted context without executing; unexposed modules (`std::fs`, `std::net`, `std::process`, `std::io::print`) fail at compile time.
+> 2. **Path-scoping**: `scene::load` rejects absolute paths, `..` escapes, and paths whose canonical target lies outside the project root (symlink escape).
+> 3. **Instruction + memory + wall-clock budgets**: the VM runs on a worker thread wrapped in `rune::runtime::budget::with(...)` and `rune::alloc::limit::with(...)`, and the caller bounds the wait with `recv_timeout`.
+> 4. **Worker threads cannot be killed.** A Rust thread cannot be pre-empted: when the wall-clock timeout fires, `run_script` returns `ScriptError::Timeout` immediately, but the worker keeps running until its next VM budget check (bounded by `instruction_budget`) or until the native call it is inside returns. A long native solve therefore cannot be interrupted mid-call; the deadline is checked between calls. Tests cover both: `budget_infinite_loop_fails_and_host_stays_responsive` and `cancelled_run_releases_its_results`.
 
 ## 4. Examples (`scripts/examples/`)
 
