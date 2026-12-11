@@ -333,7 +333,7 @@ impl GroundMaterial {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContactResult {
     /// Normal force pushing the wheel/foot up [N] (>= 0).
     pub normal_n: f64,
