@@ -24,7 +24,28 @@ use serde::{Deserialize, Serialize};
 
 pub type NodeId = usize;
 pub const GND: NodeId = 0;
-const VT: f64 = 0.025852; // thermal voltage at ~300 K [V]
+const VT: f64 = 0.025852;
+/// Relative step of the numeric Jacobian used to linearise every nonlinear
+/// device, as a fraction of the perturbed node's own voltage.
+///
+/// The Jacobian is built by a one-sided difference of the terminal currents.
+/// The step used to be a fixed `1e-6` volts, which is a *different* relative
+/// step for every circuit: `1.6e-6` of a 0.6 V diode drop (fine) but `2.5e-9`
+/// of a 400 V transistor collector (a subtraction of two nearly equal numbers,
+/// where the difference is dominated by round-off in `exp`). Scaling by the
+/// node voltage keeps the step at the same significance everywhere, and it is
+/// still small against [`VT`], the scale on which these exponentials bend.
+const JACOBIAN_STEP_REL: f64 = 1.0e-6;
+
+/// Voltage below which the finite-difference step stops shrinking, in volts.
+///
+/// Every device in this module is exponential on the scale of [`VT`] (25.9 mV),
+/// so near zero volts the step must stay a fixed small *absolute* quantity
+/// rather than tend to zero with the voltage: `1e-6 V` is 4e-5 of `VT`, a
+/// one-sided step small enough to be a derivative and far above the round-off of
+/// a potential stored at order 1 V. This is a numerical scale for the
+/// difference, not a clamp on any device voltage.
+const JACOBIAN_VOLTAGE_SCALE_V: f64 = 1.0; // thermal voltage at ~300 K [V]
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum SourceWave {
@@ -762,10 +783,14 @@ impl Circuit {
             // Which nodes appear: distinct terminal nodes of the device.
             let mut nodes: Vec<NodeId> = Vec::new();
             for &(nd, _) in &base { if !nodes.contains(&nd) { nodes.push(nd); } }
-            let eps = 1e-6;
-            // Perturb each relevant node voltage, recompute currents.
+            // Perturb each relevant node voltage, recompute currents. The step is
+            // relative to that node's own voltage (see `JACOBIAN_STEP_REL`): a fixed
+            // microvolt is a good derivative on a 0.6 V junction and a
+            // round-off-dominated subtraction on a 400 V collector.
             let mut jac: std::collections::HashMap<(NodeId, NodeId), f64> = Default::default();
             for &pn in &nodes {
+                let eps =
+                    JACOBIAN_STEP_REL * self.v_of(x_guess, pn).abs().max(JACOBIAN_VOLTAGE_SCALE_V);
                 let mut xg = x_guess.to_vec();
                 if let Some(i) = self.idx(pn) { if i < xg.len() { xg[i] += eps; } }
                 let pert = self.device_currents(e, &xg);
@@ -1051,8 +1076,13 @@ impl Circuit {
                     let base = self.device_currents(e, xop);
                     let mut nodes: Vec<NodeId> = Vec::new();
                     for &(nd, _) in &base { if !nodes.contains(&nd) { nodes.push(nd); } }
-                    let eps = 1e-6;
                     for &pn in &nodes {
+                        // Same relative step as the Newton Jacobian: the AC
+                        // small-signal conductances are the derivative of the same
+                        // device currents at the same operating point, so they must
+                        // not be a different difference quotient.
+                        let eps = JACOBIAN_STEP_REL
+                            * self.v_of(xop, pn).abs().max(JACOBIAN_VOLTAGE_SCALE_V);
                         let mut xg = xop.to_vec();
                         if let Some(i) = self.idx(pn) { if i < xg.len() { xg[i] += eps; } }
                         let pert = self.device_currents(e, &xg);
