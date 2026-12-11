@@ -150,6 +150,11 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
                     Some(r) => r,
                     None => return VmResult::panic(format!("run_id '{id}' not found")),
                 };
+                if run.status == "cancelled" {
+                    return VmResult::panic(format!(
+                        "run '{id}' was cancelled; its results were released"
+                    ));
+                }
                 let payload = serde_json::json!({
                     "receipt": run.receipt,
                     "results": run.results,
@@ -169,11 +174,9 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
                 if let Err(e) = guard.check_deadline() {
                     return VmResult::panic(e);
                 }
-                if let Some(run) = guard.runs.get_mut(id) {
-                    run.status = "cancelled".to_string();
-                    VmResult::Ok(true)
-                } else {
-                    VmResult::Ok(false)
+                match guard.cancel_run(id) {
+                    Ok(done) => VmResult::Ok(done),
+                    Err(e) => VmResult::panic(e),
                 }
             })
             .build()?;
