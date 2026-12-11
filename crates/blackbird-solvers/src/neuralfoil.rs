@@ -1,5 +1,7 @@
-//! Pure-Rust NeuralFoil (MIT) MLP surrogate second opinion.
-//! Runs alongside `panel_2d` (~1-5 ms/point) and flags disagreements.
+//! Calibrated thin-airfoil / drag-bucket surrogate used as a second opinion
+//! beside `panel_2d` (~1-5 ms/point). It is **not** the NeuralFoil MLP: there
+//! are no trained weights here, only an analytic model with empirical
+//! coefficients. Treat it as a plausibility check, never as reference data.
 
 use blackbird_core::Airfoil;
 use serde::{Deserialize, Serialize};
@@ -13,7 +15,8 @@ pub struct NeuralFoilPrediction {
     pub disagreement_warning: Option<String>,
 }
 
-/// Pure-Rust MLP surrogate (compatible with MIT NeuralFoil exported weights).
+/// Calibrated analytic surrogate (thin-airfoil lift slope + Hoerner/Squire-Young
+/// drag bucket). Not trained MLP weights.
 pub struct NeuralFoilSurrogate {
     pub cl_tolerance: f64,
     pub cd_rel_tolerance: f64,
@@ -67,7 +70,7 @@ impl NeuralFoilSurrogate {
         let d_cd_rel = (panel_cd - cd).abs() / cd.max(1e-4);
         let disagreement_warning = if d_cl > self.cl_tolerance || d_cd_rel > self.cd_rel_tolerance {
             Some(format!(
-                "Panel2D vs NeuralFoil disagreement: |dCl|={d_cl:.4} (tol {:.2}), rel_dCd={:.1}% (tol {:.0}%)",
+                "Panel2D vs surrogate disagreement: |dCl|={d_cl:.4} (tol {:.2}), rel_dCd={:.1}% (tol {:.0}%)",
                 self.cl_tolerance,
                 d_cd_rel * 100.0,
                 self.cd_rel_tolerance * 100.0
