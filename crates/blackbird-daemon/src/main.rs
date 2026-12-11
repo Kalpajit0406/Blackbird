@@ -183,7 +183,26 @@ fn handle(queue: &PersistentJobQueue, method: &str, params: &Value) -> Result<Va
                 .ok_or_else(|| "params.scene is required".to_string())?;
             let scene: CaseScene = serde_json::from_value(scene_value.clone())
                 .map_err(|e| format!("params.scene is not a case scene: {e}"))?;
-            let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            // A `force` that is present but not a boolean is an error naming the
+            // key, not a silent `false`: `{"force": "true"}` used to submit
+            // without forcing and the caller was never told. Same contract as the
+            // MCP dispatcher's `count_arg` / `num_arg`.
+            let force = match params.get("force") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(format!(
+                        "params.force must be a boolean, got {}",
+                        match other {
+                            Value::String(_) => "a string",
+                            Value::Number(_) => "a number",
+                            Value::Array(_) => "an array",
+                            Value::Object(_) => "an object",
+                            _ => "a non-boolean",
+                        }
+                    ))
+                }
+            };
             let job_id = queue
                 .submit(scene, force)
                 .map_err(|e| e.to_string())?;
@@ -197,20 +216,22 @@ fn handle(queue: &PersistentJobQueue, method: &str, params: &Value) -> Result<Va
         "jobs.results" => {
             let id = job_id(params)?;
             let rec = queue.get(&id).map_err(|e| e.to_string())?;
-            Ok(match rec.results {
-                Some(results) => json!({ "status": format!("{:?}", rec.status).to_lowercase(), "results": results }),
-                None => json!({
-                    "status": format!("{:?}", rec.status).to_lowercase(),
-                    "results": Value::Null,
-                    "error": rec.error,
-                }),
-            })
+            // One shape whether or not the job finished, the same shape the REST
+            // endpoint gives.
+            Ok(json!({
+                "status": rec.status.as_str(),
+                "results": rec.results,
+                "error": rec.error,
+            }))
         }
         "jobs.cancel" => {
             let id = job_id(params)?;
             let cancelled = queue.cancel(&id).map_err(|e| e.to_string())?;
-            let status = queue.get(&id).map(|r| format!("{:?}", r.status)).unwrap_or_default();
-            Ok(json!({ "cancelled": cancelled, "status": status.to_lowercase() }))
+            // Re-reading the status must not swallow an error into an empty
+            // string: `cancel` succeeded, so the record exists and a failure here
+            // is a real fault worth reporting.
+            let status = queue.get(&id).map_err(|e| e.to_string())?.status;
+            Ok(json!({ "cancelled": cancelled, "status": status.as_str() }))
         }
         other => Err(format!(
             "unknown method '{other}'; the methods are health, jobs.submit, jobs.get, jobs.results, jobs.cancel"
@@ -221,6 +242,42 @@ fn handle(queue: &PersistentJobQueue, method: &str, params: &Value) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A present-but-wrong-type `force` is refused by name; the caller is never
+    /// silently given the default.
+    #[test]
+    fn a_force_that_is_not_a_boolean_is_refused_and_names_the_key() {
+        let dir = std::env::temp_dir().join("blackbird_d_force_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue = PersistentJobQueue::open(dir.join("jobs.json"), dir.clone()).unwrap();
+        let scene = json!({
+            "schema_version": "0.1.0",
+            "case_name": "force-arg",
+            "airfoil": { "kind": "naca4", "code": "0012" },
+            "operating_point": { "angle_of_attack_deg": 2.0, "reynolds_number": 500000.0 }
+        });
+        for bad in [json!("true"), json!(1), json!([true]), json!({})] {
+            let params = json!({ "scene": scene, "force": bad });
+            let err = match handle(&queue, "jobs.submit", &params) {
+                Err(e) => e,
+                Ok(v) => panic!("force {bad} was accepted: {v}"),
+            };
+            assert!(err.contains("params.force"), "{err}");
+            assert!(err.contains("boolean"), "{err}");
+        }
+        // Absent and null both mean "not forced", and both submit.
+        for params in [
+            json!({ "scene": scene }),
+            json!({ "scene": scene, "force": Value::Null }),
+        ] {
+            let ok = handle(&queue, "jobs.submit", &params).expect("a missing force is fine");
+            assert!(
+                ok["job_id"].as_str().is_some_and(|s| s.starts_with("job-")),
+                "{ok}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_health_method_lists_the_protocol_it_speaks() {
