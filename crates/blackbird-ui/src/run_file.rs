@@ -273,7 +273,14 @@ pub fn scene_lines(run: &SavedRun, matched: Option<&CaseScene>) -> Vec<String> {
 }
 
 fn short_hash(s: &str) -> String {
-    if s.len() > 12 { s[..12].to_string() } else { s.to_string() }
+    // Character-based, not byte-based: a receipt field with a multi-byte
+    // character must not panic on a slice boundary.
+    const SHOWN: usize = 12;
+    if s.chars().count() > SHOWN {
+        s.chars().take(SHOWN).collect()
+    } else {
+        s.to_string()
+    }
 }
 
 #[cfg(test)]
