@@ -29,7 +29,7 @@ struct GridCase {
     box_h: f64,
 }
 
-fn run_case(case: &GridCase) -> (f64, f64) {
+fn run_case(case: &GridCase) -> (f64, f64, f64) {
     let (nx, ny, nz) = case.n;
     // Box and body geometry are fixed in metres; only the cell count changes.
     let center = [0.35, 0.5 * case.box_h, 0.5 * case.box_h];
@@ -71,7 +71,7 @@ fn run_case(case: &GridCase) -> (f64, f64) {
         tau_resolved,
         res.backend
     );
-    (d_cells, res.cd)
+    (d_cells, res.cd, tau_resolved)
 }
 
 #[test]
@@ -100,9 +100,10 @@ fn cylinder_re25000_drag_grid_study() {
         },
     ];
     println!("Cylinder drag grid study, Re = 25,000 (reference Cd {CD_REFERENCE}):");
-    let runs: Vec<(f64, f64)> = cases.iter().map(run_case).collect();
-    let cds: Vec<f64> = runs.iter().map(|(_, cd)| *cd).collect();
-    let cells_per_d = runs.iter().map(|(d, _)| *d).collect::<Vec<f64>>();
+    let runs: Vec<(f64, f64, f64)> = cases.iter().map(run_case).collect();
+    let cds: Vec<f64> = runs.iter().map(|(_, cd, _)| *cd).collect();
+    let cells_per_d = runs.iter().map(|(d, _, _)| *d).collect::<Vec<f64>>();
+    let tau_resolved = runs.last().map(|(_, _, t)| *t).unwrap_or(0.0);
     let spatial = &cds[..3];
 
     for pair in spatial.windows(2) {
@@ -127,17 +128,26 @@ fn cylinder_re25000_drag_grid_study() {
 
     // What the lattice would need to resolve the shear layer itself rather than
     // hand the whole shear rate to the LES term. `tau_0 - 1/2 = 3 nu` and
-    // `nu = u d / Re`, so a target fixes the cells per diameter:
-    // `d = tau_target * Re / (3 u)`. At u = 0.05 and Re = 25,000 a target of
-    // 0.05 needs ~8,300 cells across the diameter, which no affordable grid has.
-    // The study therefore runs LES-dominated and must not be read as a resolved
-    // boundary-layer result.
-    let d_needed = 0.05 * 25_000.0 / (3.0 * 0.05);
+    // `nu = u d / Re`, so a relaxation-time target fixes the cells per diameter:
+    // `d = tau_target * Re / (3 u)`.
+    //
+    // The target is stated as a fraction of the resolved part: at
+    // `tau - 1/2 = 0.05` the molecular term is a sixth of the total relaxation, so
+    // the sub-grid model is a correction rather than the whole dissipation. The
+    // measurement below uses this run's own `tau_resolved`, not a remembered one:
+    // when the flow speed or the Reynolds number changes, the requirement moves.
+    let tau_target = 0.05_f64;
+    let d_needed = tau_target * 25_000.0 / (3.0 * 0.05);
     let finest_d = cells_per_d[3];
     println!(
-        "  resolved-tau requirement: tau-1/2 >= 0.05 needs {d_needed:.0} cells/D; \
-         the finest grid here is {finest_d:.1} cells/D, so the Smagorinsky term \
-         carries the shear"
+        "  resolved-tau: this run has tau-1/2 = {tau_resolved:.2e}; tau-1/2 >= {tau_target} \
+         needs {d_needed:.0} cells/D, so the finest grid ({finest_d:.1} cells/D) is \
+         {:.0}x short and the Smagorinsky term carries the shear",
+        d_needed / finest_d.max(1e-9)
+    );
+    println!(
+        "  S4 gate reachability: a 5% band needs the resolved-tau requirement above; \
+         this study CANNOT claim it at {finest_d:.1} cells/D"
     );
 
     println!(
@@ -171,7 +181,7 @@ fn cylinder_re25000_blockage_study() {
     for case in &cases {
         let blockage = 100.0 * 0.16 / case.box_h;
         println!("  box_h = {:.1} m (blockage {blockage:.1}%):", case.box_h);
-        let (_, cd) = run_case(case);
+        let (_, cd, _) = run_case(case);
         cds.push(cd);
     }
     for pair in cds.windows(2) {
