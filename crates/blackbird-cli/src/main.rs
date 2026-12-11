@@ -155,10 +155,12 @@ enum Commands {
         /// Import an AVL `.avl` geometry file; conflicts with --span/--chord
         #[arg(long, conflicts_with_all = ["span", "chord"])]
         avl: Option<PathBuf>,
-        #[arg(long)]
-        span: Option<f64>,
-        #[arg(long)]
-        chord: Option<f64>,
+        /// Wing span in metres
+        #[arg(long, default_value_t = 6.0)]
+        span: f64,
+        /// Chord in metres, used for both root and tip
+        #[arg(long, default_value_t = 1.0)]
+        chord: f64,
         #[arg(long, default_value_t = 5.0)]
         alpha: f64,
         #[arg(long, default_value_t = 0.0)]
@@ -486,6 +488,17 @@ enum MaterialsCommands {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// Fit the uniaxial stress-strain curve for one material and print it as JSON
+    Curve {
+        /// Material name (e.g. "Al 7075-T6") or file stem (e.g. al_7075_t6)
+        name: String,
+        /// Points on the drawn curve
+        #[arg(long, default_value_t = 200)]
+        samples: usize,
+        /// Materials directory; defaults to "materials" relative to the current directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -754,12 +767,17 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
         // Analytic profile for error measurement.
         let mut max_rel = 0.0_f64;
         let mut tend_err = Vec::new();
+        let mut wall_excursions = 0u64;
         for y0 in [5.0_f64, 10.0, 15.0] {
             let mut t = Tracer::new(0.0, y0);
             let travel = 1000u32;
             for _ in 0..travel {
                 t.step_rk2(&ux, &uy, fnx, fny, 1.0);
             }
+            // A channel profile has zero velocity at both wall nodes, so a
+            // tracer riding it never has to be clamped. A non-zero count here
+            // would mean this field is not the no-slip profile it claims.
+            wall_excursions += t.wall_clamped_steps();
             let yn = (y0 - 0.5) / (ny as f64 - 2.0);
             let _u_th = 4.0 * umax_th * yn * (1.0 - yn);
             let u_meas = res.ux_by_y[y0 as usize];
@@ -791,6 +809,7 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
             "umax_measured": res.ux_by_y[(ny / 2) as usize],
             "umax_theory": umax_th,
             "tracer_position_err_cells": tend_err,
+            "tracer_wall_excursions": wall_excursions,
             "streamline_points": line.len(),
             "q_peak_rotation": qpeak,
             "q_positive_cells_rotation": cells.len(),
@@ -1473,7 +1492,11 @@ fn main() -> Result<()> {
         Commands::Materials { action } => match action {
             MaterialsCommands::List { dir } => cmd_materials_list(dir.as_deref()),
             MaterialsCommands::Show { name, dir } => cmd_materials_show(&name, dir.as_deref()),
-        },
+            MaterialsCommands::Curve {
+                name,
+                samples,
+                dir,
+            } => cmd_materials_curve(&name, samples, dir.as_deref()),        },
         Commands::Reference { action } => match action {
             ReferenceCommands::List => cmd_reference_list(),
         },
@@ -1584,7 +1607,11 @@ fn main() -> Result<()> {
                 &mut parts,
                 &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: gap }],
             );
-            let flat_length_m = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, bend_angle.clamp(1.0, 179.0), 0.4);
+            // The angle the user typed, not one clamped to 179 deg: an
+            // out-of-range bend is refused with the field named.
+            let flat_length_m =
+                sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, bend_angle, 0.4)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
             let svg = project_orthographic_svg(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.5, 0.2]], &[[0, 1, 2]], "AssemblyDrawing");
             if let Some(out) = svg_out {
                 std::fs::write(&out, &svg)?;
@@ -1682,10 +1709,22 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
             }
+            // The wing numbers are now visible in `--help` and checked. They
+            // used to fall back silently to 6 m and 1 m, so a typo or a missing
+            // flag produced a plausible-looking polar for a wing nobody asked
+            // for.
+            anyhow::ensure!(
+                span.is_finite() && span > 0.0,
+                "--span must be a positive number of metres (got {span})"
+            );
+            anyhow::ensure!(
+                chord.is_finite() && chord > 0.0,
+                "--chord must be a positive number of metres (got {chord})"
+            );
             let cfg = blackbird_solvers::VlmWingConfig {
-                span_m: span.unwrap_or(6.0),
-                root_chord_m: chord.unwrap_or(1.0),
-                tip_chord_m: chord.unwrap_or(1.0),
+                span_m: span,
+                root_chord_m: chord,
+                tip_chord_m: chord,
                 alpha_deg: alpha,
                 mach,
                 ground_height_m: ground_height,
@@ -1696,6 +1735,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Propwash { rpm, airspeed } => {
+            anyhow::ensure!(
+                airspeed.is_finite() && airspeed >= blackbird_solvers::MIN_FREESTREAM_M_S,
+                "--airspeed must be at least {} m/s: the axial-momentum BEMT is singular at zero inflow and the hover form is not built",
+                blackbird_solvers::MIN_FREESTREAM_M_S
+            );
             let prop = blackbird_solvers::PropellerConfig {
                 rpm,
                 freestream_m_s: airspeed,
@@ -1704,7 +1748,7 @@ fn main() -> Result<()> {
             let res = blackbird_solvers::solve_propwash_vlm(
                 &prop,
                 &blackbird_solvers::VlmWingConfig::default(),
-            );
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -1826,7 +1870,7 @@ fn main() -> Result<()> {
                 reduced_freq_k: k,
                 ..Default::default()
             };
-            let res = blackbird_solvers::unsteady::solve_unsteady_pitch_gust(&cfg);
+            let res = blackbird_solvers::unsteady::solve_unsteady_pitch_gust(&cfg)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -1997,7 +2041,8 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
             let f_hist: Vec<f64> = (0..64)
                 .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
                 .collect();
-            let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], c_sound);
+            let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], c_sound)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let modes = solve_helmholtz_duct_modes_hz(duct_length, c_sound, 40)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
@@ -2359,6 +2404,55 @@ fn cmd_materials_show(name: &str, dir: Option<&Path>) -> Result<()> {
     let record = blackbird_structures::load_material(name, dir)
         .with_context(|| format!("material '{name}' not found"))?;
     println!("{}", serde_json::to_string_pretty(&record)?);
+    Ok(())
+}
+
+/// Fit the uniaxial stress-strain curve and print it, so the chart in the GUI
+/// and the numbers in a report come from the same computation.
+fn cmd_materials_curve(name: &str, samples: usize, dir: Option<&Path>) -> Result<()> {
+    let record = blackbird_structures::load_material(name, dir)
+        .with_context(|| format!("material '{name}' not found"))?;
+    let curve = blackbird_structures::StressStrainCurve::from_material(&record, samples)
+        .with_context(|| format!("material '{name}' has no stress-strain curve"))?;
+    let branch_name = |b: blackbird_structures::CurveBranch| match b {
+        blackbird_structures::CurveBranch::Elastic => "elastic",
+        blackbird_structures::CurveBranch::StrainHardening => "strain_hardening",
+        blackbird_structures::CurveBranch::Necking => "necking",
+    };
+    let points: Vec<serde_json::Value> = curve
+        .points
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "strain_percent": p.strain * 100.0,
+                "stress_mpa": p.stress_pa * 1e-6,
+                "branch": branch_name(p.branch),
+            })
+        })
+        .collect();
+    let offset: Vec<serde_json::Value> = curve
+        .offset_yield_line()
+        .iter()
+        .map(|(x, y)| serde_json::json!({ "strain_percent": x, "stress_mpa": y }))
+        .collect();
+    let out = serde_json::json!({
+        "material": record.name,
+        "model": "ramberg_osgood",
+        "e_pa": curve.e_pa,
+        "yield_pa": curve.yield_pa,
+        "ultimate_pa": curve.ultimate_pa,
+        "k_pa": curve.k_pa,
+        "n": curve.n,
+        "strain_at_yield": curve.yield_offset_strain(),
+        "strain_at_ultimate": curve.strain_at_ultimate,
+        "strain_at_fracture": curve.strain_at_fracture,
+        "fit_residual": curve.fit_residual,
+        "reaches_catalogue_ultimate": curve.reaches_catalogue_ultimate,
+        "post_necking_is_measured": curve.post_necking_is_measured,
+        "offset_line": offset,
+        "points": points,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
@@ -3107,8 +3201,8 @@ fn cmd_report() -> Result<()> {
     }
 
     let gust_cfg = blackbird_solvers::DrydenConfig::default();
-    let mut gust_a = blackbird_solvers::DrydenGustFilter::new(gust_cfg, 0.01);
-    let mut gust_b = blackbird_solvers::DrydenGustFilter::new(gust_cfg, 0.01);
+    let mut gust_a = blackbird_solvers::DrydenGustFilter::new(gust_cfg, 0.01)?;
+    let mut gust_b = blackbird_solvers::DrydenGustFilter::new(gust_cfg, 0.01)?;
     let mut gust_match = true;
     for _ in 0..128 {
         let sa = gust_a.step();
@@ -3223,13 +3317,24 @@ fn build_verify_report_for(
     // NoAdapter is skipped (checked=false, skipped=true), not a failure.
     let gpu_bench = if selected(VerifyGroup::GpuLbmBench) {
         match blackbird_gpu::run_lbm_gpu_bench(32, 32, 32, 5) {
-            Ok(b) => serde_json::json!({
-                "checked": true,
-                "passed": b.mlups.is_finite() && b.mlups >= 0.0,
-                "adapter": b.adapter_name,
-                "mlups": b.mlups,
-                "note": "benchmark smoke check only; not a validated body-flow solve",
-            }),
+            Ok(b) => {
+                // A throughput of zero is not a measurement of anything: the
+                // old `>= 0.0` scored a bench that reported 0 MLUPS as passed,
+                // which is the one result that proves the bench did no work.
+                let passed = b.mlups.is_finite() && b.mlups > 0.0;
+                serde_json::json!({
+                    "checked": true,
+                    "passed": passed,
+                    "adapter": b.adapter_name,
+                    "mlups": b.mlups,
+                    "note": if passed {
+                        "benchmark smoke check only; not a validated body-flow solve"
+                    } else {
+                        "benchmark smoke check only; the bench reported no \
+                         throughput, so this adapter could not be measured"
+                    },
+                })
+            }
             Err(blackbird_gpu::GpuError::NoAdapter) => serde_json::json!({
                 "checked": false,
                 "skipped": true,
@@ -3393,7 +3498,9 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
     use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
     use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
     use blackbird_solvers::rans::RansModel;
-    use blackbird_solvers::unstructured_rans::{UnstructuredRansConfig, run_rans_grid_study};
+    use blackbird_solvers::unstructured_rans::{
+        UnstructuredRansConfig, run_block_grid_study, run_rans_grid_study,
+    };
     use blackbird_solvers::vlm::{VlmWingConfig, solve_vlm_viscous_wing};
 
     // P4: S1-S3/S6/S7 Unstructured RANS 3-grid study
@@ -3408,6 +3515,31 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
     })
     .map(|r| r.passed)
     .unwrap_or(false);
+
+    // P4: S3 on a body (block in channel), so S3 measures a body drag.
+    let block_study = run_block_grid_study(&UnstructuredRansConfig {
+        model: RansModel::KOmegaSst,
+        reynolds: 1.0e3,
+        freestream_u: 1.0,
+        ref_area: 1.0,
+        ref_chord: 1.0,
+        iterations: 20,
+        moment_ref_m: [0.0; 3],
+    });
+    let block_ok = block_study.as_ref().map(|r| r.passed).unwrap_or(false);
+    if let Ok(study) = &block_study {
+        eprintln!(
+            "block study: cells={:?} cd={:?} cd_pressure={:?} cl={:?} rel_change_mid_to_fine={}",
+            study.cell_counts,
+            study.cd_values,
+            study.cd_pressure_values,
+            study.cl_values,
+            study.rel_change_mid_to_fine
+        );
+    } else if let Err(e) = &block_study {
+        eprintln!("block study failed: {e}");
+    }
+    let rans_ok = rans_ok && block_ok;
 
     // P4: S4 External LBM (Bouzidi + Smagorinsky LES) on box bluff body
     let pos = [
@@ -3492,9 +3624,14 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
     let f_hist: Vec<f64> = (0..64)
         .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
         .collect();
-    let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], 343.0);
+    let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], 343.0)
+        .expect("the 10 N 50 Hz history has a far field");
     let modes = solve_helmholtz_duct_modes_hz(1.0, 343.0, 40).expect("duct modes");
-    let acoustics_ok = fwh.oaspl_db > 0.0 && (modes[0] - 171.5).abs() < 2.0;
+    // A real 50 Hz loading history must be audible *and* must be flagged as
+    // carrying noise: the old `oaspl_db > 0.0` test also passed a silent
+    // history, which the formula reported as 0 dB.
+    let acoustics_ok =
+        fwh.has_loading_noise && fwh.oaspl_db > 0.0 && (modes[0] - 171.5).abs() < 2.0;
 
     let (delta, _) = eddy_current_skin_depth_and_loss(400.0, 1000.0, 2.0e6, 1.2, 0.00035)
         .expect("eddy inputs are in range");
@@ -3549,7 +3686,8 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         PartInstance { name: "B".into(), min_local: [0.0; 3], max_local: [0.2; 3], translation: [0.5, 0.0, 0.0] },
     ];
     let overlaps = solve_mates_and_check_interference(&mut parts, &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: 0.01 }]);
-    let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 90.0, 0.4);
+    let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 90.0, 0.4)
+        .expect("a 90 deg bend with K=0.4 is legal");
     let svg = project_orthographic_svg(&pos, &tris, "verify");
     let cad_ok = sk_ok && ft_ok && overlaps.is_empty() && flat > 0.2 && svg.contains("<svg");
 
@@ -3997,11 +4135,15 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
     };
     let mat_dir = PathBuf::from("materials");
     let (_mats, density, appearance) = scenario_density_appearance(&mat_dir)?;
-    let parts = blackbird_cad::build_drone(&blackbird_cad::DroneParams::default())
+    let drone_params = blackbird_cad::DroneParams::default();
+    let parts = blackbird_cad::build_drone(&drone_params)
         .map_err(|e| anyhow::anyhow!("drone build: {e}"))?;
+    // Pass the parameters the builder actually used: an empty block left the
+    // analytic envelope unknown and the bbox check silently unchecked.
+    let drone_json = serde_json::to_value(&drone_params)?;
     let report = blackbird_cad::write_vehicle_output(
         "drone",
-        &serde_json::json!({}),
+        &drone_json,
         &parts,
         out_dir,
         &*density,
@@ -4236,11 +4378,13 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
     };
     let mat_dir = PathBuf::from("materials");
     let (_mats, density, appearance) = scenario_density_appearance(&mat_dir)?;
-    let parts = blackbird_cad::build_airplane(&blackbird_cad::AirplaneParams::default())
+    let plane_params = blackbird_cad::AirplaneParams::default();
+    let parts = blackbird_cad::build_airplane(&plane_params)
         .map_err(|e| anyhow::anyhow!("airplane build: {e}"))?;
+    let plane_json = serde_json::to_value(&plane_params)?;
     let report = blackbird_cad::write_vehicle_output(
         "airplane",
-        &serde_json::json!({}),
+        &plane_json,
         &parts,
         out_dir,
         &*density,
@@ -4596,9 +4740,11 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
     use blackbird_circuit::{DigitalCircuit, Gate, GateKind, MotorModel, MotorState};
     let mat_dir = PathBuf::from("materials");
     let (_mats, density, appearance) = scenario_density_appearance(&mat_dir)?;
-    let parts = blackbird_cad::build_drone(&blackbird_cad::DroneParams::default())
+    let drone_params = blackbird_cad::DroneParams::default();
+    let parts = blackbird_cad::build_drone(&drone_params)
         .map_err(|e| anyhow::anyhow!("drone build: {e}"))?;
-    let report = blackbird_cad::write_vehicle_output("drone", &serde_json::json!({}), &parts, out_dir, &*density, &*appearance)
+    let drone_json = serde_json::to_value(&drone_params)?;
+    let report = blackbird_cad::write_vehicle_output("drone", &drone_json, &parts, out_dir, &*density, &*appearance)
         .map_err(|e| anyhow::anyhow!("drone output: {e}"))?;
     let _ = seed;
     // ESC drive: PWM logic (digital) -> average voltage -> motor (R,L,back-EMF).
@@ -4618,7 +4764,12 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
         let pwm_high = ((t * ESC_PWM_HZ).fract()) < duty;
         digital.set_input("pwm_in", pwm_high, t);
         digital.update_to(t);
-        let on = digital.voltage_of("pwm_out") > 5.0;
+        // A misspelled output would have read as logic low and reported a dead
+        // channel, so the read is checked.
+        let level = digital
+            .voltage_of("pwm_out")
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let on = level > 5.0;
         let voltage = if on { ESC_BUS_V } else { 0.0 };
         motor.step(&mut ms, voltage, 0.0, dt);
         rows.push(vec![t, voltage, ms.current_a, ms.omega_rad_s, motor.thrust_n(&ms)]);
