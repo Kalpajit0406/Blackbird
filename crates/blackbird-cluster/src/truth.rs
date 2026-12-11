@@ -1,17 +1,44 @@
-//! Job 10 (truth sweep): re-label every parity row by a measured result
-//! in this run, not by a claim from an earlier job.
+//! Job 10 (truth sweep): one label per parity row, each carrying where its
+//! number came from.
 //!
-//! This module runs the cheap, deterministic checks that can run on any
-//! machine (hash round trips, slab-vs-serial, VTK round trip, governor
-//! arithmetic at fixed budgets) and collects the measured values into
-//! one report. GPU gates from Jobs 2-8 are re-measured by the CLI
-//! commands `lbm-job4` .. `lbm-job8`; this sweep does not re-run them,
-//! so the report says so plainly field by field.
+//! The sweep re-runs the cheap, deterministic checks that work on any machine:
+//! the FP16 bit-pattern round trip, the Job 9 slab-vs-serial diffusion
+//! comparison, the VTK round trip, and the governor's largest-fitting-cube
+//! arithmetic at a fixed budget. Those give four rows a number measured *in
+//! this run*.
+//!
+//! Every other row is a **recorded earlier** number: a Job 2-8 gate measured on
+//! the Dell host and quoted here. The sweep cannot re-run those (they need the
+//! adapter, and `blackbird-cluster` must not link `blackbird-gpu` for a report),
+//! so `gpu_gates_rerun_here` is `false` and every row says which of the two it
+//! is through [`EvidenceSource`]. An earlier version of this module's own
+//! header claimed it "re-labels every parity row by a measured result in this
+//! run", which was true for 4 rows of 39; the rows looked identical, so a
+//! reader could not tell a carried quote from a measurement. The report now
+//! counts both kinds and the gate test refuses a `MeasuredHere` row whose
+//! evidence does not contain the number it claims to have measured.
 
 use serde::{Deserialize, Serialize};
 
 use crate::comm::ClusterError;
 use crate::job9::run_job9_report;
+
+/// Where a row's number came from.
+///
+/// This is the field that stops the report from reading as 39 measurements: a
+/// row measured by this sweep and a row quoted from an earlier job carry the
+/// same shape, so the distinction has to be structural.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource {
+    /// Computed by `run_truth_sweep` on this machine, in this call.
+    MeasuredHere,
+    /// A Job 2-8 gate result recorded on the Dell host and quoted here. The
+    /// sweep did not re-run it.
+    RecordedEarlier,
+    /// No code exists, so there is no number to measure or quote.
+    Decision,
+}
 
 /// One parity row after the sweep: feature number, final label, and the
 /// number that earns the label (or the reason there is no number).
@@ -20,6 +47,9 @@ pub struct TruthRow {
     pub row: u32,
     pub label: String,
     pub evidence: String,
+    /// Whether `evidence` is a number this sweep measured, a number recorded
+    /// by an earlier job, or the reason no number exists.
+    pub source: EvidenceSource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +61,12 @@ pub struct TruthReport {
     pub largest_cubic_fp16_55b: u64,
     pub largest_cubic_fp32_96b: u64,
     pub gpu_gates_rerun_here: bool,
+    /// Rows whose evidence this sweep measured itself.
+    pub rows_measured_here: usize,
+    /// Rows quoting an earlier job's measurement.
+    pub rows_recorded_earlier: usize,
+    /// Rows with no implementation behind them.
+    pub rows_decision: usize,
 }
 
 /// Exact integer cube root (largest d with d*d*d <= n), checked by
@@ -138,46 +174,51 @@ pub fn run_truth_sweep() -> Result<TruthReport, ClusterError> {
     let cubic_fp32 = integer_cbrt(cells_fp32);
 
     let rows = vec![
-        TruthRow { row: 1, label: "built".into(), evidence: "GPU gate re-measured by lbm-bench (CLI), not re-run here".into() },
-        TruthRow { row: 2, label: "built".into(), evidence: "Job 11: D2Q9 CPU channel in d2q9_mrt.rs, profile gate<0.10; GPU kernel not built".into() },
-        TruthRow { row: 3, label: "out-of-scope".into(), evidence: "D3Q15/D3Q27 not built; no gate needs them (Job 2 decision stands)".into() },
-        TruthRow { row: 4, label: "built".into(), evidence: "Job 3 pipe SRT L2 0.0300 (lbm-cases)".into() },
-        TruthRow { row: 5, label: "built".into(), evidence: "Job 3 pipe TRT L2 0.0307 (lbm-cases)".into() },
-        TruthRow { row: 6, label: "built (CPU)".into(), evidence: "Job 11: MRT channel in mrt_run.rs, M*Minv=I gate + parabola<0.15; GPU kernel not built".into() },
-        TruthRow { row: 7, label: "built".into(), evidence: "Esoteric-Pull single buffer; 384^3 ran clean in Job 2".into() },
-        TruthRow { row: 8, label: "built".into(), evidence: "Job 3 FP16 f rel L2 0.000175, ux rel L2 0.00377".into() },
-        TruthRow { row: 9, label: "built".into(), evidence: "Shift-by-weight store; same Job 3 FP16 gate".into() },
-        TruthRow { row: 10, label: "out-of-scope".into(), evidence: "FP16C not built; shifted FP16 passes its gate".into() },
-        TruthRow { row: 11, label: "built".into(), evidence: format!("recomputed here: FP16 55 B/cell largest cubic {cubic_fp16}^3, FP32 96 B/cell {cubic_fp32}^3 at 5242880000 B limit") },
-        TruthRow { row: 12, label: "built".into(), evidence: "Job 3 periodic pipe, mean rho 1.003".into() },
-        TruthRow { row: 13, label: "built".into(), evidence: "Job 3 pipe walls; Job 4 cylinder".into() },
-        TruthRow { row: 14, label: "built (S4 gate NOT met)".into(), evidence: "settled cylinder Re=25000 Cd 1.029 on 160x128x96 (8000 steps, window drift 0.6%) and 1.053 on 80x64x48 (drift 1.2%) vs published 1.2: -14% / -12%, outside the 5% band. Earlier 1.126/1.196 figures were windows that had not settled (drift 7-16%). Reproduce: cargo test -p blackbird-gpu --release --test cylinder_drag_grid_study -- --ignored --nocapture".into() },
-        TruthRow { row: 15, label: "built".into(), evidence: "Job 3 duct mean ux 0.0424 at u_inlet 0.05".into() },
-        TruthRow { row: 16, label: "built".into(), evidence: "Job 3 duct rho_outlet_row 1.036 at target 1.0".into() },
-        TruthRow { row: 17, label: "built".into(), evidence: "Job 3 Guo force; mid-run swap wired, 2x steady state not reached".into() },
-        TruthRow { row: 18, label: "built".into(), evidence: "Job 4 per-cell force field totals + torque".into() },
-        TruthRow { row: 19, label: "built".into(), evidence: "Job 4 torque known-answer tests + SI values in lbm-job4".into() },
-        TruthRow { row: 20, label: "built".into(), evidence: "Job 4 LbmUnits round trip <1e-9 relative".into() },
-        TruthRow { row: 21, label: "built".into(), evidence: "Job 3 LES probe u_max 0.1721 on vs 0.1730 off, stable".into() },
-        TruthRow { row: 22, label: "built".into(), evidence: "Job 7 GPU voxelizer: 0 flag mismatches, wall_q max err 1.2e-5; 64-hit cap stated".into() },
-        TruthRow { row: 23, label: "built".into(), evidence: "Job 4 rotating sphere Cd 0.842/0.843/0.842 finite across 3 re-voxelised blocks; translated block bounded".into() },
-        TruthRow { row: 24, label: "built".into(), evidence: "Job 4 mesh translate/scale/STL tests pass".into() },
-        TruthRow { row: 25, label: "built (data)".into(), evidence: "Job 7 marching cubes: SDF sphere/box tests pass; occupancy volume err 12.3%, area 0.83%".into() },
-        TruthRow { row: 26, label: "built".into(), evidence: "Job 5 tracer err <1e-14 cells over 1000 steps".into() },
-        TruthRow { row: 27, label: "built".into(), evidence: "Job 5 coupled ux response -1.45e-4, momentum residual 5.4e-20, bounded".into() },
-        TruthRow { row: 28, label: "built (data)".into(), evidence: "Job 5 streamline 41 points".into() },
-        TruthRow { row: 29, label: "partial".into(), evidence: "Job 12: Q Window tab builds Q iso mesh in q_window.rs and shows it in the 3D view".into() },
-        TruthRow { row: 30, label: "partial".into(), evidence: "Job 12: Cluster Window stats overlay (q_window.rs stats_overlay_text); upstream graphics mode still a gap".into() },
-        TruthRow { row: 31, label: "partial".into(), evidence: format!("Job 9 measured here: slab-vs-serial max diff {:.3e} on {} cells x {} steps x {} ranks; Cluster Window runs one slab per hardware adapter (count {})", j9.slab.max_abs_diff_vs_serial, j9.slab.nx, j9.slab.steps, j9.slab.ranks, j9.inventory.hardware_gpu_count) },
-        TruthRow { row: 32, label: "partial".into(), evidence: format!("Job 9 measured here: VTK round-trip max err {:.3e} over {} values; Job 12 writes a human-readable field dump (NOT a conforming CGNS/ADF file) with a writer-vs-own-parser round-trip test; binary HDF5 CGNS not built", j9.vtk_roundtrip_max_err, j9.vtk_values) },
-        TruthRow { row: 33, label: "built".into(), evidence: "Job 8 restart gate: 0 differing values of 43776 at odd/even/FP32-TRT splits (lbm-job8)".into() },
-        TruthRow { row: 34, label: "out-of-scope".into(), evidence: "VOF/PLIC: no scene needs free surface (Job 1 decision stands)".into() },
-        TruthRow { row: 35, label: "out-of-scope".into(), evidence: "Thermal D3Q7 not built; RANS CHT path covers coupled heat (Job 1 decision stands)".into() },
-        TruthRow { row: 36, label: "built (target not met)".into(), evidence: "MLUPS re-measured by lbm-bench (CLI): Job 8 run SRT 848 / TRT 857 at 256^3x20; 1000 target NOT met".into() },
-        TruthRow { row: 37, label: "built".into(), evidence: format!("weight-shifted FP16 store; bit-pattern round trip in this sweep: {fp16_ok}") },
-        TruthRow { row: 38, label: "built".into(), evidence: "Job 4 Stokes Re=1 Cd 28.98 vs Oseen-corrected 27.6 (+5%)".into() },
-        TruthRow { row: 39, label: "built".into(), evidence: "CPU fallback paths in external/cylinder solvers (Job 3/4 runs used GPU tier)".into() },
+        TruthRow { row: 1, label: "built".into(), evidence: "GPU gate re-measured by lbm-bench (CLI), not re-run here".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 2, label: "built".into(), evidence: "Job 11: D2Q9 CPU channel in d2q9_mrt.rs, profile gate<0.10; GPU kernel not built".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 3, label: "out-of-scope".into(), evidence: "D3Q15/D3Q27 not built; no gate needs them (Job 2 decision stands)".into(), source: EvidenceSource::Decision },
+        TruthRow { row: 4, label: "built".into(), evidence: "Job 3 pipe SRT L2 0.0300 (lbm-cases)".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 5, label: "built".into(), evidence: "Job 3 pipe TRT L2 0.0307 (lbm-cases)".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 6, label: "built (CPU)".into(), evidence: "Job 11: MRT channel in mrt_run.rs, M*Minv=I gate + parabola<0.15; GPU kernel not built".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 7, label: "built".into(), evidence: "Esoteric-Pull single buffer; 384^3 ran clean in Job 2".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 8, label: "built".into(), evidence: "Job 3 FP16 f rel L2 0.000175, ux rel L2 0.00377".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 9, label: "built".into(), evidence: "Shift-by-weight store; same Job 3 FP16 gate".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 10, label: "out-of-scope".into(), evidence: "FP16C not built; shifted FP16 passes its gate".into(), source: EvidenceSource::Decision },
+        TruthRow { row: 11, label: "built".into(), evidence: format!("recomputed here: FP16 55 B/cell largest cubic {cubic_fp16}^3, FP32 96 B/cell {cubic_fp32}^3 at 5242880000 B limit"), source: EvidenceSource::MeasuredHere },
+        TruthRow { row: 12, label: "built".into(), evidence: "Job 3 periodic pipe, mean rho 1.003".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 13, label: "built".into(), evidence: "Job 3 pipe walls; Job 4 cylinder".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 14, label: "built (S4 gate NOT met)".into(), evidence: "settled cylinder Re=25000 Cd 1.029 on 160x128x96 (8000 steps, window drift 0.6%) and 1.053 on 80x64x48 (drift 1.2%) vs published 1.2: -14% / -12%, outside the 5% band. Earlier 1.126/1.196 figures were windows that had not settled (drift 7-16%). Reproduce: cargo test -p blackbird-gpu --release --test cylinder_drag_grid_study -- --ignored --nocapture".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 15, label: "built".into(), evidence: "Job 3 duct mean ux 0.0424 at u_inlet 0.05".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 16, label: "built".into(), evidence: "Job 3 duct rho_outlet_row 1.036 at target 1.0".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 17, label: "built".into(), evidence: "Job 3 Guo force; mid-run swap wired, 2x steady state not reached".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 18, label: "built".into(), evidence: "Job 4 per-cell force field totals + torque".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 19, label: "built".into(), evidence: "Job 4 torque known-answer tests + SI values in lbm-job4".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 20, label: "built".into(), evidence: "Job 4 LbmUnits round trip <1e-9 relative".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 21, label: "built".into(), evidence: "Job 3 LES probe u_max 0.1721 on vs 0.1730 off, stable".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 22, label: "built".into(), evidence: "Job 7 GPU voxelizer: 0 flag mismatches, wall_q max err 1.2e-5; 64-hit cap stated".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 23, label: "built".into(), evidence: "Job 4 rotating sphere Cd 0.842/0.843/0.842 finite across 3 re-voxelised blocks; translated block bounded".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 24, label: "built".into(), evidence: "Job 4 mesh translate/scale/STL tests pass".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 25, label: "built (data)".into(), evidence: "Job 7 marching cubes: SDF sphere/box tests pass; occupancy volume err 12.3%, area 0.83%".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 26, label: "built".into(), evidence: "Job 5 tracer err <1e-14 cells over 1000 steps".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 27, label: "built".into(), evidence: "Job 5 coupled ux response -1.45e-4, momentum residual 5.4e-20, bounded".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 28, label: "built (data)".into(), evidence: "Job 5 streamline 41 points".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 29, label: "partial".into(), evidence: "Job 12: Q Window tab builds Q iso mesh in q_window.rs and shows it in the 3D view".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 30, label: "partial".into(), evidence: "Job 12: Cluster Window stats overlay (q_window.rs stats_overlay_text); upstream graphics mode still a gap".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 31, label: "partial".into(), evidence: format!("Job 9 measured here: slab-vs-serial max diff {:.3e} on {} cells x {} steps x {} ranks; Cluster Window runs one slab per hardware adapter (count {})", j9.slab.max_abs_diff_vs_serial, j9.slab.nx, j9.slab.steps, j9.slab.ranks, j9.inventory.hardware_gpu_count), source: EvidenceSource::MeasuredHere },
+        TruthRow { row: 32, label: "partial".into(), evidence: format!("Job 9 measured here: VTK round-trip max err {:.3e} over {} values; Job 12 writes a human-readable field dump (NOT a conforming CGNS/ADF file) with a writer-vs-own-parser round-trip test; binary HDF5 CGNS not built", j9.vtk_roundtrip_max_err, j9.vtk_values), source: EvidenceSource::MeasuredHere },
+        TruthRow { row: 33, label: "built".into(), evidence: "Job 8 restart gate: 0 differing values of 43776 at odd/even/FP32-TRT splits (lbm-job8)".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 34, label: "out-of-scope".into(), evidence: "VOF/PLIC: no scene needs free surface (Job 1 decision stands)".into(), source: EvidenceSource::Decision },
+        TruthRow { row: 35, label: "out-of-scope".into(), evidence: "Thermal D3Q7 not built; RANS CHT path covers coupled heat (Job 1 decision stands)".into(), source: EvidenceSource::Decision },
+        TruthRow { row: 36, label: "built (target not met)".into(), evidence: "MLUPS re-measured by lbm-bench (CLI): Job 8 run SRT 848 / TRT 857 at 256^3x20; 1000 target NOT met".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 37, label: "built".into(), evidence: format!("weight-shifted FP16 store; bit-pattern round trip in this sweep: {fp16_ok}"), source: EvidenceSource::MeasuredHere },
+        TruthRow { row: 38, label: "built".into(), evidence: "Job 4 Stokes Re=1 Cd 28.98 vs Oseen-corrected 27.6 (+5%)".into(), source: EvidenceSource::RecordedEarlier },
+        TruthRow { row: 39, label: "built".into(), evidence: "CPU fallback paths in external/cylinder solvers (Job 3/4 runs used GPU tier)".into(), source: EvidenceSource::RecordedEarlier },
     ];
+
+    let count = |kind: EvidenceSource| rows.iter().filter(|r| r.source == kind).count();
+    let rows_measured_here = count(EvidenceSource::MeasuredHere);
+    let rows_recorded_earlier = count(EvidenceSource::RecordedEarlier);
+    let rows_decision = count(EvidenceSource::Decision);
 
     Ok(TruthReport {
         rows,
@@ -187,6 +228,9 @@ pub fn run_truth_sweep() -> Result<TruthReport, ClusterError> {
         largest_cubic_fp16_55b: cubic_fp16,
         largest_cubic_fp32_96b: cubic_fp32,
         gpu_gates_rerun_here: false,
+        rows_measured_here,
+        rows_recorded_earlier,
+        rows_decision,
     })
 }
 
@@ -207,6 +251,110 @@ mod tests {
         assert!(r.slab_max_diff < 1e-12);
         assert!(r.vtk_roundtrip_max_err < 1e-6);
         assert!(!r.gpu_gates_rerun_here);
+        // The counts must add up to the row list, or a row is untallied.
+        assert_eq!(
+            r.rows_measured_here + r.rows_recorded_earlier + r.rows_decision,
+            r.rows.len()
+        );
+        // This sweep measures the FP16 round trip, the Job 9 slab and VTK
+        // comparisons, and the governor arithmetic. Anything else claiming to
+        // be measured here would be a number nobody computed.
+        assert_eq!(
+            r.rows_measured_here, 4,
+            "rows claiming to be measured here: {:?}",
+            r.rows
+                .iter()
+                .filter(|x| x.source == EvidenceSource::MeasuredHere)
+                .map(|x| x.row)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_row_that_says_measured_here_carries_the_number_it_measured() {
+        // The old report had four rows built with `format!` over a computed
+        // value and thirty-five literal strings, all rendered identically, so a
+        // stale literal was indistinguishable from a fresh measurement. These
+        // checks tie each measured row to the report field it quotes: replace
+        // the `format!` with a hard-coded number and the row stops matching.
+        let r = run_truth_sweep().unwrap();
+        let evidence = |n: u32| {
+            r.rows
+                .iter()
+                .find(|x| x.row == n)
+                .unwrap_or_else(|| panic!("row {n} is missing"))
+                .evidence
+                .clone()
+        };
+
+        let r11 = evidence(11);
+        assert!(
+            r11.contains(&format!("{}^3", r.largest_cubic_fp16_55b)),
+            "row 11 does not quote the FP16 cube it reports: {r11}"
+        );
+        assert!(
+            r11.contains(&format!("{}^3", r.largest_cubic_fp32_96b)),
+            "row 11 does not quote the FP32 cube it reports: {r11}"
+        );
+
+        let r31 = evidence(31);
+        assert!(
+            r31.contains(&format!("{:.3e}", r.slab_max_diff)),
+            "row 31 does not quote the slab difference it reports: {r31}"
+        );
+
+        let r32 = evidence(32);
+        assert!(
+            r32.contains(&format!("{:.3e}", r.vtk_roundtrip_max_err)),
+            "row 32 does not quote the VTK error it reports: {r32}"
+        );
+
+        let r37 = evidence(37);
+        assert!(
+            r37.contains(&format!("{}", r.fp16_roundtrip_ok)),
+            "row 37 does not quote the round-trip result it reports: {r37}"
+        );
+
+        // Every other measured row must be one of those four.
+        let ids: Vec<u32> = r
+            .rows
+            .iter()
+            .filter(|x| x.source == EvidenceSource::MeasuredHere)
+            .map(|x| x.row)
+            .collect();
+        assert_eq!(ids, vec![11, 31, 32, 37]);
+    }
+
+    #[test]
+    fn a_quoted_row_cannot_claim_to_be_a_measurement() {
+        // A GPU gate measured in Job 4 and quoted here is honest only while it
+        // is labelled as such. `gpu_gates_rerun_here` is false, so no row may
+        // present a GPU number as this run's measurement.
+        let r = run_truth_sweep().unwrap();
+        assert!(!r.gpu_gates_rerun_here);
+        for row in &r.rows {
+            if row.source == EvidenceSource::MeasuredHere {
+                assert!(
+                    !row.evidence.contains("Job 4")
+                        && !row.evidence.contains("Job 3")
+                        && !row.evidence.contains("Job 5")
+                        && !row.evidence.contains("Job 7")
+                        && !row.evidence.contains("Job 8"),
+                    "row {} claims to be measured here but quotes a job run: {}",
+                    row.row,
+                    row.evidence
+                );
+            }
+        }
+        // A row with no implementation behind it has no number, so it cannot
+        // be either kind of measurement.
+        for row in r.rows.iter().filter(|x| x.source == EvidenceSource::Decision) {
+            assert_eq!(row.label, "out-of-scope", "row {}", row.row);
+        }
+        // And every out-of-scope row is a decision, not a quote.
+        for row in r.rows.iter().filter(|x| x.label == "out-of-scope") {
+            assert_eq!(row.source, EvidenceSource::Decision, "row {}", row.row);
+        }
     }
 
     #[test]
@@ -262,6 +410,17 @@ mod tests {
                 "row {} carries no evidence",
                 row.row
             );
+            // Placeholder evidence is not evidence. The old check accepted any
+            // non-empty string, so "todo" passed it.
+            let lower = row.evidence.to_ascii_lowercase();
+            for placeholder in ["todo", "tbd", "fixme", "placeholder", "xxx"] {
+                assert!(
+                    !lower.contains(placeholder),
+                    "row {} carries placeholder evidence: {}",
+                    row.row,
+                    row.evidence
+                );
+            }
         }
         // The sweep must never claim it re-ran the GPU gates.
         assert!(!r.gpu_gates_rerun_here);
