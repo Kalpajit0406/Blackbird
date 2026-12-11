@@ -304,7 +304,13 @@ mod tests {
         let umax = 1.0e-3_f64;
         let mut offsets = Vec::new();
         for ny in [11usize, 21, 41] {
-            let nx = 16usize;
+            // Four columns, not sixteen. The walls are uniform in x, the body
+            // force is uniform in x and the ends are periodic, so the field is
+            // exactly x-invariant: every column carries the same profile and a
+            // wider box computes it sixteen times over. This test used to spend
+            // 4x the cell-steps it needed on the widest grid point, which is
+            // most of why a debug `cargo test` took over an hour.
+            let nx = 4usize;
             let h = poiseuille_channel_height(ny);
             let fx = 8.0 * nu * umax / (h * h);
             // Steps follow the momentum diffusion time `h^2 / nu`; a flat count is
