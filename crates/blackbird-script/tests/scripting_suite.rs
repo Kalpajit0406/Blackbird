@@ -101,6 +101,55 @@ fn a_scene_the_cli_would_refuse_is_not_reported_valid_to_a_script() {
 }
 
 #[test]
+fn a_script_seed_override_is_recorded_against_the_seed_the_scene_asked_for() {
+    // A script-level seed replaces the scene's, the same way `blackbird run
+    // --seed` does. The journal used to record only the resulting hash, so the
+    // substitution was invisible: a reader could not tell a scene that asked
+    // for seed 0 from one overridden to 11. Both the requested and the applied
+    // seed are now in the entry.
+    let src = r#"
+        pub fn main() {
+            let sc = scene::load("cases/naca0012_re1e6/case.blackbird.json");
+            let id = run::submit(sc);
+            let r = run::results(id);
+            #{ id: id, seed: r.receipt.seed }
+        }
+    "#;
+    check_script(src).expect("admission check should pass");
+    let cfg = ScriptConfig {
+        seed: 11,
+        ..default_cfg()
+    };
+    let out = run_script(src, None, &cfg).expect("seeded script should run");
+    assert_eq!(out.return_value["seed"], 11, "the run must use the override");
+
+    let entry = out
+        .journal_entries
+        .iter()
+        .find(|e| e.operation == "scene.load")
+        .expect("a scene.load journal entry");
+    assert_eq!(
+        entry.parameters["scene_seed_requested"], 0,
+        "the scene's own seed must be kept in the record: {:?}",
+        entry.parameters
+    );
+    assert_eq!(entry.parameters["seed_applied"], 11);
+    assert_eq!(entry.parameters["seed_overridden_by_script_config"], true);
+
+    // With no script seed the scene keeps its own, and the entry says so.
+    let out = run_script(src, None, &default_cfg()).expect("unseeded script should run");
+    assert_eq!(out.return_value["seed"], 0);
+    let entry = out
+        .journal_entries
+        .iter()
+        .find(|e| e.operation == "scene.load")
+        .expect("a scene.load journal entry");
+    assert_eq!(entry.parameters["seed_overridden_by_script_config"], false);
+    assert_eq!(entry.parameters["scene_seed_requested"], 0);
+    assert_eq!(entry.parameters["seed_applied"], 0);
+}
+
+#[test]
 fn budget_infinite_loop_fails_and_host_stays_responsive() {
     let inf = r#"
         pub fn main() {
@@ -299,6 +348,48 @@ fn sandbox_rejects_path_escape() {
     "#;
     let err = run_script(escape, None, &default_cfg()).expect_err(".. escape must fail");
     assert!(err.to_string().contains("escapes project directory"));
+}
+
+#[test]
+fn a_math_call_outside_its_domain_is_a_script_error_not_a_host_abort() {
+    // `f64::clamp` panics when `lo > hi`, and `x.ln()` answers `-inf`/`NaN`
+    // outside its domain. A panic inside a host function is a process abort, so
+    // `math::clamp(x, 2.0, 1.0)` used to take the whole host down and
+    // `math::ln(-1.0)` used to hand a non-number back to the script, which then
+    // flowed into a scene field.
+    let reversed = r#"
+        pub fn main() {
+            math::clamp(0.5, 2.0, 1.0)
+        }
+    "#;
+    let err = run_script(reversed, None, &default_cfg()).expect_err("lo > hi must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("lo") && msg.contains("hi"),
+        "the error must name the bounds: {msg}"
+    );
+
+    let bad_ln = r#"
+        pub fn main() {
+            math::ln(0.0)
+        }
+    "#;
+    let err = run_script(bad_ln, None, &default_cfg()).expect_err("ln(0) must fail");
+    assert!(
+        err.to_string().contains("positive"),
+        "the error must name the domain: {err}"
+    );
+
+    // The in-domain calls still work.
+    let ok = r#"
+        pub fn main() {
+            #{ c: math::clamp(7.0, 1.0, 4.0), l: math::ln(2.718281828459045) }
+        }
+    "#;
+    let out = run_script(ok, None, &default_cfg()).expect("in-domain math must run");
+    assert_eq!(out.return_value["c"], 4.0);
+    let l = out.return_value["l"].as_f64().unwrap_or(0.0);
+    assert!((l - 1.0).abs() < 1.0e-9, "ln(e) = 1, got {l}");
 }
 
 #[test]
