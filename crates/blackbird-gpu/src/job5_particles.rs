@@ -222,14 +222,8 @@ pub fn run_settling_case(
     let mut p = CoupledParticle::new([0.0, 0.0, 0.0], radius_cells, density_ratio);
     let mut y_hist = Vec::with_capacity(steps);
     let mut vy_hist = Vec::with_capacity(steps);
-    let mut j_drag_p = [0.0_f64; 3];
     for _ in 0..steps {
-        let before = p.particle_impulse;
         p.step([0.0, 0.0, 0.0], nu_lbm, 1.0, [0.0, -g_lbm, 0.0], dt);
-        // particle impulse gained includes gravity; recover drag part via
-        // fluid impulse (equal and opposite).
-        j_drag_p[1] += -(p.fluid_impulse[1] - 0.0) * 0.0; // placeholder, replaced below
-        let _ = before;
         y_hist.push(p.pos[1]);
         vy_hist.push(p.vel[1]);
     }
