@@ -17,6 +17,7 @@ pub mod panel_2d;
 pub mod propulsion;
 pub mod rans;
 pub mod scene_run;
+pub mod trim;
 pub mod unstructured_rans;
 pub mod unsteady;
 pub mod verify;
