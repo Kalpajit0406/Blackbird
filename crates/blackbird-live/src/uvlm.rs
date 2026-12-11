@@ -432,9 +432,16 @@ impl LiveStepper for UvlmWingStepper {
             }
             drag_i += -self.rho_kg_m3 * gamma_eff * w_ind * p.span_dy;
         }
-        let cl = lift / (q_dyn * s_ref).max(1e-12);
-        let cdi = drag_i.abs() / (q_dyn * s_ref).max(1e-12);
-        self.last_cdi_signed = drag_i / (q_dyn * s_ref).max(1e-12);
+        // No floor on the divisor. `u_eff` was refused above if it was not
+        // positive, `rho_kg_m3` is the constant air density and `s_ref` is
+        // `span * chord`, both validated positive in `new`, so `q_dyn * s_ref`
+        // cannot be zero. The old `.max(1e-12)` was a floor that could never fire
+        // and that would have hidden a zero reference area instead of reporting it.
+        let qs = q_dyn * s_ref;
+        debug_assert!(qs > 0.0, "the reference dynamic pressure must be positive");
+        let cl = lift / qs;
+        let cdi = drag_i.abs() / qs;
+        self.last_cdi_signed = drag_i / qs;
         self.last_lift_n = lift;
 
         // 4. Convect existing wake downstream & shed new trailing-edge wake row
