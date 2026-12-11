@@ -27,6 +27,43 @@ const W: [f64; 19] = [
     1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
 ];
 
+/// Lowest lattice density the collide+stream update will divide by.
+///
+/// Lattice density is 1 by construction: `f` starts as the weights and the
+/// update conserves mass, so a fluid cell sits at `rho = 1` and the whole
+/// scheme assumes that. A cell that has fallen this far has diverged. The old
+/// guard was `rho.max(1e-6)`, which *amplified* the collapse: a cell at
+/// `1e-20` was divided by `1e-6` and produced a `1e14`-times velocity, turning
+/// a local collapse into an immediate `NaN`. Below this floor the velocity is
+/// left at rest and [`LbmPoiseuilleStepper::check_physical`] reports it.
+pub const MIN_LATTICE_RHO: f64 = 1.0e-2;
+
+/// Highest lattice speed the incompressible BGK collision is used at.
+///
+/// The equilibrium is a second-order expansion in `u/c_s`; at `u = 0.3` the
+/// neglected terms are already a few percent, so a run that reaches this speed
+/// is reported rather than trusted.
+pub const MAX_LATTICE_SPEED: f64 = 0.3;
+
+/// A lattice step that cannot be read as a solve.
+#[derive(Debug, thiserror::Error)]
+pub enum LbmError {
+    #[error(
+        "lattice diverged at step {step}: a fluid cell fell to density {min_rho:.3e} \
+         (floor {MIN_LATTICE_RHO:.0e}) with peak speed {max_speed:.3e}; mass is no longer \
+         conserved there, so this is not a flow solution — reduce the body force or the \
+         lattice Mach number"
+    )]
+    Diverged {
+        /// Step index the state was measured at.
+        step: usize,
+        /// Lowest fluid-cell density found.
+        min_rho: f64,
+        /// Highest fluid-cell speed found.
+        max_speed: f64,
+    },
+}
+
 /// Stateful D3Q19 Poiseuille LBM solver supporting single-step `step()` execution.
 pub struct LbmPoiseuilleStepper {
     pub nx: usize,
@@ -35,6 +72,10 @@ pub struct LbmPoiseuilleStepper {
     pub omega: f64,
     pub body_fx: f64,
     pub step_index: usize,
+    /// Lowest fluid-cell density after the most recent step.
+    pub min_rho: f64,
+    /// Highest fluid-cell speed after the most recent step.
+    pub max_speed: f64,
     f_in: Vec<f64>,
     f_out: Vec<f64>,
     flags: Vec<u8>,
@@ -67,6 +108,8 @@ impl LbmPoiseuilleStepper {
             omega,
             body_fx,
             step_index: 0,
+            min_rho: 1.0,
+            max_speed: 0.0,
             f_in,
             f_out,
             flags,
@@ -117,7 +160,13 @@ impl LbmPoiseuilleStepper {
                 uy += fq * CY[q] as f64;
                 uz += fq * CZ[q] as f64;
             }
-            let inv_rho = 1.0 / rho.max(1e-6);
+            // A collapsed cell is left at rest, never amplified. See
+            // `MIN_LATTICE_RHO`; `check_physical` reports the collapse.
+            let inv_rho = if rho.is_finite() && rho > MIN_LATTICE_RHO {
+                1.0 / rho
+            } else {
+                0.0
+            };
             ux = ux * inv_rho + 0.5 * body_fx * inv_rho;
             uy *= inv_rho;
             uz *= inv_rho;
@@ -131,18 +180,55 @@ impl LbmPoiseuilleStepper {
         });
 
         let mut total_mass = 0.0_f64;
+        let mut min_rho = f64::INFINITY;
+        let mut max_speed = 0.0_f64;
         for (idx, cell) in next_vals.iter().enumerate() {
             let is_fluid = self.flags[idx] == 0;
+            let mut rho_cell = 0.0_f64;
+            let mut j = [0.0_f64; 3];
             for (q, &v) in cell.iter().enumerate() {
                 self.f_out[q * n_cells + idx] = v;
                 if is_fluid {
                     total_mass += v;
+                    rho_cell += v;
+                    j[0] += v * CX[q] as f64;
+                    j[1] += v * CY[q] as f64;
+                    j[2] += v * CZ[q] as f64;
+                }
+            }
+            if is_fluid {
+                min_rho = min_rho.min(rho_cell);
+                if rho_cell > MIN_LATTICE_RHO {
+                    let speed = (j[0] * j[0] + j[1] * j[1] + j[2] * j[2]).sqrt() / rho_cell;
+                    max_speed = max_speed.max(speed);
+                } else {
+                    max_speed = f64::INFINITY;
                 }
             }
         }
+        self.min_rho = if min_rho.is_finite() { min_rho } else { 0.0 };
+        self.max_speed = max_speed;
         std::mem::swap(&mut self.f_in, &mut self.f_out);
         self.step_index += 1;
         total_mass
+    }
+
+    /// Refuses a state the incompressible BGK collision cannot represent.
+    ///
+    /// Both checks are measurements of the lattice, not of the physics: a
+    /// density away from 1 or a speed near the compressibility limit means the
+    /// numbers on screen stopped describing a flow.
+    pub fn check_physical(&self) -> Result<(), LbmError> {
+        let bad_density = !self.min_rho.is_finite() || self.min_rho <= MIN_LATTICE_RHO;
+        let bad_speed = !self.max_speed.is_finite() || self.max_speed > MAX_LATTICE_SPEED;
+        if bad_density || bad_speed {
+            return Err(LbmError::Diverged {
+                step: self.step_index,
+                min_rho: self.min_rho,
+                max_speed: self.max_speed,
+            });
+        }
+        Ok(())
     }
 
     pub fn centerline_ux_profile(&self) -> Vec<f64> {
@@ -159,7 +245,11 @@ impl LbmPoiseuilleStepper {
                 rho += fq;
                 ux += fq * cx_q as f64;
             }
-            *u_out = (ux + 0.5 * self.body_fx) / rho.max(1e-6);
+            *u_out = if rho.is_finite() && rho > MIN_LATTICE_RHO {
+                (ux + 0.5 * self.body_fx) / rho
+            } else {
+                0.0
+            };
         }
         ux_prof
     }
@@ -167,12 +257,23 @@ impl LbmPoiseuilleStepper {
 
 /// Runs `steps` of D3Q19 BGK LBM for Poiseuille channel flow (`y=0` and `y=ny-1` bounce-back walls)
 /// and returns the centerline `ux(y)` profile.
-pub fn solve_lbm_poiseuille_cpu(nx: usize, ny: usize, nz: usize, steps: usize, omega: f64, body_fx: f64) -> Vec<f64> {
+///
+/// Returns an error instead of a profile when the lattice diverged: the old
+/// code returned whatever numbers the collapse produced.
+pub fn solve_lbm_poiseuille_cpu(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    steps: usize,
+    omega: f64,
+    body_fx: f64,
+) -> Result<Vec<f64>, LbmError> {
     let mut stepper = LbmPoiseuilleStepper::new(nx, ny, nz, omega, body_fx);
     for _ in 0..steps {
         stepper.step();
+        stepper.check_physical()?;
     }
-    stepper.centerline_ux_profile()
+    Ok(stepper.centerline_ux_profile())
 }
 
 #[cfg(test)]
@@ -180,9 +281,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_diverged_lattice_is_refused_instead_of_reported_as_a_profile() {
+        // A body force far past what the collision can carry. The old code
+        // divided by `rho.max(1e-6)`, so each collapsed cell was amplified and
+        // the run returned numbers; now the collapse is measured and named.
+        let err = solve_lbm_poiseuille_cpu(8, 9, 4, 400, 1.98, 0.5)
+            .expect_err("an unstable run must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("lattice diverged"), "{msg}");
+        assert!(msg.contains("density"), "{msg}");
+        assert!(msg.contains("not a flow solution"), "{msg}");
+
+        // A converged run reports a density near 1 and a small speed, so the
+        // check is not simply always failing.
+        let mut stepper = LbmPoiseuilleStepper::new(8, 9, 4, 1.0, 1e-5);
+        for _ in 0..500 {
+            stepper.step();
+        }
+        stepper.check_physical().expect("stable channel");
+        assert!(
+            (stepper.min_rho - 1.0).abs() < 1e-2,
+            "mass must stay near unity, got {}",
+            stepper.min_rho
+        );
+        assert!(
+            stepper.max_speed < 1e-2,
+            "a 1e-5 body force must stay slow, got {}",
+            stepper.max_speed
+        );
+    }
+
+    #[test]
     fn lbm_d3q19_poiseuille_matches_parabolic_profile() {
         let ny = 21usize;
-        let ux = solve_lbm_poiseuille_cpu(8, ny, 4, 1_500, 1.0, 1e-5);
+        let ux = solve_lbm_poiseuille_cpu(8, ny, 4, 1_500, 1.0, 1e-5).expect("stable run");
         let u_max = ux[ny / 2];
         assert!(u_max > 0.0);
         let mut err_sq = 0.0_f64;
