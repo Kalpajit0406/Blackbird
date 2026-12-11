@@ -1,0 +1,27 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "terrain_glide_render",
+  "operating_point": {
+    "angle_of_attack_deg": 5.0,
+    "reynolds_number": 1000000.0,
+    "mach": 0.0
+  },
+  "solver": {
+    "kind": "vlm",
+    "wing": {
+      "span_m": 6.0,
+      "root_chord_m": 1.0,
+      "tip_chord_m": 1.0,
+      "n_span": 24,
+      "n_chord": 4
+    }
+  },
+  "terrain": {
+    "extent_m": 90.0,
+    "nx": 48,
+    "ny": 48,
+    "hill_amplitude_m": 6.0,
+    "hill_wavelength_m": 60.0,
+    "seed": 5
+  }
+}
