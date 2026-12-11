@@ -10,23 +10,44 @@
   },
   "strength": {
     "yield_pa": 910000000.0,
-    "ultimate_pa": 1034000000.0
+    "ultimate_pa": 1034000000.0,
+    "elongation": 0.12,
+    "elongation_source": "AMS 6415: elongation 12% in 50 mm, oil-quenched and tempered"
   },
   "thermal": {
-    "alpha_per_k": 1.23e-5,
+    "alpha_per_k": 1.23e-05,
     "k_w_mk": 44.5,
     "cp_j_kgk": 475.0
   },
   "sn_curve": [
-    { "cycles": 1e3, "stress_amplitude_pa": 820000000.0 },
-    { "cycles": 1e4, "stress_amplitude_pa": 680000000.0 },
-    { "cycles": 1e5, "stress_amplitude_pa": 560000000.0 },
-    { "cycles": 1e6, "stress_amplitude_pa": 480000000.0 },
-    { "cycles": 1e7, "stress_amplitude_pa": 450000000.0 }
+    {
+      "cycles": 1000.0,
+      "stress_amplitude_pa": 820000000.0
+    },
+    {
+      "cycles": 10000.0,
+      "stress_amplitude_pa": 680000000.0
+    },
+    {
+      "cycles": 100000.0,
+      "stress_amplitude_pa": 560000000.0
+    },
+    {
+      "cycles": 1000000.0,
+      "stress_amplitude_pa": 480000000.0
+    },
+    {
+      "cycles": 10000000.0,
+      "stress_amplitude_pa": 450000000.0
+    }
   ],
   "weakness": "Heavy — 2.8x the density of aluminium; corrodes without a protective coating; needs quench-and-temper heat treatment to reach rated strength.",
   "appearance": {
-    "base_color_rgb": [0.55, 0.56, 0.58],
+    "base_color_rgb": [
+      0.55,
+      0.56,
+      0.58
+    ],
     "roughness": 0.4
   }
 }
