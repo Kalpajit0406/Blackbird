@@ -60,8 +60,10 @@ pub fn beam2_geometric_stiffness_3d(
     } else {
         [0.0, 1.0, 0.0]
     };
-    let ey = norm3_v(cross3_v(ref_v, ex));
-    let ez = norm3_v(cross3_v(ex, ey));
+    let ey = norm3_v(cross3_v(ref_v, ex))
+        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
+    let ez = norm3_v(cross3_v(ex, ey))
+        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
     let r = [ex, ey, ez];
 
     let fac = n_axial / (30.0 * l);
@@ -205,16 +207,19 @@ pub fn run_linear_buckling(
                 let p0 = scene.mesh.nodes[n0];
                 let p1 = scene.mesh.nodes[n1];
                 let p2 = scene.mesh.nodes[n2];
-                let v01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                let v02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                let normal = cross3_v(v01, v02);
-                let area2 = (normal[0].powi(2) + normal[1].powi(2) + normal[2].powi(2)).sqrt();
-                let area = 0.5 * area2;
-                let e1 = norm3_v(v01);
-                let e3 = [normal[0] / area2, normal[1] / area2, normal[2] / area2];
-                let e2 = cross3_v(e3, e1);
-                let x = [0.0, dot3_v(v01, e1), dot3_v(v02, e1)];
-                let y = [0.0, dot3_v(v01, e2), dot3_v(v02, e2)];
+                // Use the element's own frame builder. This branch used to
+                // rebuild it inline and therefore skipped the degenerate and
+                // sliver refusals: a zero-area element divided by `area2 = 0`
+                // and wrote inf/NaN into the geometric stiffness while
+                // `norm3_v`'s floor hid the lost direction.
+                let loc = crate::element::tri3_local_frame(p0, p1, p2)?;
+                let area = loc.area;
+                let area2 = loc.area2;
+                let e1 = loc.e1;
+                let e2 = loc.e2;
+                let e3 = loc.e3;
+                let x = loc.x;
+                let y = loc.y;
                 let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
                 let c = [x[2] - x[1], x[0] - x[2], x[1] - x[0]];
 
@@ -365,7 +370,16 @@ pub fn run_linear_buckling(
             }
             phi_f[i] = sum / l[(i, i)];
         }
-        let max_a = phi_f.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1e-18);
+        let max_a = phi_f.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if max_a <= 0.0 || !max_a.is_finite() {
+            // The back-substitution produced an all-zero mode shape. Normalizing
+            // it against the old `max(1e-18)` wrote 1e18-scale garbage into the
+            // reported eigenvector, which then looked like a real mode.
+            return Err(BucklingError::Failed(format!(
+                "eigenvector for load factor {lam:.6e} cannot be normalized: its largest free-DOF \
+                 component is {max_a}"
+            )));
+        }
         let mut full = vec![0.0_f64; n_dof];
         for (idx, &gi) in free_dofs.iter().enumerate() {
             full[gi] = phi_f[idx] / max_a;
@@ -394,7 +408,13 @@ fn dot3_v(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn norm3_v(a: [f64; 3]) -> [f64; 3] {
-    let n = dot3_v(a, a).sqrt().max(1e-18);
-    [a[0] / n, a[1] / n, a[2] / n]
+/// Unit vector of `a`, or `None` when `a` has no direction. The old
+/// `sqrt(..).max(1e-18)` returned `[0, 0, 0]` for a degenerate edge without
+/// telling the caller, which silently zeroed the whole element's contribution.
+fn norm3_v(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = dot3_v(a, a).sqrt();
+    if n <= 0.0 || !n.is_finite() {
+        return None;
+    }
+    Some([a[0] / n, a[1] / n, a[2] / n])
 }
