@@ -23,6 +23,13 @@ pub enum AssembleError {
     NodeOutOfBounds(usize),
     #[error("element index {0} out of bounds")]
     ElementOutOfBounds(usize),
+    #[error("load targets element {element_id}, which is {kind:?}, not a Beam2 element")]
+    LoadOnWrongElement {
+        element_id: usize,
+        kind: ElementKind,
+    },
+    #[error("invalid load: {0}")]
+    InvalidLoad(String),
     #[error("local DOF index {0} out of bounds (max {1})")]
     DofOutOfBounds(usize, usize),
     #[error("missing section/thickness for {0}")]
@@ -302,24 +309,68 @@ pub fn assemble_static_system(
         }
     }
 
-    // Distributed beam loads (lumped equivalent forces + consistent end moments)
+    // Distributed beam loads: consistent nodal loads for a uniform load.
+    // In the local frame a uniform load q gives [qL/2, qL^2/12, qL/2, -qL^2/12]
+    // on (uy, rz) and [qL/2, -qL^2/12, qL/2, qL^2/12] on (uz, ry) for the
+    // bending planes, plus qL/2 on each axial node. The end moments matter:
+    // lumping the load without them gives the wrong deflection on coarse
+    // meshes (and zero mid-span deflection for a one-element simply supported
+    // beam). The local vector is rotated back to global with the element frame.
     for bl in beam_loads {
         let elem = mesh
             .elements
             .get(bl.element_id)
             .ok_or(AssembleError::ElementOutOfBounds(bl.element_id))?;
         if elem.kind != ElementKind::Beam2 {
-            continue;
+            return Err(AssembleError::LoadOnWrongElement {
+                element_id: bl.element_id,
+                kind: elem.kind,
+            });
         }
+        if !bl.force_per_m.iter().all(|f| f.is_finite()) {
+            return Err(AssembleError::InvalidLoad(format!(
+                "beam_loads force_per_m for element {} must be finite",
+                bl.element_id
+            )));
+        }
+        let sec = sections
+            .beam_section
+            .ok_or(AssembleError::MissingSection("beam_section"))?;
         let n0 = elem.nodes[0];
         let n1 = elem.nodes[1];
-        let p0 = mesh.nodes[n0];
-        let p1 = mesh.nodes[n1];
-        let len = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
-        for d in 0..3 {
-            let f_half = 0.5 * bl.force_per_m[d] * len;
-            f_global[n0 * dof_per_node + d] += f_half;
-            f_global[n1 * dof_per_node + d] += f_half;
+        let (_, len, frame) =
+            beam2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, el.nu, sec)?;
+        // Global -> local load components (frame rows are the local axes).
+        let q = [0, 1, 2].map(|k| {
+            frame[k][0] * bl.force_per_m[0]
+                + frame[k][1] * bl.force_per_m[1]
+                + frame[k][2] * bl.force_per_m[2]
+        });
+        let moment = q.map(|v| v * len * len / 12.0);
+        let mut f_local = [0.0_f64; 12];
+        // Axial
+        f_local[0] = q[0] * len / 2.0;
+        f_local[6] = q[0] * len / 2.0;
+        // Local x-y bending (uy, rz)
+        f_local[1] = q[1] * len / 2.0;
+        f_local[7] = q[1] * len / 2.0;
+        f_local[5] = moment[1];
+        f_local[11] = -moment[1];
+        // Local x-z bending (uz, ry); `ry` is positive from +z toward +x.
+        f_local[2] = q[2] * len / 2.0;
+        f_local[8] = q[2] * len / 2.0;
+        f_local[4] = -moment[2];
+        f_local[10] = moment[2];
+
+        for (node_offset, node) in [(0_usize, n0), (6, n1)] {
+            for blk in 0..2 {
+                let off = node_offset + blk * 3;
+                let f3 = [f_local[off], f_local[off + 1], f_local[off + 2]];
+                for i in 0..3 {
+                    let g = frame[0][i] * f3[0] + frame[1][i] * f3[1] + frame[2][i] * f3[2];
+                    f_global[node * dof_per_node + blk * 3 + i] += g;
+                }
+            }
         }
     }
 
@@ -334,34 +385,65 @@ pub fn assemble_static_system(
 
     // One-way mapped aero pressure field onto Tri3 shells
     if let Some(aero) = aero_field {
-        if !aero.points.is_empty() {
-            for elem in &mesh.elements {
-                if elem.kind == ElementKind::Tri3 {
-                    let p0 = mesh.nodes[elem.nodes[0]];
-                    let p1 = mesh.nodes[elem.nodes[1]];
-                    let p2 = mesh.nodes[elem.nodes[2]];
-                    let c = [
-                        (p0[0] + p1[0] + p2[0]) / 3.0,
-                        (p0[1] + p1[1] + p2[1]) / 3.0,
-                        (p0[2] + p1[2] + p2[2]) / 3.0,
-                    ];
-                    let nearest_p = aero
-                        .points
-                        .iter()
-                        .min_by(|a, b| {
-                            let da = (a.position_m[0] - c[0]).powi(2)
-                                + (a.position_m[1] - c[1]).powi(2)
-                                + (a.position_m[2] - c[2]).powi(2);
-                            let db = (b.position_m[0] - c[0]).powi(2)
-                                + (b.position_m[1] - c[1]).powi(2)
-                                + (b.position_m[2] - c[2]).powi(2);
-                            da.total_cmp(&db)
-                        })
-                        .map(|pt| pt.pressure_pa)
-                        .unwrap_or(0.0);
-                    apply_tri3_pressure(&mesh.nodes, elem, nearest_p, dof_per_node, &mut f_global);
-                }
+        if aero.points.is_empty() {
+            return Err(AssembleError::InvalidLoad(
+                "aero_field is present but carries no points, so it would apply zero pressure \
+                 to every shell; drop the field or supply its mapped pressures"
+                    .to_string(),
+            ));
+        }
+        if let Some(bad) = aero
+            .points
+            .iter()
+            .position(|pt| !pt.pressure_pa.is_finite() || !pt.position_m.iter().all(|c| c.is_finite()))
+        {
+            return Err(AssembleError::InvalidLoad(format!(
+                "aero_field point {bad} is not finite (position {:?}, pressure {} Pa)",
+                aero.points[bad].position_m, aero.points[bad].pressure_pa
+            )));
+        }
+        let mut shells_seen = 0usize;
+        for elem in &mesh.elements {
+            if elem.kind == ElementKind::Tri3 {
+                shells_seen += 1;
+                let p0 = mesh.nodes[elem.nodes[0]];
+                let p1 = mesh.nodes[elem.nodes[1]];
+                let p2 = mesh.nodes[elem.nodes[2]];
+                let c = [
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ];
+                // The empty case is refused above, so a nearest point always
+                // exists; `map_or` with an error would be dead code, but a
+                // silent 0.0 here used to look like a real pressure.
+                let nearest_p = aero
+                    .points
+                    .iter()
+                    .min_by(|a, b| {
+                        let da = (a.position_m[0] - c[0]).powi(2)
+                            + (a.position_m[1] - c[1]).powi(2)
+                            + (a.position_m[2] - c[2]).powi(2);
+                        let db = (b.position_m[0] - c[0]).powi(2)
+                            + (b.position_m[1] - c[1]).powi(2)
+                            + (b.position_m[2] - c[2]).powi(2);
+                        da.total_cmp(&db)
+                    })
+                    .ok_or_else(|| {
+                        AssembleError::InvalidLoad(
+                            "aero_field emptied between the guard and the shell loop".to_string(),
+                        )
+                    })?
+                    .pressure_pa;
+                apply_tri3_pressure(&mesh.nodes, elem, nearest_p, dof_per_node, &mut f_global);
             }
+        }
+        if shells_seen == 0 {
+            return Err(AssembleError::InvalidLoad(format!(
+                "aero_field maps onto Tri3 shell elements, but this mesh has no Tri3 elements \
+                 ({} element(s) of other kinds); the pressure would be silently dropped",
+                mesh.elements.len()
+            )));
         }
     }
 
@@ -450,5 +532,314 @@ fn scatter_ke<const M: usize>(k_global: &mut [f64], n_dof: usize, map: &[usize; 
         for j in 0..M {
             k_global[gi * n_dof + map[j]] += ke[i][j];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use crate::mesh::ElementRecord;
+    use crate::solve::solve_linear_system;
+
+    /// Global DOF offset of the tip node (node 1, six DOFs per node).
+    const TIP: usize = 6;
+
+    fn material() -> MaterialRecord {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("materials");
+        crate::material::load_material("Steel 4340", Some(&dir)).unwrap()
+    }
+
+    fn cantilever(beam_loads: Vec<DistributedBeamLoad>) -> Vec<f64> {
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Beam2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let sec = BeamSection::rectangular(0.1, 0.1);
+        let sections = SectionConfig {
+            bar_area_m2: None,
+            beam_section: Some(sec),
+            shell_thickness_m: None,
+        };
+        let bcs: Vec<DirichletBc> = (0..6).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect();
+        let sys = assemble_static_system(
+            &mesh, &material(), &sections, &bcs, &[], &[], &beam_loads, &[], None, None, None,
+        )
+        .unwrap();
+        solve_linear_system(&sys).unwrap().displacements
+    }
+    /// A uniform transverse load with consistent nodal moments reproduces the
+    /// closed-form cantilever tip deflection `q L^4 / (8 E I)` on a single
+    /// element. Lumping the load (no end moments) does not.
+    #[test]
+    fn uniform_transverse_load_matches_the_cantilever_closed_form() {
+        let q = -1000.0_f64;
+        let disp = cantilever(vec![DistributedBeamLoad {
+            element_id: 0,
+            force_per_m: [0.0, q, 0.0],
+        }]);
+        let e_pa = material().require_isotropic_elastic().unwrap().e_pa;
+        let sec = BeamSection::rectangular(0.1, 0.1);
+        let expected = q / (8.0 * e_pa * sec.iz_m4);
+        let got = disp[TIP + 1];
+        assert!(
+            (got - expected).abs() / expected.abs() < 1e-6,
+            "tip uy = {got} vs {expected}"
+        );
+        // No axial motion from a purely transverse load.
+        assert!(disp[TIP].abs() < 1e-15);
+    }
+
+    /// Same check in the x-z bending plane, which exercises the `ry` moment
+    /// signs (the opposite sign convention to `rz`).
+    #[test]
+    fn uniform_z_load_matches_the_cantilever_closed_form() {
+        let q = -1000.0_f64;
+        let disp = cantilever(vec![DistributedBeamLoad {
+            element_id: 0,
+            force_per_m: [0.0, 0.0, q],
+        }]);
+        let e_pa = material().require_isotropic_elastic().unwrap().e_pa;
+        let sec = BeamSection::rectangular(0.1, 0.1);
+        let expected = q / (8.0 * e_pa * sec.iy_m4);
+        let got = disp[TIP + 2];
+        assert!(
+            (got - expected).abs() / expected.abs() < 1e-6,
+            "tip uz = {got} vs {expected}"
+        );
+        assert!(disp[TIP + 1].abs() < 1e-15);
+    }
+
+    /// A uniform axial load splits qL/2 per node and gives `q L^2 / (2 E A)`.
+    #[test]
+    fn uniform_axial_load_matches_the_bar_closed_form() {        let q = 1000.0_f64;
+        let disp = cantilever(vec![DistributedBeamLoad {
+            element_id: 0,
+            force_per_m: [q, 0.0, 0.0],
+        }]);
+        let e_pa = material().require_isotropic_elastic().unwrap().e_pa;
+        let sec = BeamSection::rectangular(0.1, 0.1);
+        let expected = q / (2.0 * e_pa * sec.area_m2);
+        let got = disp[TIP];
+        assert!(
+            (got - expected).abs() / expected.abs() < 1e-6,
+            "tip ux = {got} vs {expected}"
+        );
+        assert!(disp[TIP + 1].abs() < 1e-15);
+    }
+
+    /// A uniform mapped aero pressure puts `p * A` on the shell, along the
+    /// element normal, split equally between the three corners. This is the
+    /// one-way CFD-to-structure coupling used for panel/VLM loads, so a
+    /// missing factor of the area or a wrong normal would scale every aero
+    /// load in the project.
+    #[test]
+    fn aero_pressure_maps_to_p_times_area_on_the_shell() {
+        let p = 1200.0_f64;
+        // A right triangle in the z = 0 plane with legs 0.4 and 0.3 (area 0.06).
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [0.4, 0.0, 0.0],
+                [0.0, 0.3, 0.0],
+            ],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tri3,
+                nodes: vec![0, 1, 2],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let sec = SectionConfig {
+            shell_thickness_m: Some(0.005),
+            ..SectionConfig::default()
+        };
+        let bcs: Vec<DirichletBc> = (0..3)
+            .map(|dof| DirichletBc {
+                node: 0,
+                dof,
+                value: 0.0,
+            })
+            .collect();
+        let aero = AeroPressureField {
+            points: vec![
+                AeroPressurePoint {
+                    position_m: [0.1, 0.1, 0.0],
+                    pressure_pa: p,
+                },
+                // A far-away point at a different pressure must not be chosen.
+                AeroPressurePoint {
+                    position_m: [50.0, 50.0, 50.0],
+                    pressure_pa: -p,
+                },
+            ],
+        };
+        let sys = assemble_static_system(
+            &mesh,
+            &material(),
+            &sec,
+            &bcs,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&aero),
+            None,
+            None,
+        )
+        .expect("aero load assembles");
+        let dof = sys.dof_per_node;
+        let mut total = [0.0_f64; 3];
+        for node in 0..3 {
+            for (d, slot) in total.iter_mut().enumerate() {
+                *slot += sys.f_global[node * dof + d];
+            }
+        }
+        // Normal is +z, magnitude 0.4 * 0.3 = 0.12 (twice the area 0.06).
+        assert!((total[0]).abs() < 1e-12, "no in-plane force, got {}", total[0]);
+        assert!((total[1]).abs() < 1e-12, "no in-plane force, got {}", total[1]);
+        let expected = p * 0.06;
+        assert!(
+            (total[2] - expected).abs() / expected < 1e-12,
+            "shell force {} N vs p*A = {} N",
+            total[2],
+            expected
+        );
+        // Equal thirds, so no artificial moment about the centroid direction.
+        for node in 0..3 {
+            assert!((sys.f_global[node * dof + 2] - expected / 3.0).abs() < 1e-12);
+        }
+    }
+
+    /// An aero field that cannot reach anything is refused rather than
+    /// silently contributing no load: an empty point list, a non-finite
+    /// sample, or a mesh with no shells.
+    #[test]
+    fn unusable_aero_fields_are_refused() {
+        let tri_mesh = StructMesh {
+            nodes: vec![[0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tri3,
+                nodes: vec![0, 1, 2],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let tet_mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tet4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let bcs = vec![DirichletBc {
+            node: 0,
+            dof: 0,
+            value: 0.0,
+        }];
+        let run = |mesh: &StructMesh, aero: &AeroPressureField| {
+            assemble_static_system(
+                mesh,
+                &material(),
+                &SectionConfig {
+                    shell_thickness_m: Some(0.01),
+                    ..SectionConfig::default()
+                },
+                &bcs,
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(aero),
+                None,
+                None,
+            )
+            .unwrap_err()
+        };
+
+        let empty = AeroPressureField { points: vec![] };
+        let err = run(&tri_mesh, &empty);
+        assert!(matches!(err, AssembleError::InvalidLoad(_)), "{err}");
+        assert!(err.to_string().contains("no points"), "{err}");
+
+        let nan = AeroPressureField {
+            points: vec![AeroPressurePoint {
+                position_m: [0.0; 3],
+                pressure_pa: f64::NAN,
+            }],
+        };
+        let err = run(&tri_mesh, &nan);
+        assert!(err.to_string().contains("point 0"), "{err}");
+
+        let ok_points = AeroPressureField {
+            points: vec![AeroPressurePoint {
+                position_m: [0.0; 3],
+                pressure_pa: 10.0,
+            }],
+        };
+        let err = run(&tet_mesh, &ok_points);
+        assert!(err.to_string().contains("no Tri3"), "{err}");
+        assert!(err.to_string().contains("silently dropped"), "{err}");
+    }
+
+    /// A distributed load on a non-beam element is an error, not a silent no-op.
+    #[test]
+    fn beam_load_on_a_solid_is_refused() {
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tet4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let bcs: Vec<DirichletBc> = (0..3).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect();
+        let err = assemble_static_system(
+            &mesh,
+            &material(),
+            &SectionConfig::default(),
+            &bcs,
+            &[],
+            &[],
+            &[DistributedBeamLoad { element_id: 0, force_per_m: [0.0, -1.0, 0.0] }],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AssembleError::LoadOnWrongElement { .. }));
     }
 }
