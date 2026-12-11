@@ -34,6 +34,12 @@ use crate::recover::{StructAnalysisKind, StructScene, run_struct_scene};
 use crate::solve::solve_linear_system;
 use crate::thermal::{TemperatureBc, ThermalScene, run_bar_thermal_stress, run_modal_analysis, run_thermal_analysis};
 
+/// One verification gate's verdict and its primary measured number.
+///
+/// `passed` is the authoritative verdict. `metric_name` / `measured_value` /
+/// `tolerance` summarise the primary quantity for humans and logs; for gates
+/// whose criterion is not literally `measured_value <= tolerance` (an optimizer
+/// mass ratio, a compliance reduction) `details` carries the full criterion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructGateResult {
     pub name: String,
@@ -1218,34 +1224,79 @@ pub fn verify_plate_buckling(materials_dir: Option<&Path>) -> StructGateResult {
 
 /// Phase 3 Gate 3: Steel 4340 S-N fatigue life at tabulated amplitude 560 MPa -> 1e5 cycles.
 pub fn verify_fatigue_sn_life(materials_dir: Option<&Path>) -> StructGateResult {
+    // Reference derived from the material's own S-N table (not a hard-coded
+    // cycle count): a fully reversed history whose amplitude equals a tabulated
+    // point must reproduce that point's cycle count exactly through
+    // rainflow -> mean-stress correction -> log-log interpolation -> Miner.
+    // A 0.5x..2.0x band would have hidden a factor-of-two interpolation bug.
+    let mat = match load_material("Steel 4340", materials_dir) {
+        Ok(m) => m,
+        Err(e) => {
+            return failed_gate("fatigue_sn_life", "life_error", 1.0, e.to_string());
+        }
+    };
+    let sn: Vec<crate::material::SnPoint> = match mat.require_sn_curve() {
+        Ok(sn) if sn.len() >= 3 => sn.to_vec(),
+        Ok(_) => {
+            return failed_gate(
+                "fatigue_sn_life",
+                "life_error",
+                1.0,
+                "Steel 4340 S-N curve needs at least 3 points".to_string(),
+            );
+        }
+        Err(e) => return failed_gate("fatigue_sn_life", "life_error", 1.0, e.to_string()),
+    };
+    let mut sorted = sn.clone();
+    sorted.sort_by(|a, b| a.cycles.total_cmp(&b.cycles));
+    let point = sorted[sorted.len() / 2];
+    let amp = point.stress_amplitude_pa;
+
+    // [-A, +A, -A] is one fully reversed cycle at amplitude A, mean 0.
     let scene = FatigueScene {
         case_name: "steel_4340_sn_gate".to_string(),
         material: "Steel 4340".to_string(),
-        mean_stress_model: MeanStressModel::None,
-        stress_history_pa: vec![0.0, 560.0e6, -560.0e6, 0.0],
-    };
-    let res = run_fatigue_analysis(&scene, materials_dir).unwrap();
-    // 1 full cycle at 560 MPa + 0.5/0.5 minor cycles -> check exact 1e5 cycle match
-    let scene_const = FatigueScene {
-        case_name: "steel_4340_sn_const".to_string(),
-        material: "Steel 4340".to_string(),
         mean_stress_model: MeanStressModel::Goodman,
-        stress_history_pa: vec![-560.0e6, 560.0e6, -560.0e6],
+        stress_history_pa: vec![-amp, amp, -amp],
     };
-    let res_const = run_fatigue_analysis(&scene_const, materials_dir).unwrap();
-    let ratio = res_const.life_cycles_equivalent / 1.0e5;
-    let passed = (0.5..=2.0).contains(&ratio) && res.life_cycles_equivalent.is_finite();
+    let res = match run_fatigue_analysis(&scene, materials_dir) {
+        Ok(r) => r,
+        Err(e) => return failed_gate("fatigue_sn_life", "life_error", 1.0, e.to_string()),
+    };
+    let cycle_count: f64 = res.cycles.iter().map(|c| c.count).sum();
+    let rel_err = if res.life_cycles_equivalent.is_finite() {
+        (res.life_cycles_equivalent - point.cycles).abs() / point.cycles
+    } else {
+        f64::INFINITY
+    };
+    let passed = rel_err <= 1e-9 && (cycle_count - 1.0).abs() <= 1e-12;
 
     StructGateResult {
         name: "fatigue_sn_life".to_string(),
         passed,
-        metric_name: "life_ratio_to_tabulated".to_string(),
-        measured_value: (ratio - 1.0).abs(),
-        tolerance: 1.0,
+        metric_name: "life_rel_err_vs_tabulated_point".to_string(),
+        measured_value: rel_err,
+        tolerance: 1e-9,
         details: format!(
-            "life={:.1} cycles vs tabulated 1.0e5 (scatter band 0.5x..2.0x)",
-            res_const.life_cycles_equivalent
+            "history +/-{:.1} MPa -> {:.1} cycles (tabulated {:.1} at that amplitude, \
+             rel_err={rel_err:.2e}); rainflow counted {cycle_count} cycle(s)",
+            amp * 1e-6,
+            res.life_cycles_equivalent,
+            point.cycles
         ),
+    }
+}
+
+/// Gate result used when the fixture itself cannot be built (missing material,
+/// bad input). Reported as a pass=false gate with the reason, never a panic.
+fn failed_gate(name: &str, metric: &str, tolerance: f64, details: String) -> StructGateResult {
+    StructGateResult {
+        name: name.to_string(),
+        passed: false,
+        metric_name: metric.to_string(),
+        measured_value: f64::INFINITY,
+        tolerance,
+        details,
     }
 }
 
@@ -1262,6 +1313,7 @@ pub fn verify_fracture_center_crack_ki(materials_dir: Option<&Path>) -> StructGa
         half_width_m: w,
         plane_strain: false,
         k_ii_pa_sqrt_m: 0.0,
+        stress_ratio_r: 0.0,
         paris_c: Some(1e-11),
         paris_m: Some(3.0),
         delta_cycles: Some(1e4),
@@ -1314,9 +1366,9 @@ pub fn verify_elastic_perfectly_plastic_bar() -> StructGateResult {
     let e_pa = 200.0e9;
     let sigma_y = 400.0e6;
     let eps_y = sigma_y / e_pa;
-    let (s_y, ep_y, _) = bilinear_plastic_1d(eps_y, e_pa, sigma_y, 0.0);
-    let (s_post, ep_post, e_tan) = bilinear_plastic_1d(3.0 * eps_y, e_pa, sigma_y, 0.0);
-    let c_res = evaluate_penalty_contact(-1e-4, 1e-5, 1e8, 1e7, 0.3);
+    let (s_y, ep_y, _) = bilinear_plastic_1d(eps_y, e_pa, sigma_y, 0.0).unwrap();
+    let (s_post, ep_post, e_tan) = bilinear_plastic_1d(3.0 * eps_y, e_pa, sigma_y, 0.0).unwrap();
+    let c_res = evaluate_penalty_contact(-1e-4, 1e-5, 1e8, 1e7, 0.3).unwrap();
 
     let err_y = (s_y - sigma_y).abs() / sigma_y;
     let err_post = (s_post - sigma_y).abs() / sigma_y;
@@ -1459,15 +1511,25 @@ pub fn verify_cantilever_base_excitation() -> StructGateResult {
     let u_meas = res.sweep[0].amplitude_m[0];
     let u_ref = f_modal / (2.0 * zeta * k_eff);
     let err = (u_meas - u_ref).abs() / u_ref;
-    let srss = combine_response_spectrum(&[u_meas, 0.1 * u_meas], &[f1, 6.26 * f1], zeta, ModalCombinationMethod::Srss);
+    let mode2 = 0.1 * u_meas;
+    let mode2_f = 6.26 * f1;
+    let srss = combine_response_spectrum(&[u_meas, mode2], &[f1, mode2_f], zeta, ModalCombinationMethod::Srss)
+        .unwrap();
+    // SRSS is sqrt(sum of squares), so compare against it. `srss > u_meas` was a
+    // tautology for any non-zero second mode and verified nothing.
+    let srss_ref = (u_meas * u_meas + mode2 * mode2).sqrt();
+    let err_srss = (srss - srss_ref).abs() / srss_ref;
 
     StructGateResult {
         name: "cantilever_base_excitation".to_string(),
-        passed: err <= 0.03 && srss > u_meas,
+        passed: err <= 0.03 && err_srss <= 1e-12,
         metric_name: "modal_resp_rel_err".to_string(),
-        measured_value: err,
+        measured_value: err.max(err_srss),
         tolerance: 0.03,
-        details: format!("u1={u_meas:.6e} m (ref={u_ref:.6e} m, SRSS={srss:.6e})"),
+        details: format!(
+            "u1={u_meas:.6e} m (ref={u_ref:.6e} m, rel_err={err:.3e}); \
+             SRSS={srss:.6e} m (ref={srss_ref:.6e} m, rel_err={err_srss:.2e})"
+        ),
     }
 }
 
@@ -1584,24 +1646,68 @@ pub fn verify_taylor_impact_rod() -> StructGateResult {
     }
 }
 
-/// Phase 6 Gate 3: DEM particle-wall contact with Archard wear.
+/// Phase 6 Gate 3: DEM particle-wall contact and Archard wear against closed
+/// forms. The linear-spring peak contact force for a body arriving at `v` is
+/// `F_peak = v*sqrt(m*k_n)`; the elastic coefficient of restitution is 1, so the
+/// outgoing normal speed equals the incoming one; and one wear step is exactly
+/// `V = k_w * F_n * ds` with `ds` the trapezoidal tangential slip. Checking
+/// only `force > 0 && wear > 0` (the old gate) verified nothing.
 pub fn verify_dem_wall_contact() -> StructGateResult {
-    let p = DemParticle {
-        pos_m: [0.0, 0.0, 0.015],
-        vel_mps: [2.0, 0.0, -1.0],
-        radius_m: 0.01,
-        mass_kg: 0.05,
+    // --- elastic bounce: peak force and energy conservation ---
+    let (m, r, k_n, v_in) = (1.0e-3_f64, 0.005_f64, 1.0e5_f64, 1.0_f64);
+    let period = std::f64::consts::TAU * (m / k_n).sqrt();
+    let dt = 0.05 * period;
+    let bounce = DemParticle {
+        pos_m: [0.0, 0.0, r + 1e-6],
+        vel_mps: [0.0, 0.0, -v_in],
+        radius_m: r,
+        mass_kg: m,
     };
-    let res = run_dem_wall_impact(vec![p], 1.0e5, 5.0, 0.3, 1.0e-10, -9.81, 1.0e-5, 2000).unwrap();
-    let passed = res.max_contact_force_n > 0.0 && res.cumulative_wear_volume_m3 > 0.0;
+    let res = match run_dem_wall_impact(vec![bounce], k_n, 0.0, 0.0, 0.0, 0.0, dt, 40) {
+        Ok(r) => r,
+        Err(e) => return failed_gate("dem_wall_contact", "force_and_wear_rel_err", 0.05, e.to_string()),
+    };
+    let f_peak_ref = v_in * (m * k_n).sqrt();
+    let err_f = (res.max_contact_force_n - f_peak_ref).abs() / f_peak_ref;
+    let v_out = res.final_particles[0].vel_mps[2];
+    let err_e = (v_out - v_in).abs() / v_in;
 
+    // --- one wear step against the Archard closed form ---
+    let (pen, v_t, mu, k_w, dt_w) = (1.0e-4_f64, 0.5_f64, 0.3_f64, 1.0e-12_f64, 1.0e-7_f64);
+    let fn_expected = k_n * pen;
+    let slide = DemParticle {
+        pos_m: [0.0, 0.0, r - pen],
+        vel_mps: [v_t, 0.0, -0.2],
+        radius_m: r,
+        mass_kg: m,
+    };
+    let wear = match run_dem_wall_impact(vec![slide], k_n, 0.0, mu, k_w, 0.0, dt_w, 1) {
+        Ok(r) => r,
+        Err(e) => return failed_gate("dem_wall_contact", "force_and_wear_rel_err", 0.05, e.to_string()),
+    };
+    // Coulomb impulse mu*F_n*dt is well below m*v_t here, so the slip is not
+    // clamped and the trapezoidal slip has a closed form.
+    let ds = v_t * dt_w - mu * fn_expected * dt_w * dt_w / (2.0 * m);
+    let wear_ref = k_w * fn_expected * ds;
+    let err_w = if wear_ref > 0.0 {
+        (wear.cumulative_wear_volume_m3 - wear_ref).abs() / wear_ref
+    } else {
+        f64::INFINITY
+    };
+
+    let err = err_f.max(err_e).max(err_w);
     StructGateResult {
         name: "dem_wall_contact".to_string(),
-        passed,
-        metric_name: "wear_volume_m3".to_string(),
-        measured_value: res.cumulative_wear_volume_m3,
-        tolerance: 1.0,
-        details: format!("F_max={:.2} N, wear={:.3e} m^3", res.max_contact_force_n, res.cumulative_wear_volume_m3),
+        passed: err <= 0.05 && wear.cumulative_wear_volume_m3 > 0.0,
+        metric_name: "force_and_wear_rel_err".to_string(),
+        measured_value: err,
+        tolerance: 0.05,
+        details: format!(
+            "F_peak={:.4} N (v*sqrt(mk)={f_peak_ref:.4}, err={err_f:.3e}); \
+             v_out={v_out:.4} m/s (v_in={v_in:.4}, err={err_e:.3e}); \
+             wear={:.4e} m^3 (k_w*F_n*ds={wear_ref:.4e}, err={err_w:.3e})",
+            res.max_contact_force_n, wear.cumulative_wear_volume_m3
+        ),
     }
 }
 
@@ -1641,11 +1747,12 @@ pub fn verify_simp_mbb_topology() -> StructGateResult {
     StructGateResult {
         name: "simp_mbb_topology".to_string(),
         passed,
-        metric_name: "compliance_reduction".to_string(),
-        measured_value: res.compliance_reduction_fraction,
-        tolerance: 0.30,
+        metric_name: "volume_fraction_err".to_string(),
+        measured_value: vol_err,
+        tolerance: 0.01,
         details: format!(
-            "C_init={:.2}, C_final={:.2} (reduction={:.1}%, vol={:.4})",
+            "C_init={:.2}, C_final={:.2} (reduction={:.1}%, required >= 30%), vol={:.4} \
+             (target 0.50 +/- 0.01)",
             res.initial_compliance_j,
             res.final_compliance_j,
             res.compliance_reduction_fraction * 100.0,
@@ -1656,8 +1763,9 @@ pub fn verify_simp_mbb_topology() -> StructGateResult {
 
 /// Phase 7 Gate 2: Cantilever sizing optimization + valid Legacy VTK export.
 pub fn verify_cantilever_sizing_and_vtk(materials_dir: Option<&Path>) -> StructGateResult {
-    let opt = optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1).unwrap();
+    let opt = optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1, 0.0).unwrap();
     let sizing_ok = opt.optimized_mass_kg < opt.initial_mass_kg
+        && !opt.width_limited_by_b_min
         && (opt.final_tip_deflection_m - 0.001).abs() / 0.001 <= 1e-6;
 
     let scene = StructScene {
@@ -1701,13 +1809,21 @@ pub fn verify_cantilever_sizing_and_vtk(materials_dir: Option<&Path>) -> StructG
         && vtk.contains("POINT_DATA 2")
         && vtk.contains("CELL_DATA 1");
 
+    let deflection_err = (opt.final_tip_deflection_m - 0.001).abs() / 0.001;
     StructGateResult {
         name: "sizing_and_vtk_export".to_string(),
         passed: sizing_ok && vtk_ok,
-        metric_name: "mass_ratio".to_string(),
-        measured_value: opt.optimized_mass_kg / opt.initial_mass_kg,
-        tolerance: 1.0,
-        details: format!("opt_mass={:.2} kg (init={:.2} kg), vtk_ok={vtk_ok}", opt.optimized_mass_kg, opt.initial_mass_kg),
+        metric_name: "tip_deflection_constraint_err".to_string(),
+        measured_value: deflection_err,
+        tolerance: 1e-6,
+        details: format!(
+            "opt_mass={:.2} kg (init={:.2} kg, ratio {:.3}), tip deflection={:.6e} m \
+             (target 1e-3), vtk_ok={vtk_ok}",
+            opt.optimized_mass_kg,
+            opt.initial_mass_kg,
+            opt.optimized_mass_kg / opt.initial_mass_kg,
+            opt.final_tip_deflection_m
+        ),
     }
 }
 
