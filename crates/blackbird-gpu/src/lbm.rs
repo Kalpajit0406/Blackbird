@@ -4,6 +4,17 @@
 
 //! with GPU-side initialization so 384^3 fits cleanly inside 5,000 MB on RTX 3050 6 GB.
 
+/// Shortest interval the wall clock can be trusted to have resolved, seconds.
+///
+/// MLUPS is a throughput: cells x steps over measured wall time. An interval
+/// below a microsecond is not a measurement of a GPU run (submission and
+/// polling alone take milliseconds), and dividing by it would report a
+/// throughput the run did not achieve. Flooring the *interval* here keeps the
+/// number finite for the JSON receipt and makes it a conservative lower bound,
+/// which is stated beside every place it is used.
+const MIN_MEASURED_INTERVAL_S: f64 = 1.0e-6;
+
+
 
 
 use std::time::Instant;
@@ -1023,7 +1034,8 @@ pub fn run_lbm_gpu_bench_opts(
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let mlups = ((n_cells as f64) * (steps as f64) / 1e6) / (elapsed_ms / 1000.0).max(1e-6);
+    let mlups = ((n_cells as f64) * (steps as f64) / 1e6)
+        / (elapsed_ms / 1000.0).max(MIN_MEASURED_INTERVAL_S);
 
 
 
@@ -1340,7 +1352,8 @@ pub fn run_lbm_case_from_checkpoint(
     };
     let (mut result, f) = finish_case(case, &report, use_f16, fp16_scheme, &lo_bytes, &hi_bytes, nc, elem_bytes, ckpt.steps_done + case.steps);
     result.elapsed_ms = elapsed_ms;
-    result.mlups = ((nc as f64) * (case.steps as f64) / 1e6) / (elapsed_ms / 1000.0).max(1e-6);
+    result.mlups =
+        ((nc as f64) * (case.steps as f64) / 1e6) / (elapsed_ms / 1000.0).max(MIN_MEASURED_INTERVAL_S);
     Ok((result, f, next))
 }
 
@@ -1730,7 +1743,8 @@ fn run_checkpointed_inner(
     };
     let (mut result, f) = finish_case(case, &report, use_f16, fp16_scheme, &lo_bytes, &hi_bytes, nc, elem_bytes, case.steps);
     result.elapsed_ms = elapsed_ms;
-    result.mlups = ((nc as f64) * (case.steps as f64) / 1e6) / (elapsed_ms / 1000.0).max(1e-6);
+    result.mlups =
+        ((nc as f64) * (case.steps as f64) / 1e6) / (elapsed_ms / 1000.0).max(MIN_MEASURED_INTERVAL_S);
     Ok((result, f, ckpt))
 }
 
