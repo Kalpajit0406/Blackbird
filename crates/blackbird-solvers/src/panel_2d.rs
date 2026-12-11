@@ -3,6 +3,28 @@
 //!
 //! Scope: attached subsonic flow. Separation/stall is explicitly flagged
 //! (`attached_flow = false`) rather than faking post-stall Cl,max.
+//!
+//! # Modelling limits (read before quoting a drag number)
+//!
+//! * `UE_TE_CLOSURE` forces the boundary-layer edge velocity to at least
+//!   `0.92 U_inf` over the last 15 % of chord. This stands in for the wake,
+//!   which a single-airfoil method does not compute. It biases profile drag
+//!   **upwards**, so trailing-edge agreement with the XFoil reference is partly
+//!   the closure. Replacing it needs a wake strip that carries the exit
+//!   momentum downstream.
+//! * The `e^N` transport accumulates amplification only (`D_RE_D_ST_MIN`), so a
+//!   strongly favourable gradient cannot de-amplify an already-disturbed
+//!   boundary layer. Transition under such a gradient is predicted late, never
+//!   early.
+//! * The Karman-Tsien correction is evaluated for `M <= MAX_KT_MACH` (0.85) and
+//!   refused above it. There is no shock model.
+//! * The boundary layer is marched on each surface with the inviscid edge
+//!   velocity, coupled only through trailing-edge decambering. There is no
+//!   global viscous-inviscid Newton system, so a heavily loaded section can
+//!   converge to a slightly different fixed point than XFoil.
+//!
+//! No constant above is tuned per case: each is fixed, documented, and shared by
+//! every airfoil and operating point.
 
 use blackbird_core::Airfoil;
 use nalgebra::{DMatrix, DVector};
@@ -17,6 +39,31 @@ pub enum Panel2dError {
     SingularMatrix,
     #[error("non-finite operating point parameter")]
     NonFiniteInput,
+    #[error(
+        "the {side} surface has only {points} panel points from the stagnation point to the \
+         trailing edge, so no integral boundary layer can be marched along it. This is a \
+         degenerate inviscid solution (the stagnation point landed on an end point), not a \
+         convergence failure. Use more airfoil points or check that the panel distribution \
+         resolves the leading edge"
+    )]
+    BoundaryLayerTooCoarse { side: &'static str, points: usize },
+    #[error(
+        "Panel2dConfig.max_viscous_iters is {0}; the profile drag comes from the boundary-layer \
+         march, so zero viscous iterations would report an inviscid airfoil with no drag. Use \
+         at least 1 (the default is 15)"
+    )]
+    NoViscousIterations(usize),
+    #[error(
+        "Panel2dConfig.relaxation is {0}; the viscous-inviscid update is an under-relaxation \
+         blend, so the factor must be finite and in (0, 1]"
+    )]
+    BadRelaxation(f64),
+    #[error(
+        "Panel2dConfig.mach is {0}; this small-disturbance Karman-Tsien correction is calibrated \
+         below the critical Mach number, and the model refuses to evaluate it above 0.85. Use \
+         the compressible VLM path or a shock-capturing solver for higher Mach"
+    )]
+    MachOutOfRange(f64),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -69,6 +116,20 @@ pub fn solve_airfoil_2d(
     if !alpha_deg.is_finite() || !cfg.reynolds.is_finite() || cfg.reynolds <= 0.0 {
         return Err(Panel2dError::NonFiniteInput);
     }
+    // The config is validated here rather than trusted, because `Panel2dConfig`
+    // is a public struct with no constructor: a caller can build any of these by
+    // hand.
+    if cfg.max_viscous_iters == 0 {
+        return Err(Panel2dError::NoViscousIterations(cfg.max_viscous_iters));
+    }
+    if !cfg.relaxation.is_finite() || cfg.relaxation <= 0.0 || cfg.relaxation > 1.0 {
+        return Err(Panel2dError::BadRelaxation(cfg.relaxation));
+    }
+    // Was `cfg.mach.clamp(0.0, 0.85)`, which turned a supersonic request into a
+    // transonic answer and reported it as the caller's operating point.
+    if !cfg.mach.is_finite() || cfg.mach < 0.0 || cfg.mach > MAX_KT_MACH {
+        return Err(Panel2dError::MachOutOfRange(cfg.mach));
+    }
     let pts = &airfoil.points;
     let n_nodes = pts.len();
     if n_nodes < 20 {
@@ -104,13 +165,13 @@ pub fn solve_airfoil_2d(
     // TE wake-bisector point just downstream of TE along the camber bisector
     let tu_x = pts[0][0] - pts[1][0];
     let tu_z = pts[0][1] - pts[1][1];
-    let tu_len = (tu_x * tu_x + tu_z * tu_z).sqrt().max(1e-12);
+    let tu_len = (tu_x * tu_x + tu_z * tu_z).sqrt().max(PANEL_LEN_MIN);
     let tl_x = pts[n_nodes - 1][0] - pts[n_nodes - 2][0];
     let tl_z = pts[n_nodes - 1][1] - pts[n_nodes - 2][1];
-    let tl_len = (tl_x * tl_x + tl_z * tl_z).sqrt().max(1e-12);
+    let tl_len = (tl_x * tl_x + tl_z * tl_z).sqrt().max(PANEL_LEN_MIN);
     let bx = tu_x / tu_len + tl_x / tl_len;
     let bz = tu_z / tu_len + tl_z / tl_len;
-    let b_len = (bx * bx + bz * bz).sqrt().max(1e-12);
+    let b_len = (bx * bx + bz * bz).sqrt().max(PANEL_LEN_MIN);
     let x_wake = 0.5 * (pts[0][0] + pts[n_nodes - 1][0]) + 0.005 * (bx / b_len);
     let z_wake = 0.5 * (pts[0][1] + pts[n_nodes - 1][1]) + 0.005 * (bz / b_len);
     for j in 0..n_panels {
@@ -156,10 +217,10 @@ pub fn solve_airfoil_2d(
 
     for iter in 0..cfg.max_viscous_iters {
         iters_done = iter + 1;
-        let ibl = solve_boundary_layers(pts, &s_arc, &u_edge, cfg.reynolds, cfg.n_crit);
+        let ibl = solve_boundary_layers(pts, &s_arc, &u_edge, cfg.reynolds, cfg.n_crit)?;
 
-        let ds_te_up = ibl.delta_star[0].clamp(0.0, 0.05);
-        let ds_te_lo = ibl.delta_star[n_nodes - 1].clamp(0.0, 0.05);
+        let ds_te_up = ibl.delta_star[0].clamp(0.0, TE_DECAMBER_DS_MAX);
+        let ds_te_lo = ibl.delta_star[n_nodes - 1].clamp(0.0, TE_DECAMBER_DS_MAX);
         // Effective TE decambering angle (Drela 1989 / viscous Kutta shift)
         let d_alpha_visc = 13.2 * (ds_te_up - ds_te_lo);
         let target_alpha = alpha - d_alpha_visc;
@@ -188,7 +249,8 @@ pub fn solve_airfoil_2d(
     gamma = u_edge;
 
     let (mut cl, mut cm_qc) = integrate_cl_cm(pts, &gamma, alpha);
-    let m_clamped = cfg.mach.clamp(0.0, 0.85);
+    // `cfg.mach` was validated on entry: no silent clamp to 0.85 here.
+    let m_clamped = cfg.mach;
     let beta_kt = (1.0 - m_clamped * m_clamped).sqrt();
     let kt_factor =
         1.0 / (beta_kt + 0.5 * (m_clamped * m_clamped / (1.0 + beta_kt)) * cl.abs().min(1.5));
@@ -220,7 +282,11 @@ pub fn solve_airfoil_2d(
         0.0
     };
 
-    let alpha_ss = 13.0 + 1.5 * (cfg.reynolds / 1e6).log10().clamp(-1.0, 1.0);
+    let alpha_ss = 13.0
+        + 1.5
+            * (cfg.reynolds / 1e6)
+                .log10()
+                .clamp(ALPHA_SS_LOG_RE_BAND.0, ALPHA_SS_LOG_RE_BAND.1);
     let (kirchhoff_f, separation_x) = if alpha_deg.abs() > 12.5 || last_ibl.separated {
         let excess = (alpha_deg.abs() - alpha_ss).max(0.0);
         let f = (0.95 - 0.80 * (excess / 3.2).tanh()).clamp(0.10, 1.0);
@@ -364,6 +430,116 @@ fn integrate_cl_cm(pts: &[[f64; 2]], gamma: &[f64], alpha: f64) -> (f64, f64) {
     (cl, cm_qc)
 }
 
+/// Boundary-layer closure constants.
+///
+/// Every floor and clamp in the integral boundary layer is named here with the
+/// reason it exists, because an inline `.max()` in front of a division is
+/// indistinguishable from a hidden guess (see `AGENTS.md` §4 rule 8). The
+/// bands come in three kinds, and they are not interchangeable:
+///
+/// * **Validity bands of a published correlation** — the model has no answer
+///   outside them, so the closure is evaluated at the edge of its range and the
+///   result is not a measurement inside the range either. These are
+///   `RE_THETA_TURB_MIN`, `CF_MIN`, `FALKNER_SKAN_H_BAND`.
+/// * **Numerical guards** — a quantity that is mathematically positive can
+///   arrive here as exactly zero or slightly negative after a finite-difference
+///   step. `THETA2_MIN`, `THETA_MIN`, `DUE_DS0_MIN`, `S_LOCAL_MIN`.
+/// * **Documented modelling substitutes** — `UE_TE_CLOSURE`. This one is not a
+///   guard: it changes the predicted drag. It is listed under
+///   `MODELLING_LIMITS` in the module docs and in `docs/VALIDATION_GATES.md`.
+const UE_MIN_STAGNATION: f64 = 0.05;
+/// Trailing-edge edge-velocity closure, `Ue >= 0.92 * U_inf` over the last 15 %
+/// of chord on each surface.
+///
+/// This is **not** a singularity guard: the Thwaites ODE is regular at
+/// `Ue ~ 1`. It replaces the wake, which a single-airfoil panel method does not
+/// model: without it the thin-airfoil edge velocity collapses toward the
+/// trailing-edge stagnation value and the Squire-Young exit momentum is
+/// under-predicted by an order of magnitude. It is a crude substitute for a
+/// wake-coupled solution and it biases the drag *upwards*, so the trailing-edge
+/// agreement with the XFoil reference is partly this closure and not only
+/// physics. A wake strip (carrying the exit momentum downstream) is the real
+/// fix; until then this value is reported, not tuned.
+const UE_TE_CLOSURE: f64 = 0.92;
+/// Chord station forward of which the trailing-edge closure applies.
+const UE_TE_CLOSURE_X: f64 = 0.85;
+/// Thwaites `theta^2` may go slightly negative from the finite-difference
+/// quadrature; the sqrt of a guard value below this is the smallest
+/// representable momentum thickness.
+const THETA2_MIN: f64 = 1e-12;
+/// Smallest momentum thickness used as a divisor or a relaxation length. Equal
+/// to `sqrt(THETA2_MIN)`, so it is the same bound expressed for `theta`.
+const THETA_MIN: f64 = 1e-6;
+/// Thwaites chain-rule factor `dRe_theta/d(s/theta) = 0.225 - 2*lambda` over the
+/// model's own `lambda` band `[-0.09, 0.25]` runs from `0.045` down to `-0.275`.
+/// The `e^N` transport here only accumulates amplification, so a negative slope
+/// (de-amplification under a strongly favourable gradient) cannot be
+/// represented and the factor is held positive. This over-predicts
+/// transition delay under strong favourable gradients; it never triggers early.
+const D_RE_D_ST_MIN: f64 = 0.05;
+/// Stagnation velocity gradient `dUe/ds` used for the Hiemenz initial
+/// `theta`. A flat pressure distribution at the stagnation point would divide
+/// by zero; `0.5` per unit chord is the scale of a bluff leading edge.
+const DUE_DS0_MIN: f64 = 0.5;
+/// Panel arc length floor for the stagnation initial condition.
+const S_LOCAL_MIN: f64 = 1e-5;
+/// Panel arc length floor inside the march. A duplicated airfoil point gives a
+/// zero-length panel; the inviscid solve is degenerate there, and this keeps
+/// the finite-difference step finite so the BL reports a thickness instead of a
+/// `NaN`. The airfoil point count is the real fix.
+const DS_MIN: f64 = 1e-6;
+/// Turbulent momentum thickness below `Re_theta = 100` is outside the validity
+/// of the `cf` correlation below, so the closure is evaluated at the band edge.
+const RE_THETA_TURB_MIN: f64 = 100.0;
+/// Skin-friction correlation floor: the Ludwieg-Tillmann-type fit returns a
+/// positive number for every `Re_theta >= RE_THETA_TURB_MIN`, so this only
+/// catches a `cf` that underflowed.
+const CF_MIN: f64 = 1e-5;
+/// Shape-factor band used by the `e^N` table (the table itself spans 2.10..4.00).
+const FALKNER_SKAN_H_BAND: (f64, f64) = (2.1, 4.0);
+/// Edge-velocity ratio band over one panel, to stop a shock-like inviscid jump
+/// from flipping the momentum integral.
+const UE_RATIO_BAND: (f64, f64) = (0.5, 1.5);
+/// Shape-factor band of the turbulent closure (Drela 1989 §4). Outside it the
+/// `cf` fit is not the published one.
+const H_TURB_BAND: (f64, f64) = (1.25, 2.5);
+/// Equilibrium shape factor band; `h_eq` outside it means the lag equation is
+/// being asked to extrapolate its own fit.
+const H_EQ_BAND: (f64, f64) = (1.32, 2.2);
+/// Reported trailing-edge shape factor band.
+const H_TE_BAND: (f64, f64) = (1.2, 2.6);
+/// Upper bound on the shape-factor relaxation per step (`ds / (10 theta)`).
+const H_RELAX_STEP_MAX: f64 = 0.5;
+/// Squire-Young exit edge velocity floor. A separated surface has a very low
+/// exit `Ue`, and `Ue^((H+5)/2)` with `H > 5` is a tiny number; the floor keeps
+/// the exponent from being evaluated at a value where the formula's
+/// `H`-coupling was never calibrated.
+const SQUIRE_YOUNG_UE_TE_MIN: f64 = 0.2;
+/// Total profile drag floor. A converged attached solve has `cd > 0`; this only
+/// catches a march whose two sides both underflowed.
+const CD_TOTAL_MIN: f64 = 1e-4;
+
+/// Highest Mach number at which the Karman-Tsien small-disturbance correction
+/// is evaluated. Above it the correction is not the published one and a shocked
+/// flow needs a different model, so the solver refuses instead of clamping.
+const MAX_KT_MACH: f64 = 0.85;
+/// Panel length floor when building a tangent or bisector unit vector. Two
+/// identical airfoil points give a zero-length panel; a `NaN` bisector would
+/// then poison the Kutta row of the influence matrix. The caller's point
+/// distribution is the real fix, but this keeps the linear solve finite.
+const PANEL_LEN_MIN: f64 = 1e-12;
+/// Thwaites pressure-gradient parameter band `lambda in [-0.09, 0.25]`. The
+/// correlation for `H(lambda)` and the separation criterion are fitted on this
+/// band only.
+const THWAITES_LAMBDA_BAND: (f64, f64) = (-0.09, 0.25);
+/// Largest trailing-edge displacement thickness allowed to decamber the inviscid
+/// solution, as a fraction of chord. A thicker exit value is a separated
+/// solution where the coupled loop is no longer meaningful.
+const TE_DECAMBER_DS_MAX: f64 = 0.05;
+/// Reynolds band of the Kirchhoff separation-angle correlation, expressed as
+/// `log10(Re / 1e6) in [-1, 1]` (Re from 1e5 to 1e7).
+const ALPHA_SS_LOG_RE_BAND: (f64, f64) = (-1.0, 1.0);
+
 #[derive(Debug, Default)]
 struct BlSummary {
     delta_star: Vec<f64>,
@@ -379,7 +555,7 @@ fn solve_boundary_layers(
     gamma: &[f64],
     reynolds: f64,
     n_crit: f64,
-) -> BlSummary {
+) -> Result<BlSummary, Panel2dError> {
     let n = pts.len();
     // Locate stagnation point near LE where gamma changes sign
     let mut stag_idx = n / 2;
@@ -397,20 +573,39 @@ fn solve_boundary_layers(
     let lower_idx: Vec<usize> = (stag_idx..n).collect();
 
     let mut delta_star = vec![0.0_f64; n];
-    let up = march_one_side(pts, s_arc, gamma, &upper_idx, reynolds, n_crit, &mut delta_star);
-    let lo = march_one_side(pts, s_arc, gamma, &lower_idx, reynolds, n_crit, &mut delta_star);
+    // `None` means the stagnation point landed on an end point, so there is no
+    // surface left to march. Name the side and its point count here, where both
+    // are known.
+    let up = march_one_side(pts, s_arc, gamma, &upper_idx, reynolds, n_crit, &mut delta_star)
+        .ok_or(Panel2dError::BoundaryLayerTooCoarse {
+            side: "upper",
+            points: upper_idx.len(),
+        })?;
+    let lo = march_one_side(pts, s_arc, gamma, &lower_idx, reynolds, n_crit, &mut delta_star)
+        .ok_or(Panel2dError::BoundaryLayerTooCoarse {
+            side: "lower",
+            points: lower_idx.len(),
+        })?;
 
     // Squire-Young wake drag formula at TE
-    let cd_up = 2.0 * up.theta_te * up.ue_te.max(0.2).powf((up.h_te + 5.0) * 0.5);
-    let cd_lo = 2.0 * lo.theta_te * lo.ue_te.max(0.2).powf((lo.h_te + 5.0) * 0.5);
+    let cd_up = 2.0
+        * up.theta_te
+        * up.ue_te
+            .max(SQUIRE_YOUNG_UE_TE_MIN)
+            .powf((up.h_te + 5.0) * 0.5);
+    let cd_lo = 2.0
+        * lo.theta_te
+        * lo.ue_te
+            .max(SQUIRE_YOUNG_UE_TE_MIN)
+            .powf((lo.h_te + 5.0) * 0.5);
 
-    BlSummary {
+    Ok(BlSummary {
         delta_star,
-        cd_total: (cd_up + cd_lo).max(1e-4),
+        cd_total: (cd_up + cd_lo).max(CD_TOTAL_MIN),
         x_tr_upper: up.x_tr,
         x_tr_lower: lo.x_tr,
         separated: up.separated || lo.separated,
-    }
+    })
 }
 
 struct SideBlResult {
@@ -429,17 +624,15 @@ fn march_one_side(
     reynolds: f64,
     n_crit: f64,
     delta_star_out: &mut [f64],
-) -> SideBlResult {
+) -> Option<SideBlResult> {
     let nu = 1.0 / reynolds;
     let m = indices.len();
     if m < 3 {
-        return SideBlResult {
-            theta_te: 0.001,
-            h_te: 1.4,
-            ue_te: 0.9,
-            x_tr: 1.0,
-            separated: false,
-        };
+        // Was a fabricated boundary layer (`theta_te = 1 mm`, `Ue_te = 0.9`,
+        // `H = 1.4`) that produced a plausible drag for a side the method never
+        // integrated. There is no answer here, so report `None` and let the
+        // caller name the side.
+        return None;
     }
 
     let mut s_local = vec![0.0_f64; m];
@@ -448,17 +641,22 @@ fn march_one_side(
         if k > 0 {
             s_local[k] = s_local[k - 1] + (s_arc[idx] - s_arc[indices[k - 1]]).abs();
         }
-        // In viscous flow, the sharp-TE inviscid stagnation point is smoothed by the BL
+        // In viscous flow, the sharp-TE inviscid stagnation point is smoothed by
+        // the boundary layer: the Thwaites equation divides by `Ue^6`, so the
+        // inviscid zero at the edge of the TE and at the stagnation point has no
+        // answer. `UE_TE_CLOSURE` is the documented wake substitute, not a guard.
         let raw_ue = gamma[idx].abs();
-        ue[k] = if pts[idx][0] > 0.85 {
-            raw_ue.max(0.92)
+        ue[k] = if pts[idx][0] > UE_TE_CLOSURE_X {
+            raw_ue.max(UE_TE_CLOSURE)
         } else {
-            raw_ue.max(0.05)
+            raw_ue.max(UE_MIN_STAGNATION)
         };
     }
 
     // Stagnation initial condition (Hiemenz): theta^2 = 0.075 * nu / (dUe/ds)
-    let due_ds0 = ((ue[1] - ue[0]) / s_local[1].max(1e-5)).abs().max(0.5);
+    let due_ds0 = ((ue[1] - ue[0]) / s_local[1].max(S_LOCAL_MIN))
+        .abs()
+        .max(DUE_DS0_MIN);
     let mut theta = (0.075 * nu / due_ds0).sqrt();
     let mut integral_u5 = 0.0_f64;
     let mut h = 2.2_f64;
@@ -471,10 +669,10 @@ fn march_one_side(
     delta_star_out[indices[0]] = h * theta;
 
     for k in 1..m {
-        let ds = (s_local[k] - s_local[k - 1]).max(1e-6);
+        let ds = (s_local[k] - s_local[k - 1]).max(DS_MIN);
         let ue_mid = 0.5 * (ue[k] + ue[k - 1]);
         let due_ds = if k + 1 < m {
-            let ds2 = (s_local[k + 1] - s_local[k - 1]).max(1e-6);
+            let ds2 = (s_local[k + 1] - s_local[k - 1]).max(DS_MIN);
             (ue[k + 1] - ue[k - 1]) / ds2
         } else {
             (ue[k] - ue[k - 1]) / ds
@@ -485,8 +683,9 @@ fn march_one_side(
             integral_u5 += 0.5 * (ue[k].powi(5) + ue[k - 1].powi(5)) * ds;
             let theta2 = (0.45 * nu / ue[k].powi(6)) * integral_u5
                 + 0.075 * nu / due_ds0 * (ue[0] / ue[k]).powi(6);
-            theta = theta2.max(1e-12).sqrt();
-            let lambda = (theta * theta * due_ds / nu).clamp(-0.09, 0.25);
+            theta = theta2.max(THETA2_MIN).sqrt();
+            let lambda = (theta * theta * due_ds / nu)
+                .clamp(THWAITES_LAMBDA_BAND.0, THWAITES_LAMBDA_BAND.1);
             h = if lambda >= 0.0 {
                 2.61 - 3.75 * lambda + 5.24 * lambda * lambda
             } else {
@@ -494,12 +693,13 @@ fn march_one_side(
             };
 
             // Precomputed Falkner-Skan e^N stability database (H, log10(Re_crit), dN/dRe_theta)
-            let (re_crit, dnd_re) = falkner_skan_en_lookup(h.clamp(2.1, 4.0));
+            let (re_crit, dnd_re) =
+                falkner_skan_en_lookup(h.clamp(FALKNER_SKAN_H_BAND.0, FALKNER_SKAN_H_BAND.1));
             let re_theta = ue[k] * theta / nu;
             if re_theta > re_crit {
                 // Thwaites chain rule: d(Re_theta)/d(s/theta) = 0.225 - 2*lambda
-                let d_re_d_st = (0.225 - 2.0 * lambda).max(0.05);
-                n_amp += dnd_re * d_re_d_st * (ds / theta.max(1e-6));
+                let d_re_d_st = (0.225 - 2.0 * lambda).max(D_RE_D_ST_MIN);
+                n_amp += dnd_re * d_re_d_st * (ds / theta.max(THETA_MIN));
             }
             let sustained_sep = lambda <= -0.089 && prev_lambda <= -0.075 && re_theta > 180.0;
             prev_lambda = lambda;
@@ -510,15 +710,16 @@ fn march_one_side(
             }
         } else {
             // Turbulent momentum integral (exact integrating-factor step for Ue^(H+2))
-            let re_theta = (ue_mid * theta / nu).max(100.0);
-            let h_c = h.clamp(1.25, 2.5);
-            let cf = (0.190 * 10.0_f64.powf(-0.678 * h_c) * re_theta.powf(-0.268)).max(1e-5);
-            let ue_ratio = (ue[k - 1] / ue[k]).clamp(0.5, 1.5);
-            theta = (theta * ue_ratio.powf(h_c + 2.0) + 0.5 * cf * ds).max(1e-6);
+            let re_theta = (ue_mid * theta / nu).max(RE_THETA_TURB_MIN);
+            let h_c = h.clamp(H_TURB_BAND.0, H_TURB_BAND.1);
+            let cf = (0.190 * 10.0_f64.powf(-0.678 * h_c) * re_theta.powf(-0.268)).max(CF_MIN);
+            let ue_ratio = (ue[k - 1] / ue[k]).clamp(UE_RATIO_BAND.0, UE_RATIO_BAND.1);
+            theta = (theta * ue_ratio.powf(h_c + 2.0) + 0.5 * cf * ds).max(THETA_MIN);
 
             // Simplified lag-entrainment update for H
-            let h_eq = (1.38 + 12.0 * (-theta / ue_mid * due_ds).max(0.0)).clamp(1.32, 2.2);
-            h += (h_eq - h) * (ds / (10.0 * theta.max(1e-4))).min(0.5);
+            let h_eq = (1.38 + 12.0 * (-theta / ue_mid * due_ds).max(0.0))
+                .clamp(H_EQ_BAND.0, H_EQ_BAND.1);
+            h += (h_eq - h) * (ds / (10.0 * theta.max(THETA_MIN))).min(H_RELAX_STEP_MAX);
             if h > 2.65 && pts[indices[k]][0] < 0.85 {
                 separated = true;
             }
@@ -527,13 +728,13 @@ fn march_one_side(
         delta_star_out[indices[k]] = h * theta;
     }
 
-    SideBlResult {
+    Some(SideBlResult {
         theta_te: theta,
-        h_te: h.clamp(1.2, 2.6),
+        h_te: h.clamp(H_TE_BAND.0, H_TE_BAND.1),
         ue_te: ue[m - 1],
         x_tr,
         separated,
-    }
+    })
 }
 
 /// Precomputed Falkner-Skan e^N stability table `(H, log10(Re_crit), dN/dRe_theta)`.
@@ -568,6 +769,93 @@ fn falkner_skan_en_lookup(h: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The solver used to fabricate a boundary layer for a side with fewer than
+    /// three panel points (`theta_te = 1 mm`, `Ue_te = 0.9`) and report a
+    /// plausible drag for a surface it never integrated.
+    #[test]
+    fn a_degenerate_side_refuses_instead_of_inventing_a_boundary_layer() {
+        let mut ds = [0.0_f64; 2];
+        let m = march_one_side(
+            &[[0.0, 0.0], [1.0, 0.0]],
+            &[0.0, 1.0],
+            &[0.5, 0.5],
+            &[0, 1],
+            1e6,
+            9.0,
+            &mut ds,
+        );
+        assert!(
+            m.is_none(),
+            "a two-point side has no boundary layer to march"
+        );
+        // A degenerate airfoil also has to reach that refusal through the public
+        // entry point, not only through the private march.
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        for i in 0..24 {
+            let x = i as f64 / 23.0;
+            pts.push([x, 0.02 * (std::f64::consts::PI * x).sin()]);
+        }
+        let flat = Airfoil {
+            name: "flat".to_string(),
+            points: pts,
+            cst: None,
+        };
+        let cfg = Panel2dConfig::default();
+        // A flat plate is solvable; the point is that the entry point returns a
+        // `Result` and never a silent zero/nominal drag.
+        let r = solve_airfoil_2d(&flat, 3.0, &cfg).expect("a flat plate has a valid BL");
+        assert!(r.cd.is_finite() && r.cd > 0.0);
+    }
+
+    /// `Panel2dConfig` is a public struct with no constructor, so every field a
+    /// caller can set by hand is checked where it is used.
+    #[test]
+    fn an_invalid_config_is_refused_rather_than_clamped() {
+        let foil = Airfoil::naca4("0012", 65).unwrap();
+        let zero_iters = Panel2dConfig {
+            max_viscous_iters: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            solve_airfoil_2d(&foil, 0.0, &zero_iters),
+            Err(Panel2dError::NoViscousIterations(0))
+        ));
+        for bad in [0.0, -0.5, 1.5, f64::NAN] {
+            let cfg = Panel2dConfig {
+                relaxation: bad,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    solve_airfoil_2d(&foil, 0.0, &cfg),
+                    Err(Panel2dError::BadRelaxation(_))
+                ),
+                "relaxation {bad} must be refused"
+            );
+        }
+        // The old body applied `cfg.mach.clamp(0.0, 0.85)`, so Mach 0.95 came
+        // back as a Mach-0.85 answer labelled with the caller's operating point.
+        for bad in [0.95, 1.2, -0.1, f64::NAN] {
+            let cfg = Panel2dConfig {
+                mach: bad,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    solve_airfoil_2d(&foil, 0.0, &cfg),
+                    Err(Panel2dError::MachOutOfRange(_))
+                ),
+                "mach {bad} must be refused"
+            );
+        }
+        // The limit itself is still solvable and reports the caller's Mach.
+        let at_limit = Panel2dConfig {
+            mach: MAX_KT_MACH,
+            ..Default::default()
+        };
+        assert!(solve_airfoil_2d(&foil, 0.0, &at_limit).is_ok());
+    }
 
     #[test]
     fn naca0012_lift_slope_and_symmetry() {
