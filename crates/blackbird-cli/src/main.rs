@@ -2045,6 +2045,8 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     target_mass_flow: None,
                     use_wall_function: false,
             use_second_order_convection: false,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
                 },
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -3595,6 +3597,7 @@ fn build_verify_report_for(
         && reference_library_ok
         && parity_ok;
     let report = serde_json::json!({
+        "verify_schema_version": VERIFY_SCHEMA_VERSION,
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
         "live_all_green": live_all_green,
@@ -3684,6 +3687,8 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         target_mass_flow: None,
         use_wall_function: false,
             use_second_order_convection: false,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
     })
     .map(|r| r.passed)
     .unwrap_or(false);
@@ -3701,6 +3706,8 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         target_mass_flow: None,
         use_wall_function: false,
             use_second_order_convection: false,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
     });
     let block_ok = block_study.as_ref().map(|r| r.passed).unwrap_or(false);
     if let Ok(study) = &block_study {
@@ -4111,6 +4118,12 @@ const LIVE_CYLINDER_MAX_FRAMES: usize = 10;
 /// string. It is a *location*, never a density: a material missing from it
 /// fails by name.
 const DEFAULT_MATERIALS_DIR: &str = "materials";
+
+/// Version of the `verify` report JSON. Bump it in the same change that adds,
+/// removes or renames a slot, and add the new value to
+/// `docs/VALIDATION_GATES.md`: the test below fails until both happen, which is
+/// the point.
+pub const VERIFY_SCHEMA_VERSION: &str = "1.0.0";
 
 /// Bisection iterations for each equilibrium unknown.
 const PAD_SOLVE_ITERATIONS: usize = 40;
@@ -5309,5 +5322,24 @@ mod tests {
             vec![("solid_sel".to_string(), "Ti-6Al-4V".to_string())]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Item 16 gate: the verify report's schema version is pinned, and the
+    /// document carries the same value. Changing one without the other fails.
+    #[test]
+    fn the_verify_schema_version_is_pinned_and_documented() {
+        assert_eq!(VERIFY_SCHEMA_VERSION, "1.0.0");
+        let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("VALIDATION_GATES.md");
+        let text = std::fs::read_to_string(&doc)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", doc.display()));
+        assert!(
+            text.contains(&format!("verify_schema_version {VERIFY_SCHEMA_VERSION}")),
+            "docs/VALIDATION_GATES.md must state `verify_schema_version {VERIFY_SCHEMA_VERSION}`;              bump both together"
+        );
+        println!("verify_schema_version {VERIFY_SCHEMA_VERSION} pinned and documented");
     }
 }
