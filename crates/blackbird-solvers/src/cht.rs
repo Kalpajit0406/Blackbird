@@ -266,7 +266,7 @@ mod tests {
                 / res.analytic_heat_flux_w_m2;
             assert!(rel < 1e-9, "n={n} rel_q={rel}");
             // Monotone temperature through the wall, base hotter than interface.
-            assert!(res.solid_temps_k[0] > res.solid_temps_k[n.max(2) - 1]);
+            assert!(res.solid_temps_k[0] > res.solid_temps_k[n - 1]);
             if let Some(p) = prev {
                 // Mesh-independent to solver accuracy, compared relatively.
                 assert!((p - res.heat_flux_w_m2).abs() / p.abs() < 1e-9, "n={n}");
