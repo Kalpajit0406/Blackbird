@@ -103,6 +103,13 @@ pub struct Panel2dResult {
     pub cd_wave: f64,
     pub separation_x: Option<f64>,
     pub kirchhoff_f: f64,
+    /// The stall angle the model used, degrees.
+    ///
+    /// `alpha_ss = 13.0 + 1.5 log10(Re / 1e6)` — a fit that cannot see the
+    /// section shape, so it is reported next to `m_cr` / `m_dd` rather than being
+    /// implied by the separation flag.
+    #[serde(default)]
+    pub stall_angle_deg: f64,
     pub viscous_iterations: usize,
     pub cp_surface: Vec<[f64; 2]>,
 }
@@ -252,8 +259,9 @@ pub fn solve_airfoil_2d(
     // `cfg.mach` was validated on entry: no silent clamp to 0.85 here.
     let m_clamped = cfg.mach;
     let beta_kt = (1.0 - m_clamped * m_clamped).sqrt();
-    let kt_factor =
-        1.0 / (beta_kt + 0.5 * (m_clamped * m_clamped / (1.0 + beta_kt)) * cl.abs().min(1.5));
+    let kt_factor = 1.0
+        / (beta_kt
+            + 0.5 * (m_clamped * m_clamped / (1.0 + beta_kt)) * cl.abs().min(KT_CL_BOUND));
     cl *= kt_factor;
     cm_qc *= kt_factor;
 
@@ -271,26 +279,36 @@ pub fn solve_airfoil_2d(
     let cp_min_inc = pts
         .iter()
         .zip(gamma.iter())
-        .filter(|(p, _)| p[0] > 0.02 && p[0] < 0.95)
+        .filter(|(p, _)| p[0] > CP_MIN_WINDOW_X.0 && p[0] < CP_MIN_WINDOW_X.1)
         .map(|(_, &g)| 1.0 - g * g)
         .fold(0.0_f64, f64::min);
     let m_cr = estimate_critical_mach(cp_min_inc);
-    let m_dd = m_cr + 0.08;
+    let m_dd = m_cr + DRAG_DIVERGENCE_MACH_OFFSET;
     let cd_wave = if cfg.mach > m_dd {
-        20.0 * (cfg.mach - m_dd).powi(4)
+        WAVE_DRAG_COEFFICIENT * (cfg.mach - m_dd).powi(4)
     } else {
         0.0
     };
 
-    let alpha_ss = 13.0
-        + 1.5
+    let alpha_ss = STALL_ANGLE_DEG_AT_RE1E6
+        + STALL_ANGLE_DEG_PER_DECADE
             * (cfg.reynolds / 1e6)
                 .log10()
                 .clamp(ALPHA_SS_LOG_RE_BAND.0, ALPHA_SS_LOG_RE_BAND.1);
-    let (kirchhoff_f, separation_x) = if alpha_deg.abs() > 12.5 || last_ibl.separated {
+    let (kirchhoff_f, separation_x) = if alpha_deg.abs() > KIRCHHOFF_ONSET_ALPHA_DEG
+        || last_ibl.separated
+    {
         let excess = (alpha_deg.abs() - alpha_ss).max(0.0);
-        let f = (0.95 - 0.80 * (excess / 3.2).tanh()).clamp(0.10, 1.0);
-        (f, Some((0.95 - 0.65 * (1.0 - f)).clamp(0.05, 0.95)))
+        let f = (KIRCHHOFF_FIT.0
+            - KIRCHHOFF_FIT.1 * (excess / KIRCHHOFF_FIT.2).tanh())
+        .clamp(KIRCHHOFF_BAND.0, KIRCHHOFF_BAND.1);
+        (
+            f,
+            Some(
+                (SEPARATION_X_FIT.0 - SEPARATION_X_FIT.1 * (1.0 - f))
+                    .clamp(SEPARATION_X_BAND.0, SEPARATION_X_BAND.1),
+            ),
+        )
     } else {
         (1.0, None)
     };
@@ -332,6 +350,7 @@ pub fn solve_airfoil_2d(
         cd_wave,
         separation_x,
         kirchhoff_f,
+        stall_angle_deg: alpha_ss,
         viscous_iterations: iters_done,
         cp_surface,
     })
@@ -523,6 +542,77 @@ const CD_TOTAL_MIN: f64 = 1e-4;
 /// is evaluated. Above it the correction is not the published one and a shocked
 /// flow needs a different model, so the solver refuses instead of clamping.
 const MAX_KT_MACH: f64 = 0.85;
+
+/// Largest lift coefficient the Karman-Tsien correction is applied with.
+///
+/// KT is a *linear* compressibility correction: it rescales a Prandtl-Glauert
+/// answer by a factor built from the incompressible `cl`. Past about 1.5 the
+/// section is compressibility-limited and the correction stops being a small
+/// perturbation, so the factor is evaluated at this bound rather than being
+/// allowed to grow without one. A *published-validity style* bound on the
+/// correction, not a clamp on the answer: `cl` itself keeps its full value and
+/// only the multiplier is limited.
+const KT_CL_BOUND: f64 = 1.5;
+
+/// Drag-divergence-Mach offset above the critical Mach number.
+///
+/// The classical rule of thumb is `M_dd = M_cr + 0.08` for a conventional
+/// section; the exact offset depends on the pressure distribution and the
+/// section shape, which this method does not resolve. A *documented modelling
+/// substitute*.
+const DRAG_DIVERGENCE_MACH_OFFSET: f64 = 0.08;
+
+/// Lock's quartic wave-drag coefficient: `cd_wave = 20 (M - M_dd)^4`.
+///
+/// The `20` is the calibration of that quartic on the NACA sections it was
+/// fitted to. A *documented modelling substitute*: wave drag past the divergence
+/// Mach is not computed from the flow field here.
+const WAVE_DRAG_COEFFICIENT: f64 = 20.0;
+
+/// Chord window the suction peak is searched over.
+///
+/// The leading edge itself is a stagnation point and the trailing edge is in the
+/// wake, so neither is where the minimum pressure lives. The window is a
+/// *numerical selection*, not a physical bound.
+const CP_MIN_WINDOW_X: (f64, f64) = (0.02, 0.95);
+
+/// Stall-angle correlation: `alpha_ss = A + B log10(Re / 1e6)`, degrees.
+///
+/// A lifted fit for the angle at which a section stops producing lift linearly.
+/// `13.0` degrees at `Re = 1e6` and `1.5` degrees per decade are the fit's own
+/// numbers, and they are section-shape independent — this method has no section
+/// polars, so it cannot know that a 12 % section and a 4 % section stall at
+/// different angles. A *documented modelling substitute*, reported through
+/// `stall_angle_deg` on the result.
+const STALL_ANGLE_DEG_AT_RE1E6: f64 = 13.0;
+const STALL_ANGLE_DEG_PER_DECADE: f64 = 1.5;
+
+/// Angle at which the separated branch is entered even if the boundary layer
+/// has not detached, degrees.
+///
+/// The integral boundary layer is attached-flow theory; past this angle its
+/// answer is a linearisation that has run out whatever its separation flag says.
+/// A *modelling substitute* for the detachment the IBL cannot see.
+const KIRCHHOFF_ONSET_ALPHA_DEG: f64 = 12.5;
+
+/// Kirchhoff separation factor past static stall: `f = 0.95 - 0.80 tanh(e / 3.2)`.
+///
+/// The Kirchhoff flow model relates a separation point to a lift loss, and the
+/// *mapping* from angle past stall to separation fraction here is an empirical
+/// fit: 0.95 is the value at stall, 0.80 is the depth of the drop and 3.2 deg is
+/// the angle scale. It is a *documented modelling substitute*; the band below
+/// keeps it inside the physically meaningful range (0.10 is a fully separated
+/// section, 1.0 is attached).
+const KIRCHHOFF_FIT: (f64, f64, f64) = (0.95, 0.80, 3.2);
+const KIRCHHOFF_BAND: (f64, f64) = (0.10, 1.0);
+
+/// Where the Kirchhoff separation point is drawn as a fraction of chord.
+///
+/// `x_sep = 0.95 - 0.65 (1 - f)`: fully attached puts it at 95 % chord (a
+/// trailing-edge separation) and fully separated at 30 %. A *documented
+/// modelling substitute*, reported so a plot can show where the model separates.
+const SEPARATION_X_FIT: (f64, f64) = (0.95, 0.65);
+const SEPARATION_X_BAND: (f64, f64) = (0.05, 0.95);
 /// Panel length floor when building a tangent or bisector unit vector. Two
 /// identical airfoil points give a zero-length panel; a `NaN` bisector would
 /// then poison the Kutta row of the influence matrix. The caller's point
