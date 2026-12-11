@@ -1,11 +1,11 @@
 //! Phase 5: Vibration & Dynamics — harmonic response, random vibration (PSD
-//! spectral moments and peak rate), response spectrum (SRSS / CQC), and
-//! Newmark-beta transient structural integration.
+//! spectral moments, peak rate, and the Dirlik rainflow-range density),
+//! response spectrum (SRSS / CQC), and Newmark-beta transient integration.
 //!
 //! The random-vibration path integrates `|H(f)|^2 S_ff(f)` over a tabulated force
 //! PSD and reports the displacement spectral moments on DOF 0. The Dirlik
-//! rainflow-range probability density is **not** implemented, so no fatigue cycle
-//! count is claimed from this module.
+//! (1985) closed-form rainflow-range density is implemented from those
+//! moments; see `dirlik_rainflow_range_pdf` and `RandomPsdResult::dirlik`.
 
 use std::f64::consts::PI;
 
@@ -157,15 +157,155 @@ pub fn solve_harmonic_sweep(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DirlikResult {
+    /// `alpha = m1 / sqrt(m0 m2)` in `[0, 1]` (0 for a narrow-band process).
+    pub alpha: f64,
+    /// `gamma = m0 m2 / m1^2` (Dirlik's bandwidth parameter), `>= 1`.
+    pub gamma: f64,
+    /// `x0 = dt/alpha * ...` scale: `x* = (gamma-1) * 2 * sqrt(m0) / gamma`.
+    pub x_scale_m: f64,
+    /// Rainflow-range rate `nu_d = alpha * sqrt(m2/m0) / (2*pi)` cycles/s.
+    pub range_rate_hz: f64,
+    /// Damage-equivalent rate for slope `m_slope`: `nu_d * E[S^(m_slope)]`
+    /// folded into `equivalent_range_rate`. For the common `m_slope = 3`
+    /// this is `nu_d * (2*sqrt(2*m0))^3 * Gamma-factor` from the density.
+    pub equivalent_range_rate_hz: f64,
+}
+
+/// Dirlik (1985) rainflow-range density in the normalised range `Z = S/(2 sqrt(m0))`.
+/// The density is the published three-term form divided by its own integral,
+/// so it integrates to 1 over `S >= 0` by construction.
+fn dirlik_pz(z: f64, alpha: f64, gamma: f64) -> f64 {
+    let r_z = 1.0 - gamma + (gamma - (gamma - 1.0).abs()) * (-gamma * z).exp();
+    let gauss = (-0.5 * z * z).exp();
+    let term_a = r_z * gauss / (2.0 * PI).sqrt();
+    let term_b = (gamma / alpha) * (-gamma * z / alpha).exp();
+    let term_c = ((gamma - 1.0) / (alpha * alpha)) * z * gauss / (2.0 * PI).sqrt();
+    term_a + term_b + term_c
+}
+
+fn dirlik_z_integral(alpha: f64, gamma: f64) -> f64 {
+    let n = 8000usize;
+    let z_max = 16.0_f64;
+    let dz = z_max / n as f64;
+    let mut total = 0.0;
+    for i in 0..n {
+        let z = (i as f64 + 0.5) * dz;
+        total += dirlik_pz(z, alpha, gamma) * dz;
+    }
+    total
+}
+
+/// Below this bandwidth the Dirlik form is numerically singular, not merely
+/// inaccurate: `dirlik_pz` carries `gamma/alpha` and `(gamma-1)/alpha^2` terms.
+/// A narrow-band process (`alpha -> 0`) is handled by its own limit, the
+/// Rayleigh density `p(z) = z exp(-z^2/2)`, which is what Dirlik reduces to.
+/// `1e-6` is far below any bandwidth a measured spectrum produces (`alpha` for
+/// a typical offshore wind response is 0.2-0.9) and far above the point where
+/// `1/alpha^2` overflows a double.
+const DIRLIK_MIN_ALPHA: f64 = 1e-6;
+
+/// `E[S^slope]` under the Dirlik range density, or under its Rayleigh limit for
+/// a narrow-band process. Quadrature of the stated density on a fixed grid in
+/// `Z = S/(2 sqrt(m0))`; `None` when the density cannot be normalised (a
+/// non-positive or non-finite integral), which used to be hidden by a
+/// `max(1e-12)` and produced a plausible-looking damage rate.
+fn dirlik_range_moment(alpha: f64, gamma: f64, sqrt_m0: f64, slope: f64) -> Option<f64> {
+    let (n, z_max) = (4000usize, 12.0_f64);
+    let dz = z_max / n as f64;
+    let narrow_band = alpha <= DIRLIK_MIN_ALPHA;
+    let norm = if narrow_band { 1.0 } else { dirlik_z_integral(alpha, gamma) };
+    if !norm.is_finite() || norm <= 0.0 {
+        return None;
+    }
+    let mut moment = 0.0_f64;
+    for i in 0..n {
+        let z = (i as f64 + 0.5) * dz;
+        let s = 2.0 * sqrt_m0 * z;
+        // z density -> S density: dS = 2 sqrt(m0) dz, and the division by
+        // 2 sqrt(m0) cancels in p(S) dS, leaving the z density times dz.
+        let z_pdf = if narrow_band {
+            z * (-0.5 * z * z).exp()
+        } else {
+            dirlik_pz(z, alpha, gamma) / norm
+        };
+        moment += z_pdf * s.powf(slope) * dz;
+    }
+    if !moment.is_finite() || moment < 0.0 {
+        return None;
+    }
+    Some(moment)
+}
+
+/// Dirlik (1985) rainflow-range probability density `p(S)` for a Gaussian
+/// process with spectral moments `m0, m1, m2` (Hz units). Returns `None`
+/// for a degenerate moment set.
+pub fn dirlik_rainflow_range_pdf(range_m: f64, m0: f64, m1: f64, m2: f64) -> Option<f64> {
+    if !(m0 > 0.0 && m1 > 0.0 && m2 > 0.0 && range_m >= 0.0)
+        || !m0.is_finite()
+        || !m1.is_finite()
+        || !m2.is_finite()
+        || !range_m.is_finite()
+    {
+        return None;
+    }
+    let sqrt_m0 = m0.sqrt();
+    let alpha = (m1 / (m0 * m2).sqrt()).clamp(0.0, 1.0);
+    if alpha <= DIRLIK_MIN_ALPHA {
+        let z = range_m / (2.0 * sqrt_m0);
+        return Some((z / sqrt_m0) * (-0.5 * z * z).exp());
+    }
+    let gamma = m0 * m2 / (m1 * m1);
+    let z = range_m / (2.0 * sqrt_m0);
+    let norm = dirlik_z_integral(alpha, gamma);
+    if !norm.is_finite() || norm <= 0.0 {
+        return None;
+    }
+    Some(dirlik_pz(z, alpha, gamma) / norm / (2.0 * sqrt_m0))
+}
+
+/// Dirlik summary from spectral moments (Hz-based). `slope` is the S-N slope
+/// exponent `m` used for the damage-equivalent rate.
+pub fn dirlik_from_moments(m0: f64, m1: f64, m2: f64, m4: f64, slope: f64) -> Option<DirlikResult> {
+    if !(m0 > 0.0 && m1 > 0.0 && m2 > 0.0 && m4 > 0.0 && slope > 0.0)
+        || ![m0, m1, m2, m4, slope].iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let alpha = (m1 / (m0 * m2).sqrt()).clamp(0.0, 1.0);
+    let gamma = m0 * m2 / (m1 * m1);
+    if !gamma.is_finite() || gamma <= 0.0 {
+        return None;
+    }
+    let sqrt_m0 = m0.sqrt();
+    let x_scale = (gamma - 1.0).abs() * 2.0 * sqrt_m0 / gamma;
+    let range_rate = alpha * (m2 / m0).sqrt() / (2.0 * PI);
+    // E[S^slope] under the Dirlik density (its Rayleigh limit for a narrow
+    // band), quadratured in Z below. A density that cannot be normalised is
+    // `None`, never a clamped 1e-12 that invents a damage rate.
+    let moment = dirlik_range_moment(alpha, gamma, sqrt_m0, slope)?;
+    Some(DirlikResult {
+        alpha,
+        gamma,
+        x_scale_m: x_scale,
+        range_rate_hz: range_rate,
+        equivalent_range_rate_hz: range_rate * moment,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RandomPsdResult {
     pub dof_rms_m: Vec<f64>,
     /// Spectral moments `m0`, `m1`, `m2`, `m4` of the displacement response on
     /// DOF 0 only (the moments of the other DOFs are not reported).
     pub spectral_moments_m0_m1_m2_m4: [f64; 4],
-    /// Mean rate of peaks `sqrt(m4/m2)` on DOF 0, in Hz. This is *not* a Dirlik
-    /// rainflow-range cycle count; the Dirlik range PDF is not implemented.
+    /// Mean rate of peaks `sqrt(m4/m2)` on DOF 0, in Hz.
     #[serde(alias = "dirlik_equivalent_cycles_per_s")]
     pub peak_rate_hz: f64,
+    /// Dirlik rainflow-range summary from the same moments (S-N slope 3).
+    /// `None` when the moments are degenerate (zero response).
+    #[serde(default)]
+    pub dirlik: Option<DirlikResult>,
     pub method: String,
     pub results_hash: String,
 }
@@ -239,12 +379,14 @@ pub fn solve_random_psd_sdof_or_system(
 
     let dof_rms_m: Vec<f64> = m0.iter().map(|v| v.sqrt()).collect();
     let peak_rate_hz = if m2 > 0.0 { (m4 / m2).sqrt() } else { 0.0 };
+    let dirlik = dirlik_from_moments(m0[0], m1, m2, m4, 3.0);
     let results_hash = sha256_hex(&serde_json::to_vec(&dof_rms_m)?);
     Ok(RandomPsdResult {
         dof_rms_m,
         spectral_moments_m0_m1_m2_m4: [m0[0], m1, m2, m4],
         peak_rate_hz,
-        method: "PSD frequency integration (trapezoid); spectral moments and peak rate sqrt(m4/m2) on DOF 0"
+        dirlik,
+        method: "PSD frequency integration (trapezoid); spectral moments, peak rate sqrt(m4/m2) and Dirlik rainflow ranges on DOF 0" 
             .to_string(),
         results_hash,
     })
@@ -487,6 +629,101 @@ mod tests {
         let res = solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[0.0], &[5.0, 10.0, 15.0]).unwrap();
         assert_eq!(res.peak_amplitude_m, 0.0);
         assert_eq!(res.peak_frequency_hz, 5.0);
+    }
+
+    #[test]
+    fn dirlik_density_integrates_to_one_and_gives_a_rate() {
+        // Broad-band moments from a unit response: m0=1, choose f moments.
+        let (m0, m1, m2, m4) = (1.0_f64, 4.0_f64, 25.0_f64, 900.0_f64);
+        let d = dirlik_from_moments(m0, m1, m2, m4, 3.0).expect("valid moments");
+        assert!((d.alpha - 0.8).abs() < 1e-12, "alpha {}", d.alpha);
+        assert!((d.gamma - 25.0 / 16.0).abs() < 1e-12, "gamma {}", d.gamma);
+        assert!(d.range_rate_hz > 0.0);
+        // Integrate the density numerically: it must be 1 over S >= 0.
+        let n = 8000usize;
+        let s_max = 12.0 * (2.0 * m0.sqrt());
+        let ds = s_max / n as f64;
+        let mut total = 0.0;
+        for i in 0..n {
+            let s = (i as f64 + 0.5) * ds;
+            total += dirlik_rainflow_range_pdf(s, m0, m1, m2).unwrap() * ds;
+        }
+        assert!((total - 1.0).abs() < 0.02, "Dirlik density integrates to {total}");
+        // Narrow-band limit (alpha -> 0): density stays valid and integrates to 1.
+        let (m0n, m1n, m2n) = (1.0_f64, 0.01_f64, 1.0_f64);
+        let mut total_n = 0.0;
+        for i in 0..n {
+            let s = (i as f64 + 0.5) * ds;
+            total_n += dirlik_rainflow_range_pdf(s, m0n, m1n, m2n).unwrap_or(0.0) * ds;
+        }
+        assert!((total_n - 1.0).abs() < 0.05, "narrow-band density integrates to {total_n}");
+        // Degenerate moments give None, never NaN.
+        assert!(dirlik_rainflow_range_pdf(1.0, 0.0, 1.0, 1.0).is_none());
+        assert!(dirlik_from_moments(0.0, 1.0, 1.0, 1.0, 3.0).is_none());
+
+        // A non-finite moment used to pass the `> 0.0` test and produce NaN
+        // inside the quadrature.
+        assert!(dirlik_from_moments(f64::INFINITY, 1.0, 1.0, 1.0, 3.0).is_none());
+        assert!(dirlik_rainflow_range_pdf(1.0, 1.0, f64::NAN, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_narrow_band_spectrum_uses_the_rayleigh_limit_not_a_floored_alpha() {
+        // `alpha = m1 / sqrt(m0 m2) -> 0` for a narrow-band process, and the
+        // Dirlik density carries `gamma/alpha` plus `(gamma-1)/alpha^2` terms, so
+        // it is numerically singular there. The limit is the Rayleigh range
+        // density, whose `m`-th moment is `2^(3m/2) m0^(m/2) Gamma(1+m/2)`
+        // because `S = 2 sqrt(m0) z` and `E[z^m] = 2^(m/2) Gamma(1+m/2)`.
+        // Checked against that closed form, so this is not a self-consistency
+        // check of the quadrature.
+        let (m0, slope) = (1.0_f64, 3.0_f64);
+        let sqrt_m0 = m0.sqrt();
+        let expected = 2.0_f64.powf(1.5 * slope) * m0.powf(0.5 * slope) * gamma_fn(1.0 + 0.5 * slope);
+        let got = dirlik_range_moment(0.0, 1.0e18, sqrt_m0, slope)
+            .expect("the Rayleigh limit is integrable");
+        assert!(
+            (got - expected).abs() / expected < 1e-3,
+            "Rayleigh E[S^3] = {got}, closed form {expected}"
+        );
+
+        // The whole summary must be finite, not NaN from `1/alpha^2`.
+        let d = dirlik_from_moments(m0, 1.0e-9, 1.0, 1.0, slope)
+            .expect("a narrow-band moment set is valid");
+        assert!(d.equivalent_range_rate_hz.is_finite() && d.equivalent_range_rate_hz > 0.0);
+        assert!(d.x_scale_m.is_finite(), "x_scale {}", d.x_scale_m);
+
+        // And the pdf agrees with the Rayleigh form at a sample point.
+        let (m1n, m2n) = (1.0e-9_f64, 1.0_f64);
+        let s = 1.5 * sqrt_m0;
+        let z = s / (2.0 * sqrt_m0);
+        let want = (z / sqrt_m0) * (-0.5 * z * z).exp();
+        let p = dirlik_rainflow_range_pdf(s, m0, m1n, m2n).expect("narrow band is valid");
+        assert!((p - want).abs() / want < 1e-9, "pdf {p} vs Rayleigh {want}");
+    }
+
+    /// Lanczos `ln(Gamma(x))` for the closed-form check above (x > 0).
+    fn gamma_fn(x: f64) -> f64 {
+        const G: [f64; 9] = [
+            0.999_999_999_999_809_9,
+            676.520_368_121_885_1,
+            -1_259.139_216_722_402_8,
+            771.323_428_777_653_1,
+            -176.615_029_162_140_6,
+            12.507_343_278_686_905,
+            -0.138_571_095_265_720_12,
+            9.984_369_578_019_572e-6,
+            1.505_632_735_149_311_6e-7,
+        ];
+        if x < 0.5 {
+            return std::f64::consts::PI / ((std::f64::consts::PI * x).sin() * gamma_fn(1.0 - x));
+        }
+        let x = x - 1.0;
+        let mut a = G[0];
+        let t = x + 7.5;
+        for (i, &g) in G.iter().enumerate().skip(1) {
+            a += g / (x + i as f64);
+        }
+        (2.0 * std::f64::consts::PI).sqrt() * t.powf(x + 0.5) * (-t).exp() * a
     }
 
     #[test]
