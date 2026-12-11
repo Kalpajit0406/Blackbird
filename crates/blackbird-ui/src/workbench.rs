@@ -168,6 +168,200 @@ impl Default for WorkbenchState {
     }
 }
 
+/// A uniform, centred fit of a 2D sketch into the unit square.
+///
+/// The sketcher canvas used to place points with
+/// `rect.left() + 24 + (x / max_abs) * (width - 48)`, which assumed the sketch
+/// started at the origin and had no negative coordinates at all: a profile
+/// mirrored to `x < 0` was drawn off the left edge and simply vanished. It also
+/// scaled x and y separately through `max_abs`, so an elongated sketch was
+/// distorted. This fits the data's own box with one scale for both axes and
+/// includes the origin, so the axis lines are always on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SketchFit {
+    /// Centre of the fitted box, in sketch units.
+    pub centre: [f64; 2],
+    /// Side length of the square that covers the box, in sketch units.
+    pub span: f64,
+}
+
+impl SketchFit {
+    /// Fits `points`, always including the origin so both axes are on screen.
+    pub fn fit(points: &[[f64; 2]]) -> Option<Self> {
+        let mut min = [f64::INFINITY, f64::INFINITY];
+        let mut max = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for p in points {
+            if !p[0].is_finite() || !p[1].is_finite() {
+                continue;
+            }
+            min[0] = min[0].min(p[0]);
+            min[1] = min[1].min(p[1]);
+            max[0] = max[0].max(p[0]);
+            max[1] = max[1].max(p[1]);
+        }
+        if !min[0].is_finite() || !min[1].is_finite() {
+            return None;
+        }
+        // The axes are part of the picture, not an overlay.
+        min[0] = min[0].min(0.0);
+        min[1] = min[1].min(0.0);
+        max[0] = max[0].max(0.0);
+        max[1] = max[1].max(0.0);
+        let span = (max[0] - min[0]).max(max[1] - min[1]).max(1.0e-9);
+        Some(Self {
+            centre: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
+            span,
+        })
+    }
+
+    /// Maps a sketch point into the unit square (0 at the low edge, 1 at the
+    /// high edge), with the same scale on both axes.
+    pub fn to_unit(&self, pt: [f64; 2]) -> [f32; 2] {
+        [
+            (((pt[0] - self.centre[0]) / self.span) + 0.5) as f32,
+            (((pt[1] - self.centre[1]) / self.span) + 0.5) as f32,
+        ]
+    }
+
+    /// The sketch origin in unit space. Inside `[0, 1]` by construction.
+    pub fn origin_unit(&self) -> [f32; 2] {
+        self.to_unit([0.0, 0.0])
+    }
+
+    /// Sketch units per canvas pixel for a square canvas of `side_px`, so a
+    /// pick or a readout can be converted back to metres.
+    pub fn units_per_pixel(&self, side_px: f32) -> f64 {
+        if side_px <= 0.0 {
+            return self.span;
+        }
+        self.span / side_px as f64
+    }
+}
+
+/// Draw one sketch profile into a square canvas with axes and vertex labels.
+///
+/// Returns the canvas rect so a caller can anchor a readout under it.
+fn sketch_canvas(ui: &mut egui::Ui, points: &[[f64; 2]], unit_note: &str) -> Option<egui::Rect> {
+    let fit = SketchFit::fit(points)?;
+    // Square and responsive: the unit square maps to a square, so a round hole
+    // stays round and a 2:1 leg keeps its 2:1 proportion.
+    let side = ui.available_width().clamp(260.0, 360.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::from_gray(24));
+
+    // Plot area: room for tick labels on the left and below.
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 34.0, rect.top() + 8.0),
+        egui::pos2(rect.right() - 8.0, rect.bottom() - 20.0),
+    );
+    let to_screen = |unit: [f32; 2]| -> egui::Pos2 {
+        egui::pos2(
+            plot.left() + unit[0].clamp(0.0, 1.0) * plot.width(),
+            plot.bottom() - unit[1].clamp(0.0, 1.0) * plot.height(),
+        )
+    };
+
+    let axis_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(90));
+    let label_font = egui::FontId::monospace(10.0);
+    let label_col = egui::Color32::from_gray(170);
+
+    // Axes at the sketch origin, with the extent of the fitted box in units.
+    let origin = to_screen(fit.origin_unit());
+    painter.line_segment(
+        [
+            egui::pos2(plot.left(), origin.y),
+            egui::pos2(plot.right(), origin.y),
+        ],
+        axis_stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(origin.x, plot.top()),
+            egui::pos2(origin.x, plot.bottom()),
+        ],
+        axis_stroke,
+    );
+    let half = fit.span * 0.5;
+    let lo_x = fit.centre[0] - half;
+    let hi_x = fit.centre[0] + half;
+    let lo_y = fit.centre[1] - half;
+    let hi_y = fit.centre[1] + half;
+    painter.text(
+        egui::pos2(plot.left(), plot.top()),
+        egui::Align2::LEFT_TOP,
+        format!("{unit_note}  x {lo_x:.3}..{hi_x:.3}"),
+        label_font.clone(),
+        label_col,
+    );
+    painter.text(
+        egui::pos2(plot.left(), plot.bottom() + 3.0),
+        egui::Align2::LEFT_TOP,
+        format!("y {lo_y:.3}..{hi_y:.3}"),
+        label_font.clone(),
+        label_col,
+    );
+    painter.text(
+        egui::pos2(origin.x + 3.0, origin.y + 2.0),
+        egui::Align2::LEFT_TOP,
+        "0",
+        label_font.clone(),
+        label_col,
+    );
+
+    // The profile: a closed polygon through every solved point.
+    let screen: Vec<egui::Pos2> = points.iter().map(|p| to_screen(fit.to_unit(*p))).collect();
+    if screen.len() >= 2 {
+        let closed = screen.len() >= 3;
+        let stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 200, 255));
+        for i in 0..screen.len() {
+            let j = (i + 1) % screen.len();
+            if j == 0 && !closed {
+                break;
+            }
+            painter.line_segment([screen[i], screen[j]], stroke);
+        }
+    }
+    for (i, p) in screen.iter().enumerate() {
+        painter.circle_filled(*p, 3.5, egui::Color32::YELLOW);
+        let v = points[i];
+        painter.text(
+            egui::pos2(p.x + 5.0, p.y - 5.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{:.3}, {:.3}", v[0], v[1]),
+            egui::FontId::monospace(9.0),
+            egui::Color32::from_gray(210),
+        );
+    }
+    Some(rect)
+}
+
+/// The CHT profile's own wall coordinate, in millimetres.
+///
+/// The plot used `i / len`, which never reaches the far face (the last sample
+/// sat at `(n-1)/n` of the thickness) and had no unit. Each sample is placed at
+/// its station through the wall instead, from 0 to the full thickness.
+pub fn cht_profile_points(temps_k: &[f64], wall_thickness_m: f64) -> Vec<(f64, f64)> {
+    let n = temps_k.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let thickness_mm = wall_thickness_m * 1000.0;
+    let denom = (n - 1).max(1) as f64;
+    temps_k
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            let x_mm = if n > 1 {
+                i as f64 / denom * thickness_mm
+            } else {
+                0.0
+            };
+            (x_mm, t)
+        })
+        .collect()
+}
+
 fn push_box_mesh(
     positions: &mut Vec<[f64; 3]>,
     triangles: &mut Vec<[usize; 3]>,
@@ -325,16 +519,23 @@ impl WorkbenchState {
             mates.len(),
             overlaps.len()
         );
-        let leg1 = self.sheet_leg_a_m.clamp(0.0005, 50.0);
-        let leg2 = self.sheet_leg_b_m.clamp(0.0005, 50.0);
-        let flat_len = sheet_metal_flat_length(
-            leg1,
-            leg2,
-            self.bend_radius_m.max(0.0005),
-            self.sheet_thickness_m.max(0.0005),
-            self.bend_angle_deg.clamp(1.0, 179.0),
-            self.sheet_k_factor.clamp(0.0, 1.0),
-        );
+        // The sliders already bound these ranges; the library check is the
+        // authority, so a value that slipped past a slider is reported rather
+        // than silently bent at a different angle.
+        let flat_len = match sheet_metal_flat_length(
+            self.sheet_leg_a_m,
+            self.sheet_leg_b_m,
+            self.bend_radius_m,
+            self.sheet_thickness_m,
+            self.bend_angle_deg,
+            self.sheet_k_factor,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.assembly_report = format!("Sheet metal rejected the input: {e}");
+                return;
+            }
+        };
 
         let mut pos = Vec::new();
         let mut tris = Vec::new();
@@ -379,13 +580,17 @@ impl WorkbenchState {
              geometry_source: two box parts from panel dimensions \
              (spar {spar_len:.3} m x {sec:.3} m section, rib {rib:.3} m cube); \
              not a loaded CAD model\n\
-             Sheet Metal: legs {leg1:.3}/{leg2:.3} m, t={:.4} m, r={:.4} m, \
+             Sheet Metal: legs {:.3}/{:.3} m, t={:.4} m, r={:.4} m, \
              {:.1} deg, K={:.2} -> flat length = {flat_len:.4} m\n\
              2D Drawing SVG length = {} bytes",
-            self.sheet_thickness_m.max(0.0005),
-            self.bend_radius_m.max(0.0005),
-            self.bend_angle_deg.clamp(1.0, 179.0),
-            self.sheet_k_factor.clamp(0.0, 1.0),
+            // The values the library accepted, printed as they were used: the
+            // report used to echo its own clamps instead of the inputs.
+            self.sheet_leg_a_m,
+            self.sheet_leg_b_m,
+            self.sheet_thickness_m,
+            self.bend_radius_m,
+            self.bend_angle_deg,
+            self.sheet_k_factor,
             svg.len()
         );
     }
@@ -423,7 +628,14 @@ impl WorkbenchState {
                     * (2.0 * std::f64::consts::PI * f * (i as f64) * dt).sin()
             })
             .collect();
-        let fwh = solve_fwh_compact_dipole(&f_hist, dt, [0.0, 0.0, 10.0], 343.0);
+        let (fwh_level_db, fwh_has_noise) =
+            match solve_fwh_compact_dipole(&f_hist, dt, [0.0, 0.0, 10.0], 343.0) {
+                Ok(f) => (f.oaspl_db, f.has_loading_noise),
+                Err(e) => {
+                    self.multiphysics_report = format!("FWH rejected the input: {e}");
+                    return;
+                }
+            };
 
         let duct_str = match solve_helmholtz_duct_modes_hz(self.duct_length_m.max(0.1), 343.0, 40)
         {
@@ -487,10 +699,18 @@ impl WorkbenchState {
             Err(e) => format!("EMAG error: {e}"),
         };
 
+        // A history with no loading noise has a level near the double floor;
+        // printing that number alone reads as a measurement, so say which it is.
+        let fwh_str = if fwh_has_noise {
+            format!("FWH OASPL={fwh_level_db:.2} dB")
+        } else {
+            "FWH: the force history has no fluctuation, so there is no level to report"
+                .to_string()
+        };
         self.multiphysics_report = format!(
             "CHT: wall {:.4} m, T_int={:.2} K (analytic {:.2} K), q={:.1} W/m^2\n\
              Acoustics: {f:.1} Hz, {n_samples} samples @ {:.4} ms, \
-             force {:.1} N peak, FWH OASPL={:.2} dB, {duct_str}\n\
+             force {:.1} N peak, {fwh_str}, {duct_str}\n\
              {emag_str}",
             self.cht_wall_thickness_m.clamp(1e-4, 1.0),
             cht.t_interface_k,
@@ -498,7 +718,6 @@ impl WorkbenchState {
             cht.heat_flux_w_m2,
             dt * 1e3,
             self.acoustic_force_peak_n,
-            fwh.oaspl_db,
         );
     }
 
@@ -815,31 +1034,9 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         }
                     });
                     if !state.sketch_points_2d.is_empty() {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(260.0, 140.0), egui::Sense::hover());
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(rect, 4.0, egui::Color32::from_gray(24));
-                        let max_xy = state
-                            .sketch_points_2d
-                            .iter()
-                            .flat_map(|p| [p[0].abs(), p[1].abs()])
-                            .fold(1.0_f64, f64::max) as f32;
-                        let to_screen = |pt: [f64; 2]| -> egui::Pos2 {
-                            let sx = rect.left() + 24.0 + (pt[0] as f32 / max_xy) * (rect.width() - 48.0);
-                            let sy = rect.bottom() - 20.0 - (pt[1] as f32 / max_xy) * (rect.height() - 40.0);
-                            egui::pos2(sx, sy)
-                        };
-                        if state.sketch_points_2d.len() >= 3 {
-                            let p0 = to_screen(state.sketch_points_2d[0]);
-                            let p1 = to_screen(state.sketch_points_2d[1]);
-                            let p2 = to_screen(state.sketch_points_2d[2]);
-                            let stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 200, 255));
-                            painter.line_segment([p0, p1], stroke);
-                            painter.line_segment([p0, p2], stroke);
-                            painter.line_segment([p1, p2], egui::Stroke::new(1.0, egui::Color32::GRAY));
-                            for &p in &[p0, p1, p2] {
-                                painter.circle_filled(p, 4.0, egui::Color32::YELLOW);
-                            }
-                        }
+                        // Solved leg lengths are metres; the canvas says so and
+                        // scales to whatever the solver produced.
+                        sketch_canvas(ui, &state.sketch_points_2d, "m");
                     }
                     if !state.cad_report.is_empty() {
                         ui.monospace(&state.cad_report);
@@ -918,18 +1115,16 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         state.run_multiphysics();
                     }
                     if !state.cht_profile_t.is_empty() {
-                        let pts: Vec<(f64, f64)> = state
-                            .cht_profile_t
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &t)| (i as f64 / state.cht_profile_t.len().max(1) as f64, t))
-                            .collect();
+                        let pts = cht_profile_points(
+                            &state.cht_profile_t,
+                            state.cht_wall_thickness_m,
+                        );
                         crate::styled_plot::styled_line_plot(
                             ui,
                             "cht_wall_profile",
                             "CHT Solid T(x)",
                             &pts,
-                            "x / L (-)",
+                            "x through the wall (mm)",
                             "T (K)",
                             &crate::styled_plot::StyledPlotConfig { height: 140.0, ..Default::default() },
                         );
@@ -961,9 +1156,11 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                             "nsga2_pareto_front",
                             "Pareto Front (Rank 0)",
                             &pts,
-                            "Objective f1 (-)",
-                            "Objective f2 (-)",
-                            &crate::styled_plot::StyledPlotConfig { height: 160.0, show_peak: true, ..Default::default() },
+                            "f1 = x^2 + y^2 (-)",
+                            "f2 = (x-1)^2 + y^2 (-)",
+                            // A Pareto front has no best point without a stated
+                            // preference, so no peak marker is drawn on it.
+                            &crate::styled_plot::StyledPlotConfig { height: 160.0, show_peak: false, ..Default::default() },
                         );
                     }
                     if !state.opt_report.is_empty() {
@@ -1253,5 +1450,72 @@ mod tests {
             st.multiphysics_report
         );
         assert!(!st.multiphysics_report.contains("skin_depth=0.0000"));
+    }
+
+    #[test]
+    fn the_sketch_fit_is_uniform_centred_and_keeps_negative_points_on_screen() {
+        // A mirrored L: the old `x / max_abs` placement pushed the x = -1 leg
+        // off the left edge.
+        let pts = [[-1.0, 0.0], [0.0, 0.0], [0.0, 2.0]];
+        let fit = SketchFit::fit(&pts).expect("three finite points");
+        for p in pts {
+            let u = fit.to_unit(p);
+            assert!(
+                (0.0..=1.0).contains(&u[0]) && (0.0..=1.0).contains(&u[1]),
+                "{p:?} mapped outside the canvas: {u:?}"
+            );
+        }
+        // One scale for both axes: the y span (2) and x span (1) must ratio 2:1.
+        let a = fit.to_unit([0.0, 0.0]);
+        let b = fit.to_unit([0.0, 2.0]);
+        let c = fit.to_unit([-1.0, 0.0]);
+        let dy = (b[1] - a[1]).abs();
+        let dx = (c[0] - a[0]).abs();
+        assert!((dy / dx - 2.0).abs() < 1.0e-5, "dy {dy} dx {dx}");
+        // The origin is on the canvas, so both axis lines are visible.
+        let o = fit.origin_unit();
+        assert!((0.0..=1.0).contains(&o[0]) && (0.0..=1.0).contains(&o[1]), "{o:?}");
+        // Units per pixel round-trips through the canvas side.
+        assert!((fit.units_per_pixel(100.0) - fit.span / 100.0).abs() < 1.0e-12);
+        assert!((fit.units_per_pixel(0.0) - fit.span).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn an_empty_or_single_point_sketch_does_not_invent_geometry() {
+        assert!(SketchFit::fit(&[]).is_none());
+        assert!(SketchFit::fit(&[[f64::NAN, 0.0]]).is_none());
+        let one = SketchFit::fit(&[[0.02, 0.01]]).expect("one finite point");
+        assert!(one.span > 0.0 && one.span.is_finite(), "{}", one.span);
+        // The origin is always in the fitted box, so a lone positive point sits
+        // at the far corner of the canvas rather than at its centre.
+        let u = one.to_unit([0.02, 0.01]);
+        assert!(
+            (0.0..=1.0).contains(&u[0]) && (0.0..=1.0).contains(&u[1]),
+            "{u:?}"
+        );
+        assert!((u[0] - 1.0).abs() < 1.0e-5, "{u:?}");
+        let o = one.origin_unit();
+        assert!(o[0].abs() < 1.0e-5, "origin must be on the low edge: {o:?}");
+    }
+
+    #[test]
+    fn the_cht_profile_is_plotted_through_the_thickness_in_millimetres() {
+        // Three samples through a 10 mm wall: 0, 5, 10 mm. The old `i / len`
+        // abscissa stopped at 6.7 mm, so the plot never reached the far face.
+        let pts = cht_profile_points(&[450.0, 400.0, 350.0], 0.010);
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0].0 - 0.0).abs() < 1.0e-12, "{pts:?}");
+        assert!((pts[1].0 - 5.0).abs() < 1.0e-12, "{pts:?}");
+        assert!((pts.last().unwrap().0 - 10.0).abs() < 1.0e-12, "{pts:?}");
+        // The temperature is carried through untouched.
+        assert_eq!(pts[2].1, 350.0);
+
+        // A single sample cannot span a wall; it sits at the hot face.
+        let one = cht_profile_points(&[300.0], 0.005);
+        assert_eq!(one.len(), 1);
+        assert!((one[0].0 - 0.0).abs() < 1.0e-12);
+
+        // No solve, no curve.
+        assert!(cht_profile_points(&[], 0.005).is_empty());
     }
 }
