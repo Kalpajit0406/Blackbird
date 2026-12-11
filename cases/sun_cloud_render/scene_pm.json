@@ -30,6 +30,7 @@
       }
     ]
   },
+  "flight_height_m": 40.0,
   "terrain": {
     "extent_m": 120.0,
     "nx": 48,
