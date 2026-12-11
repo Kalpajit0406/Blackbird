@@ -25,35 +25,52 @@ pub fn torque_from_links(links: &[(f64, f64, f64)], mids: &[(f64, f64, f64)], ce
 /// solver's `forces` array layout) into totals and a torque about
 /// `center_cells`. Cell force `(fx,fy,fz)` acts at the cell centre
 /// `(x, y, z)` in cell coordinates.
+///
+/// The buffer length must equal `nx * ny * nz`: a short field would silently
+/// drop whole z-planes, and a long one would be indexed past its grid.
 pub fn totals_from_force_field(
     forces: &[[f32; 4]],
     nx: usize,
     ny: usize,
     center_cells: [f64; 3],
-) -> ([f64; 3], [f64; 3]) {
+) -> Result<([f64; 3], [f64; 3]), crate::GpuError> {
+    if nx == 0 || ny == 0 {
+        return Err(crate::GpuError::BadInput {
+            field: "nx/ny",
+            message: format!("force-field grid must be at least 1x1, got {nx}x{ny}"),
+        });
+    }
+    if !forces.len().is_multiple_of(nx * ny) {
+        return Err(crate::GpuError::BadInput {
+            field: "forces",
+            message: format!(
+                "force field has {} cells, not a whole number of {nx}x{ny} planes",
+                forces.len()
+            ),
+        });
+    }
     let mut ftot = [0.0_f64; 3];
     let mut ttot = [0.0_f64; 3];
     for (idx, f) in forces.iter().enumerate() {
         let fx = f[0] as f64;
         let fy = f[1] as f64;
         let fz = f[2] as f64;
-        if fx == 0.0 && fy == 0.0 && fz == 0.0 {
-            continue;
+        if !(fx == 0.0 && fy == 0.0 && fz == 0.0) {
+            let x = (idx % nx) as f64;
+            let y = ((idx / nx) % ny) as f64;
+            let z = (idx / (nx * ny)) as f64;
+            let rx = x - center_cells[0];
+            let ry = y - center_cells[1];
+            let rz = z - center_cells[2];
+            ftot[0] += fx;
+            ftot[1] += fy;
+            ftot[2] += fz;
+            ttot[0] += ry * fz - rz * fy;
+            ttot[1] += rz * fx - rx * fz;
+            ttot[2] += rx * fy - ry * fx;
         }
-        let x = (idx % nx) as f64;
-        let y = ((idx / nx) % ny) as f64;
-        let z = (idx / (nx * ny)) as f64;
-        let rx = x - center_cells[0];
-        let ry = y - center_cells[1];
-        let rz = z - center_cells[2];
-        ftot[0] += fx;
-        ftot[1] += fy;
-        ftot[2] += fz;
-        ttot[0] += ry * fz - rz * fy;
-        ttot[1] += rz * fx - rx * fz;
-        ttot[2] += rx * fy - ry * fx;
     }
-    (ftot, ttot)
+    Ok((ftot, ttot))
 }
 
 #[cfg(test)]
@@ -86,10 +103,25 @@ mod tests {
         // 2x2x1 grid, one live cell at idx 3 (x=1,y=1,z=0), F=(0,3,0).
         let mut forces = vec![[0.0_f32; 4]; 4];
         forces[3] = [0.0, 3.0, 0.0, 0.0];
-        let (f, t) = totals_from_force_field(&forces, 2, 2, [0.0, 0.0, 0.0]);
+        let (f, t) = totals_from_force_field(&forces, 2, 2, [0.0, 0.0, 0.0]).expect("2x2 grid");
         assert!((f[1] - 3.0).abs() < 1e-12);
         // r=(1,1,0), F=(0,3,0): r x F = (1*0-0*3, 0*0-1*0, 1*3-1*0) = (0,0,3).
         assert!((t[2] - 3.0).abs() < 1e-12, "tz={}", t[2]);
         assert!(t[0].abs() < 1e-12 && t[1].abs() < 1e-12);
+    }
+
+    /// A short or ragged field used to sum whatever it had, dropping whole
+    /// z-planes of boundary force without saying so.
+    #[test]
+    fn force_field_refuses_a_ragged_buffer() {
+        let forces = vec![[1.0_f32, 0.0, 0.0, 0.0]; 5];
+        assert!(matches!(
+            totals_from_force_field(&forces, 2, 2, [0.0; 3]),
+            Err(crate::GpuError::BadInput { field: "forces", .. })
+        ));
+        assert!(matches!(
+            totals_from_force_field(&[], 0, 2, [0.0; 3]),
+            Err(crate::GpuError::BadInput { field: "nx/ny", .. })
+        ));
     }
 }
