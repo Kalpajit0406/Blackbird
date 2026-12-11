@@ -130,6 +130,14 @@ pub enum ComponentParams {
         span_stations: usize,
         /// Number of chord points.
         chord_points: usize,
+        /// Leading-edge sweep, degrees. Positive sweeps the tip aft. Absent in
+        /// an older scene, which is an unswept wing.
+        #[serde(default)]
+        sweep_deg: f64,
+        /// Dihedral, degrees. Positive raises the tips. Absent in an older
+        /// scene, which is a flat wing.
+        #[serde(default)]
+        dihedral_deg: f64,
     },
     /// Fuselage parameters.
     Fuselage {
@@ -314,6 +322,8 @@ mod tests {
                         thickness_ratio: 0.12,
                         span_stations: 9,
                         chord_points: 24,
+                        sweep_deg: 0.0,
+                        dihedral_deg: 0.0,
                     },
                 },
                 AircraftComponent {
@@ -368,6 +378,8 @@ mod tests {
                 thickness_ratio: 0.12,
                 span_stations: 9,
                 chord_points: 24,
+                sweep_deg: 0.0,
+                dihedral_deg: 0.0,
             },
         }
     }
