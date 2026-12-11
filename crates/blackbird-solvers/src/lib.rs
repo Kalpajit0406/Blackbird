@@ -2,7 +2,6 @@
 //! - Phase 0: 2D linear-vorticity panel method + integral boundary layer (`panel_2d`)
 //! - Phase 0: NeuralFoil MLP second opinion (`neuralfoil`)
 //! - Phase 0: Canonical verification suite (`verify`)
-//! - Phase 1–3: Trait stubs (`stubs`)
 
 pub mod acoustics;
 pub mod aircraft;
@@ -18,7 +17,6 @@ pub mod panel_2d;
 pub mod propulsion;
 pub mod rans;
 pub mod scene_run;
-pub mod stubs;
 pub mod unstructured_rans;
 pub mod unsteady;
 pub mod verify;
@@ -26,7 +24,7 @@ pub mod vlm;
 
 pub use aircraft::{
     AircraftSolverError, aircraft_to_propeller_config, aircraft_to_vlm_config,
-    assembly_freestream_m_s, assembly_mean_chord_m,
+    assembly_freestream_m_s, assembly_mean_chord_m, mean_aerodynamic_chord_m,
 };
 pub use avl::{
     AvlBody, AvlControl, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json,
