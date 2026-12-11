@@ -12,6 +12,21 @@ use faer::Mat;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// How far below the largest eigenvalue a returned duct mode may sit, relative
+/// to it.
+///
+/// The eigensolver works on `M^-1 K` for a 1D duct, whose non-zero eigenvalues
+/// are `omega^2 = (n*pi*c/L)^2`. A genuine mode is of the same order as the
+/// largest one, so a mode whose eigenvalue is more than this far down is
+/// round-off from the null space, not a frequency.
+///
+/// This replaces an **absolute** floor of `1e-3` on the eigenvalue, which was a
+/// frequency filter in disguise: with `c = 343 m/s`, `lambda = 1e-3` is
+/// `f = 1.72 Hz`, so every mode of a duct longer than about 100 m was silently
+/// dropped. A 200 m duct lost its first two modes (0.86 Hz and 1.72 Hz) and the
+/// caller received a list that started at the third.
+pub const MODE_EIGENVALUE_RELATIVE_FLOOR: f64 = 1.0e-10;
+
 #[derive(Debug, Error)]
 pub enum AcousticsError {
     #[error("duct length must be positive and finite, got {0} m")]
@@ -20,6 +35,11 @@ pub enum AcousticsError {
     BadSoundSpeed(f64),
     #[error("Helmholtz eigensolve failed: {0}")]
     EigenFailed(String),
+    #[error(
+        "the duct needs at least one element, got {0}; a single element is a coarse \
+         but solvable mesh, and the count is never raised silently"
+    )]
+    BadElementCount(usize),
     #[error(
         "observer distance must be positive and finite: the compact dipole divides by it, \
          and an observer at the source has no far field"
@@ -125,7 +145,14 @@ pub fn solve_helmholtz_duct_modes_hz(
     if !c_sound_m_s.is_finite() || c_sound_m_s <= 0.0 {
         return Err(AcousticsError::BadSoundSpeed(c_sound_m_s));
     }
-    let n_el = n_el.max(4);
+    // The element count is a resolution the caller chose. It used to be raised
+    // to 4 by `n_el.max(4)`, so a request for a 1-element duct silently solved a
+    // 4-element one and reported a different frequency. One element is coarse (its
+    // single non-zero eigenvalue is `12c^2/L^2` against the exact `pi^2 c^2/L^2`)
+    // but it is the caller's number; only an empty mesh is refused.
+    if n_el == 0 {
+        return Err(AcousticsError::BadElementCount(n_el));
+    }
     let n_nodes = n_el + 1;
     let h = length_m / (n_el as f64);
     let mut k_mat = Mat::<f64>::zeros(n_nodes, n_nodes);
@@ -156,13 +183,14 @@ pub fn solve_helmholtz_duct_modes_hz(
     let eig = m_inv_k
         .eigen()
         .map_err(|e| AcousticsError::EigenFailed(format!("{e:?}")))?;
-    let mut freqs: Vec<f64> = eig
-        .S()
-        .column_vector()
-        .iter()
-        .filter_map(|c| {
-            let lam = c.re;
-            if lam > 1e-3 {
+    let lambdas: Vec<f64> = eig.S().column_vector().iter().map(|c| c.re).collect();
+    // Relative cutoff, not an absolute one: see MODE_EIGENVALUE_RELATIVE_FLOOR.
+    let lam_max = lambdas.iter().copied().filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
+    let cutoff = MODE_EIGENVALUE_RELATIVE_FLOOR * lam_max;
+    let mut freqs: Vec<f64> = lambdas
+        .into_iter()
+        .filter_map(|lam| {
+            if lam.is_finite() && lam > cutoff && lam > 0.0 {
                 Some(c_sound_m_s * lam.sqrt() / (2.0 * std::f64::consts::PI))
             } else {
                 None
@@ -204,6 +232,52 @@ mod tests {
     let fwh = solve_fwh_compact_dipole(&f_hist, dt, [0.0, 0.0, 10.0], 343.0)
             .expect("valid history");
         assert!(fwh.oaspl_db > 50.0 && fwh.oaspl_db < 130.0);
+    }
+
+    /// The mode filter used to be an **absolute** eigenvalue floor of `1e-3`,
+    /// which is a frequency floor in disguise: with `c = 343 m/s` it discarded
+    /// everything below 1.72 Hz, so a 200 m duct lost its first two modes and the
+    /// caller received a list starting at the third.
+    #[test]
+    fn a_long_duct_keeps_its_lowest_modes() {
+        let c = 343.0_f64;
+        for (len_m, n_el) in [(1.0_f64, 40_usize), (100.0, 80), (200.0, 120), (1000.0, 200)] {
+            let modes = solve_helmholtz_duct_modes_hz(len_m, c, n_el).expect("duct modes");
+            assert!(!modes.is_empty(), "{len_m} m duct returned no modes");
+            let f1_ref = c / (2.0 * len_m);
+            assert!(
+                (modes[0] - f1_ref).abs() / f1_ref < 0.02,
+                "{len_m} m duct: first mode {} Hz vs exact {f1_ref:.3} Hz",
+                modes[0]
+            );
+            let f2_ref = c / len_m;
+            assert!(
+                (modes[1] - f2_ref).abs() / f2_ref < 0.02,
+                "{len_m} m duct: second mode {} Hz vs exact {f2_ref:.3} Hz",
+                modes[1]
+            );
+        }
+    }
+
+    /// The element count is a resolution, never raised: `n_el.max(4)` made a
+    /// request for one element silently solve a four-element duct. An empty mesh is
+    /// refused by name.
+    #[test]
+    fn the_element_count_is_honoured_and_an_empty_mesh_is_refused() {
+        let one = solve_helmholtz_duct_modes_hz(1.0, 343.0, 1).expect("one element is solvable");
+        let four = solve_helmholtz_duct_modes_hz(1.0, 343.0, 4).expect("four elements");
+        assert_eq!(one.len(), 1, "a 2-node mesh has one non-zero mode");
+        assert_eq!(four.len(), 4);
+        assert!(
+            (one[0] - four[0]).abs() > 1.0,
+            "one element must not report the four-element frequency: {} vs {}",
+            one[0],
+            four[0]
+        );
+        assert!(matches!(
+            solve_helmholtz_duct_modes_hz(1.0, 343.0, 0),
+            Err(AcousticsError::BadElementCount(0))
+        ));
     }
 
     #[test]
