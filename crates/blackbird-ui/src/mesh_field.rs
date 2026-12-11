@@ -13,13 +13,21 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 pub const MAX_DISPLAY_TRIS: usize = 200_000;
+/// Wireframe triangle budget for the display snapshot. Each edge is a
+/// camera-facing ribbon of six vertices, so this costs `MAX_WIRE_TRIS * 18`
+/// vertices; above it the wireframe is truncated and `wireframe_note` says so.
+pub const MAX_WIRE_TRIS: usize = 12_000;
 pub const MAX_STREAMLINES: usize = 200;
 pub const MAX_STREAMLINE_PTS: usize = 200;
 
-/// Exaggeration applied to nodal *displacement* (never to the absolute
-/// position) in the structural display, so a millimetre-scale deflection on a
-/// metre-scale beam is visible. The colour-bar label states the factor.
-pub const DISPLACEMENT_EXAGGERATION: f64 = 25.0;
+/// Default exaggeration applied to nodal *displacement* (never to the absolute
+/// position) in the structural display.
+///
+/// The default is 1.0, i.e. the true deflection: a factor baked into the
+/// renderer makes every picture look more flexible than the model is. The view
+/// exposes it as a slider and the colour-bar label always states the factor in
+/// force, so an exaggerated picture can never be mistaken for a true one.
+pub const DEFAULT_DISPLACEMENT_EXAGGERATION: f32 = 1.0;
 
 /// Drawn beam skin radius as a fraction of the mean element length.
 const DISPLAY_SKIN_FRACTION: f32 = 0.35;
@@ -47,7 +55,13 @@ pub struct MeshVertex {
     pub normal: [f32; 3],
     pub color: [f32; 4],
     pub uv: [f32; 2],
-    /// Packed PBR params: x = metallic, y = roughness, z = dirt amount, w = emissive scale.
+    /// Packed PBR params.
+    ///
+    /// `x` metallic, `y` roughness, `z` dirt amount, and `w` the **unlit
+    /// data flag**: `1.0` means the stored colour is a measured field (Cp,
+    /// von Mises, temperature) and must be shown without procedural wear,
+    /// dirt, specular or a tone curve, so the colour bar stays truthful.
+    /// `0.0` is modelled geometry, which gets the full material shader.
     pub pbr: [f32; 4],
 }
 
@@ -98,6 +112,21 @@ pub struct DisplaySnapshot {
     pub pick_tris: Vec<[u32; 3]>,
     /// Meaning of `pick_cp`, used for the hover/tooltip readout.
     pub pick_quantity: PickQuantity,
+    /// `(drawn, total)` triangles when the wireframe vertex budget cut the mesh
+    /// short. `None` means every triangle was drawn; a view that silently drops
+    /// edges makes a coarse mesh look clean.
+    pub wire_truncated: Option<(usize, usize)>,
+}
+
+impl DisplaySnapshot {
+    /// The sentence the view shows when the wireframe is incomplete.
+    pub fn wireframe_note(&self) -> Option<String> {
+        self.wire_truncated.map(|(drawn, total)| {
+            format!(
+                "Wireframe shows {drawn} of {total} triangles (vertex budget; raise it in Options)"
+            )
+        })
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -256,16 +285,125 @@ fn push_segment(out: &mut Vec<RibbonVertex>, p0: Vec3, p1: Vec3, color: [f32; 4]
     }
 }
 
-/// Blue-white-red diverging colormap for pressure coefficient Cp in `[-1.5, 1.0]`.
-pub fn cp_to_rgb(cp: f32) -> [f32; 4] {
-    let t = ((cp + 1.5) / 2.5).clamp(0.0, 1.0);
-    if t < 0.5 {
-        let k = t * 2.0;
-        [0.12 + 0.88 * k, 0.28 + 0.72 * k, 0.92 + 0.08 * k, 1.0]
+/// Map a field value onto a colormap through the run's own `[min, max]`.
+///
+/// The old path was a private `cp_to_rgb` over a fixed `[-1.5, 1.0]` window,
+/// which ignored the colormap the user picked and silently saturated any
+/// suction peak below -1.5 into the same blue. A contour is only readable if a
+/// surface colour is exactly the colour the bar maps that value to, so the
+/// window is the data range and the ramp is the selected `ColorMap`.
+fn scalar_colour(value: f32, min: f32, max: f32, cmap: ColorMap) -> [f32; 4] {
+    let span = max - min;
+    let t = if span.abs() < 1.0e-12 {
+        0.5
     } else {
-        let k = (t - 0.5) * 2.0;
-        [1.0, 1.0 - 0.75 * k, 1.0 - 0.82 * k, 1.0]
+        ((value - min) / span).clamp(0.0, 1.0)
+    };
+    map_scalar(t, cmap)
+}
+
+/// The viewer's choices for the 2D-to-3D wing sheet: how far the section is
+/// extruded, how many span panels, and which colour ramp it is drawn with.
+///
+/// Grouped because a display function with eight positional arguments invites a
+/// silent swap of span and panel count.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WingDisplay {
+    /// Total span of the extruded section, in metres.
+    pub span_m: f32,
+    /// Spanwise panels across that span (clamped to 4..=32 by the builder).
+    pub span_panels: usize,
+    /// Colour ramp for the surface contour and the wake.
+    pub colormap: ColorMap,
+}
+
+impl WingDisplay {
+    /// A display sheet with the given size and ramp.
+    pub fn new(span_m: f32, span_panels: usize, colormap: ColorMap) -> Self {
+        Self {
+            span_m,
+            span_panels,
+            colormap,
+        }
     }
+}
+
+/// Horizontal margin of the shadow-receiving ground ring around the model,
+/// as a multiple of the model's own half-extent.
+pub const GROUND_RECEIVER_MARGIN: f32 = 1.0;
+
+/// Bounds of the ground quad that catches the cast shadow.
+///
+/// The shadow pass fitted the light frustum to the model's own bounding box, so
+/// a shadow had no surface to land on and the `shadow` term in the shader was
+/// visible only as self-shadowing. This quad sits just under the model and
+/// extends `GROUND_RECEIVER_MARGIN` times the half-extent outward; the viewport
+/// unions the same rectangle into the shadow frustum so the mapping covers it.
+pub fn ground_receiver_bounds(bbox_min: Vec3, bbox_max: Vec3) -> (Vec3, Vec3) {
+    let half_x = (bbox_max.x - bbox_min.x).abs() * 0.5;
+    let half_z = (bbox_max.z - bbox_min.z).abs() * 0.5;
+    let half = half_x.max(half_z).max(1.0e-3);
+    let height = (bbox_max.y - bbox_min.y).abs();
+    // Just under the lowest point, but never far enough to read as a step.
+    let y = bbox_min.y - (height * 0.002).max(1.0e-5);
+    let cx = (bbox_min.x + bbox_max.x) * 0.5;
+    let cz = (bbox_min.z + bbox_max.z) * 0.5;
+    let m = half * (1.0 + GROUND_RECEIVER_MARGIN);
+    (
+        Vec3::new(cx - m, y, cz - m),
+        Vec3::new(cx + m, y, cz + m),
+    )
+}
+
+/// Appends the ground receiver quad to an existing mesh buffer.
+///
+/// The quad uses `pbr.w = 0.0`, so it takes the lit PBR path (which samples the
+/// shadow map) instead of the unlit contour path a data surface uses. It is
+/// added after the bounds are taken, so it never grows the model's own box or
+/// the camera framing.
+fn push_ground_receiver(
+    mesh_vertices: &mut Vec<MeshVertex>,
+    mesh_indices: &mut Vec<u32>,
+    bbox_min: Vec3,
+    bbox_max: Vec3,
+) {
+    let (lo, hi) = ground_receiver_bounds(bbox_min, bbox_max);
+    let base = mesh_vertices.len() as u32;
+    for (x, z) in [(lo.x, lo.z), (hi.x, lo.z), (hi.x, hi.z), (lo.x, hi.z)] {
+        mesh_vertices.push(MeshVertex {
+            pos: [x, lo.y, z],
+            normal: [0.0, 1.0, 0.0],
+            // Neutral slate, dark enough to read a shadow against it.
+            color: [0.17, 0.18, 0.20, 1.0],
+            uv: [x, z],
+            pbr: [0.0, 0.85, 0.35, 0.0],
+        });
+    }
+    mesh_indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+}
+
+/// Tick values for a colour bar, spanning `[min, max]` inclusive.
+///
+/// `count` ticks are spaced evenly. When the range straddles zero, `0.0` is
+/// inserted as well, so a diverging ramp's neutral value is labelled rather
+/// than left to be guessed from the two ends.
+pub fn colour_bar_ticks(min: f32, max: f32, count: usize) -> Vec<f32> {
+    let n = count.max(2);
+    if !min.is_finite() || !max.is_finite() {
+        return vec![0.0];
+    }
+    let mut ticks: Vec<f32> = (0..n)
+        .map(|i| {
+            let u = i as f32 / (n - 1) as f32;
+            min + (max - min) * u
+        })
+        .collect();
+    if min < 0.0 && max > 0.0 {
+        ticks.push(0.0);
+    }
+    ticks.sort_by(|a, b| a.total_cmp(b));
+    ticks.dedup_by(|a, b| (*a - *b).abs() <= (max - min).abs() * 1.0e-6 + 1.0e-9);
+    ticks
 }
 
 /// Builds an extruded 3D finite-wing display mesh + streamlines + mid-span slice.
@@ -274,6 +412,20 @@ pub fn cp_to_rgb(cp: f32) -> [f32; 4] {
 /// airfoil points the run was solved on. The same saved Cp value is
 /// shown at every span station (2D data extruded across the span).
 /// `alpha_deg` and `cl` feed the display streamlines and slice
+/// Most span panels the 2D-to-3D display wing will tessellate to.
+///
+/// A section solve gives a field that is constant across the span, so the
+/// panel count changes only how smooth the extrusion looks. At 256 panels a
+/// 10 m wing has a 39 mm segment, which no monitor resolves.
+pub const MAX_DISPLAY_SPAN_PANELS: usize = 256;
+
+/// Spanwise segment length the display wing aims for, in metres.
+///
+/// Resolution is chosen from the wing's own size rather than from the solver's
+/// panel count: a 10 m trainer and a 300 mm model both come out with segments
+/// this long, so neither is faceted and neither wastes vertices.
+pub const DISPLAY_SPAN_SEGMENT_M: f32 = 0.08;
+
 /// only; pass 0 when the run saved neither.
 pub fn build_display_snapshot(
     version: u64,
@@ -281,17 +433,53 @@ pub fn build_display_snapshot(
     cp: &[(f64, f64)],
     alpha_deg: f64,
     cl: f64,
-    span_m: f32,
-    span_panels: usize,
-) -> DisplaySnapshot {
+    wing: WingDisplay,
+) -> (DisplaySnapshot, ScalarRange) {
+    let WingDisplay {
+        span_m,
+        span_panels,
+        colormap,
+    } = wing;
     let pts = &airfoil.points;
     let n_sec = pts.len().min(200);
-    let n_span = span_panels.clamp(4, 32);
+    // The span count is a display resolution, not a solver count. It used to
+    // cap at 32, which on a 10 m wing is a 31 cm segment: enough to read the
+    // extrusion, not enough to hide the facets under a specular highlight.
+    // The mesh is a few thousand vertices either way (the field is constant
+    // across the span), so the cap is set by where the segments stop being
+    // visible, not by cost.
+    let n_span = span_panels.clamp(4, MAX_DISPLAY_SPAN_PANELS);
     let half_b = 0.5 * span_m.max(0.2);
 
     let mut mesh_vertices = Vec::with_capacity(n_sec * (n_span + 1));
     let mut pick_positions = Vec::with_capacity(n_sec * (n_span + 1));
     let mut pick_cp = Vec::with_capacity(n_sec * (n_span + 1));
+
+    // The colour window is the run's own pressure range. A degenerate field (a
+    // single value, or no saved data at all) gets a half-unit window around it
+    // so the surface renders at the ramp's neutral colour instead of being
+    // painted as if it were one end of a gradient.
+    let (field_min, field_max) = cp
+        .iter()
+        .map(|p| p.1)
+        .filter(|v| v.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        });
+    let (cp_min, cp_max) = if !field_min.is_finite() || !field_max.is_finite() {
+        (-0.5_f32, 0.5_f32)
+    } else if (field_max - field_min).abs() < 1.0e-9 {
+        let v = field_min as f32;
+        (v - 0.5, v + 0.5)
+    } else {
+        (field_min as f32, field_max as f32)
+    };
+    let shade = |v: f32| scalar_colour(v, cp_min, cp_max, colormap);
+    let range_label = if cp.iter().any(|p| p.1.is_finite()) {
+        "Cp"
+    } else {
+        "Cp (no saved data)"
+    };
 
     let cp_at = cp_values_at_points(pts, n_sec, cp);
     for j in 0..=n_span {
@@ -308,9 +496,9 @@ pub fn build_display_snapshot(
             mesh_vertices.push(MeshVertex {
                 pos: [x, y, z],
                 normal: n.to_array(),
-                color: cp_to_rgb(cp),
+                color: shade(cp),
                 uv: [x, y],
-                pbr: [0.0, 0.6, 0.0, 0.0],
+                pbr: [0.0, 0.6, 0.0, 1.0],
             });
             pick_positions.push([x, y, z]);
             pick_cp.push(cp);
@@ -336,7 +524,8 @@ pub fn build_display_snapshot(
 
     // Wireframe edges as camera-facing quad ribbons (never LineList)
     let mut wire_vertices = Vec::new();
-    for tri in pick_tris.iter().take(12_000) {
+    let wire_drawn = pick_tris.len().min(MAX_WIRE_TRIS);
+    for tri in pick_tris.iter().take(MAX_WIRE_TRIS) {
         for &(u, v) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
             let p0 = Vec3::from_array(pick_positions[u as usize]);
             let p1 = Vec3::from_array(pick_positions[v as usize]);
@@ -370,7 +559,10 @@ pub fn build_display_snapshot(
             let k2 = vel_at(p + k1 * (0.5 * dt));
             let p_next = p + k2 * dt;
             let spd = k2.length();
-            let col = cp_to_rgb(1.0 - spd * spd);
+            // With `vel_at` normalised by the freestream, `1 - (V/Vinf)^2`
+            // is the incompressible pressure coefficient of the same flow, so
+            // the wake is coloured on the same scale as the surface.
+            let col = shade(1.0 - spd * spd);
             push_ribbon_segment(&mut stream_vertices, p, p_next, col);
             p = p_next;
         }
@@ -385,14 +577,14 @@ pub fn build_display_snapshot(
         for ix in 0..=nx {
             let x = -0.75 + 2.50 * (ix as f32 / nx as f32);
             let spd = vel_at(Vec3::new(x, y, 0.0)).length();
-            let mut col = cp_to_rgb(1.0 - spd * spd);
+            let mut col = shade(1.0 - spd * spd);
             col[3] = 0.35;
             slice_vertices.push(MeshVertex {
                 pos: [x, y, -0.002],
                 normal: [0.0, 0.0, 1.0],
                 color: col,
                 uv: [x, y],
-                pbr: [0.0, 0.6, 0.0, 0.0],
+                pbr: [0.0, 0.6, 0.0, 1.0],
             });
         }
     }
@@ -409,23 +601,39 @@ pub fn build_display_snapshot(
 
     let grid_vertices = build_ground_grid_and_axes(1.5, -0.35);
     let (bbox_min, bbox_max) = bbox_of(&mesh_vertices);
+    // Report the shortfall instead of drawing a wireframe that looks complete
+    // while part of the mesh has no edges.
+    let wire_truncated =
+        (wire_drawn < pick_tris.len()).then_some((wire_drawn, pick_tris.len()));
 
-    DisplaySnapshot {
-        version,
-        mesh_vertices,
-        mesh_indices,
-        wire_vertices,
-        grid_vertices,
-        stream_vertices,
-        slice_vertices,
-        slice_indices,
-        bbox_min,
-        bbox_max,
-        pick_positions,
-        pick_cp,
-        pick_tris,
-        pick_quantity: PickQuantity::PressureCoefficient,
-    }
+    // A cast shadow needs a surface to land on. The quad is appended after the
+    // bounds above, so it neither grows the model box nor enters picking.
+    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bbox_min, bbox_max);
+
+    (
+        DisplaySnapshot {
+            version,
+            mesh_vertices,
+            mesh_indices,
+            wire_vertices,
+            grid_vertices,
+            stream_vertices,
+            slice_vertices,
+            slice_indices,
+            bbox_min,
+            bbox_max,
+            pick_positions,
+            pick_cp,
+            pick_tris,
+            pick_quantity: PickQuantity::PressureCoefficient,
+            wire_truncated,
+        },
+        ScalarRange {
+            label: range_label.to_string(),
+            min_val: cp_min,
+            max_val: cp_max,
+        },
+    )
 }
 
 
@@ -562,7 +770,15 @@ pub fn build_live_snapshot(
     version: u64,
     frame: &LiveFrame,
     cmap: ColorMap,
+    displacement_exaggeration: f32,
 ) -> (DisplaySnapshot, ScalarRange) {
+    // A viewer-supplied factor must be a real number; anything else would draw
+    // a geometry that is not the model, so it falls back to true scale.
+    let exaggeration = if displacement_exaggeration.is_finite() && displacement_exaggeration >= 0.0 {
+        displacement_exaggeration
+    } else {
+        DEFAULT_DISPLACEMENT_EXAGGERATION
+    };
     match &frame.field {
         LiveFieldSnapshot::PoiseuilleProfile(profile) => {
             // A 1-point profile has no quads; draw it, do not index past it.
@@ -585,7 +801,7 @@ pub fn build_live_snapshot(
                         normal: [1.0, 0.0, 0.0],
                         color: col,
                         uv: [pos[0], pos[1]],
-                        pbr: [0.0, 0.6, 0.0, 0.0],
+                        pbr: [0.0, 0.6, 0.0, 1.0],
                     });
                     pick_positions.push(pos);
                     pick_cp.push(u_f);
@@ -618,6 +834,7 @@ pub fn build_live_snapshot(
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
+                wire_truncated: None,
             };
             (
                 snap,
@@ -651,6 +868,7 @@ pub fn build_live_snapshot(
                 pick_cp: Vec::new(),
                 pick_tris: Vec::new(),
                 pick_quantity: PickQuantity::Scalar,
+                wire_truncated: None,
             };
             (
                 snap,
@@ -701,7 +919,7 @@ pub fn build_live_snapshot(
                         normal: [0.0, 0.0, 1.0],
                         color: col,
                         uv: [pos[0], pos[1]],
-                        pbr: [0.0, 0.6, 0.0, 0.0],
+                        pbr: [0.0, 0.6, 0.0, 1.0],
                     });
                     pick_positions.push(pos);
                     pick_cp.push(spd);
@@ -777,6 +995,7 @@ pub fn build_live_snapshot(
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
+                wire_truncated: None,
             };
             (
                 snap,
@@ -817,7 +1036,7 @@ pub fn build_live_snapshot(
                     normal: [0.0, 1.0, 0.0],
                     color: map_scalar(t, cmap),
                     uv: [p.x, p.y],
-                    pbr: [0.0, 0.6, 0.0, 0.0],
+                    pbr: [0.0, 0.6, 0.0, 1.0],
                 });
                 pick_positions.push(p.to_array());
                 pick_cp.push(c);
@@ -860,6 +1079,7 @@ pub fn build_live_snapshot(
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::PressureCoefficient,
+                wire_truncated: None,
             };
             (
                 snap,
@@ -901,7 +1121,7 @@ pub fn build_live_snapshot(
             let shown = |i: usize| -> Vec3 {
                 let base = to_vec3(nodes[i]);
                 let d = to_vec3(displaced_nodes[i]) - base;
-                base + d * DISPLACEMENT_EXAGGERATION as f32
+                base + d * exaggeration
             };
             let vm_max_mpa = ((*max_vm_pa as f32) / 1.0e6).max(1e-3);
             let mut mesh_vertices = Vec::new();
@@ -915,41 +1135,56 @@ pub fn build_live_snapshot(
                 let p1 = shown(e + 1);
                 let vm_mpa = (*element_von_mises_pa.get(e).unwrap_or(&0.0) as f32) / 1.0e6;
                 let col = map_scalar((vm_mpa / vm_max_mpa).clamp(0.0, 1.0), cmap);
-                let base = mesh_vertices.len() as u32;
-                let offsets = [
+                // The beam skin is a square tube. Each face gets its own four
+                // vertices carrying that face's true normal, so the box reads
+                // with crisp edges instead of being shaded through four 45
+                // degree diagonal corner normals (which smeared a square
+                // section into a lumpy tube). The normal is taken from the
+                // displaced corners, so bending bends the shading with it.
+                let corners = [
                     Vec3::new(0.0, -half_w, -half_w),
                     Vec3::new(0.0, half_w, -half_w),
                     Vec3::new(0.0, half_w, half_w),
                     Vec3::new(0.0, -half_w, half_w),
                 ];
-                for p in [p0, p1] {
-                    for off in offsets {
-                        let vp = p + off;
-                        mesh_vertices.push(MeshVertex {
-                            pos: vp.to_array(),
-                            normal: off.normalize().to_array(),
-                            color: col,
-                            uv: [vp.x, vp.y],
-                            pbr: [0.0, 0.6, 0.0, 0.0],
-                        });
-                        pick_positions.push(vp.to_array());
-                        pick_cp.push(vm_mpa);
-                    }
-                }
+                let ring = |k: usize| -> Vec3 {
+                    let station = if k < 4 { p0 } else { p1 };
+                    station + corners[k % 4]
+                };
                 let faces = [
-                    [0, 1, 5, 4],
+                    [0usize, 1, 5, 4],
                     [1, 2, 6, 5],
                     [2, 3, 7, 6],
                     [3, 0, 4, 7],
                 ];
                 for f in faces {
-                    let a = base + f[0];
-                    let b = base + f[1];
-                    let c = base + f[2];
-                    let d = base + f[3];
-                    mesh_indices.extend_from_slice(&[a, b, c, a, c, d]);
-                    pick_tris.push([a, b, c]);
-                    pick_tris.push([a, c, d]);
+                    let v0 = ring(f[0]);
+                    let v1 = ring(f[1]);
+                    let v2 = ring(f[2]);
+                    let v3 = ring(f[3]);
+                    let face_normal = (v1 - v0).cross(v3 - v0).normalize_or(Vec3::Y).to_array();
+                    let base = mesh_vertices.len() as u32;
+                    for vp in [v0, v1, v2, v3] {
+                        mesh_vertices.push(MeshVertex {
+                            pos: vp.to_array(),
+                            normal: face_normal,
+                            color: col,
+                            uv: [vp.x, vp.y],
+                            pbr: [0.0, 0.6, 0.0, 1.0],
+                        });
+                        pick_positions.push(vp.to_array());
+                        pick_cp.push(vm_mpa);
+                    }
+                    mesh_indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
+                    pick_tris.push([base, base + 1, base + 2]);
+                    pick_tris.push([base, base + 2, base + 3]);
                 }
             }
             let (bbox_min, bbox_max) = bbox_of(&mesh_vertices);
@@ -968,14 +1203,12 @@ pub fn build_live_snapshot(
                 pick_cp,
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
+                wire_truncated: None,
             };
             (
                 snap,
                 ScalarRange {
-                    label: format!(
-                        "von Mises (MPa), displacement x{}",
-                        DISPLACEMENT_EXAGGERATION
-                    ),
+                    label: format!("von Mises (MPa), displacement x{exaggeration:.1}"),
                     min_val: 0.0,
                     max_val: vm_max_mpa,
                 },
@@ -1049,13 +1282,26 @@ pub fn build_triangle_mesh_snapshot(
     }
     let (bmin, bmax) = bbox_from_points(positions);
 
+    // A real scalar field is a data surface and must be shown unlit. Geometry
+    // with no field (a CAD body coloured by height) keeps the material shader
+    // so it reads as a machined part rather than a flat decal.
+    let material = if used_scalars.is_some() {
+        [0.0_f32, 0.6, 0.0, 1.0]
+    } else {
+        [0.25_f32, 0.45, 0.0, 0.0]
+    };
     let max_tris = triangles.len().min(MAX_DISPLAY_TRIS);
     let mut mesh_vertices = Vec::with_capacity(max_tris * 3);
     let mut mesh_indices = Vec::with_capacity(max_tris * 3);
     let mut wire_vertices = Vec::with_capacity(max_tris * 18);
     let mut pick_tris = Vec::with_capacity(max_tris);
 
-    for t in triangles.iter().take(max_tris) {
+    // Every edge is a six-vertex ribbon, so an un-capped wireframe on a
+    // 200,000-triangle mesh would upload 3.6M vertices. The cap is applied here
+    // and the shortfall is reported through `wire_truncated`.
+    let wire_cap = max_tris.min(MAX_WIRE_TRIS);
+    let mut wire_drawn = 0usize;
+    for (ti, t) in triangles.iter().take(max_tris).enumerate() {
         let [i0, i1, i2] = *t;
         if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
             continue;
@@ -1077,18 +1323,23 @@ pub fn build_triangle_mesh_snapshot(
                 normal: n,
                 color: map_scalar(norm_t, colormap),
                 uv: [p.x + p.y, p.z],
-                pbr: [0.0, 0.6, 0.0, 0.0],
+                pbr: material,
             });
         }
         mesh_indices.extend_from_slice(&[base, base + 1, base + 2]);
         pick_tris.push([i0 as u32, i1 as u32, i2 as u32]);
-        let wc = [0.15, 0.18, 0.22, 0.85];
-        push_ribbon_segment(&mut wire_vertices, p0, p1, wc);
-        push_ribbon_segment(&mut wire_vertices, p1, p2, wc);
-        push_ribbon_segment(&mut wire_vertices, p2, p0, wc);
+        if ti < wire_cap {
+            let wc = [0.15, 0.18, 0.22, 0.85];
+            push_ribbon_segment(&mut wire_vertices, p0, p1, wc);
+            push_ribbon_segment(&mut wire_vertices, p1, p2, wc);
+            push_ribbon_segment(&mut wire_vertices, p2, p0, wc);
+            wire_drawn += 1;
+        }
     }
 
     let extent = (bmax - bmin).length().max(1.0);
+    let wire_truncated = (wire_drawn < pick_tris.len()).then_some((wire_drawn, pick_tris.len()));
+    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bmin, bmax);
     let snap = DisplaySnapshot {
         version,
         mesh_vertices,
@@ -1104,6 +1355,7 @@ pub fn build_triangle_mesh_snapshot(
         pick_cp,
         pick_tris,
         pick_quantity,
+        wire_truncated,
     };
     (
         snap,
@@ -1132,7 +1384,14 @@ mod tests {
         let foil = Airfoil::naca4("0012", 20).unwrap();
         let cp = saved_cp(foil.points.len());
         assert_eq!(cp.len(), foil.points.len());
-        let snap = build_display_snapshot(1, &foil, &cp, 4.0, 0.44, 2.0, 8);
+        let (snap, range) = build_display_snapshot(
+            1,
+            &foil,
+            &cp,
+            4.0,
+            0.44,
+            WingDisplay::new(2.0, 8, ColorMap::BlueWhiteRed),
+        );
         assert!(snap.pick_tris.len() <= MAX_DISPLAY_TRIS);
         assert!(!snap.stream_vertices.is_empty());
 
@@ -1143,7 +1402,10 @@ mod tests {
         for station in 0..=8usize {
             let idx = station * n_sec + 8;
             assert_eq!(snap.pick_cp[idx], want, "station {station} scaled the saved Cp");
-            assert_eq!(snap.mesh_vertices[idx].color, cp_to_rgb(want));
+            assert_eq!(
+                snap.mesh_vertices[idx].color,
+                scalar_colour(want, range.min_val, range.max_val, ColorMap::BlueWhiteRed)
+            );
         }
 
         // A ray down onto that station picks the saved Cp.
@@ -1159,8 +1421,21 @@ mod tests {
     #[test]
     fn the_pick_box_covers_the_whole_display_mesh() {
         let foil = Airfoil::naca4("0012", 40).unwrap();
-        let snap = build_display_snapshot(1, &foil, &[], 0.0, 0.0, 6.0, 8);
+        let (snap, _) = build_display_snapshot(
+            1,
+            &foil,
+            &[],
+            0.0,
+            0.0,
+            WingDisplay::new(6.0, 8, ColorMap::Viridis),
+        );
         for v in &snap.mesh_vertices {
+            // The shadow-receiving ground is the one deliberate exception: it
+            // must extend past the model to catch a sideways shadow, and it is
+            // never picked (see `the_ground_receiver_...`).
+            if v.pbr[3] == 0.0 && (v.normal[1] - 1.0).abs() < 1.0e-6 {
+                continue;
+            }
             let p = Vec3::from_array(v.pos);
             assert!(
                 p.cmpge(snap.bbox_min).all() && p.cmple(snap.bbox_max).all(),
@@ -1187,7 +1462,7 @@ mod tests {
             bc_log: Vec::new(),
             field: LiveFieldSnapshot::PoiseuilleProfile(vec![0.7]),
         };
-        let (snap, range) = build_live_snapshot(1, &frame, ColorMap::Viridis);
+        let (snap, range) = build_live_snapshot(1, &frame, ColorMap::Viridis, 1.0);
         assert_eq!(snap.mesh_vertices.len(), 2);
         assert!(snap.mesh_indices.is_empty());
         assert!(snap.pick_tris.is_empty());
@@ -1210,15 +1485,16 @@ mod tests {
                 max_vm_pa: 24.0e6,
             },
         };
-        let (snap, _) = build_live_snapshot(1, &frame, ColorMap::Viridis);
+        let (snap, range) = build_live_snapshot(1, &frame, ColorMap::Viridis, 1.0);
         assert_eq!(snap.pick_quantity, PickQuantity::Scalar);
+        assert!(range.label.contains("x1.0"), "{}", range.label);
         let xs: Vec<f32> = snap.pick_positions.iter().map(|p| p[0]).collect();
         let x_max = xs.iter().cloned().fold(f32::MIN, f32::max);
         // The beam keeps its real 1 m length: only the deflection is scaled.
         assert!((x_max - 1.0).abs() < 0.1, "beam length drawn as {x_max}");
         let ys: Vec<f32> = snap.pick_positions.iter().map(|p| p[1]).collect();
         let y_min = ys.iter().cloned().fold(f32::MAX, f32::min);
-        let expected = -(0.0016_f32 * DISPLACEMENT_EXAGGERATION as f32);
+        let expected = -0.0016_f32;
         let half_w = display_skin_radius(1.0, 1.0);
         assert!(
             (y_min - expected).abs() <= half_w + 1e-4,
@@ -1277,7 +1553,14 @@ mod tests {
         let foil = Airfoil::naca4("0012", 65).unwrap();
         // Coarse saved list: strong suction at x=0.05 only.
         let cp = vec![(1.0, 0.0), (0.05, -1.4), (0.0, -0.9), (0.05, 0.3), (1.0, 0.0)];
-        let snap = build_display_snapshot(1, &foil, &cp, 4.0, 0.4, 2.0, 4);
+        let (snap, _) = build_display_snapshot(
+            1,
+            &foil,
+            &cp,
+            4.0,
+            0.4,
+            WingDisplay::new(2.0, 4, ColorMap::Turbo),
+        );
         let n_sec = foil.points.len();
         let min_cp = snap.pick_cp[..n_sec].iter().copied().fold(f32::INFINITY, f32::min);
         assert_eq!(min_cp, -1.4);
@@ -1292,7 +1575,14 @@ mod tests {
     #[test]
     fn empty_cp_gives_zero_mesh() {
         let foil = Airfoil::naca4("0012", 20).unwrap();
-        let snap = build_display_snapshot(1, &foil, &[], 0.0, 0.0, 2.0, 8);
+        let (snap, _) = build_display_snapshot(
+            1,
+            &foil,
+            &[],
+            0.0,
+            0.0,
+            WingDisplay::new(2.0, 8, ColorMap::Viridis),
+        );
         assert!(!snap.pick_tris.is_empty());
         assert!(snap.pick_cp.iter().all(|&v| v == 0.0));
     }
@@ -1317,7 +1607,7 @@ mod tests {
                 max_vm_pa: 24.0e6,
             },
         };
-        let (snap, range) = build_live_snapshot(42, &frame, ColorMap::Viridis);
+        let (snap, range) = build_live_snapshot(42, &frame, ColorMap::Viridis, 1.0);
         assert!(!snap.mesh_vertices.is_empty());
         assert!(!snap.grid_vertices.is_empty());
         assert!((range.max_val - 24.0).abs() < 1e-3);
@@ -1348,10 +1638,10 @@ mod tests {
             vec![[3.0, 4.0], [6.0, 2.0]],
             vec![vec![[2.0, 4.0], [3.0, 4.0], [4.0, 4.0]]],
         );
-        let (snap, _) = build_live_snapshot(1, &frame, ColorMap::Viridis);
+        let (snap, _) = build_live_snapshot(1, &frame, ColorMap::Viridis, 1.0);
         assert!(!snap.stream_vertices.is_empty());
         let bare = flow_slice_frame(Vec::new(), Vec::new());
-        let (bare_snap, _) = build_live_snapshot(1, &bare, ColorMap::Viridis);
+        let (bare_snap, _) = build_live_snapshot(1, &bare, ColorMap::Viridis, 1.0);
         assert!(
             snap.stream_vertices.len() > bare_snap.stream_vertices.len(),
             "tracers must add segments: {} vs bare {}",
@@ -1364,10 +1654,228 @@ mod tests {
     fn live_flow_slice_particles_move_between_frames() {
         let a = flow_slice_frame(vec![[3.0, 4.0]], Vec::new());
         let b = flow_slice_frame(vec![[5.0, 4.0]], Vec::new());
-        let (snap_a, _) = build_live_snapshot(1, &a, ColorMap::Viridis);
-        let (snap_b, _) = build_live_snapshot(1, &b, ColorMap::Viridis);
+        let (snap_a, _) = build_live_snapshot(1, &a, ColorMap::Viridis, 1.0);
+        let (snap_b, _) = build_live_snapshot(1, &b, ColorMap::Viridis, 1.0);
         let pos_a: Vec<[f32; 3]> = snap_a.stream_vertices.iter().map(|v| v.pos).collect();
         let pos_b: Vec<[f32; 3]> = snap_b.stream_vertices.iter().map(|v| v.pos).collect();
         assert_ne!(pos_a, pos_b, "moved particles must move the rendered markers");
+    }
+
+    #[test]
+    fn the_ground_receiver_sits_under_the_model_and_extends_past_it() {
+        let lo = Vec3::new(-0.5, 0.0, -0.05);
+        let hi = Vec3::new(0.5, 0.12, 0.05);
+        let (glo, ghi) = ground_receiver_bounds(lo, hi);
+        // Below the lowest point, so a shadow cannot z-fight the model.
+        assert!(glo.y < lo.y, "ground at {} vs model bottom {}", glo.y, lo.y);
+        assert!((glo.y - ghi.y).abs() < 1.0e-6, "the quad must be level");
+        // Wider than the model footprint by GROUND_RECEIVER_MARGIN, so a shadow
+        // cast sideways still has a surface under it.
+        assert!(glo.x < lo.x - 0.4, "{glo:?}");
+        assert!(ghi.x > hi.x + 0.4, "{ghi:?}");
+        assert!(glo.z < lo.z, "{glo:?}");
+        assert!(ghi.z > hi.z, "{ghi:?}");
+        // Centred on the model, not on the world origin.
+        assert!(((glo.x + ghi.x) * 0.5).abs() < 1.0e-6, "{glo:?} {ghi:?}");
+        assert!(((glo.z + ghi.z) * 0.5).abs() < 1.0e-6, "{glo:?} {ghi:?}");
+
+        // A model far from the origin keeps its own centre.
+        let (flo, fhi) = ground_receiver_bounds(Vec3::new(9.0, 1.0, 4.0), Vec3::new(11.0, 2.0, 6.0));
+        assert!(((flo.x + fhi.x) * 0.5 - 10.0).abs() < 1.0e-5, "{flo:?}");
+        assert!(((flo.z + fhi.z) * 0.5 - 5.0).abs() < 1.0e-5, "{flo:?}");
+    }
+
+    #[test]
+    fn the_ground_receiver_is_lit_geometry_and_does_not_grow_the_model_box() {
+        let foil = Airfoil::naca4("0012", 20).unwrap();
+        let cp = saved_cp(foil.points.len());
+        let (snap, _) = build_display_snapshot(
+            1,
+            &foil,
+            &cp,
+            4.0,
+            0.4,
+            WingDisplay::new(2.0, 8, ColorMap::Viridis),
+        );
+
+        // Four receiver corners, drawn with the lit PBR path (pbr.w = 0) so the
+        // shader's shadow lookup runs on them.
+        let receiver: Vec<&MeshVertex> =
+            snap.mesh_vertices.iter().filter(|v| v.pbr[3] == 0.0).collect();
+        assert_eq!(receiver.len(), 4, "ground receiver must be exactly one quad");
+        for v in &receiver {
+            assert!((v.normal[1] - 1.0).abs() < 1.0e-6, "receiver must face up");
+        }
+        // It is not part of the model's own bounds, so the camera framing and the
+        // data range are unchanged by it.
+        assert!(
+            snap.bbox_min.y > receiver[0].pos[1],
+            "bounds grew down to the ground: bbox {:?} vs ground {}",
+            snap.bbox_min,
+            receiver[0].pos[1]
+        );
+
+        // Picking never reports a value on the ground.
+        assert_eq!(snap.pick_positions.len(), snap.pick_cp.len());
+        for p in &snap.pick_positions {
+            assert!(p[1] > receiver[0].pos[1], "ground entered the pick set: {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_wireframe_over_budget_says_how_much_it_dropped() {
+        // A strip of triangles wide enough to blow the ribbon budget. Every edge
+        // is a six-vertex ribbon, so the CAD path used to upload 18 vertices per
+        // triangle with no cap at all.
+        let cols = 200usize;
+        let rows = 80usize;
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for r in 0..=rows {
+            for c in 0..=cols {
+                if c == cols / 2 && r == 0 {
+                    // Ring a hole so the strip stays a believable mesh.
+                    positions.push([c as f64 * 0.01, 0.0, r as f64 * 0.01]);
+                } else {
+                    positions.push([c as f64 * 0.01, 0.0, r as f64 * 0.01]);
+                }
+            }
+        }
+        for r in 0..rows {
+            for c in 0..cols {
+                let a = r * (cols + 1) + c;
+                let b = a + 1;
+                let d = a + cols + 1;
+                let e = d + 1;
+                triangles.push([a, b, e]);
+                triangles.push([a, e, d]);
+            }
+        }
+        assert!(triangles.len() > MAX_WIRE_TRIS, "mesh too small");
+
+        let (snap, _) =
+            build_triangle_mesh_snapshot(1, &positions, &triangles, None, "strip", ColorMap::Viridis);
+        let (drawn, total) = snap
+            .wire_truncated
+            .expect("an over-budget wireframe must report the shortfall");
+        assert_eq!(drawn, MAX_WIRE_TRIS);
+        assert_eq!(total, snap.pick_tris.len());
+        // The buffers agree with the report: one ribbon triangle is 18 verts.
+        assert_eq!(snap.wire_vertices.len(), drawn * 18);
+        let note = snap.wireframe_note().unwrap();
+        assert!(note.contains(&drawn.to_string()), "{note}");
+        assert!(note.contains(&total.to_string()), "{note}");
+
+        // A small mesh draws every edge and says nothing.
+        let small_positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let small_tris = vec![[0usize, 1, 2], [0, 2, 3]];
+        let (small, _) = build_triangle_mesh_snapshot(
+            1,
+            &small_positions,
+            &small_tris,
+            None,
+            "quad",
+            ColorMap::Viridis,
+        );
+        assert!(small.wire_truncated.is_none(), "{:?}", small.wire_truncated);
+        assert!(small.wireframe_note().is_none());
+        assert_eq!(small.wire_vertices.len() / 18, small.pick_tris.len());
+    }
+
+    #[test]
+    fn the_cp_window_is_the_runs_own_range_not_a_fixed_one() {
+        let foil = Airfoil::naca4("0012", 20).unwrap();
+        // A field that lives entirely above the old fixed window: the old code
+        // clamped all of it to one end of the ramp.
+        let cp: Vec<(f64, f64)> = foil
+            .points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p[0], 2.0 + 0.1 * i as f64))
+            .collect();
+        let (snap, range) = build_display_snapshot(
+            1,
+            &foil,
+            &cp,
+            0.0,
+            0.0,
+            WingDisplay::new(2.0, 4, ColorMap::Turbo),
+        );
+        // `naca4` returns one point per surface station plus a shared leading
+        // edge, so the field maximum comes from the list length, not from 20.
+        let want_max = 2.0 + 0.1 * (cp.len() - 1) as f64;
+        assert!((range.min_val - 2.0).abs() < 1.0e-5, "min {}", range.min_val);
+        assert!(
+            (range.max_val as f64 - want_max).abs() < 1.0e-5,
+            "max {} want {want_max}",
+            range.max_val
+        );
+        assert_eq!(range.label, "Cp");
+        // The extremes must land on the ends of the selected ramp.
+        let lo = scalar_colour(range.min_val, range.min_val, range.max_val, ColorMap::Turbo);
+        let hi = scalar_colour(range.max_val, range.min_val, range.max_val, ColorMap::Turbo);
+        let first = snap.mesh_vertices[0].color;
+        assert_eq!(first, lo);
+        assert_ne!(lo, hi);
+    }
+
+    #[test]
+    fn the_selected_colormap_changes_the_surface_colour() {
+        let foil = Airfoil::naca4("0012", 20).unwrap();
+        let cp = saved_cp(foil.points.len());
+        let (viridis, r1) = build_display_snapshot(
+            1,
+            &foil,
+            &cp,
+            4.0,
+            0.4,
+            WingDisplay::new(2.0, 4, ColorMap::Viridis),
+        );
+        let (turbo, r2) = build_display_snapshot(
+            1,
+            &foil,
+            &cp,
+            4.0,
+            0.4,
+            WingDisplay::new(2.0, 4, ColorMap::Turbo),
+        );
+        assert_eq!(r1.min_val, r2.min_val);
+        assert_eq!(r1.max_val, r2.max_val);
+        assert_ne!(
+            viridis.mesh_vertices[8].color, turbo.mesh_vertices[8].color,
+            "the colour must follow the chosen colormap"
+        );
+    }
+
+    #[test]
+    fn a_missing_field_says_so_instead_of_inventing_a_scale() {
+        let foil = Airfoil::naca4("0012", 20).unwrap();
+        let (_, range) = build_display_snapshot(
+            1,
+            &foil,
+            &[],
+            0.0,
+            0.0,
+            WingDisplay::new(2.0, 4, ColorMap::BlueWhiteRed),
+        );
+        assert!(range.label.contains("no saved data"), "{}", range.label);
+        assert!(range.min_val < range.max_val);
+    }
+
+    #[test]
+    fn colour_bar_ticks_span_the_range_and_label_zero_when_it_is_inside() {
+        let t = colour_bar_ticks(-1.2, 0.3, 5);
+        assert!((t[0] + 1.2).abs() < 1.0e-6, "{t:?}");
+        assert!((t.last().unwrap() - 0.3).abs() < 1.0e-6, "{t:?}");
+        assert!(t.iter().any(|v| v.abs() < 1.0e-6), "zero must be labelled: {t:?}");
+        let all_pos = colour_bar_ticks(0.0, 1.0, 5);
+        assert_eq!(all_pos.len(), 5);
+        assert!((all_pos[0] - 0.0).abs() < 1.0e-6);
+        assert!((all_pos[4] - 1.0).abs() < 1.0e-6);
     }
 }
