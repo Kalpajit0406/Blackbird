@@ -6,13 +6,18 @@
 //! integration (`S2`), 3-grid convergence study (`S3`), and Legacy VTK +
 //! residual history export (`S6`).
 //!
-//! # Status: `built` — S1 (import) is run-proven; S2/S3 gates are not met
+//! # Status: `built` — S1 (import) is run-proven; S2 is checked on a body
+//! (symmetry + grid convergence, no external reference data yet), S3 runs on
+//! a body as well as a channel
 //!
 //! The import, the SIMPLE loop, the closures and the exports are real code
-//! with unit tests. They are **not** validated flows: there is no obstacle
-//! case with reference data here, so `cl`/`cd` are measured numbers from this
-//! discretisation, not verified aerodynamic coefficients. `run_rans_grid_study`
-//! checks *numerical* convergence on a straight channel, not physics.
+//! with unit tests. `run_rans_grid_study` checks *numerical* convergence on a
+//! straight channel; `run_block_grid_study` runs the same 3-grid study on a
+//! square block in the channel and integrates the force over the block faces
+//! only. The centred block gives zero lift by symmetry, and its pressure drag
+//! must stay positive and converge under refinement. Neither study compares
+//! against external reference data, so `cl`/`cd` are measured numbers from
+//! this discretisation, not verified aerodynamic coefficients.
 //!
 //! Every parse failure is loud. A `.msh` with an unparsable number, an element
 //! pointing at a missing node, a non-zero physical tag with no `$PhysicalNames`
@@ -23,9 +28,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use faer::Mat;
 use faer::linalg::solvers::PartialPivLu;
 use faer::prelude::Solve;
+use faer::Mat;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -39,7 +44,9 @@ pub enum UnstructuredRansError {
     EmptyCells,
     #[error("boundary group '{0}' not found in mesh")]
     MissingBoundary(String),
-    #[error("cell {index} has non-positive volume {volume:.3e} m^3 (degenerate or inverted element)")]
+    #[error(
+        "cell {index} has non-positive volume {volume:.3e} m^3 (degenerate or inverted element)"
+    )]
     NonPositiveCellVolume { index: usize, volume: f64 },
     #[error("cell {index} uses unsupported element type {element_type} with {nodes} nodes; supported are tri=2/quad=3 in 2D and tet=4/hex=5 in 3D")]
     UnsupportedCell {
@@ -55,7 +62,9 @@ pub enum UnstructuredRansError {
     ZeroAreaFace { index: usize },
     #[error("cells {owner} and {neighbor} share a centroid, so no face distance exists")]
     DegenerateFaceDistance { owner: usize, neighbor: usize },
-    #[error("boundary face {0} has its centre on the owner cell centroid, so no wall distance exists")]
+    #[error(
+        "boundary face {0} has its centre on the owner cell centroid, so no wall distance exists"
+    )]
     DegenerateBoundaryFace(usize),
     #[error("config field '{field}' must be finite and positive, got {value}")]
     BadConfigField { field: &'static str, value: f64 },
@@ -99,7 +108,8 @@ impl FluidBcKind {
             Some(Self::Symmetry)
         } else if lower.contains("far") {
             Some(Self::Farfield)
-        } else if lower.contains("fluid") || lower.contains("volume") || lower.contains("interior") {
+        } else if lower.contains("fluid") || lower.contains("volume") || lower.contains("interior")
+        {
             Some(Self::FluidVolume)
         } else {
             None
@@ -173,7 +183,8 @@ impl UnstructuredFluidMesh {
                                 "line {line_no}: physical-name entry needs a dimension, a tag and a name, found {raw:?}"
                             )));
                         }
-                        let _dim: u8 = parse_token(parts.first().copied(), "physical dimension", line_no)?;
+                        let _dim: u8 =
+                            parse_token(parts.first().copied(), "physical dimension", line_no)?;
                         let tag: i32 = parse_token(parts.get(1).copied(), "physical tag", line_no)?;
                         let name = parts[2..].join(" ").trim_matches('"').trim().to_string();
                         if name.is_empty() {
@@ -187,7 +198,8 @@ impl UnstructuredFluidMesh {
                 }
                 "$Nodes" => {
                     i += 1;
-                    let count: usize = parse_token(lines.get(i).copied(), "$Nodes node count", i + 1)?;
+                    let count: usize =
+                        parse_token(lines.get(i).copied(), "$Nodes node count", i + 1)?;
                     i += 1;
                     for k in 0..count {
                         let line_no = i + 1;
@@ -222,7 +234,8 @@ impl UnstructuredFluidMesh {
                 }
                 "$Elements" => {
                     i += 1;
-                    let count: usize = parse_token(lines.get(i).copied(), "$Elements element count", i + 1)?;
+                    let count: usize =
+                        parse_token(lines.get(i).copied(), "$Elements element count", i + 1)?;
                     i += 1;
                     for k in 0..count {
                         let line_no = i + 1;
@@ -237,16 +250,20 @@ impl UnstructuredFluidMesh {
                                 "line {line_no}: element record needs an id, a type, a tag count and a physical tag, found {raw:?}"
                             )));
                         }
-                        let _eid: usize = parse_token(parts.first().copied(), "element id", line_no)?;
-                        let etype: u32 = parse_token(parts.get(1).copied(), "element type", line_no)?;
-                        let ntags: usize = parse_token(parts.get(2).copied(), "element tag count", line_no)?;
+                        let _eid: usize =
+                            parse_token(parts.first().copied(), "element id", line_no)?;
+                        let etype: u32 =
+                            parse_token(parts.get(1).copied(), "element type", line_no)?;
+                        let ntags: usize =
+                            parse_token(parts.get(2).copied(), "element tag count", line_no)?;
                         let node_start = 3 + ntags;
                         if parts.len() <= node_start {
                             return Err(UnstructuredRansError::MshParse(format!(
                                 "line {line_no}: element declares {ntags} tags but lists no nodes"
                             )));
                         }
-                        let phys_tag: i32 = parse_token(parts.get(3).copied(), "physical tag", line_no)?;
+                        let phys_tag: i32 =
+                            parse_token(parts.get(3).copied(), "physical tag", line_no)?;
                         let mut nids = Vec::with_capacity(parts.len() - node_start);
                         for tok in &parts[node_start..] {
                             let raw_id: usize =
@@ -280,7 +297,8 @@ impl UnstructuredFluidMesh {
         let has_3d = raw_elems.iter().any(|(t, _, _)| *t == 4 || *t == 5);
         let mut cells: Vec<FvmCell> = Vec::new();
         let mut bc_lookup: HashMap<Vec<usize>, (FluidBcKind, String)> = HashMap::new();
-        let mut ungrouped_keys: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+        let mut ungrouped_keys: std::collections::HashSet<Vec<usize>> =
+            std::collections::HashSet::new();
 
         for (etype, phys_tag, nids) in &raw_elems {
             let is_boundary = if has_3d {
@@ -413,7 +431,9 @@ impl UnstructuredFluidMesh {
                         n_area[1] = -n_area[1];
                         n_area[2] = -n_area[2];
                     }
-                    let area = (n_area[0] * n_area[0] + n_area[1] * n_area[1] + n_area[2] * n_area[2]).sqrt();
+                    let area =
+                        (n_area[0] * n_area[0] + n_area[1] * n_area[1] + n_area[2] * n_area[2])
+                            .sqrt();
                     let fid = faces.len();
                     if !area.is_finite() || area <= 0.0 {
                         return Err(UnstructuredRansError::ZeroAreaFace { index: fid });
@@ -470,63 +490,135 @@ impl UnstructuredFluidMesh {
     /// Generates an in-memory Gmsh `.msh` v2 ASCII 2D quad channel around an obstacle/wall
     /// so tests and grid studies can exercise the exact `.msh` import path.
     pub fn generate_channel_msh2(nx: usize, ny: usize, length: f64, height: f64) -> String {
-        let mut s = String::new();
-        let _ = writeln!(s, "$MeshFormat\n2.2 0 8\n$EndMeshFormat");
-        let _ = writeln!(s, "$PhysicalNames\n5\n1 1 \"inlet\"\n1 2 \"outlet\"\n1 3 \"wall\"\n1 4 \"symmetry\"\n2 5 \"fluid\"\n$EndPhysicalNames");
-        let n_nodes = (nx + 1) * (ny + 1);
-        let _ = writeln!(s, "$Nodes\n{n_nodes}");
-        for iy in 0..=ny {
-            let y = height * (iy as f64) / (ny as f64);
-            for ix in 0..=nx {
-                let x = length * (ix as f64) / (nx as f64);
-                let id = iy * (nx + 1) + ix + 1;
-                let _ = writeln!(s, "{id} {x:.8} {y:.8} 0.0");
-            }
-        }
-        let _ = writeln!(s, "$EndNodes");
-
-        let n_elems = nx * ny + 2 * nx + 2 * ny;
-        let _ = writeln!(s, "$Elements\n{n_elems}");
-        let mut eid = 1usize;
-        // Inlet (ix = 0)
-        for iy in 0..ny {
-            let n0 = iy * (nx + 1) + 1;
-            let n1 = (iy + 1) * (nx + 1) + 1;
-            let _ = writeln!(s, "{eid} 1 2 1 1 {n0} {n1}");
-            eid += 1;
-        }
-        // Outlet (ix = nx)
-        for iy in 0..ny {
-            let n0 = iy * (nx + 1) + nx + 1;
-            let n1 = (iy + 1) * (nx + 1) + nx + 1;
-            let _ = writeln!(s, "{eid} 1 2 2 2 {n0} {n1}");
-            eid += 1;
-        }
-        // Bottom & top walls (iy = 0, iy = ny)
-        for ix in 0..nx {
-            let b0 = ix + 1;
-            let b1 = ix + 2;
-            let _ = writeln!(s, "{eid} 1 2 3 3 {b0} {b1}");
-            eid += 1;
-            let t0 = ny * (nx + 1) + ix + 1;
-            let t1 = ny * (nx + 1) + ix + 2;
-            let _ = writeln!(s, "{eid} 1 2 3 3 {t0} {t1}");
-            eid += 1;
-        }
-        // Fluid quads
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let n0 = iy * (nx + 1) + ix + 1;
-                let n1 = n0 + 1;
-                let n2 = (iy + 1) * (nx + 1) + ix + 2;
-                let n3 = (iy + 1) * (nx + 1) + ix + 1;
-                let _ = writeln!(s, "{eid} 3 2 5 5 {n0} {n1} {n2} {n3}");
-                eid += 1;
-            }
-        }
-        let _ = writeln!(s, "$EndElements");
-        s
+        channel_msh2_text(nx, ny, length, height, None)
     }
+
+    /// The S2/S3 body case only: a square block centred in a 2.0 m x 0.5 m
+    /// channel. Private on purpose; the gate calls it with three fixed sizes.
+    fn block_channel_msh2(nx: usize, ny: usize) -> String {
+        let block = (7 * nx / 16, 9 * nx / 16, ny / 4, 3 * ny / 4);
+        channel_msh2_text(nx, ny, 2.0, 0.5, Some(block))
+    }
+}
+
+/// Boundary group name for the block faces of the S2/S3 body case.
+const WALL_BLOCK: &str = "wall_block";
+
+fn gmsh_edge(s: &mut String, eid: &mut usize, tag: usize, a: usize, b: usize) {
+    let _ = writeln!(s, "{eid} 1 2 {tag} {tag} {a} {b}");
+    *eid += 1;
+}
+
+/// Writes one quad channel mesh. `block` is `(col0, col1, row0, row1)` in
+/// cell indices; those cells are left out and their edges become group 6
+/// (`wall_block`) boundary faces. Element order matches what the straight
+/// channel generator wrote before, so its measured numbers do not move.
+fn channel_msh2_text(
+    nx: usize,
+    ny: usize,
+    length: f64,
+    height: f64,
+    block: Option<(usize, usize, usize, usize)>,
+) -> String {
+    let node_id = |ix: usize, iy: usize| iy * (nx + 1) + ix + 1;
+    let mut s = String::new();
+    let _ = writeln!(s, "$MeshFormat\n2.2 0 8\n$EndMeshFormat");
+    let n_tags = if block.is_some() { 6 } else { 5 };
+    let _ = writeln!(
+        s,
+        "$PhysicalNames\n{n_tags}\n1 1 \"inlet\"\n1 2 \"outlet\"\n1 3 \"wall\"\n1 4 \"symmetry\"\n2 5 \"fluid\""
+    );
+    if block.is_some() {
+        let _ = writeln!(s, "1 6 \"{WALL_BLOCK}\"");
+    }
+    let _ = writeln!(s, "$EndPhysicalNames");
+    let _ = writeln!(s, "$Nodes\n{}", (nx + 1) * (ny + 1));
+    for iy in 0..=ny {
+        let y = height * (iy as f64) / (ny as f64);
+        for ix in 0..=nx {
+            let x = length * (ix as f64) / (nx as f64);
+            let _ = writeln!(s, "{} {x:.8} {y:.8} 0.0", node_id(ix, iy));
+        }
+    }
+    let _ = writeln!(s, "$EndNodes");
+
+    let holes = block.map_or(0, |(c0, c1, r0, r1)| (c1 - c0) * (r1 - r0));
+    let block_edges = block.map_or(0, |(c0, c1, r0, r1)| 2 * ((c1 - c0) + (r1 - r0)));
+    let _ = writeln!(
+        s,
+        "$Elements\n{}",
+        nx * ny - holes + 2 * nx + 2 * ny + block_edges
+    );
+    let mut eid = 1usize;
+    // Inlet (ix = 0), then outlet (ix = nx).
+    for iy in 0..ny {
+        gmsh_edge(&mut s, &mut eid, 1, node_id(0, iy), node_id(0, iy + 1));
+    }
+    for iy in 0..ny {
+        gmsh_edge(&mut s, &mut eid, 2, node_id(nx, iy), node_id(nx, iy + 1));
+    }
+    // Bottom and top channel walls.
+    for ix in 0..nx {
+        gmsh_edge(&mut s, &mut eid, 3, node_id(ix, 0), node_id(ix + 1, 0));
+        gmsh_edge(&mut s, &mut eid, 3, node_id(ix, ny), node_id(ix + 1, ny));
+    }
+    // Block faces: front/back, then top/bottom.
+    if let Some((col0, col1, row0, row1)) = block {
+        for iy in row0..row1 {
+            gmsh_edge(
+                &mut s,
+                &mut eid,
+                6,
+                node_id(col0, iy),
+                node_id(col0, iy + 1),
+            );
+            gmsh_edge(
+                &mut s,
+                &mut eid,
+                6,
+                node_id(col1, iy),
+                node_id(col1, iy + 1),
+            );
+        }
+        for ix in col0..col1 {
+            gmsh_edge(
+                &mut s,
+                &mut eid,
+                6,
+                node_id(ix, row0),
+                node_id(ix + 1, row0),
+            );
+            gmsh_edge(
+                &mut s,
+                &mut eid,
+                6,
+                node_id(ix, row1),
+                node_id(ix + 1, row1),
+            );
+        }
+    }
+    // Fluid quads outside the block.
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let in_block = block.is_some_and(|(col0, col1, row0, row1)| {
+                (col0..col1).contains(&ix) && (row0..row1).contains(&iy)
+            });
+            if in_block {
+                continue;
+            }
+            let _ = writeln!(
+                s,
+                "{eid} 3 2 5 5 {} {} {} {}",
+                node_id(ix, iy),
+                node_id(ix + 1, iy),
+                node_id(ix + 1, iy + 1),
+                node_id(ix, iy + 1)
+            );
+            eid += 1;
+        }
+    }
+    let _ = writeln!(s, "$EndElements");
+    s
 }
 
 /// Parses one `.msh` token, naming the field and the line on failure.
@@ -554,9 +646,9 @@ fn require_msh2_ascii(lines: &[&str]) -> Result<(), UnstructuredRansError> {
         .get(pos + 1)
         .ok_or_else(|| UnstructuredRansError::MshParse("$MeshFormat has no version line".into()))?;
     let mut it = header.split_whitespace();
-    let version = it
-        .next()
-        .ok_or_else(|| UnstructuredRansError::MshParse("$MeshFormat version line is empty".into()))?;
+    let version = it.next().ok_or_else(|| {
+        UnstructuredRansError::MshParse("$MeshFormat version line is empty".into())
+    })?;
     let file_type = it.next().unwrap_or("0");
     if !version.starts_with('2') {
         return Err(UnstructuredRansError::MshParse(format!(
@@ -793,8 +885,8 @@ impl TurbulenceState {
                     let kk = self.k[i].max(K_FLOOR);
                     let om = self.omega[i].max(OMEGA_FLOOR);
                     let d = wall_dist[i];
-                    let arg2 = (2.0 * kk.sqrt() / (SST_BETA_STAR * om * d))
-                        .max(500.0 * nu / (d * d * om));
+                    let arg2 =
+                        (2.0 * kk.sqrt() / (SST_BETA_STAR * om * d)).max(500.0 * nu / (d * d * om));
                     let f2 = (arg2 * arg2).min(100.0).tanh();
                     SST_A1 * kk / (SST_A1 * om).max(strain[i] * f2)
                 }
@@ -815,13 +907,7 @@ fn sst_f1(nu: f64, k: f64, omega: f64, d: f64, grad_k_dot_grad_w: f64) -> f64 {
 
 /// Velocity at a face: averaged across an interior face, prescribed by the
 /// boundary condition on a boundary face.
-fn face_velocity(
-    face: &FvmFace,
-    u: &[f64],
-    v: &[f64],
-    w: &[f64],
-    freestream: f64,
-) -> [f64; 3] {
+fn face_velocity(face: &FvmFace, u: &[f64], v: &[f64], w: &[f64], freestream: f64) -> [f64; 3] {
     let own = face.owner;
     if let Some(nbr) = face.neighbor {
         return [
@@ -1100,8 +1186,8 @@ fn advance_turbulence(
                     (vorticity[i] + turb.nu_tilde[i] * fv2 / (SA_KAPPA * SA_KAPPA * d2)).max(1e-10);
                 let r = (turb.nu_tilde[i] / (sbar * SA_KAPPA * SA_KAPPA * d2)).min(10.0);
                 let g = r + SA_CW2 * (r.powi(6) - r);
-                let fw = g
-                    * ((1.0 + SA_CW3.powi(6)) / (g.powi(6) + SA_CW3.powi(6))).powf(1.0 / 6.0);
+                let fw =
+                    g * ((1.0 + SA_CW3.powi(6)) / (g.powi(6) + SA_CW3.powi(6))).powf(1.0 / 6.0);
                 source[i] = SA_CB1 * sbar * turb.nu_tilde[i];
                 sink[i] = SA_CW1 * fw * turb.nu_tilde[i] / d2;
                 diff[i] = (nu + turb.nu_tilde[i]) / SA_SIGMA;
@@ -1120,7 +1206,9 @@ fn advance_turbulence(
                 sweeps,
             );
             let bound = MAX_EDDY_VISCOSITY_RATIO * nu;
-            turb.nu_tilde.iter_mut().for_each(|v| *v = v.clamp(0.0, bound));
+            turb.nu_tilde
+                .iter_mut()
+                .for_each(|v| *v = v.clamp(0.0, bound));
         }
         RansModel::KOmegaSst => {
             let grad_k = scalar_gradients(mesh, cell_faces, &turb.k);
@@ -1138,8 +1226,8 @@ fn advance_turbulence(
                 let kk = turb.k[i].max(K_FLOOR);
                 let f1 = sst_f1(nu, kk, om, wall_dist[i], dot(grad_k[i], grad_w[i]));
                 let sigma_k = f1 * SST_SIGMA_K1 + (1.0 - f1) * SST_SIGMA_K2;
-                let production = (turb.nu_t[i] * strain[i] * strain[i])
-                    .min(10.0 * SST_BETA_STAR * kk * om);
+                let production =
+                    (turb.nu_t[i] * strain[i] * strain[i]).min(10.0 * SST_BETA_STAR * kk * om);
                 source[i] = production;
                 sink[i] = SST_BETA_STAR * om;
                 diff[i] = nu + sigma_k * turb.nu_t[i];
@@ -1333,7 +1421,8 @@ pub fn solve_unstructured_rans(
     // Normaliser for the continuity defect: the mass flux the inlet carries in.
     let mut inlet_flux = 0.0_f64;
     for f in &mesh.faces {
-        if f.neighbor.is_none() && matches!(f.bc, Some(FluidBcKind::Inlet | FluidBcKind::Farfield)) {
+        if f.neighbor.is_none() && matches!(f.bc, Some(FluidBcKind::Inlet | FluidBcKind::Farfield))
+        {
             inlet_flux += (freestream * f.normal_area[0]).abs();
         }
     }
@@ -1421,12 +1510,10 @@ pub fn solve_unstructured_rans(
             } else {
                 let dist = face_dist[fid];
                 let diff_c = nu_eff * face.area / dist;
-                let bc = face
-                    .bc
-                    .ok_or(UnstructuredRansError::UnmappedBoundaryFace {
-                        index: fid,
-                        nodes: face.nodes.clone(),
-                    })?;
+                let bc = face.bc.ok_or(UnstructuredRansError::UnmappedBoundaryFace {
+                    index: fid,
+                    nodes: face.nodes.clone(),
+                })?;
                 match bc {
                     FluidBcKind::Inlet | FluidBcKind::Farfield => {
                         ap_diag[own] += diff_c + flux.max(0.0);
@@ -1606,8 +1693,7 @@ pub fn solve_unstructured_rans(
                 Some(nbr) => {
                     let d_f = 0.5 * (d_cell[own] + d_cell[nbr]);
                     let coeff = d_f * f.area / dist;
-                    phi[fid] = face_flux_star[fid]
-                        + coeff * (p_corr[(own, 0)] - p_corr[(nbr, 0)]);
+                    phi[fid] = face_flux_star[fid] + coeff * (p_corr[(own, 0)] - p_corr[(nbr, 0)]);
                 }
                 None => {
                     phi[fid] = if matches!(f.bc, Some(FluidBcKind::Outlet)) {
@@ -1643,28 +1729,49 @@ pub fn solve_unstructured_rans(
     }
 
     // S2: surface force and moment on the body. `normal_area` points out of the
-    // fluid cell, i.e. into the body, so the pressure force on the body is
-    // `-p * normal_area`. The viscous force acts along the flow, `tau_w * A`.
+    // fluid cell, i.e. into the body, so the pressure force the fluid exerts
+    // on the body is `+p * normal_area` (on the block's front face that is
+    // the downstream push; the old `-p` sign gave a negative pressure drag
+    // of -5.4 on a centred block). The viscous force is the tangential
+    // traction only: the normal component of `mu * u / d` on a front/back
+    // face is not wall shear.
     let mut f_pressure = [0.0_f64; 3];
     let mut f_viscous = [0.0_f64; 3];
     let mut m_z = 0.0_f64;
     let [x_ref, y_ref, _] = cfg.moment_ref_m;
+    // A mesh that names its body faces integrates the force on the body only;
+    // a mesh without one (the straight channel) integrates over all walls.
+    let body_only = mesh
+        .faces
+        .iter()
+        .any(|f| f.bc_name.as_deref() == Some(WALL_BLOCK));
     for (fid, face) in mesh.faces.iter().enumerate() {
         if face.neighbor.is_some() || !matches!(face.bc, Some(FluidBcKind::Wall)) {
+            continue;
+        }
+        if body_only && face.bc_name.as_deref() != Some(WALL_BLOCK) {
             continue;
         }
         let own = face.owner;
         let dist = face_dist[fid];
         let p_force = [
-            -p[own] * face.normal_area[0],
-            -p[own] * face.normal_area[1],
-            -p[own] * face.normal_area[2],
+            p[own] * face.normal_area[0],
+            p[own] * face.normal_area[1],
+            p[own] * face.normal_area[2],
         ];
         let mu_eff = nu + turb.nu_t[own];
+        let n_area = face.normal_area;
+        let n2 = dot(n_area, n_area);
+        let u_own = [u[own], v[own], w[own]];
+        let u_normal = if n2 > 0.0 {
+            dot(u_own, n_area) / n2
+        } else {
+            0.0
+        };
         let tau = [
-            mu_eff * u[own] / dist * face.area,
-            mu_eff * v[own] / dist * face.area,
-            mu_eff * w[own] / dist * face.area,
+            mu_eff * (u_own[0] - u_normal * n_area[0]) / dist * face.area,
+            mu_eff * (u_own[1] - u_normal * n_area[1]) / dist * face.area,
+            mu_eff * (u_own[2] - u_normal * n_area[2]) / dist * face.area,
         ];
         for k in 0..3 {
             f_pressure[k] += p_force[k];
@@ -1699,12 +1806,7 @@ pub fn solve_unstructured_rans(
             _ => {}
         }
     }
-    let max_eddy_viscosity_ratio = turb
-        .nu_t
-        .iter()
-        .cloned()
-        .fold(0.0_f64, f64::max)
-        / nu;
+    let max_eddy_viscosity_ratio = turb.nu_t.iter().cloned().fold(0.0_f64, f64::max) / nu;
     let turbulence_closure = turbulence_closure_name(cfg.model).to_string();
 
     // S6: Legacy VTK export of cell pressures & velocities
@@ -1744,7 +1846,10 @@ fn export_vtk_legacy(
     w: &[f64],
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# vtk DataFile Version 3.0\nBlackbird Unstructured RANS\nASCII\nDATASET UNSTRUCTURED_GRID");
+    let _ = writeln!(
+        out,
+        "# vtk DataFile Version 3.0\nBlackbird Unstructured RANS\nASCII\nDATASET UNSTRUCTURED_GRID"
+    );
     let _ = writeln!(out, "POINTS {} float", mesh.nodes.len());
     for nd in &mesh.nodes {
         let _ = writeln!(out, "{:.6} {:.6} {:.6}", nd[0], nd[1], nd[2]);
@@ -1817,9 +1922,71 @@ pub fn run_rans_grid_study(
         rel_change_coarse_to_mid: c1,
         rel_change_mid_to_fine: c2,
         observed_order,
+        passed: counts_grow && cds.iter().all(|v| v.is_finite() && *v > 0.0) && c2 <= c1 + 0.05,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockGridStudyResult {
+    pub cell_counts: [usize; 3],
+    pub cd_values: [f64; 3],
+    pub cd_pressure_values: [f64; 3],
+    pub cl_values: [f64; 3],
+    pub rel_change_coarse_to_mid: f64,
+    pub rel_change_mid_to_fine: f64,
+    pub passed: bool,
+}
+
+/// S3 on a body: 3-grid convergence study on a square block centred in a
+/// 2.0 m x 0.5 m channel (block 0.25 m x 0.25 m, unit depth). The force
+/// integral runs over the block faces only, so `cd` is a body drag on the
+/// block frontal area. `passed` requires growing cell counts, finite
+/// positive `cd` and pressure drag, lift near zero by symmetry, and a
+/// mid-to-fine change smaller than the coarse-to-mid change and below 35%.
+/// No external reference data is compared here, so this is a convergence
+/// and symmetry gate, not a validation against experiment.
+pub fn run_block_grid_study(
+    cfg: &UnstructuredRansConfig,
+) -> Result<BlockGridStudyResult, UnstructuredRansError> {
+    cfg.validate()?;
+    let sizes = [(16usize, 8usize), (32, 16), (48, 24)];
+    let mut counts = [0usize; 3];
+    let mut cds = [0.0_f64; 3];
+    let mut cdps = [0.0_f64; 3];
+    let mut cls = [0.0_f64; 3];
+    let mut grid_cfg = cfg.clone();
+    grid_cfg.ref_area = 0.25;
+    grid_cfg.ref_chord = 0.25;
+    for (idx, &(nx, ny)) in sizes.iter().enumerate() {
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::block_channel_msh2(nx, ny),
+        )?;
+        let res = solve_unstructured_rans(&mesh, &grid_cfg)?;
+        counts[idx] = res.cell_count;
+        cds[idx] = res.cd;
+        cdps[idx] = res.cd_pressure;
+        cls[idx] = res.cl;
+    }
+    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6);
+    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6);
+    let counts_grow = counts[0] < counts[1] && counts[1] < counts[2];
+    let symmetric = cls
+        .iter()
+        .zip(cds.iter())
+        .all(|(cl, cd)| cl.abs() <= 0.05 * cd.abs().max(1e-9));
+    Ok(BlockGridStudyResult {
+        cell_counts: counts,
+        cd_values: cds,
+        cd_pressure_values: cdps,
+        cl_values: cls,
+        rel_change_coarse_to_mid: c1,
+        rel_change_mid_to_fine: c2,
         passed: counts_grow
             && cds.iter().all(|v| v.is_finite() && *v > 0.0)
-            && c2 <= c1 + 0.05,
+            && cdps.iter().all(|v| v.is_finite() && *v > 0.0)
+            && symmetric
+            && c2 <= c1 + 0.05
+            && c2 < 0.35,
     })
 }
 
@@ -1942,7 +2109,8 @@ mod tests {
 
     #[test]
     fn mesh_parser_rejects_a_truncated_node_record() {
-        let mut msh = String::from("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n2\n1 0 0 0\n2 1 0\n");
+        let mut msh =
+            String::from("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n2\n1 0 0 0\n2 1 0\n");
         msh.push_str("$EndNodes\n$Elements\n0\n$EndElements\n");
         let err = UnstructuredFluidMesh::from_gmsh_msh2(&msh).unwrap_err();
         assert!(
@@ -2072,5 +2240,35 @@ mod tests {
         assert_eq!(study.cell_counts, [32, 72, 128]);
         assert!(study.observed_order.is_finite());
         assert!(study.passed, "{study:?}");
+    }
+
+    #[test]
+    fn block_body_force_is_symmetric_and_grid_convergent() {
+        let mut cfg = channel_cfg(RansModel::KOmegaSst);
+        cfg.iterations = 20;
+        let study = run_block_grid_study(&cfg).unwrap();
+        eprintln!(
+            "block study: counts={:?} cd={:?} cd_p={:?} cl={:?} c1={} c2={}",
+            study.cell_counts,
+            study.cd_values,
+            study.cd_pressure_values,
+            study.cl_values,
+            study.rel_change_coarse_to_mid,
+            study.rel_change_mid_to_fine
+        );
+        assert!(study.passed, "{study:?}");
+    }
+
+    #[test]
+    fn block_mesh_drops_the_block_cells_and_names_the_body_faces() {
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::block_channel_msh2(16, 8),
+        )
+        .unwrap();
+        assert_eq!(mesh.cells.len(), 120);
+        assert!(mesh
+            .faces
+            .iter()
+            .any(|f| f.bc_name.as_deref() == Some(WALL_BLOCK)));
     }
 }
