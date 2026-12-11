@@ -44,7 +44,7 @@ What exists today, by solver tier (see Section 6 for detail and limits):
 | 0 — 2D panel + IBL, NeuralFoil-style cross-check | `blackbird-solvers::panel_2d`, `::neuralfoil` | Built; attached flow only |
 | 1 — Horseshoe VLM, BEMT propwash, Dryden gust, unsteady/dynamic stall | `::vlm`, `::propulsion`, `::gust`, `::unsteady` | Built (Steps 4–6, 9) |
 | 2 — D3Q19 LBM: CPU Poiseuille solver + GPU MLUPS benchmark | `blackbird-solvers::lbm`, `blackbird-gpu::lbm` | Built as benchmark/proof; not a full external-flow solver |
-| 3 — Cell-centred RANS, Spalart-Allmaras and k-omega SST | `blackbird-solvers::rans` | Built on a structured demo mesh; not a Gmsh/CGNS solver yet |
+| 3 — Cell-centred RANS: SIMPLE FVM, laminar/steady, SA and k-omega SST available | `blackbird-solvers::rans` | Built on a structured demo mesh; Re=1000 step + Re=50 channel gates; not a Gmsh/CGNS solver yet |
 | Cross-cutting — scene dispatch + preflight | `blackbird-solvers::scene_run`, `blackbird-core::preflight` | Built: one run path for every CPU solver; blockers stop a bad scene before any solve |
 
 ## 3. How to build, test, and run
@@ -126,6 +126,7 @@ blackbird-gpu      → core
 blackbird-data     → core
 blackbird-daemon   → core, solvers, gpu       (library only, no binary)
 blackbird-structures → core, cad
+blackbird-circuit    → standalone (MNA/SPICE-style circuit solver; serde only)
 blackbird-emag       → core
 blackbird-opt        → core
 blackbird-cluster    → core, gpu
@@ -152,15 +153,16 @@ Add a crate there first; per-crate pins exist only for `ureq`, `bytemuck`,
 
 | Crate | Contents |
 |---|---|
-| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
-| `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`); Phase P7 `sketch` (2D constraint solver), `feature_tree` (parametric SolidWorks-style features), `mates` (assembly mates, interference, sheet-metal bend allowance, 2D orthographic SVG) |
+| `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `suspension` (quarter car + half car + oleo gear; `Result` steppers, one-sided tyre, oleo bump stop, `SuspensionError`), `ground` (`Terrain::from_grid` + `Result`), `wind` (Dryden/von Kármán frozen-sample field), `templates/first_flight_naca0012.json` (bundled first scene, via `CaseScene::first_flight_naca0012_scene()`) |
+| `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`); Phase P7 `sketch` (2D constraint solver: Levenberg–Marquardt with adaptive damping and `free_dofs = n_vars - rank(J)`), `feature_tree` (parametric SolidWorks-style features), `mates` (assembly mates, interference, sheet-metal bend allowance, 2D orthographic SVG); `vehicles` (quadrotor drone + airplane + rotor blades, analytic bbox check) |
 | `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm` (+ viscous/compressible S5), `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `unstructured_rans` (S1-S3/S6/S7 Gmsh `.msh` v2 FVM RANS + VTK), `cht` (conjugate heat transfer), `acoustics` (FWH compact dipole + 1D Helmholtz duct modes), `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + 2D dispatch WGSL), `external_lbm` (S4 GPU external-flow LBM with Smagorinsky LES & momentum-exchange force integration) |
 | `blackbird-cluster` | Phase P5 distributed scaling: `partition` (RCB + LBM slab decomposition), `comm` (`RankCommunicator`, `ThreadRankTeam`, `probe_multi_gpu_inventory`), `export` (`export_su2_case`) |
-| `blackbird-emag` | Phase P6.4 Maxwell-FEM: 2D Tri3 magnetostatics (`solve_magnetostatics_2d`), Lorentz `J x B` force, eddy-current skin depth & loss |
+| `blackbird-emag` | Phase P6.4 Maxwell-FEM: 2D Tri3 magnetostatics (`solve_magnetostatics_2d`, Dirichlet elimination, rejects a mesh with no constrained node), Lorentz `J x B` force, eddy-current skin depth & loss (`eddy_current_skin_depth_and_loss`, `Result` — bad inputs are refused, not clamped) |
+| `blackbird-circuit` | SPICE-style modified nodal analysis: DC operating point with Newton iteration, backward-Euler and trapezoidal transient (capacitor/inductor companion states), AC sweep linearised at the DC point, and level-1 devices (diode, Ebers–Moll BJT, Shichman–Hodges MOSFET, clamped op-amp, digital logic gates with delay). Independent sources carry a `SourceWave` (DC, sine, square) on both voltage and current sources |
 | `blackbird-opt` | Phase P6.5 parametric exploration: `latin_hypercube_sample`, `RbfSurrogate`, `nsga2_minimize` multi-objective Pareto optimizer |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
-| `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets) |
+| `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets); `open` recovers orphaned `queued`/`running` jobs as `Failed` with a reason; the GPU-bench branch reports zero headline coefficients (never MLUPS as `cl`) |
 | `blackbird-script` | Sandboxed Rune 0.14.2 layer: `host.rs` (state, budgets, path scoping), `module.rs` (the script API), `check_script` / `format_script` / `run_script` |
 | `blackbird-mcp` | Hand-written stdio JSON-RPC MCP server (`src/lib.rs` dispatcher + `src/main.rs` loop); tools in Section 7 |
 | `blackbird-cli` | The `blackbird` binary; all subcommands in Section 7 |
@@ -189,8 +191,12 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   stops the run with `SceneRunError::Preflight { code, message }`.
   Headline rules: panel/VLM/propwash/unsteady take lift from their
   solver; RANS is drag only (headline cl and cm stay 0,
-  `attached_flow=false`); CPU LBM headline cl carries the peak speed.
-  The GPU bench stays in the adapters and is a benchmark only.
+  `attached_flow=false`); CPU LBM Poiseuille and the GPU bench report
+  **all** headline coefficients as 0 with `attached_flow=false`, because
+  a periodic channel and a benchmark have no body. The peak lattice
+  speed is a real measurement and lives in the results as
+  `lbm_poiseuille_cpu.u_max`; the bench reports MLUPS. Never bind a
+  headline coefficient to a throughput or a speed.
 - **VLM (`vlm::solve_vlm_wing`)** — 3D horseshoe vortex lattice with
   mirror-image ground effect; induced drag must match lifting-line theory.
   **AVL import (`avl::parse_avl`, F8)** — keyword-driven `.avl` geometry
@@ -213,15 +219,54 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   the Poiseuille verification profile.
 - **LBM GPU (`blackbird-gpu::run_lbm_gpu_bench` → `lbm-bench`)** — WGSL
   D3Q19 benchmark that reports measured MLUPS and enforces the governor.
-  It is a benchmark, not yet a validated external-flow LBM (no voxelized
-  geometry, Bouzidi walls, LES, or force integration yet).
-- **RANS (`rans::solve_rans_3d`)** — cell-centred FVM with Spalart–Allmaras
-  and Menter k-ω SST (default), `faer` pressure correction. The mesh is
-  built in code (`build_3d_separated_mesh`); there is no Gmsh/CGNS import
-  and no SIMPLE loop on a general unstructured mesh yet. Do not quote its
-  drag numbers against DPW data. (F11 mesh contract — scene `mesh` spec +
+  The general case runner (`run_lbm_case*`) supports host flags, Guo
+  volume force, LES and inlet/outlet boundaries, and
+  `external_lbm`/`voxelize_mesh_gpu` voxelize a validated mesh with
+  Bouzidi curved bounce-back and momentum-exchange force integration
+  (accumulated, then time-averaged over the second half of the run). Both
+  voxelizers (`voxelize_mesh_to_grid`, `voxelize_mesh_gpu`) run the same
+  `validate_voxel_inputs` gate and return `Result`; a reversed domain, a
+  one-cell axis, an empty triangle list, an out-of-range index or a
+  non-finite vertex is refused with `GpuError::BadInput` naming the field.
+  The
+  result carries a settling check (`cd_window_drift` between the two
+  halves of the averaging window), because an unsettled window can look
+  closer to a reference than the converged one. Measured cylinder grid
+  study at `Re = 25,000`: settled `Cd = 1.053` (10.7 cells/D) and `1.029`
+  (21.3 cells/D) vs published `1.2` — about `-13%`, so the **S4 drag gate
+  is NOT met**; earlier `1.126`/`1.196` values were under-converged
+  windows. Reproduce with `cargo test -p blackbird-gpu --release --test
+  cylinder_drag_grid_study -- --ignored --nocapture`.
+- **RANS (`rans::solve_rans_3d`)** — cell-centred finite-volume **SIMPLE**
+  loop: Rhie–Chow momentum interpolation, Jacobi-preconditioned
+  conjugate-gradient pressure solve, standard SIMPLE ordering. Viscosity
+  is `nu = u_ref * mesh.height / Reynolds`; the shipped gates run the
+  laminar/steady path at `Re = 1000` (backward-facing step, `40x20x2`) and
+  `Re = 50` (periodic channel). Spalart–Allmaras and Menter k-ω SST remain
+  available, with the SA eddy-viscosity clamp at
+  `1e3 * nu + u_ref * mesh.height`. The mesh is built in code
+  (`build_3d_separated_mesh`, `build_periodic_channel_mesh`); there is no
+  Gmsh/CGNS import yet. Do not quote its drag numbers against DPW data —
+  `cd_total = 3.14` at `Re = 1000` is a qualitative separation result on a
+  coarse grid, and reattachment is measured from the wall-shear sign
+  change. (F11 mesh contract — scene `mesh` spec +
   `blackbird mesh generate/info/validate`, pinned Gmsh 4.12.1, recorded
   argv/version — is the first step toward S1 mesh import; see Section 8.)
+- **Unstructured Gmsh RANS (`unstructured_rans::solve_unstructured_rans`,
+  S1)** — cell-centred FVM SIMPLE on an imported ASCII `.msh` v2 mesh
+  (`from_gmsh_msh2`; v4 and binary refused). Named groups map to
+  inlet/outlet/wall/symmetry/farfield; an unmapped or ungrouped boundary
+  face is an error, never a silent wall. Rhie–Chow flux, Green–Gauss
+  gradients, upwind convection, `faer` LU pressure correction, SA or SST
+  transport. The outlet is a fixed-pressure boundary (`p' = 0` on the
+  face, Dirichlet coefficient in the correction matrix) and the corrected
+  face flux is carried between iterations, so inlet and outlet flux agree
+  to the linear solve and the continuity residual converges. Measured
+  16x8 channel at `Re = 1000`, 80 iterations: continuity `1.4e-8`,
+  `cd = 0.1896` (all viscous). S2 (body force/moment vs reference data)
+  and S3 (h-refined body drag) are **not met**; there is no pressure
+  inlet, mass-flow outlet, or wall function yet. See
+  `docs/VALIDATION_GATES.md`.
 - **`stubs.rs`** — three design-only traits (`VortexLatticeSolver`,
   `LatticeBoltzmannSolver`, `FiniteVolumeRansSolver`) that return only a
   tier name. Real code lives in the modules above; the traits are unused
@@ -273,6 +318,15 @@ JSON as `blackbird vlm --avl`). Script and scene paths are project-scoped:
 `resolve_project_script_path` rejects absolute paths and `..` escapes.
 This is a hand-written dispatcher, not the `rmcp` crate, and there is no
 HTTP transport yet.
+
+**Argument contract**: a tool argument that is *present* but of the wrong
+type or value is an error naming the key, never a silent fall back to the
+default. `num_arg` reads a finite number, `count_arg` reads a non-negative
+integer (`2.5` and `-3` are refused, not truncated); both name the key and
+the type found in the message. This exists because
+`args.get(k).and_then(|v| v.as_f64()).unwrap_or(d)` solved
+`{"alpha_deg": "4"}` at the default angle and returned a plausible
+coefficient. Test: `physics_args_with_the_wrong_type_are_refused`.
 
 ### Scripting (`blackbird-script`, Rune `=0.14.2`)
 
@@ -373,6 +427,25 @@ before `run` on a new script. Integration tests live in
   One warning: `alpha_outside_verified_band` (alpha outside -5..10 deg).
   Every message names the fix. `run_scene` fails with the first blocker
   as `SceneRunError::Preflight`.
+- **Structures preflight** (`blackbird_structures::preflight`): the
+  rigid-body check is a real rank test on the constrained DOFs
+  (`rank == 6`), not a count of entries, so a collinear bar needs 5 and
+  duplicate BCs on one DOF are caught. Blocker codes:
+  `bc_node_out_of_range`, `bc_dof_out_of_range`, `bc_value_not_finite`,
+  `bad_symmetry_axis`, `conflicting_bc`, `unsupported_element`.
+- **Suspension** (`blackbird_core::suspension`): `quarter_car_step`,
+  `OleoGear::step` and the `at_rest*` constructors return
+  `Result<_, SuspensionError>`; `half_car_step` returns
+  `Result<HalfCarTyres, SuspensionError>` and `HalfCarTyres` carries the
+  front/rear tyre vertical loads it integrated, so a caller never re-derives
+  the tyre law. Validate parameters, state and `dt_s` before integrating.
+  The tyre is one-sided, the oleo has a bump stop
+  (`stroke_m` + `bump_stop_stiffness_n_m`), and the internal substep comes
+  from the stiffest of four rates: `sqrt(k_tyre/m_unsprung)`,
+  `sqrt(k_susp/m_unsprung)`, `sqrt(k_susp/m_sprung)` and the damping rate
+  `c/min(m_sprung, m_unsprung)`. A step that would need more than
+  `MAX_SUBSTEPS` is refused with `SubstepsExceeded`, never clamped. Never
+  call these with `.unwrap_or(())`: a bad input must stop the scenario.
 - **Hashing & receipts**: `canonical_hash()` is SHA-256 over the
   serialized scene; `RunReceipt` (`run_id`, `scene_hash`, `solver`,
   `solver_version`, `seed`, `host_gpu`, `status`, `results_hash`,
@@ -498,8 +571,11 @@ Full table: `docs/VALIDATION_GATES.md`. Phase 0 gates:
 - Scene dispatch (one case per CPU solver through `run_scene`): panel
   `Cl` band (NACA 0012 at 4 deg), VLM induced drag vs lifting line
   (5%), propwash BEMT slipstream vs actuator disk (5%), unsteady peak
-  `Cl` vs published 1.95 (12%), RANS separation present with drag in
-  0.01..=1.5 and headline `cl=cm=0`, `attached_flow=false`, CPU LBM
+  `Cl` vs published 1.95 (12%), RANS backward-facing step at `Re=1000`
+  (residual < 1e-2, separated cells > 0, reattachment in 2..=16 step
+  heights, `cd_total` in 1.5..=6.0, headline `cl=cm=0`,
+  `attached_flow=false`), RANS periodic channel at `Re=50` vs the
+  analytic parabolic profile (< 2%, laminar so `nu_t/nu = 0`), CPU LBM
   Poiseuille profile (3%). Plus contracts: a panel scene without an
   airfoil fails at preflight with `missing_airfoil`; a panel scene with
   Reynolds number 0.0 fails at preflight with `bad_reynolds`; a repeat
@@ -646,7 +722,7 @@ steps below use outside programs, not a linked kernel.
 | S1 | RANS mesh file import (CGNS or VTK from an outside mesher such as Gmsh), with boundary conditions named in the scene (inlet, outlet, wall). This is the largest single step. | A RANS case runs on an imported mesh, not a mesh built in code. |
 | S2 | Real force and moment report for RANS from the mesh surface (lift, drag, moment), replacing the drag-only headline. | Ladson NACA 0012 drag within 5 counts; reference data stored first. |
 | S3 | Grid study gate: same case on 3 mesh sizes; `verify` reports the change between sizes. | The gate prints all 3 sizes and their differences. |
-| S4 | GPU LBM on a real body: voxelise a validated mesh, curved-wall rule, force integration. Until then the GPU result stays a benchmark. | Cylinder drag within 5% at Re 25,000. |
+| S4 | GPU LBM on a real body: voxelise a validated mesh, curved-wall rule, force integration. Code is built (voxelizer, Bouzidi walls, Smagorinsky LES, time-averaged momentum-exchange forces, `cd_window_drift` settling check). | Cylinder drag within 5% at Re 25,000. **Measured, NOT met**: settled `Cd = 1.053` / `1.029` on 10.7 / 21.3 cells/D vs published `1.2` (`-12%` / `-14%`, grid spread `2.3%`). |
 | S5 | Compressible and higher-Mach panel/VLM corrections, then a viscous-coupled VLM drag model. | Each step gated against stored reference data. |
 | S6 | Result files in standard form (VTK/CGNS) plus a residual history file, so other tools can open the results. | A result file opens in an outside viewer. |
 | S7 | Receipt note: which gates passed or were skipped, and the mesh size used. | Every receipt carries the note. |
