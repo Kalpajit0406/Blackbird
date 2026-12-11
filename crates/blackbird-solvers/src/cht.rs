@@ -44,7 +44,26 @@ pub enum ChtError {
     BadFluidTemperature(f64),
     #[error("the solid temperature solution is not finite at cell {cell}")]
     NonFiniteSolution { cell: usize },
+    #[error(
+        "n_solid_cells must be at least 2 (a wall needs an interface node and a base \
+         node to carry a gradient); got {0}"
+    )]
+    TooFewCells(usize),
+    #[error(
+        "n_solid_cells is {n}, over the {limit}-cell limit of this solve: the linear \
+         system is dense LU, so cost grows as n^3. Split a thicker wall, or use a \
+         sparse conduction solver"
+    )]
+    TooManyCells { n: usize, limit: usize },
 }
+
+/// Most solid cells this dense-LU CHT solve will factor.
+///
+/// The matrix is `n x n` and factorised by `PartialPivLu`, so `2048` cells is
+/// already a 32 MB factorisation. The limit is a property of this solver, not
+/// of the physics, and it is stated in the refusal instead of being reached as
+/// an allocation failure.
+pub const MAX_CHT_CELLS: usize = 2048;
 
 /// Solves coupled solid conduction + convective fluid interface (CHT) via implicit
 /// FVM linear system (`faer` LU) enforcing `q_solid == q_conv` at the wetted wall.
@@ -72,7 +91,21 @@ pub fn solve_conjugate_heat_transfer(cfg: &ChtConfig) -> Result<ChtResult, ChtEr
         }
     }
 
-    let n = cfg.n_solid_cells.max(2);
+    // A single solid cell has no interior node: the base and the interface
+    // would share one unknown, so the wall carries no gradient and the
+    // "solution" is a lumped resistance that ignores the thickness. The old
+    // `max(2)` silently turned a 1-cell request into 2, which is a different
+    // problem than the one asked for.
+    if cfg.n_solid_cells < 2 {
+        return Err(ChtError::TooFewCells(cfg.n_solid_cells));
+    }
+    if cfg.n_solid_cells > MAX_CHT_CELLS {
+        return Err(ChtError::TooManyCells {
+            n: cfg.n_solid_cells,
+            limit: MAX_CHT_CELLS,
+        });
+    }
+    let n = cfg.n_solid_cells;
     let dx = cfg.wall_thickness_m / (n as f64);
     let k = cfg.k_solid_w_mk;
     let h = cfg.h_conv_w_m2k;
@@ -189,6 +222,27 @@ mod tests {
         assert!(matches!(
             solve_conjugate_heat_transfer(&cfg),
             Err(ChtError::BadFluidTemperature(_))
+        ));
+
+        // A cell count is not a suggestion: one cell cannot hold a gradient,
+        // and the old `.max(2)` answered a different question than it was asked.
+        let mut cfg = good.clone();
+        cfg.n_solid_cells = 1;
+        assert_eq!(
+            solve_conjugate_heat_transfer(&cfg).unwrap_err(),
+            ChtError::TooFewCells(1)
+        );
+        let mut cfg = good.clone();
+        cfg.n_solid_cells = 0;
+        assert_eq!(
+            solve_conjugate_heat_transfer(&cfg).unwrap_err(),
+            ChtError::TooFewCells(0)
+        );
+        let mut cfg = good.clone();
+        cfg.n_solid_cells = MAX_CHT_CELLS + 1;
+        assert!(matches!(
+            solve_conjugate_heat_transfer(&cfg),
+            Err(ChtError::TooManyCells { .. })
         ));
     }
 
