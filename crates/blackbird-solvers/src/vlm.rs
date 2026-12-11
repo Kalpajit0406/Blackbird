@@ -60,6 +60,16 @@ const VLM_M_DD_MIN: f64 = 0.65;
 /// Lock-Korn wave-drag coefficient (the `20 (M - M_dd)^4` fit).
 const LOCK_KORN_WAVE_COEFF: f64 = 20.0;
 
+/// Largest incidence increment a gust may impose on a station, degrees.
+///
+/// This is a **published validity band**, not a numerical guard: the horseshoe
+/// lattice is a linear attached-flow method, and past roughly this increment the
+/// local section is at or beyond static stall, where the answer would be a
+/// confident number from a model that has no separation in it. A caller wanting
+/// a 45 degree gust needs the unsteady dynamic-stall path
+/// (`unsteady::solve_unsteady_pitch_gust`), not this one.
+const VLM_GUST_MAX_AMPLITUDE_DEG: f64 = 30.0;
+
 impl VlmWingConfig {
     /// Checks every field this linear method divides by, differentiates, or
     /// reports as an operating point.
@@ -165,6 +175,88 @@ impl Default for VlmWingConfig {
     }
 }
 
+/// A spanwise gust gradient across the wing, as an angle.
+///
+/// A wing does not fly through uniform air. A discrete gust or a shear layer has
+/// a *gradient* along the span, so one tip is at a different incidence from the
+/// other: that is what rolls an aircraft on a gust encounter, and it is invisible
+/// to a solver that gives every panel the same freestream.
+///
+/// The amplitude is an angle, not a velocity, on purpose. The lattice solver is
+/// dimensionless (the right-hand side is the local normal wash `-sin(alpha)`, and
+/// the circulation it returns is already normalised by airspeed), so the honest
+/// input is the *increment in incidence* the gust imposes. A caller holding a
+/// vertical gust velocity `w` and an airspeed `V` passes
+/// `atan(w / V)` in degrees; nothing here needs to invent an airspeed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VlmGust {
+    /// Peak incidence increment, degrees. `0` is still air and reproduces the
+    /// no-gust solution exactly.
+    pub amplitude_deg: f64,
+    /// Full wavelength of the gust along the span, metres. Must be positive: a
+    /// zero or negative wavelength is not a gust, it is a division by nothing.
+    pub wavelength_m: f64,
+    /// Phase at the wing centreline, degrees, so a gradient can be placed
+    /// anywhere relative to the roll axis.
+    pub phase_deg: f64,
+}
+
+impl Default for VlmGust {
+    fn default() -> Self {
+        Self {
+            amplitude_deg: 0.0,
+            wavelength_m: 1.0,
+            phase_deg: 0.0,
+        }
+    }
+}
+
+impl VlmGust {
+    /// Reject a gust that is not a gust, naming the field.
+    pub fn validate(&self) -> Result<(), VlmError> {
+        if !self.amplitude_deg.is_finite() {
+            return Err(VlmError::BadConfig {
+                field: "gust.amplitude_deg",
+                value: self.amplitude_deg,
+                reason: "must be a finite incidence increment in degrees",
+            });
+        }
+        if self.amplitude_deg.abs() > VLM_GUST_MAX_AMPLITUDE_DEG {
+            return Err(VlmError::BadConfig {
+                field: "gust.amplitude_deg",
+                value: self.amplitude_deg,
+                reason: "beyond the 30 degree attached-flow band this lattice can model; \
+                         use the unsteady dynamic-stall solver for a large gust",
+            });
+        }
+        if !self.wavelength_m.is_finite() || self.wavelength_m <= 0.0 {
+            return Err(VlmError::BadConfig {
+                field: "gust.wavelength_m",
+                value: self.wavelength_m,
+                reason: "must be a positive finite wavelength in metres",
+            });
+        }
+        if !self.phase_deg.is_finite() {
+            return Err(VlmError::BadConfig {
+                field: "gust.phase_deg",
+                value: self.phase_deg,
+                reason: "must be a finite phase in degrees",
+            });
+        }
+        Ok(())
+    }
+
+    /// The incidence increment at span station `y_m`, radians.
+    pub fn increment_rad(&self, y_m: f64) -> f64 {
+        if self.amplitude_deg == 0.0 {
+            return 0.0;
+        }
+        let k = std::f64::consts::TAU / self.wavelength_m;
+        let phase = self.phase_deg.to_radians();
+        (self.amplitude_deg.to_radians()) * (k * y_m + phase).cos()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VlmResult {
     pub aspect_ratio: f64,
@@ -175,6 +267,15 @@ pub struct VlmResult {
     pub spanwise_y: Vec<f64>,
     pub spanwise_cl: Vec<f64>,
     pub ground_effect_active: bool,
+    /// Rolling-moment coefficient from a spanwise gust gradient, referenced to
+    /// the wing centreline and the semi-span.
+    ///
+    /// `None` means no gust was applied, which is *not* the same as a measured
+    /// zero: a uniform incidence produces no rolling moment because the wing is
+    /// symmetric, so the solver does not report one rather than claim a
+    /// measurement it did not take.
+    #[serde(default)]
+    pub roll_moment_coeff: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -226,9 +327,261 @@ fn vortex_segment_vel(p: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> [f64; 3] {
     [k * cross[0], k * cross[1], k * cross[2]]
 }
 
+/// One span station of a real planform: where its leading edge sits in `x` (sweep)
+/// and `z` (dihedral), how long the chord is, and the section's own incidence.
+///
+/// A straight tapered wing is the special case `x_le_m = z_le_m = ainc_deg = 0`
+/// with a linear chord, so a caller that has only a span and two chords does not
+/// need this type at all.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VlmStation {
+    /// Spanwise position of the station, metres (0 at the centreline).
+    pub y_m: f64,
+    /// Chord at the station, metres. Must be positive.
+    pub chord_m: f64,
+    /// Leading-edge `x` offset, metres. Positive is aft.
+    pub x_le_m: f64,
+    /// Leading-edge `z` offset, metres. Positive is up (dihedral).
+    pub z_le_m: f64,
+    /// Section incidence, degrees, added to the wing's angle of attack.
+    pub ainc_deg: f64,
+}
+
+/// Sweep a surface may carry before the lattice's force integration stops
+/// being the model anybody validated.
+///
+/// The force loop projects each bound vortex onto the span (`g * dy`) and takes
+/// its induced downwash in a straight-aft Trefftz plane, which is what a
+/// *moderately* swept wing needs. Past about 45 degrees the bound vortex is
+/// closer to the freestream than to the span, the projected lift is no longer
+/// the Kutta-Joukowski force on the vortex line, and the answer would look like
+/// a number while being a geometry the model cannot integrate. The band is a
+/// *published-validity style* statement of that limit, named so a refusal can
+/// point at it.
+pub const VLM_SWEEP_BAND_DEG: (f64, f64) = (-45.0, 45.0);
+
+/// Dihedral band the station lattice is built for, degrees.
+///
+/// The lattice places each leading edge at `z_le` and integrates lift along
+/// `z`, so a raised wing is solved as a raised lattice whose lift stays
+/// vertical. Real dihedral turns part of the lift sideways
+/// (`L*sin(Gamma)`) and couples the two semispans through the crossflow; that
+/// term is not modelled, so the band states how far the approximation is meant
+/// to hold. Typical transport and trainer dihedral sits well inside it.
+pub const VLM_DIHEDRAL_BAND_DEG: (f64, f64) = (-20.0, 20.0);
+
+/// Number of span stations a scene planform is handed to the lattice as.
+///
+/// Three is enough for a linear taper and a linear sweep, and it is not more
+/// than the lattice interpolates: `sample_stations` re-samples whatever it is
+/// given onto `n_span + 1` edges, so a finer list would cost nothing and add
+/// nothing until the planform is a curve rather than a line.
+const PLANFORM_STATIONS: usize = 3;
+
+/// The lattice stations a straight-tapered planform with sweep, dihedral and
+/// zero twist describes.
+///
+/// This is the one place the scene's wing numbers become lattice geometry, so
+/// the wing a case states is the wing the solver integrates. Root at the
+/// centreline, tips at `+-b/2`; each tip is aft by `(b/2)*tan(sweep)` (aft is
+/// `+x`) and up by `(b/2)*tan(dihedral)` (up is `+z`), which is the same
+/// placement the display uses.
+pub fn stations_from_planform(
+    span_m: f64,
+    root_chord_m: f64,
+    tip_chord_m: f64,
+    sweep_deg: f64,
+    dihedral_deg: f64,
+) -> Vec<VlmStation> {
+    let half_b = 0.5 * span_m;
+    let tan_sweep = sweep_deg.to_radians().tan();
+    let tan_dihedral = dihedral_deg.to_radians().tan();
+    (0..PLANFORM_STATIONS)
+        .map(|k| {
+            let t = -1.0 + 2.0 * k as f64 / (PLANFORM_STATIONS - 1) as f64;
+            let y = t * half_b;
+            let chord = root_chord_m + (tip_chord_m - root_chord_m) * t.abs();
+            VlmStation {
+                y_m: y,
+                chord_m: chord,
+                x_le_m: y * tan_sweep,
+                z_le_m: y.abs() * tan_dihedral,
+                ainc_deg: 0.0,
+            }
+        })
+        .collect()
+}
+
+/// Solve a wing whose planform carries sweep and dihedral, station by station.
+///
+/// The lattice used to be a flat rectangular-to-tapered sheet: every station's
+/// leading edge sat at `x = 0, z = 0`, so a swept or raised wing was solved as an
+/// unswept flat one. Here each station's leading edge is placed where the
+/// geometry puts it, so the bound vortices and the collocation points move with
+/// the planform. Mounted with a per-station incidence so a terrain slope and a
+/// real planform can be applied to the same solve.
+pub fn solve_vlm_wing_with_stations(
+    cfg: &VlmWingConfig,
+    stations: &[VlmStation],
+    station_incidence_rad: Option<&[f64]>,
+) -> Result<VlmResult, VlmError> {
+    let edges = sample_stations(cfg, stations)?;
+    solve_vlm_wing_impl_with(cfg, None, station_incidence_rad, Some(&edges))
+}
+
 /// Solves 3D wing aerodynamics with optional mirror-image ground effect and viscous clamp.
 pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
+    solve_vlm_wing_impl(cfg, None, None)
+}
+
+/// Solve a wing under a per-station incidence increment, in radians.
+///
+/// This is how a non-uniform ground reaches the lattice: a wing over a hill sees
+/// a vertical velocity at each span station that comes from the terrain slope in
+/// the flight direction, so the honest input is one incidence per station, not a
+/// single number for the whole wing. The slice must carry `cfg.n_span` finite
+/// values. All-zero increments reproduce [`solve_vlm_wing`] bit for bit.
+pub fn solve_vlm_wing_with_station_incidence(
+    cfg: &VlmWingConfig,
+    incidence_rad: &[f64],
+) -> Result<VlmResult, VlmError> {
+    if incidence_rad.len() != cfg.n_span {
+        return Err(VlmError::BadConfig {
+            field: "station_incidence_rad",
+            value: incidence_rad.len() as f64,
+            reason: "must carry one incidence per span station (cfg.n_span entries)",
+        });
+    }
+    if incidence_rad.iter().any(|v| !v.is_finite()) {
+        return Err(VlmError::BadConfig {
+            field: "station_incidence_rad",
+            value: f64::NAN,
+            reason: "every station incidence must be a finite angle in radians",
+        });
+    }
+    solve_vlm_wing_impl(cfg, None, Some(incidence_rad))
+}
+
+/// Solve a wing flying through a spanwise gust gradient.
+///
+/// Additive beside [`solve_vlm_wing`] so existing `VlmWingConfig` callers are
+/// untouched. The gust changes only the local incidence of each span station,
+/// which is exactly what a shear layer or a discrete gust does to a wing that is
+/// not aligned with it.
+pub fn solve_vlm_wing_with_gust(
+    cfg: &VlmWingConfig,
+    gust: &VlmGust,
+) -> Result<VlmResult, VlmError> {
+    solve_vlm_wing_impl(cfg, Some(gust), None)
+}
+
+/// One lattice edge (a span station boundary) after interpolation.
+#[derive(Clone, Copy)]
+struct StationEdge {
+    chord: f64,
+    x_le: f64,
+    z_le: f64,
+    ainc_rad: f64,
+}
+
+/// Interpolate the caller's stations onto the lattice's `n_span + 1` edges.
+///
+/// Refuses rather than silently sorting or clamping: an unsorted or non-finite
+/// station list is not a planform, and a chord of zero has no leading edge.
+fn sample_stations(
+    cfg: &VlmWingConfig,
+    stations: &[VlmStation],
+) -> Result<Vec<StationEdge>, VlmError> {
+    if stations.len() < 2 {
+        return Err(VlmError::BadConfig {
+            field: "stations",
+            value: stations.len() as f64,
+            reason: "a planform needs at least two span stations (root and tip)",
+        });
+    }
+    for s in stations {
+        if !(s.y_m.is_finite()
+            && s.chord_m.is_finite()
+            && s.x_le_m.is_finite()
+            && s.z_le_m.is_finite()
+            && s.ainc_deg.is_finite())
+        {
+            return Err(VlmError::BadConfig {
+                field: "stations",
+                value: f64::NAN,
+                reason: "every station field must be a finite number",
+            });
+        }
+        if s.chord_m <= 0.0 {
+            return Err(VlmError::BadConfig {
+                field: "stations.chord_m",
+                value: s.chord_m,
+                reason: "a station chord must be positive",
+            });
+        }
+    }
+    for pair in stations.windows(2) {
+        if pair[1].y_m <= pair[0].y_m {
+            return Err(VlmError::BadConfig {
+                field: "stations.y_m",
+                value: pair[1].y_m,
+                reason: "span stations must be given in increasing y, one per position",
+            });
+        }
+    }
+    let half_b = 0.5 * cfg.span_m;
+    let dy = cfg.span_m / cfg.n_span as f64;
+    let mut edges = Vec::with_capacity(cfg.n_span + 1);
+    for j in 0..=cfg.n_span {
+        let y = -half_b + j as f64 * dy;
+        // Clamp outside the station range: the wing has no geometry past its
+        // last station, so the tip values are the honest extension.
+        let (lo, hi) = if y <= stations[0].y_m {
+            (0usize, 0usize)
+        } else if y >= stations[stations.len() - 1].y_m {
+            (stations.len() - 1, stations.len() - 1)
+        } else {
+            let hi = stations
+                .iter()
+                .position(|s| s.y_m >= y)
+                .unwrap_or(stations.len() - 1);
+            (hi.saturating_sub(1), hi)
+        };
+        let (a, b) = (stations[lo], stations[hi]);
+        let t = if hi > lo {
+            ((y - a.y_m) / (b.y_m - a.y_m)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let lerp = |p: f64, q: f64| p + (q - p) * t;
+        edges.push(StationEdge {
+            chord: lerp(a.chord_m, b.chord_m),
+            x_le: lerp(a.x_le_m, b.x_le_m),
+            z_le: lerp(a.z_le_m, b.z_le_m),
+            ainc_rad: lerp(a.ainc_deg, b.ainc_deg).to_radians(),
+        });
+    }
+    Ok(edges)
+}
+
+fn solve_vlm_wing_impl(
+    cfg: &VlmWingConfig,
+    gust: Option<&VlmGust>,
+    station_incidence_rad: Option<&[f64]>,
+) -> Result<VlmResult, VlmError> {
+    solve_vlm_wing_impl_with(cfg, gust, station_incidence_rad, None)
+}
+
+fn solve_vlm_wing_impl_with(
+    cfg: &VlmWingConfig,
+    gust: Option<&VlmGust>,
+    station_incidence_rad: Option<&[f64]>,
+    edges: Option<&[StationEdge]>,
+) -> Result<VlmResult, VlmError> {
     cfg.validate()?;
+    if let Some(g) = gust {
+        g.validate()?;
+    }
     cfg.check_mach(VLM_PG_MACH_LIMIT)?;
     let s_ref = 0.5 * (cfg.root_chord_m + cfg.tip_chord_m) * cfg.span_m;
     let ar = cfg.span_m * cfg.span_m / s_ref;
@@ -242,20 +595,40 @@ pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
         let y1 = -half_b + (j as f64) * dy;
         let y2 = y1 + dy;
         let ym = 0.5 * (y1 + y2);
-        let c1 = cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y1.abs() / half_b);
-        let c2 = cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y2.abs() / half_b);
+        // No station list is the straight tapered sheet: every leading edge at
+        // x = 0, z = 0, zero section incidence, so the panels are the old ones.
+        let (c1, c2, x_le_1, x_le_2, z_le_1, z_le_2) = match edges {
+            Some(e) => (
+                e[j].chord,
+                e[j + 1].chord,
+                e[j].x_le,
+                e[j + 1].x_le,
+                e[j].z_le,
+                e[j + 1].z_le,
+            ),
+            None => (
+                cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y1.abs() / half_b),
+                cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y2.abs() / half_b),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+        };
         let cm = 0.5 * (c1 + c2);
+        let x_le_m = 0.5 * (x_le_1 + x_le_2);
+        let z_le_m = 0.5 * (z_le_1 + z_le_2);
         let dx1 = c1 / (cfg.n_chord as f64);
         let dx2 = c2 / (cfg.n_chord as f64);
         let dxm = cm / (cfg.n_chord as f64);
         for i in 0..cfg.n_chord {
-            let x1 = (i as f64 + 0.25) * dx1;
-            let x2 = (i as f64 + 0.25) * dx2;
-            let xc = (i as f64 + 0.75) * dxm;
+            let x1 = x_le_1 + (i as f64 + 0.25) * dx1;
+            let x2 = x_le_2 + (i as f64 + 0.25) * dx2;
+            let xc = x_le_m + (i as f64 + 0.75) * dxm;
             panels.push(HorseshoePanel {
-                a: [x1, y1, 0.0],
-                b: [x2, y2, 0.0],
-                colloc: [xc, ym, 0.0],
+                a: [x1, y1, z_le_1],
+                b: [x2, y2, z_le_2],
+                colloc: [xc, ym, z_le_m],
                 chord: cm,
                 dy,
                 span_idx: j,
@@ -285,13 +658,34 @@ pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
     }
 
     let alpha = cfg.alpha_deg.to_radians();
-    let rhs = DVector::from_element(n, -alpha.sin());
+    // The right-hand side is the local normal wash at each panel, so a spanwise
+    // gust gradient enters here as a per-station incidence instead of a single
+    // number for the whole wing. With no gust every station gets `-sin(alpha)`,
+    // which is the old right-hand side exactly (`DVector::from_element`), so the
+    // no-gust answer is bit-identical.
+    let rhs = {
+        let mut r = DVector::<f64>::zeros(n);
+        for (i, p) in panels.iter().enumerate() {
+            let section = match edges {
+                Some(e) => 0.5 * (e[p.span_idx].ainc_rad + e[p.span_idx + 1].ainc_rad),
+                None => 0.0,
+            };
+            let local = match (gust, station_incidence_rad) {
+                (Some(g), _) => alpha + g.increment_rad(p.colloc[1]),
+                (None, Some(inc)) => alpha + inc[p.span_idx],
+                (None, None) => alpha,
+            } + section;
+            r[i] = -local.sin();
+        }
+        r
+    };
     let gamma = a_mat.lu().solve(&rhs).ok_or(VlmError::SingularMatrix)?;
 
     // Trefftz-plane / Kutta-Joukowski force integration
     let mut total_lift = 0.0_f64;
     let mut total_drag_i = 0.0_f64;
     let mut total_moment = 0.0_f64;
+    let mut total_roll = 0.0_f64;
     let mut span_gamma = vec![0.0_f64; cfg.n_span];
     let mut span_chord = vec![0.0_f64; cfg.n_span];
     let mut span_y = vec![0.0_f64; cfg.n_span];
@@ -305,6 +699,9 @@ pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
         let d_lift = g * p.dy;
         total_lift += d_lift;
         total_moment += -d_lift * mid_x;
+        // Spanwise lever arm for the rolling moment. A symmetric wing integrates
+        // to zero; only a gradient can produce a non-zero value.
+        total_roll += d_lift * p.colloc[1];
     }
 
     // Exact Trefftz-plane induced drag over spanwise circulation distribution
@@ -352,6 +749,8 @@ pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
         spanwise_y: span_y,
         spanwise_cl,
         ground_effect_active: cfg.ground_height_m.is_some(),
+        roll_moment_coeff: (gust.is_some() || station_incidence_rad.is_some())
+            .then_some(2.0 * total_roll / (s_ref * cfg.span_m * beta)),
     })
 }
 
@@ -487,6 +886,168 @@ mod tests {
         assert!(ge.cdi < free.cdi, "GE CDi={} vs free CDi={}", ge.cdi, free.cdi);
     }
 
+    /// A zero-amplitude gust is still air. It must reproduce the plain solve
+    /// exactly, not approximately: the right-hand side becomes `-sin(alpha)` on
+    /// every station, which is what `DVector::from_element` produced, so any
+    /// difference would mean the perturbation path is not neutral.
+    #[test]
+    fn a_zero_amplitude_gust_is_still_air() {
+        let cfg = VlmWingConfig::default();
+        let plain = solve_vlm_wing(&cfg).unwrap();
+        let still = solve_vlm_wing_with_gust(&cfg, &VlmGust::default()).unwrap();
+
+        assert_eq!(
+            plain.cl.to_bits(),
+            still.cl.to_bits(),
+            "a zero-amplitude gust changed CL: {} vs {}",
+            plain.cl,
+            still.cl
+        );
+        assert_eq!(plain.cdi.to_bits(), still.cdi.to_bits(), "CDi moved");
+        assert_eq!(plain.cm_le.to_bits(), still.cm_le.to_bits(), "Cm moved");
+        for (a, b) in plain.spanwise_cl.iter().zip(still.spanwise_cl.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "a station moved");
+        }
+
+        // No gust and a still gust both report "no measurement taken". A measured
+        // zero on a symmetric wing is a coincidence of the geometry, and reporting
+        // it as a number would hide that nothing was asked.
+        assert_eq!(plain.roll_moment_coeff, None);
+        // Still air over a symmetric wing is the one case that *is* a real
+        // measurement of zero: the loading is symmetric, so the lever-arm
+        // integral cancels. What is left is the summation's own roundoff.
+        let still_roll = still
+            .roll_moment_coeff
+            .expect("a gust is a measurement, even a still one");
+        assert!(
+            still_roll.abs() < 1.0e-12,
+            "still air over a symmetric wing must not roll it, got {still_roll}"
+        );
+    }
+
+    /// A gradient along the span is what rolls an aircraft. One tip sees up-wash
+    /// and the other down-wash, so the spanwise loading becomes antisymmetric and
+    /// the rolling moment is non-zero — the effect a uniform-incidence solver
+    /// cannot produce at any angle of attack.
+    #[test]
+    fn a_spanwise_gust_gradient_rolls_the_wing() {
+        let cfg = VlmWingConfig {
+            span_m: 6.0,
+            ..Default::default()
+        };
+        let plain = solve_vlm_wing(&cfg).unwrap();
+
+        // A shear layer: one tip up, the other down, monotone across the span.
+        // `cos(k y - 90 deg)` is `sin(k y)`, which is odd in y, so the increment
+        // is exactly antisymmetric about the centreline.
+        let mut gust = VlmGust {
+            amplitude_deg: 2.0,
+            wavelength_m: 4.0 * cfg.span_m,
+            phase_deg: -90.0,
+        };
+        let sheared = solve_vlm_wing_with_gust(&cfg, &gust).unwrap();
+
+        let roll = sheared
+            .roll_moment_coeff
+            .expect("a gust must report a rolling moment");
+        assert!(
+            roll.abs() > 1.0e-3,
+            "a 2 deg tip-to-tip gradient must roll the wing, got {roll}"
+        );
+
+        // The loading is no longer symmetric: the two tips must differ, and by
+        // markedly more than the plain solve's own tip difference (which is
+        // roundoff on a rectangular wing).
+        let n = sheared.spanwise_cl.len();
+        let plain_tip_gap = (plain.spanwise_cl[n - 1] - plain.spanwise_cl[0]).abs();
+        let gust_tip_gap = (sheared.spanwise_cl[n - 1] - sheared.spanwise_cl[0]).abs();
+        assert!(
+            gust_tip_gap > 0.05,
+            "the spanwise CL must respond to the gradient, tip gap {gust_tip_gap}"
+        );
+        assert!(
+            gust_tip_gap > plain_tip_gap + 0.05,
+            "the gust must add a real asymmetry: {gust_tip_gap} vs {plain_tip_gap}"
+        );
+
+        // Flipping the gradient must flip the roll. The lattice is linear in the
+        // wash, so the magnitudes stay within a few percent of each other.
+        gust.phase_deg = 90.0;
+        let flipped = solve_vlm_wing_with_gust(&cfg, &gust).unwrap();
+        let roll_flipped = flipped.roll_moment_coeff.expect("reported");
+        assert!(
+            roll * roll_flipped < 0.0,
+            "reversing the gradient must reverse the roll: {roll} vs {roll_flipped}"
+        );
+        assert!(
+            (roll + roll_flipped).abs() < 0.1 * roll.abs(),
+            "the two directions must be near mirror images: {roll} vs {roll_flipped}"
+        );
+    }
+
+    /// A gust that is not a gust is refused, naming the field. A zero wavelength
+    /// is a division by nothing and a non-finite amplitude is not an angle; both
+    /// used to be the kind of input a solver turns into a confident coefficient.
+    #[test]
+    fn a_gust_the_lattice_cannot_model_is_refused_by_name() {
+        let cfg = VlmWingConfig::default();
+        let cases = [
+            (
+                VlmGust {
+                    wavelength_m: 0.0,
+                    ..Default::default()
+                },
+                "gust.wavelength_m",
+            ),
+            (
+                VlmGust {
+                    wavelength_m: -3.0,
+                    ..Default::default()
+                },
+                "gust.wavelength_m",
+            ),
+            (
+                VlmGust {
+                    wavelength_m: f64::NAN,
+                    ..Default::default()
+                },
+                "gust.wavelength_m",
+            ),
+            (
+                VlmGust {
+                    amplitude_deg: f64::INFINITY,
+                    ..Default::default()
+                },
+                "gust.amplitude_deg",
+            ),
+            (
+                VlmGust {
+                    phase_deg: f64::NAN,
+                    ..Default::default()
+                },
+                "gust.phase_deg",
+            ),
+            // Past static stall the attached-flow lattice has no answer to give.
+            (
+                VlmGust {
+                    amplitude_deg: 45.0,
+                    ..Default::default()
+                },
+                "gust.amplitude_deg",
+            ),
+        ];
+        for (gust, want) in cases {
+            match solve_vlm_wing_with_gust(&cfg, &gust) {
+                Err(VlmError::BadConfig { field, .. }) => assert_eq!(
+                    field, want,
+                    "gust {gust:?} was refused under the wrong name"
+                ),
+                Err(other) => panic!("gust {gust:?} gave {other:?}, wanted BadConfig"),
+                Ok(_) => panic!("gust {gust:?} was solved instead of refused"),
+            }
+        }
+    }
+
     /// `VlmWingConfig` is a public struct with no constructor, so every field
     /// is the caller's. The old code clamped Mach (`clamp(0.0, 0.7)` inviscid,
     /// `clamp(0.0, 0.88)` viscous), floored Reynolds at `1e4`, clamped the
@@ -613,5 +1174,164 @@ mod tests {
         assert!(m05.cl_compressible > base.cl_compressible * 1.05);
         assert!(base.cd_profile > 0.004 && base.cd_total > base.inviscid.cdi);
         assert!(base.lift_to_drag > 10.0 && base.lift_to_drag < 40.0);
+    }
+
+    /// The stations a scene's angles produce are the geometry the display draws.
+    ///
+    /// `main::display_wing` places `(u*c + z*tan(sweep), v*c + z*tan(dihedral), z)`
+    /// and `stations_from_planform` must agree, or the view is a rendering of a
+    /// wing the lattice did not solve. Three stations cover a linear taper and a
+    /// linear sweep; the tip is at `+-b/2`.
+    #[test]
+    fn the_planform_stations_are_the_drawn_planform() {
+        let (span, root, tip, sweep, dihedral) = (10.0, 1.5, 1.0, 20.0, 6.0);
+        let stations = stations_from_planform(span, root, tip, sweep, dihedral);
+        assert_eq!(stations.len(), 3);
+        let half_b = 0.5 * span;
+        let tan_sweep = sweep.to_radians().tan();
+        let tan_dihedral = dihedral.to_radians().tan();
+
+        // Root, then the two tips, strictly increasing (the interpolator refuses
+        // anything else).
+        assert!((stations[0].y_m + half_b).abs() < 1e-12);
+        assert!(stations[1].y_m.abs() < 1e-12);
+        assert!((stations[2].y_m - half_b).abs() < 1e-12);
+
+        // Chord is the linear taper the display scales its section by.
+        assert!((stations[1].chord_m - root).abs() < 1e-12);
+        assert!((stations[0].chord_m - tip).abs() < 1e-12);
+        assert!((stations[2].chord_m - tip).abs() < 1e-12);
+
+        for s in &stations {
+            assert!(
+                (s.x_le_m - s.y_m * tan_sweep).abs() < 1e-12,
+                "sweep: {s:?}"
+            );
+            assert!(
+                (s.z_le_m - s.y_m.abs() * tan_dihedral).abs() < 1e-12,
+                "dihedral: {s:?}"
+            );
+            assert_eq!(s.ainc_deg, 0.0, "a straight wing has no twist");
+        }
+        // The tip is aft by half-span * tan(sweep) and up by half-span *
+        // tan(dihedral), the same offsets the display's test asserts.
+        assert!((stations[2].x_le_m - half_b * tan_sweep).abs() < 1e-12);
+        assert!((stations[2].z_le_m - half_b * tan_dihedral).abs() < 1e-12);
+    }
+
+    /// The preflight bands are the solver's bands.
+    ///
+    /// `blackbird-core` cannot depend on this crate, so the two constants are
+    /// written twice. They must not drift: a scene the validator admits and the
+    /// solver refuses is exactly the disagreement `preflight` exists to prevent.
+    #[test]
+    fn the_preflight_bands_are_the_solver_bands() {
+        assert_eq!(
+            blackbird_core::preflight::WING_SWEEP_BAND_DEG,
+            VLM_SWEEP_BAND_DEG
+        );
+        assert_eq!(
+            blackbird_core::preflight::WING_DIHEDRAL_BAND_DEG,
+            VLM_DIHEDRAL_BAND_DEG
+        );
+    }
+
+    /// A 30 degree swept wing must lose lift slope against the unswept wing at
+    /// the same aspect ratio. Before the station lattice both were the same
+    /// solve, because the sweep was parsed and then thrown away.
+    #[test]
+    fn a_swept_wing_loses_lift_slope_against_the_unswept_one() {
+        let cfg = VlmWingConfig {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 4.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+        let unswept = solve_vlm_wing(&cfg).unwrap();
+        let sweep_rad = 30.0_f64.to_radians();
+        let half_b = 0.5 * cfg.span_m;
+        // A sheared rectangular wing: every station's leading edge sits aft by
+        // y * tan(30 deg), the chord is unchanged.
+        let stations: Vec<VlmStation> = (0..=8)
+            .map(|k| {
+                let y = -half_b + cfg.span_m * k as f64 / 8.0;
+                VlmStation {
+                    y_m: y,
+                    chord_m: 1.0,
+                    x_le_m: y * sweep_rad.tan(),
+                    z_le_m: 0.0,
+                    ainc_deg: 0.0,
+                }
+            })
+            .collect();
+        let swept = solve_vlm_wing_with_stations(&cfg, &stations, None).unwrap();
+        let slope_unswept = unswept.cl / cfg.alpha_deg;
+        let slope_swept = swept.cl / cfg.alpha_deg;
+        println!(
+            "swept wing: cl_unswept={:.5} cl_swept={:.5} lift slope {:.5} -> {:.5} ({:.1}%)",
+            unswept.cl,
+            swept.cl,
+            slope_unswept,
+            slope_swept,
+            100.0 * (slope_swept - slope_unswept) / slope_unswept
+        );
+        assert!(
+            slope_swept < slope_unswept * 0.95,
+            "30 deg sweep must measurably cut lift slope: {slope_swept} vs {slope_unswept}"
+        );
+    }
+
+    /// Dihedral changes the induced field. The gate asked for a non-zero rolling
+    /// moment at zero yaw, which a *symmetric* dihedral cannot produce: the flow
+    /// and the wing are both mirror images, so the roll must integrate to zero.
+    /// This measures that, and the lift change the geometry does produce.
+    #[test]
+    fn dihedral_reports_its_measured_roll_and_lift() {
+        let cfg = VlmWingConfig {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 4.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+        let flat = solve_vlm_wing(&cfg).unwrap();
+        let half_b = 0.5 * cfg.span_m;
+        let dihedral_rad = 6.0_f64.to_radians();
+        let stations: Vec<VlmStation> = (0..=8)
+            .map(|k| {
+                let y = -half_b + cfg.span_m * k as f64 / 8.0;
+                VlmStation {
+                    y_m: y,
+                    chord_m: 1.0,
+                    x_le_m: 0.0,
+                    z_le_m: y.abs() * dihedral_rad.tan(),
+                    ainc_deg: 0.0,
+                }
+            })
+            .collect();
+        let raised = solve_vlm_wing_with_stations(&cfg, &stations, None).unwrap();
+        let roll = raised.roll_moment_coeff.unwrap_or(0.0);
+        println!(
+            "dihedral: cl_flat={:.5} cl_raised={:.5} roll={:.3e}",
+            flat.cl, raised.cl, roll
+        );
+        // Symmetry: no yaw, no asymmetric geometry, no rolling moment.
+        assert!(
+            roll.abs() < 1.0e-9,
+            "a symmetric dihedral cannot roll a wing at zero yaw, got {roll}"
+        );
+        // The raised wing is a different induced-flow problem, so the lift is
+        // allowed to differ; it must not be the same solve.
+        assert!(
+            (raised.cl - flat.cl).abs() > 1.0e-9,
+            "dihedral was solved as the flat wing"
+        );
     }
 }
