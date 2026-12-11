@@ -214,10 +214,64 @@ pub fn resolve_airfoil(scene: &CaseScene, base_dir: &Path) -> Result<Airfoil, St
     }
 }
 
+/// One surface branch of a pressure distribution, as `(x/c, Cp)` pairs.
+pub type CpPolyline = Vec<(f64, f64)>;
+
+/// Split a saved Cp table into its upper and lower surface polylines.
+///
+/// Panel data is stored in Selig order: from the trailing edge along one
+/// surface to the leading edge, then back along the other. Plotting it as one
+/// polyline therefore draws a hairpin rather than a pressure distribution.
+/// The leading edge is the point of minimum `x`; the half whose mean `Cp` is
+/// more negative is the upper surface at positive incidence.
+///
+/// Returns `(upper, lower, distinguishable)`. `distinguishable` is false when
+/// the two halves are within `1e-6` of each other in mean `Cp` (a symmetric
+/// section at zero incidence, or a table that is not in Selig order); the
+/// caller then draws one line instead of inventing two surfaces.
+pub fn split_cp_surfaces(points: &[CpPoint]) -> (CpPolyline, CpPolyline, bool) {
+    if points.len() < 4 {
+        let all = points.iter().map(|p| (p.x, p.cp)).collect();
+        return (all, Vec::new(), false);
+    }
+    let le = points
+        .iter()
+        .enumerate()
+        .min_by(|a, b| {
+            a.1.x
+                .partial_cmp(&b.1.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    if le == 0 || le + 1 >= points.len() {
+        let all = points.iter().map(|p| (p.x, p.cp)).collect();
+        return (all, Vec::new(), false);
+    }
+    let forward: Vec<(f64, f64)> = points[..=le].iter().map(|p| (p.x, p.cp)).collect();
+    let backward: Vec<(f64, f64)> = points[le..].iter().map(|p| (p.x, p.cp)).collect();
+    let mean = |v: &[(f64, f64)]| -> f64 {
+        if v.is_empty() {
+            0.0
+        } else {
+            v.iter().map(|p| p.1).sum::<f64>() / v.len() as f64
+        }
+    };
+    let (mf, mb) = (mean(&forward), mean(&backward));
+    if (mf - mb).abs() < 1e-6 {
+        let all = points.iter().map(|p| (p.x, p.cp)).collect();
+        return (all, Vec::new(), false);
+    }
+    if mf < mb {
+        (forward, backward, true)
+    } else {
+        (backward, forward, true)
+    }
+}
+
 /// One line of the case tree for a run. Kept pure so tests can check
 /// the tree without a window.
-pub fn case_tree_lines(run: &SavedRun) -> Vec<String> {
-    let r = &run.receipt;
+pub fn case_tree_lines(run: &SavedRun) -> Vec<String> {    let r = &run.receipt;
     let h = &r.headline_coefficients;
     vec![
         format!("Run {}", short_hash(&r.run_id)),
@@ -398,5 +452,66 @@ mod tests {
             saved_run_from_value("t".to_string(), &value),
             Err(RunFileError::MissingReceipt)
         ));
+    }
+
+    /// Selig order: trailing edge, along the upper surface to the leading
+    /// edge, then back along the lower surface to the trailing edge.
+    fn selig_cp() -> Vec<CpPoint> {
+        let mut v = Vec::new();
+        for i in 0..=10 {
+            let x = 1.0 - i as f64 * 0.1;
+            v.push(CpPoint { x, cp: -0.9 * (1.0 - x) });
+        }
+        for i in 1..=10 {
+            let x = i as f64 * 0.1;
+            v.push(CpPoint { x, cp: 0.25 * (1.0 - x) });
+        }
+        v
+    }
+
+    #[test]
+    fn a_selig_cp_table_splits_into_upper_and_lower() {
+        let pts = selig_cp();
+        let (upper, lower, split) = split_cp_surfaces(&pts);
+        assert!(split, "the two halves have different mean Cp");
+        // Every point is drawn exactly once.
+        assert_eq!(upper.len() + lower.len(), pts.len() + 1);
+        // Upper surface: starts at the trailing edge and ends at the leading edge.
+        assert!((upper[0].0 - 1.0).abs() < 1e-12);
+        assert!(upper.last().unwrap().0.abs() < 1e-12);
+        // Its Cp is the negative one, and it does not run back to x = 1.
+        assert!(upper.iter().all(|p| p.1 <= 1e-12));
+        assert!(upper.last().unwrap().0 < 0.01);
+        // Lower surface: the positive one, ending back at the trailing edge.
+        // Its first point is the leading edge, shared with the upper surface.
+        assert!(lower.iter().skip(1).all(|p| p.1 >= -1e-12));
+        assert!((lower.last().unwrap().0 - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_symmetric_row_is_not_forced_into_two_surfaces() {
+        let pts: Vec<CpPoint> = (0..=8)
+            .map(|i| CpPoint {
+                x: 1.0 - i as f64 * 0.125,
+                cp: 0.0,
+            })
+            .collect();
+        let (single, other, split) = split_cp_surfaces(&pts);
+        assert!(!split);
+        assert_eq!(single.len(), pts.len());
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn a_tiny_cp_table_is_drawn_as_one_line() {
+        let pts = vec![
+            CpPoint { x: 1.0, cp: -0.1 },
+            CpPoint { x: 0.5, cp: -0.5 },
+            CpPoint { x: 1.0, cp: 0.05 },
+        ];
+        let (single, other, split) = split_cp_surfaces(&pts);
+        assert!(!split);
+        assert_eq!(single.len(), 3);
+        assert!(other.is_empty());
     }
 }
