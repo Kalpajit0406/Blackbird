@@ -6,8 +6,10 @@
 //! already accepts host flags via `LbmCase` (Job 3), so no shader change
 //! is needed; the remaining gap is a full GPU voxelizer (documented).
 
-use crate::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
-use crate::job4_mesh::rotate_mesh_z;
+use crate::external_lbm::{
+    external_lattice_for_bounds, mesh_bounds, solve_external_lbm_3d, voxelize_mesh_to_grid,
+};
+use crate::job4_mesh::{rotate_mesh_z, sphere_mesh};
 use crate::job4_units::LbmUnits;
 use crate::lbm::{LbmCase, run_lbm_case};
 
@@ -31,48 +33,79 @@ pub fn sphere_drag_reference(reynolds: f64) -> f64 {
 /// (standard experimental data, e.g. Williamson; subcritical regime).
 pub const CYLINDER_CD_RE25000: f64 = 1.2;
 
+/// One rotating-sphere run: the body is re-voxelised every block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotatingSphereSpec {
+    /// Lattice cells across the sphere diameter. The domain and the cell
+    /// counts come from this one number (cubic cells), never from a
+    /// hand-picked `nx/ny/nz`.
+    pub cells_across: usize,
+    pub center: [f64; 3],
+    pub radius: f64,
+    pub u_inlet: f64,
+    pub reynolds: f64,
+    pub block_steps: usize,
+    pub n_blocks: usize,
+    pub angle_per_block: f64,
+}
+
 /// Run a rotating sphere through the external solver in blocks.
 ///
-/// The body mesh is rotated by `angle_per_block` about z between blocks
-/// and re-voxelised each time (fresh flags upload inside
-/// `solve_external_lbm_3d`). For a sphere the rotation is a symmetry, so
-/// this proves stability/boundedness of re-voxelisation rather than a
-/// shape change; `max_speed` growth is the stability signal. Velocity
-/// init on newly fluid cells happens inside each block solve (equilibrium
-/// at u_inlet), which is the same mechanism a moving body needs.
+/// The body mesh is rotated by `angle_per_block` about the z axis through
+/// `center` between blocks and re-voxelised each time (fresh flags upload
+/// inside `solve_external_lbm_3d`). For a sphere the rotation is a symmetry,
+/// so this proves stability/boundedness of re-voxelisation rather than a
+/// shape change; `max_speed` growth is the stability signal. Velocity init on
+/// newly fluid cells happens inside each block solve (equilibrium at
+/// `u_inlet`), which is the same mechanism a moving body needs.
+///
+/// The reference length and area are measured from the voxelised body
+/// (`projected_height_cells` / `frontal_area_cells`) every block. An earlier
+/// version derived the diameter from `(6r + 0.4)/nx` while the domain it
+/// voxelised was `(10r + 0.4)` long, so it under-reported the lattice
+/// diameter by ~1.6x and under-reported `cd` by ~2.7x.
 pub fn run_rotating_sphere_case(
-    nx: usize,
-    ny: usize,
-    nz: usize,
-    sphere_center: [f64; 3],
-    radius: f64,
-    u_inlet: f64,
-    reynolds: f64,
-    block_steps: usize,
-    n_blocks: usize,
-    angle_per_block: f64,
+    spec: &RotatingSphereSpec,
 ) -> Result<Vec<crate::external_lbm::ExternalLbmResult>, crate::GpuError> {
-    let (mut pos, tris) = crate::job4_mesh::sphere_mesh(sphere_center, radius, 16, 24);
-    // ref_len/ref_area are in CELLS: dx = (hi-lo)/n per axis; use the x spacing.
-    let dx_cells = (6.0 * radius + 0.2 + 0.2) / (nx as f64);
-    let d_cells = 2.0 * radius / dx_cells;
-    let area = std::f64::consts::PI * d_cells * d_cells / 4.0;
-    let mut out = Vec::new();
-    for _ in 0..n_blocks {
-        let lo = [
-            sphere_center[0] - 4.0 * radius - 0.2,
-            sphere_center[1] - 4.0 * radius - 0.2,
-            sphere_center[2] - 2.0 * radius - 0.2,
-        ];
-        let hi = [
-            sphere_center[0] + 6.0 * radius + 0.2,
-            sphere_center[1] + 4.0 * radius + 0.2,
-            sphere_center[2] + 2.0 * radius + 0.2,
-        ];
-        let grid = voxelize_mesh_to_grid(&pos, &tris, lo, hi, nx, ny, nz);
-        let res = solve_external_lbm_3d(&grid, u_inlet, reynolds, d_cells, area, block_steps)?;
+    let (mut pos, tris) = sphere_mesh(spec.center, spec.radius, 16, 24)?;
+    let bounds = mesh_bounds(&pos).ok_or(crate::GpuError::BadInput {
+        field: "positions",
+        message: "the sphere mesh has no finite bounding box".to_string(),
+    })?;
+    let frame = external_lattice_for_bounds(bounds, spec.cells_across)?;
+    let mut out = Vec::with_capacity(spec.n_blocks);
+    for _ in 0..spec.n_blocks {
+        let grid = voxelize_mesh_to_grid(
+            &pos,
+            &tris,
+            frame.domain_min,
+            frame.domain_max,
+            frame.nx,
+            frame.ny,
+            frame.nz,
+        )?;
+        let ref_len_cells = grid.projected_height_cells();
+        let ref_area_cells = grid.frontal_area_cells();
+        if ref_len_cells <= 0.0 || ref_area_cells <= 0.0 {
+            return Err(crate::GpuError::BadInput {
+                field: "cells_across",
+                message: format!(
+                    "the voxelised sphere has a reference length of {ref_len_cells} cells and a \
+                     reference area of {ref_area_cells} cells^2; raise cells_across so the body \
+                     covers at least a few cells"
+                ),
+            });
+        }
+        let res = solve_external_lbm_3d(
+            &grid,
+            spec.u_inlet,
+            spec.reynolds,
+            ref_len_cells,
+            ref_area_cells,
+            spec.block_steps,
+        )?;
         out.push(res);
-        rotate_mesh_z(&mut pos, sphere_center, angle_per_block);
+        rotate_mesh_z(&mut pos, spec.center, spec.angle_per_block);
     }
     Ok(out)
 }
@@ -98,7 +131,13 @@ pub fn equilibrium_ddfs(u: f64) -> [f64; 19] {
 
 /// Units helper for a sphere case: diameter D on `d_cells` cells,
 /// lattice speed `u_lbm` = physical `u_phys`.
-pub fn sphere_units(diameter_m: f64, d_cells: f64, u_lbm: f64, u_phys: f64, rho: f64) -> LbmUnits {
+pub fn sphere_units(
+    diameter_m: f64,
+    d_cells: f64,
+    u_lbm: f64,
+    u_phys: f64,
+    rho: f64,
+) -> Result<LbmUnits, crate::GpuError> {
     LbmUnits::from_physical_case(diameter_m, d_cells, u_lbm, u_phys, rho)
 }
 
@@ -153,5 +192,47 @@ mod tests {
         const CX: [i32; 19] = [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0];
         let jx: f64 = f.iter().zip(CX.iter()).map(|(fq, c)| fq * *c as f64).sum();
         assert!((jx - 0.05).abs() < 1e-12, "jx={jx}");
+    }
+
+    /// The lattice diameter the solver is told about must be the diameter the
+    /// body actually occupies in cells. The old code compared `2r` against a
+    /// spacing taken from a shorter domain, so the two disagreed by ~1.6x.
+    #[test]
+    fn rotating_sphere_reference_length_matches_the_voxelised_body() {
+        let spec = RotatingSphereSpec {
+            cells_across: 12,
+            center: [0.5, 0.5, 0.5],
+            radius: 0.08,
+            u_inlet: 0.04,
+            reynolds: 100.0,
+            block_steps: 1,
+            n_blocks: 1,
+            angle_per_block: std::f64::consts::PI / 6.0,
+        };
+        let (pos, tris) = sphere_mesh(spec.center, spec.radius, 16, 24).expect("sphere");
+        let bounds = mesh_bounds(&pos).expect("bounds");
+        let frame = external_lattice_for_bounds(bounds, spec.cells_across).expect("frame");
+        let grid = voxelize_mesh_to_grid(
+            &pos,
+            &tris,
+            frame.domain_min,
+            frame.domain_max,
+            frame.nx,
+            frame.ny,
+            frame.nz,
+        )
+        .expect("valid voxel inputs");
+        let ref_len = grid.projected_height_cells();
+        // 12 cells across a diameter: a rasterised sphere spans 11-13 rows.
+        assert!(
+            (11.0..=13.0).contains(&ref_len),
+            "projected sphere height {ref_len} cells, expected ~12"
+        );
+        let area = grid.frontal_area_cells();
+        let circle = std::f64::consts::PI * ref_len * ref_len / 4.0;
+        assert!(
+            (area - circle).abs() / circle < 0.15,
+            "frontal area {area} cells^2 vs pi d^2 / 4 = {circle:.1}"
+        );
     }
 }
