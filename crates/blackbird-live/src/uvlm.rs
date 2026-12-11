@@ -14,6 +14,23 @@ use crate::{
     StepOutput,
 };
 
+/// Vortex-core regularisation for the Biot–Savart kernel, in `m^2` (added to
+/// `|r1 x r2|^2`, so the core radius is about 3 mm). Without it the self-induced
+/// velocity at a ring's own collocation point is singular. It must stay well
+/// below the smallest panel so it perturbs the solution only near the core; with
+/// the shipped discretisations the smallest panel is ~0.25 m.
+pub const UVLM_DEFAULT_CORE_AREA_M2: f64 = 1e-5;
+
+/// Default air density for the live UVLM (sea-level ISA). A field, not a literal
+/// buried in the pressure loop, so a run at another altitude can set it.
+pub const UVLM_DEFAULT_RHO_KG_M3: f64 = 1.225;
+
+/// How many shed chordwise wake rows are kept. The wake is truncated aft of this
+/// (oldest rings dropped), which is the usual steady-state compromise; it is
+/// reported in the fidelity label so a truncated wake is never mistaken for a
+/// fully resolved one.
+pub const MAX_WAKE_ROWS: usize = 36;
+
 #[derive(Debug, Clone)]
 struct BoundPanel {
     // 4 ring corners: [le_in, le_out, te_out, te_in]
@@ -48,9 +65,23 @@ pub struct UvlmWingStepper {
     gamma_prev: Vec<f64>,
     wake_rings: Vec<WakeRing>,
     max_wake_rows: usize,
+    core_area_m2: f64,
+    rho_kg_m3: f64,
+    /// Signed induced-drag coefficient from the last step. The reported `cdi`
+    /// monitor is its magnitude; this field keeps the sign so a flipped
+    /// circulation convention cannot hide behind an `abs()`.
+    pub last_cdi_signed: f64,
+    /// Lift force (N) from the last step.
+    pub last_lift_n: f64,
 }
 
-fn biot_savart_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3], gamma: f64) -> [f64; 3] {
+fn biot_savart_segment(
+    p: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    gamma: f64,
+    core_area_m2: f64,
+) -> [f64; 3] {
     let r1 = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
     let r2 = [p[0] - b[0], p[1] - b[1], p[2] - b[2]];
     let r0 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -62,20 +93,24 @@ fn biot_savart_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3], gamma: f64) -> [f6
         r1[0] * r2[1] - r1[1] * r2[0],
     ];
     let norm2 = r1xr2[0] * r1xr2[0] + r1xr2[1] * r1xr2[1] + r1xr2[2] * r1xr2[2];
-    let rc2 = 1e-5;
     if r1_len < 1e-8 || r2_len < 1e-8 || norm2 < 1e-12 {
         return [0.0; 3];
     }
     let dot1 = r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
     let dot2 = r0[0] * r2[0] + r0[1] * r2[1] + r0[2] * r2[2];
-    let fac = (gamma / (4.0 * PI * (norm2 + rc2))) * (dot1 / r1_len - dot2 / r2_len);
+    let fac = (gamma / (4.0 * PI * (norm2 + core_area_m2))) * (dot1 / r1_len - dot2 / r2_len);
     [fac * r1xr2[0], fac * r1xr2[1], fac * r1xr2[2]]
 }
 
-fn vortex_ring_velocity(p: [f64; 3], c: &[[f64; 3]; 4], gamma: f64) -> [f64; 3] {
+fn vortex_ring_velocity(
+    p: [f64; 3],
+    c: &[[f64; 3]; 4],
+    gamma: f64,
+    core_area_m2: f64,
+) -> [f64; 3] {
     let mut v = [0.0; 3];
     for k in 0..4 {
-        let seg = biot_savart_segment(p, c[k], c[(k + 1) % 4], gamma);
+        let seg = biot_savart_segment(p, c[k], c[(k + 1) % 4], gamma, core_area_m2);
         v[0] += seg[0];
         v[1] += seg[1];
         v[2] += seg[2];
@@ -84,6 +119,9 @@ fn vortex_ring_velocity(p: [f64; 3], c: &[[f64; 3]; 4], gamma: f64) -> [f64; 3] 
 }
 
 impl UvlmWingStepper {
+    /// Builds the ring lattice, factors the bound AIC once, and validates the
+    /// inputs. A zero panel count or a non-positive chord/span would divide by
+    /// zero and sail NaN through every later step, so it is refused here.
     pub fn new(
         span_m: f64,
         chord_m: f64,
@@ -92,7 +130,37 @@ impl UvlmWingStepper {
         u_inf: f64,
         alpha_deg: f64,
         dt_s: f64,
-    ) -> Self {
+    ) -> Result<Self, LiveError> {
+        if !(span_m.is_finite() && span_m > 0.0) {
+            return Err(LiveError::Solver(format!(
+                "UVLM span_m must be finite and positive, got {span_m}"
+            )));
+        }
+        if !(chord_m.is_finite() && chord_m > 0.0) {
+            return Err(LiveError::Solver(format!(
+                "UVLM chord_m must be finite and positive, got {chord_m}"
+            )));
+        }
+        if n_span == 0 || n_chord == 0 {
+            return Err(LiveError::Solver(format!(
+                "UVLM needs at least one panel per direction, got {n_span}x{n_chord}"
+            )));
+        }
+        if !(u_inf.is_finite() && u_inf > 0.0) {
+            return Err(LiveError::Solver(format!(
+                "UVLM u_inf must be finite and positive, got {u_inf}"
+            )));
+        }
+        if !alpha_deg.is_finite() {
+            return Err(LiveError::Solver(format!(
+                "UVLM alpha_deg must be finite, got {alpha_deg}"
+            )));
+        }
+        if !(dt_s.is_finite() && dt_s > 0.0) {
+            return Err(LiveError::Solver(format!(
+                "UVLM dt_s must be finite and positive, got {dt_s}"
+            )));
+        }
         let dy = span_m / (n_span as f64);
         let dx = chord_m / (n_chord as f64);
         let mut panels = Vec::with_capacity(n_span * n_chord);
@@ -125,13 +193,18 @@ impl UvlmWingStepper {
         // Precompute & LU-factorize bound AIC matrix once (§3A.5)
         let n = panels.len();
         let aic = Mat::<f64>::from_fn(n, n, |i, j| {
-            let v = vortex_ring_velocity(panels[i].collocation, &panels[j].corners, 1.0);
+            let v = vortex_ring_velocity(
+                panels[i].collocation,
+                &panels[j].corners,
+                1.0,
+                UVLM_DEFAULT_CORE_AREA_M2,
+            );
             let nrm = panels[i].normal;
             v[0] * nrm[0] + v[1] * nrm[1] + v[2] * nrm[2]
         });
         let aic_lu = aic.partial_piv_lu();
 
-        Self {
+        Ok(Self {
             span_m,
             chord_m,
             n_span,
@@ -147,8 +220,22 @@ impl UvlmWingStepper {
             gamma_bound: vec![0.0; n],
             gamma_prev: vec![0.0; n],
             wake_rings: Vec::new(),
-            max_wake_rows: 36,
-        }
+            max_wake_rows: MAX_WAKE_ROWS,
+            core_area_m2: UVLM_DEFAULT_CORE_AREA_M2,
+            rho_kg_m3: UVLM_DEFAULT_RHO_KG_M3,
+            last_cdi_signed: 0.0,
+            last_lift_n: 0.0,
+        })
+    }
+
+    /// Reference area `S` (planform) in m^2.
+    pub fn reference_area_m2(&self) -> f64 {
+        self.span_m * self.chord_m
+    }
+
+    /// Wing aspect ratio `b^2 / S`.
+    pub fn aspect_ratio(&self) -> f64 {
+        self.span_m / self.chord_m
     }
 }
 
@@ -185,7 +272,7 @@ impl LiveStepper for UvlmWingStepper {
             let mut vw = [0.0; 3];
             let col = self.panels[i].collocation;
             for wr in &self.wake_rings {
-                let dv = vortex_ring_velocity(col, &wr.corners, wr.gamma);
+                let dv = vortex_ring_velocity(col, &wr.corners, wr.gamma, self.core_area_m2);
                 vw[0] += dv[0];
                 vw[1] += dv[1];
                 vw[2] += dv[2];
@@ -204,8 +291,8 @@ impl LiveStepper for UvlmWingStepper {
         }
 
         // 3. Compute unsteady Cp, CL, and CDi
-        let s_ref = self.span_m * self.chord_m;
-        let q_dyn = 0.5 * 1.225 * self.u_inf * self.u_inf;
+        let s_ref = self.reference_area_m2();
+        let q_dyn = 0.5 * self.rho_kg_m3 * self.u_inf * self.u_inf;
         let mut lift = 0.0_f64;
         let mut drag_i = 0.0_f64;
         let mut cp_panels = Vec::with_capacity(n);
@@ -217,7 +304,7 @@ impl LiveStepper for UvlmWingStepper {
                 self.gamma_bound[i] - self.gamma_bound[i - 1]
             };
             let d_gamma_dt = (self.gamma_bound[i] - self.gamma_prev[i]) / self.dt_s;
-            let dp = 1.225 * (self.u_inf * gamma_eff / p.chord + d_gamma_dt);
+            let dp = self.rho_kg_m3 * (self.u_inf * gamma_eff / p.chord + d_gamma_dt);
             let cp = -dp / q_dyn.max(1e-12);
             cp_panels.push(cp);
             lift += dp * p.chord * p.span_dy;
@@ -231,17 +318,43 @@ impl LiveStepper for UvlmWingStepper {
             let mut w_ind = 0.0_f64;
             for (j, pj) in self.panels.iter().enumerate() {
                 let g = self.gamma_bound[j];
-                w_ind += biot_savart_segment(p_bound, pj.corners[1], pj.corners[2], g)[2];
-                w_ind += biot_savart_segment(p_bound, pj.corners[3], pj.corners[0], g)[2];
+                w_ind += biot_savart_segment(
+                    p_bound,
+                    pj.corners[1],
+                    pj.corners[2],
+                    g,
+                    self.core_area_m2,
+                )[2];
+                w_ind += biot_savart_segment(
+                    p_bound,
+                    pj.corners[3],
+                    pj.corners[0],
+                    g,
+                    self.core_area_m2,
+                )[2];
             }
             for wr in &self.wake_rings {
-                w_ind += biot_savart_segment(p_bound, wr.corners[1], wr.corners[2], wr.gamma)[2];
-                w_ind += biot_savart_segment(p_bound, wr.corners[3], wr.corners[0], wr.gamma)[2];
+                w_ind += biot_savart_segment(
+                    p_bound,
+                    wr.corners[1],
+                    wr.corners[2],
+                    wr.gamma,
+                    self.core_area_m2,
+                )[2];
+                w_ind += biot_savart_segment(
+                    p_bound,
+                    wr.corners[3],
+                    wr.corners[0],
+                    wr.gamma,
+                    self.core_area_m2,
+                )[2];
             }
-            drag_i += -1.225 * gamma_eff * w_ind * p.span_dy;
+            drag_i += -self.rho_kg_m3 * gamma_eff * w_ind * p.span_dy;
         }
         let cl = lift / (q_dyn * s_ref).max(1e-12);
         let cdi = drag_i.abs() / (q_dyn * s_ref).max(1e-12);
+        self.last_cdi_signed = drag_i / (q_dyn * s_ref).max(1e-12);
+        self.last_lift_n = lift;
 
         // 4. Convect existing wake downstream & shed new trailing-edge wake row
         let dx_adv = v_inf[0] * self.dt_s;
@@ -298,6 +411,7 @@ impl LiveStepper for UvlmWingStepper {
             primary_metric: cl,
             secondary_metric: cdi,
             mass_or_energy: self.gamma_bound.iter().map(|g| g.abs()).sum(),
+            aux_metric: None,
         };
 
         Ok(StepOutput {
