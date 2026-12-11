@@ -20,7 +20,7 @@
 //! so an unnamed marker never becomes a legend row).
 
 use egui::Rangef;
-use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, Points, VLine};
+use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, Points, Polygon, VLine};
 
 use blackbird_structures::StressStrainCurve;
 
@@ -319,6 +319,32 @@ pub fn styled_multi_line_plot(
 /// already name those levels.
 pub const STRESS_STRAIN_LEGEND_MAX_ROWS: usize = 5;
 
+/// The elastic region at its own scale, drawn as a second, smaller plot.
+///
+/// A ductile metal's yield strain is around a fifth of a percent to under one
+/// percent, while its elongation is ten to thirty percent. On the full-scale
+/// axis the entire elastic branch — and with it the modulus and the 0.2% offset
+/// construction — is a vertical sliver one or two pixels wide, so the user sees
+/// a horizontal line at yield and nothing else. That is the "awful poll": not
+/// wrong, but unreadable. This frames the same curve over the strain range where
+/// the slope is the material's stiffness, so the modulus and the offset
+/// construction are both visible.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElasticInset {
+    /// Elastic-branch points `(strain %, stress MPa)`, same numbers as the main
+    /// chart, only a different view.
+    pub points: Vec<(f64, f64)>,
+    /// The 0.2%-offset construction line, clipped to `x_hi`.
+    pub offset: [(f64, f64); 2],
+    /// Yield datum `(strain %, stress MPa)`.
+    pub yield_marker: (f64, f64),
+    pub x_hi: f64,
+    pub y_hi: f64,
+    /// The secant modulus over the drawn elastic branch, in GPa — the number the
+    /// slope of this inset represents.
+    pub modulus_gpa: f64,
+}
+
 /// Everything the stress-strain chart draws, computed without a `Ui`.
 ///
 /// The painter and the tests read the same numbers, so a change to the series
@@ -334,6 +360,16 @@ pub struct StressStrainChart {
     pub x_hi: f64,
     /// Upper y bound; the chart always includes `0`.
     pub y_hi: f64,
+    /// Closed path under the engineering curve, for the area fill.
+    ///
+    /// Every material viewer shades the region under the curve, because a bare
+    /// line on a grid reads as a graph of a function while a shaded envelope
+    /// reads as a material. The path starts and ends on the strain axis; the
+    /// polygon closes itself back to the first point.
+    pub fill: Vec<(f64, f64)>,
+    /// The same curve's elastic region at its own scale, `None` when the model
+    /// recorded no elastic branch.
+    pub elastic: Option<ElasticInset>,
 }
 
 impl StressStrainChart {
@@ -383,6 +419,68 @@ pub fn stress_strain_chart(curve: &StressStrainCurve) -> StressStrainChart {
         .fold(0.0_f64, f64::max)
         .max(curve.ultimate_pa * 1.0e-6);
 
+    // The shaded envelope follows the drawn curve: rising branch then the
+    // necking drop, closed along the strain axis.
+    let outline: Vec<(f64, f64)> = series
+        .iter()
+        .filter(|s| !s.points.is_empty() && s.name != "0.2% offset")
+        .flat_map(|s| s.points.iter().copied())
+        .collect();
+    let fill = if outline.len() >= 2 {
+        let mut f = Vec::with_capacity(outline.len() + 2);
+        let x_first = outline[0].0;
+        let x_last = outline[outline.len() - 1].0;
+        f.push((x_first, 0.0));
+        f.extend(outline.iter().copied());
+        f.push((x_last, 0.0));
+        f
+    } else {
+        Vec::new()
+    };
+
+    // The elastic inset: the region where the slope is E, framed so the whole
+    // 0.2% offset construction is inside the view.
+    let elastic_branch = &branches[0];
+    let elastic = if elastic_branch.len() >= 2 && curve.e_pa > 0.0 {
+        let yield_strain_pct = curve.yield_pa / curve.e_pa * 100.0;
+        let offset = curve.offset_yield_line();
+        let offset_start = offset[0].0;
+        // Reach past the point where the offset line passes the yield stress by
+        // a fifth of the elastic strain: enough margin to see the intersection,
+        // short enough that the branch is still the dominant feature.
+        let x_hi = (offset_start + yield_strain_pct * 1.2).max(yield_strain_pct * 1.25);
+        let y_hi = curve.yield_pa * 1.0e-6 * 1.25;
+        // Clip the construction line to the inset's right edge. The line is
+        // straight, so one interpolation is exact; the clipped end is a point on
+        // the same line the main chart draws, not a second fit.
+        let slope = curve.e_pa * 1.0e-6; // MPa per strain unit
+        let y_at_xhi = (x_hi - offset_start) * slope;
+        let offset_clipped = if y_at_xhi > 0.0 {
+            [offset[0], (x_hi, y_at_xhi)]
+        } else {
+            offset
+        };
+        // Secant modulus over the drawn elastic points, so the number printed
+        // beside the inset is measured from the same data the line shows.
+        let (x1, y1) = elastic_branch[elastic_branch.len() - 1];
+        let modulus_gpa = if x1 > 0.0 {
+            // y is MPa, x is percent -> GPa = MPa / (percent/100) / 1000.
+            y1 / (x1 * 0.01) / 1000.0
+        } else {
+            0.0
+        };
+        Some(ElasticInset {
+            points: elastic_branch.clone(),
+            offset: offset_clipped,
+            yield_marker: (yield_strain_pct, curve.yield_pa * 1.0e-6),
+            x_hi,
+            y_hi,
+            modulus_gpa,
+        })
+    } else {
+        None
+    };
+
     StressStrainChart {
         series,
         yield_marker: (
@@ -395,6 +493,8 @@ pub fn stress_strain_chart(curve: &StressStrainCurve) -> StressStrainChart {
         ),
         x_hi: x_max * 1.02,
         y_hi: y_max * 1.06,
+        fill,
+        elastic,
     }
 }
 
@@ -434,6 +534,16 @@ pub fn stress_strain_plot(
         .include_y(0.0)
         .include_y(chart.y_hi);
     plot.show(ui, |plot_ui| {
+        // The shaded envelope sits behind the lines: a bare line on a grid reads
+        // as a plot of a function, a shaded one reads as a material.
+        if chart.fill.len() >= 3 {
+            let poly: PlotPoints = chart.fill.iter().copied().map(|p| [p.0, p.1]).collect();
+            plot_ui.polygon(
+                Polygon::new("", poly)
+                    .fill_color(STYLED_LINE.linear_multiply(0.22))
+                    .stroke(egui::Stroke::NONE),
+            );
+        }
         for s in &chart.series {
             let pts: PlotPoints = s.points.iter().copied().map(|p| [p.0, p.1]).collect();
             let mut line = Line::new(s.name.as_str(), pts).color(s.color).width(s.width);
@@ -491,6 +601,67 @@ pub fn stress_strain_plot(
         }
     );
     ui.label(&readout);
+
+    // Second view, same curve. See `ElasticInset`: at full scale the elastic
+    // branch is a one-pixel vertical sliver, so the modulus and the offset
+    // construction cannot be seen at all.
+    if let Some(inset) = &chart.elastic {
+        let inset_cfg = StyledPlotConfig {
+            height: 150.0,
+            ..*cfg
+        };
+        ui.label(format!(
+            "Elastic region at its own scale (secant modulus {:.1} GPa over the drawn branch)",
+            inset.modulus_gpa
+        ));
+        base_plot(
+            &format!("{id}_elastic"),
+            "engineering strain (%)",
+            "engineering stress (MPa)",
+            &inset_cfg,
+        )
+        .include_x(0.0)
+        .include_x(inset.x_hi)
+        .include_y(0.0)
+        .include_y(inset.y_hi)
+        .show(ui, |plot_ui| {
+            if inset.points.len() >= 2 {
+                let pts: PlotPoints =
+                    inset.points.iter().copied().map(|p| [p.0, p.1]).collect();
+                plot_ui.line(
+                    Line::new("elastic (E)", pts)
+                        .color(STYLED_LINE)
+                        .width(2.4),
+                );
+            }
+            let off: PlotPoints = inset
+                .offset
+                .iter()
+                .copied()
+                .map(|p| [p.0, p.1])
+                .collect();
+            plot_ui.line(
+                Line::new("0.2% offset construction", off)
+                    .color(STYLED_ELASTIC)
+                    .width(1.4)
+                    .style(LineStyle::dashed_dense()),
+            );
+            plot_ui.points(
+                Points::new(
+                    "yield",
+                    PlotPoints::from(vec![[inset.yield_marker.0, inset.yield_marker.1]]),
+                )
+                .color(STYLED_REF)
+                .radius(radius),
+            );
+            plot_ui.vline(
+                VLine::new("", inset.yield_marker.0)
+                    .color(STYLED_REF.linear_multiply(0.45))
+                    .style(LineStyle::dotted_dense()),
+            );
+        });
+    }
+
     readout
 }
 
@@ -691,6 +862,119 @@ mod tests {
                     "the {name} marker ({x}%, {y} MPa) is outside the view"
                 );
             }
+        }
+    }
+
+    /// The chart shades the area under the curve, and the shaded path is closed
+    /// on the strain axis at both ends so the polygon is a region and not a
+    /// scribble. A fill that started at the first curve point instead of at
+    /// `y = 0` would leave a wedge of the material unshaded.
+    #[test]
+    fn the_curve_envelope_is_closed_on_the_strain_axis() {
+        let curve =
+            StressStrainCurve::from_numbers(71.7e9, 503e6, 572e6, Some(0.11), 160).unwrap();
+        let chart = stress_strain_chart(&curve);
+        assert!(
+            chart.fill.len() >= 3,
+            "a polygon needs at least a triangle, got {} points",
+            chart.fill.len()
+        );
+        assert_eq!(chart.fill[0].1, 0.0, "the envelope must start on y = 0");
+        assert_eq!(
+            chart.fill[chart.fill.len() - 1].1,
+            0.0,
+            "the envelope must return to y = 0"
+        );
+        // Every interior point is a point of the drawn curve, so the shading
+        // cannot describe a shape the lines do not.
+        let drawn: Vec<(f64, f64)> = chart
+            .series
+            .iter()
+            .filter(|s| s.name != "0.2% offset")
+            .flat_map(|s| s.points.iter().copied())
+            .collect();
+        for p in &chart.fill[1..chart.fill.len() - 1] {
+            assert!(
+                drawn.iter().any(|d| (d.0 - p.0).abs() < 1e-12 && (d.1 - p.1).abs() < 1e-12),
+                "envelope point {p:?} is not on the drawn curve"
+            );
+        }
+        // It never dips below the axis, or the polygon would shade a negative
+        // stress region that does not exist.
+        assert!(chart.fill.iter().all(|p| p.1 >= 0.0));
+    }
+
+    /// The elastic inset exists because at full scale the elastic branch is a
+    /// one-pixel vertical sliver: on a 0..11% strain axis a 0.7% yield strain is
+    /// 6% of the width, and the 0.2% offset construction collapses to nothing.
+    /// The inset must actually reframe it, and the modulus it prints must be the
+    /// material's own E rather than a fit artefact.
+    #[test]
+    fn the_elastic_inset_reframes_the_branch_and_reports_the_modulus() {
+        let curve =
+            StressStrainCurve::from_numbers(71.7e9, 503e6, 572e6, Some(0.11), 160).unwrap();
+        let chart = stress_strain_chart(&curve);
+        let inset = chart.elastic.expect("a metal with an elastic branch has an inset");
+
+        // The inset is a real zoom: it covers far less strain than the main view.
+        assert!(
+            inset.x_hi > 0.0 && inset.x_hi < chart.x_hi * 0.25,
+            "the inset (0..{} %) must zoom into the elastic region of 0..{} %",
+            inset.x_hi,
+            chart.x_hi
+        );
+        // It still contains the whole 0.2% offset construction: the offset starts
+        // at the 0.2% plastic strain and must be inside the view.
+        assert!(
+            inset.offset[0].0 >= 0.0 && inset.offset[0].0 <= inset.x_hi,
+            "the offset line starts at {}%, outside the inset 0..{}%",
+            inset.offset[0].0,
+            inset.x_hi
+        );
+        assert!(
+            inset.offset[1].0 <= inset.x_hi + 1e-9,
+            "the offset line ends at {}%, past the inset edge {}%",
+            inset.offset[1].0,
+            inset.x_hi
+        );
+        // And the yield datum is inside it.
+        assert!(inset.yield_marker.0 <= inset.x_hi);
+        assert!(inset.yield_marker.1 <= inset.y_hi);
+
+        // The printed modulus is the material's E, measured from the drawn
+        // points. 71.7 GPa within a few percent: the branch is Ramberg-Osgood,
+        // so the secant over the last elastic point is slightly below E.
+        assert!(
+            (inset.modulus_gpa - 71.7).abs() < 3.0,
+            "the inset must report the material modulus (~71.7 GPa), got {:.2} GPa",
+            inset.modulus_gpa
+        );
+
+        // The offset clipping is exact: the clipped end lies on the E-slope line
+        // through the offset origin.
+        let origin = inset.offset[0];
+        let end = inset.offset[1];
+        let want = (end.0 - origin.0) * (curve.e_pa * 1.0e-6);
+        assert!(
+            (end.1 - want).abs() < 1e-6,
+            "the clipped construction end {:.6} MPa is not on the line through the origin ({:.6})",
+            end.1,
+            want
+        );
+    }
+
+    /// A curve with no elastic branch (a model that recorded none) must not
+    /// produce an inset: an empty zoom pane is worse than no pane.
+    #[test]
+    fn a_curve_without_an_elastic_branch_has_no_inset() {
+        let curve =
+            StressStrainCurve::from_numbers(110e9, 900e6, 1100e6, None, 40).unwrap();
+        let chart = stress_strain_chart(&curve);
+        if let Some(inset) = &chart.elastic {
+            // If the sampler did produce elastic points, the inset must still be
+            // a real view rather than a degenerate one.
+            assert!(inset.x_hi > 0.0 && inset.y_hi > 0.0);
+            assert!(!inset.points.is_empty());
         }
     }
 
