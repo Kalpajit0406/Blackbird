@@ -96,6 +96,13 @@ pub fn solve_mates_and_check_interference(
 
 /// Computes sheet-metal flat-pattern developed length using standard K-factor bend allowance:
 /// `L_flat = leg1 + leg2 + (pi * angle_deg / 180) * (inner_radius + k_factor * thickness)`.
+///
+/// Every input is checked instead of adjusted. The old version silently
+/// clamped the K-factor into `0.0..1.0`, so a K of `2.5` was scored as `1.0`
+/// and returned a normal-looking flat length, and the callers clamped the bend
+/// angle into `1..179` deg, so `--bend-angle 400` produced the number for a
+/// 179 deg bend. A negative radius, a zero thickness or a negative leg had no
+/// check at all: each one quietly changed the developed length.
 pub fn sheet_metal_flat_length(
     leg1_m: f64,
     leg2_m: f64,
@@ -103,10 +110,70 @@ pub fn sheet_metal_flat_length(
     thickness_m: f64,
     bend_angle_deg: f64,
     k_factor: f64,
-) -> f64 {
+) -> Result<f64, crate::CadError> {
+    // `range` is the human form of the allowed band; the numeric test keeps
+    // the comparison honest without printing an `f64::MIN_POSITIVE` literal.
+    let check = |name: &str,
+                 v: f64,
+                 range: &str,
+                 ok: &dyn Fn(f64) -> bool,
+                 why: &str|
+     -> Result<(), crate::CadError> {
+        if !v.is_finite() || !ok(v) {
+            return Err(crate::CadError::InvalidBody(format!(
+                "{name} must be finite and {range} ({why}); got {v}"
+            )));
+        }
+        Ok(())
+    };
+    check(
+        "leg1_m",
+        leg1_m,
+        ">= 0 m",
+        &|v| v >= 0.0,
+        "a leg cannot be negative",
+    )?;
+    check(
+        "leg2_m",
+        leg2_m,
+        ">= 0 m",
+        &|v| v >= 0.0,
+        "a leg cannot be negative",
+    )?;
+    check(
+        "inner_radius_m",
+        inner_radius_m,
+        ">= 0 m",
+        &|v| v >= 0.0,
+        "a bend radius cannot be negative",
+    )?;
+    check(
+        "thickness_m",
+        thickness_m,
+        "> 0 m",
+        &|v| v > 0.0,
+        "sheet with no thickness has no neutral axis",
+    )?;
+    // A single bend is 0 < angle <= 180 deg. Past 180 the two legs overlap and
+    // the K-factor formula no longer describes the developed length, so a hem
+    // needs its own model rather than a larger number here.
+    check(
+        "bend_angle_deg",
+        bend_angle_deg,
+        "in (0, 180] deg",
+        &|v| v > 0.0 && v <= 180.0,
+        "one bend spans up to 180 deg; a hem past that is a different forming operation",
+    )?;
+    check(
+        "k_factor",
+        k_factor,
+        "in [0, 1]",
+        &|v| (0.0..=1.0).contains(&v),
+        "the neutral axis lies between the inside (0) and the mid-surface (0.5), never outside the sheet",
+    )?;
     let ba = (std::f64::consts::PI * bend_angle_deg / 180.0)
-        * (inner_radius_m + k_factor.clamp(0.0, 1.0) * thickness_m);
-    leg1_m + leg2_m + ba
+        * (inner_radius_m + k_factor * thickness_m);
+    Ok(leg1_m + leg2_m + ba)
 }
 
 /// Horizontal gap (metres) between the front view and the top view on the drawing sheet.
@@ -201,12 +268,53 @@ mod tests {
         assert_eq!(ov_hit.len(), 1);
         assert!((ov_hit[0].overlap_volume_m3 - 0.0005).abs() < 1e-6);
 
-        let flat = sheet_metal_flat_length(0.05, 0.05, 0.004, 0.002, 90.0, 0.4);
+        let flat = sheet_metal_flat_length(0.05, 0.05, 0.004, 0.002, 90.0, 0.4)
+            .expect("a legal single bend");
         assert!((flat - (0.1 + 0.5 * std::f64::consts::PI * 0.0048)).abs() < 1e-9);
 
         let svg = project_orthographic_svg(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[[0, 1, 2]], "rib");
         assert!(svg.contains("<svg") && svg.contains("<line"));
         assert!(svg.contains("#0f172a"), "top view must be drawn");
+    }
+
+    #[test]
+    fn sheet_metal_every_input_is_checked_instead_of_clamped() {
+        // The K-factor used to be clamped into 0..1, so a K of 2.5 silently
+        // became 1.0 and the flat length looked normal.
+        let err = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 90.0, 2.5)
+            .expect_err("a K-factor outside the sheet is not a bend");
+        assert!(err.to_string().contains("k_factor"), "{err}");
+
+        // A hem past 180 deg is a different forming operation, not a bigger
+        // number, and the callers used to clamp 400 deg to 179 deg.
+        let err = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 400.0, 0.4)
+            .expect_err("400 deg is not one bend");
+        assert!(err.to_string().contains("bend_angle_deg"), "{err}");
+
+        // Zero thickness has no neutral axis; a zero-length bend is not a bend.
+        let err = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.0, 90.0, 0.4)
+            .expect_err("zero thickness");
+        assert!(err.to_string().contains("thickness_m"), "{err}");
+        let err = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 0.0, 0.4)
+            .expect_err("zero angle");
+        assert!(err.to_string().contains("bend_angle_deg"), "{err}");
+        let err = sheet_metal_flat_length(-0.1, 0.1, 0.004, 0.002, 90.0, 0.4)
+            .expect_err("negative leg");
+        assert!(err.to_string().contains("leg1_m"), "{err}");
+        let err = sheet_metal_flat_length(0.1, 0.1, -0.004, 0.002, 90.0, 0.4)
+            .expect_err("negative radius");
+        assert!(err.to_string().contains("inner_radius_m"), "{err}");
+
+        // The formula itself is unchanged where the inputs are legal: the bend
+        // allowance of a 90 deg bend at r=4 mm, t=2 mm, K=0.4 is 7.854 mm.
+        let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 90.0, 0.4)
+            .expect("legal bend");
+        assert!((flat - 0.207_539_822_4).abs() < 1e-9, "{flat}");
+        // A straight run (no angle) is not asked for, but 180 deg is: a full
+        // fold doubles the allowance, so the length must grow with the angle.
+        let half = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 90.0, 0.4).expect("90");
+        let full = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 180.0, 0.4).expect("180");
+        assert!(full > half && (full - 0.2 - 2.0 * (half - 0.2)).abs() < 1e-9);
     }
 
     #[test]
