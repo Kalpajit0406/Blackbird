@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 pub type AppearanceLookup<'a> = dyn Fn(&str) -> Option<([f32; 3], f64)> + 'a;
 use std::path::Path;
 
-use crate::{EndCap, RawMesh, ValidatedMesh, loft, validate_generated};
+use crate::{CadError, EndCap, RawMesh, ValidatedMesh, loft, validate_generated};
 
 /// One part of a vehicle: a validated mesh plus its material label.
 #[derive(Debug, Clone)]
@@ -323,13 +323,11 @@ fn append_raw(all_v: &mut Vec<[f64; 3]>, all_t: &mut Vec<[usize; 3]>, raw: RawMe
 /// One rotor blade in local coords: span +X, thickness Z, chord Y.
 fn blade_local(params: &RotorParams, clockwise: bool) -> RawMesh {
     let mut stations: Vec<[f64; 6]> = Vec::with_capacity(params.radial_points);
-    let mut last_chord = params.chord_m;
     for i in 0..params.radial_points {
         let s = i as f64 / (params.radial_points - 1) as f64;
         let r = params.hub_radius_m + s * (params.radius_m - params.hub_radius_m);
         // Chord tapers to 45% at the tip.
         let chord = params.chord_m * (1.0 - 0.55 * s);
-        last_chord = chord;
         // Thickness ratio tapers from 0.12 at root to 0.06 at tip.
         let tr = 0.12 - 0.06 * s;
         // Pitch twist: full pitch at root, 45% at tip.
@@ -339,7 +337,6 @@ fn blade_local(params: &RotorParams, clockwise: bool) -> RawMesh {
         // along Y; rotate below.
         stations.push([r, chord, 1.0, tr, tw_signed, 0.0]);
     }
-    let _ = last_chord;
     let sec = Section {
         chord: params.chord_m,
         thickness_ratio: 0.12,
@@ -387,9 +384,14 @@ fn hub_and_spinner(hub_r: f64, half_len: f64) -> RawMesh {
         (0.06 * hub_r, half_len),
         (0.02 * hub_r, half_len),
     ];
+    // No radius floor: the smallest profile radius is `0.02 * hub_r`, and
+    // `build_rotor_blades_dir` already refuses a non-positive or non-finite
+    // `hub_radius_m` through `need_pos`, so every ring radius here is positive
+    // by construction. The old `r.max(1e-6)` would have silently drawn a 1 um
+    // hub for a caller that passed a degenerate radius.
     let rings: Vec<Vec<[f64; 3]>> = profile
         .iter()
-        .map(|&(r, z)| cylinder_ring(r.max(1e-6), z, n))
+        .map(|&(r, z)| cylinder_ring(r, z, n))
         .collect();
     loft(&rings, EndCap::Fan, EndCap::Fan)
 }
@@ -601,6 +603,15 @@ fn build_strut(length: f64, radius: f64, axis: usize) -> Result<ValidatedMesh, c
 // a small tail radius. Built as rings along X, loft with apex caps.
 // ------------------------------------------------------------------
 
+/// The first ogive ring sits at the nose, where the formula gives radius 0.
+/// A loft ring of radius 0 is a degenerate ring (every point on the axis), so
+/// the nose ring is drawn at this fraction of the body radius and the apex cap
+/// closes the remaining 5.9 cm of a 1 m nose behind it. 1.5 % is a display
+/// profile choice: the rounded nose in the reference aircraft reads as blunt,
+/// and the ring is 0.06 L behind the tip either way. This is a named constant
+/// rather than an inline `max` because it changes the drawn shape.
+const FUSELAGE_NOSE_RING_FRACTION: f64 = 0.015;
+
 fn fuselage_with_ogive(length: f64, max_r: f64, stations: usize, radial: usize) -> RawMesh {
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(stations + 2);
     // The body occupies exactly x in [0, length]: the nose apex is at x = 0,
@@ -613,16 +624,17 @@ fn fuselage_with_ogive(length: f64, max_r: f64, stations: usize, radial: usize) 
     for i in 0..stations {
         let u = i as f64 / (stations - 1) as f64;
         let r = if u < 0.18 {
-            // Ogive: sqrt blend, zero slope at u=0.18 join.
+            // Ogive: sqrt blend, zero slope at u=0.18 join. `v in [0, 1]` makes
+            // `1 - (1-v)^2` exactly non-negative, so no clamp is needed.
             let v = u / 0.18;
-            max_r * (1.0 - (1.0 - v) * (1.0 - v)).max(0.0).sqrt()
+            max_r * (1.0 - (1.0 - v) * (1.0 - v)).sqrt()
         } else if u > 0.55 {
             let v = (u - 0.55) / 0.45;
             max_r * (1.0 - 0.80 * v * v * (3.0 - 2.0 * v))
         } else {
             max_r
         };
-        let rr = r.max(0.015 * max_r);
+        let rr = r.max(FUSELAGE_NOSE_RING_FRACTION * max_r);
         let x = x_lo + u * (x_hi - x_lo);
         let mut ring = Vec::with_capacity(radial);
         for j in 0..radial {
@@ -652,8 +664,12 @@ fn canopy_raw(length: f64, width: f64, height: f64) -> RawMesh {
     for i in 0..nx {
         let u = i as f64 / (nx - 1) as f64;
         let x = u * length;
-        let w = width * (1.0 - (u - 0.35).powi(2) / 0.45).max(0.02).sqrt();
-        let h = height * (1.0 - (u - 0.35).powi(2) / 0.5).max(0.02).sqrt();
+        // An ellipse along X. `u in [0, 1]` gives `(u - 0.35)^2 <= 0.4225`, so
+        // the width term never drops below 0.061 and the height term below
+        // 0.155: the old `.max(0.02)` was unreachable and only hid a future
+        // change of the profile. No floor is needed.
+        let w = width * (1.0 - (u - 0.35).powi(2) / 0.45).sqrt();
+        let h = height * (1.0 - (u - 0.35).powi(2) / 0.5).sqrt();
         let mut ring: Vec<[f64; 3]> = Vec::with_capacity(ntheta + 1);
         for j in 0..ntheta {
             let t = std::f64::consts::PI * j as f64 / ntheta as f64;
@@ -1241,7 +1257,19 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     } else {
         0.62 * l
     };
-    let tail_le_x = (wing_qc_x + tail_arm - 0.25 * params.tail_chord_m).max(0.0);
+    // A tail plane whose leading edge computes onto the nose is not a tail: the
+    // arm, the wing position and the tail chord disagree. It used to be
+    // `.max(0.0)`-ed onto the nose, which produced a closed, valid-looking
+    // aeroplane with a tailplane inside the cockpit.
+    let tail_le_raw = wing_qc_x + tail_arm - 0.25 * params.tail_chord_m;
+    if !tail_le_raw.is_finite() || tail_le_raw <= 0.0 {
+        return Err(CadError::InvalidBody(format!(
+            "airplane tail plane lands at x = {tail_le_raw:.4} m (wing quarter chord \
+             {wing_qc_x:.4} m + tail arm {tail_arm:.4} m - quarter tail chord): the tail would \
+             be at or ahead of the nose. Increase tail_arm_m or move the wing forward"
+        )));
+    }
+    let tail_le_x = tail_le_raw;
     let tail_z = 0.30 * r;
 
     // Horizontal tailplane (two mirrored panels) + elevator.
@@ -1829,14 +1857,33 @@ pub fn expected_bbox(
     kind: &str,
     params_json: &serde_json::Value,
 ) -> Result<Option<[[f64; 3]; 2]>, crate::CadError> {
-    let g = |k: &str| -> Option<f64> { params_json.get(k).and_then(|v| v.as_f64()) };
-    let require = |k: &str| -> Result<f64, crate::CadError> {
-        g(k).ok_or_else(|| {
-            crate::CadError::InvalidBody(format!(
+    // A key that is *present* but not a number is a broken parameter block,
+    // not a missing value. `g(k).unwrap_or(default)` on the two optional keys
+    // treated `"tail_arm_m": "1.2"` as absent and checked the envelope against
+    // the default arm, so a JSON typo silently changed the geometry being
+    // checked. Same fault as the old MCP argument reader.
+    let number = |k: &str| -> Result<f64, crate::CadError> {
+        match params_json.get(k) {
+            Some(v) => v.as_f64().ok_or_else(|| {
+                crate::CadError::InvalidBody(format!(
+                    "the analytic envelope for a '{kind}' reads '{k}' as a number and the \
+                     parameter block carries {v}; pass the same parameters the builder used"
+                ))
+            }),
+            None => Err(crate::CadError::InvalidBody(format!(
                 "the analytic envelope for a '{kind}' needs the number '{k}' and the parameter \
                  block does not carry it; pass the same parameters the builder used"
-            ))
-        })
+            ))),
+        }
+    };
+    let require = number;
+    // Absent means "take the builder's default"; present-but-wrong-type is an
+    // error. A JSON `null` counts as absent.
+    let optional = |k: &str, default: f64| -> Result<f64, crate::CadError> {
+        match params_json.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(_) => number(k),
+        }
     };
     match kind {
         "drone" => {
@@ -1872,11 +1919,19 @@ pub fn expected_bbox(
             // envelope cannot drift from the geometry when a partial parameter
             // file leaves them out (`hinge_gap_m` defaults to 1 cm, not 0).
             let defaults = AirplaneParams::default();
-            let tail_arm = g("tail_arm_m").unwrap_or(defaults.tail_arm_m);
+            let tail_arm = optional("tail_arm_m", defaults.tail_arm_m)?;
             let wing_x = 0.35 * l;
             let wing_arm = if tail_arm > 0.0 { tail_arm } else { 0.62 * l };
-            let tail_le_x = (wing_x + 0.25 * root_c + wing_arm - 0.25 * tail_c).max(0.0);
-            let gap = g("hinge_gap_m").unwrap_or(defaults.hinge_gap_m);
+            // Same rule as the builder, so the envelope check cannot accept a
+            // geometry the builder refuses.
+            let tail_le_x = wing_x + 0.25 * root_c + wing_arm - 0.25 * tail_c;
+            if !tail_le_x.is_finite() || tail_le_x <= 0.0 {
+                return Err(CadError::InvalidBody(format!(
+                    "incomplete or inconsistent airplane parameters: the tail plane lands at \
+                     x = {tail_le_x:.4} m, at or ahead of the nose"
+                )));
+            }
+            let gap = optional("hinge_gap_m", defaults.hinge_gap_m)?;
             // A control surface's trailing edge sits one hinge gap behind its
             // own section's trailing edge.
             let x_max = l
@@ -1966,6 +2021,16 @@ mod tests {
         assert!(msg.contains("drone"), "{msg}");
         assert!(msg.contains("body_length_m") || msg.contains("arm_span_m"), "{msg}");
 
+        // A key present with the wrong JSON type is a broken block, not a
+        // missing optional value: it must not fall back to the default.
+        let mut typed = serde_json::to_value(AirplaneParams::default()).expect("params json");
+        typed["tail_arm_m"] = serde_json::json!("1.2");
+        let err = expected_bbox("airplane", &typed)
+            .expect_err("a string tail arm is not a tail arm");
+        let msg = err.to_string();
+        assert!(msg.contains("tail_arm_m"), "{msg}");
+        assert!(msg.contains("1.2"), "the message must carry the value: {msg}");
+
         // A partial block that omits only the optional key is fine, and takes
         // the builder's default (1 cm hinge gap, not 0).
         let mut plane = serde_json::to_value(AirplaneParams::default()).expect("params json");
@@ -1990,6 +2055,36 @@ mod tests {
         assert!(expected_bbox("submarine", &serde_json::json!({}))
             .expect("unknown kind is allowed")
             .is_none());
+    }
+
+    /// A tail plane that computes onto the nose used to be `.max(0.0)`-ed into
+    /// existence: the merged body was closed and validated, so the only sign of
+    /// the bad arm was a tailplane sitting inside the cockpit.
+    #[test]
+    fn a_tail_plane_that_lands_on_the_nose_is_refused() {
+        // A tail chord that overruns the fuselage puts the tail leading edge
+        // ahead of the nose. The old `.max(0.0)` moved it onto the nose and the
+        // merged body still validated, so the only symptom was a tailplane
+        // inside the cockpit.
+        // wing quarter chord = 0.35*7 + 0.25*1.6 = 2.85 m, auto tail arm =
+        // 0.62*7 = 4.34 m, so the tail leading edge is
+        // 2.85 + 4.34 - 0.25*tail_chord. A 40 m chord puts it at -2.81 m.
+        let params = AirplaneParams {
+            tail_chord_m: 40.0,
+            ..AirplaneParams::default()
+        };
+        let err = build_airplane(&params).expect_err("a 40 m tail chord on a 7 m fuselage");
+        let msg = err.to_string();
+        assert!(msg.contains("tail_arm_m"), "{msg}");
+
+        // The analytic envelope must refuse the same numbers, so a scenario
+        // cannot pass the bbox check on a geometry the builder rejects.
+        let json = serde_json::to_value(&params).expect("params json");
+        let err = expected_bbox("airplane", &json).expect_err("same refusal in the envelope check");
+        assert!(err.to_string().contains("ahead of the nose"), "{err}");
+
+        // The shipped default is still a tail.
+        build_airplane(&AirplaneParams::default()).expect("default airplane must build");
     }
 
     #[test]
