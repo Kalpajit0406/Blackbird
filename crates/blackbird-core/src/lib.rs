@@ -9,6 +9,7 @@ pub mod airfoil;
 pub mod atmosphere;
 pub mod governor;
 pub mod ground;
+pub mod lattice;
 pub mod named_selection;
 pub mod preflight;
 pub mod preferences;
