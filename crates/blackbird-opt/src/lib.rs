@@ -95,6 +95,17 @@ pub fn latin_hypercube_sample(
     Ok(out)
 }
 
+/// Objective-range floor used by the NSGA-II crowding distance, in objective
+/// units.
+///
+/// A front whose members all share the same value of objective `m` has no range
+/// to normalise by, and the interior contribution would be `0 / 0`. Dividing by
+/// this floor makes that contribution exactly zero, which is the correct reading
+/// -- the front is not spread in that objective -- while the two endpoints keep
+/// `crowding = infinity` as NSGA-II specifies. A *numerical* guard for a
+/// degenerate normalisation, not a tolerance on any objective's value.
+const CROWDING_ZERO_SPAN: f64 = 1.0e-12;
+
 /// Multiquadric Radial Basis Function (RBF) Response Surface Model:
 /// `f(x) = sum_i w_i * sqrt(|x - c_i|^2 + c^2)`.
 #[derive(Debug, Clone)]
@@ -409,7 +420,7 @@ fn assign_fronts_and_crowding(pop: &mut [Individual]) {
             pop[sorted[0]].crowding = f64::INFINITY;
             pop[*sorted.last().unwrap()].crowding = f64::INFINITY;
             let span = (pop[*sorted.last().unwrap()].objectives[m] - pop[sorted[0]].objectives[m])
-                .max(1e-12);
+                .max(CROWDING_ZERO_SPAN);
             for w in 1..(sorted.len() - 1) {
                 if pop[sorted[w]].crowding.is_finite() {
                     pop[sorted[w]].crowding +=
