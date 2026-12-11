@@ -2943,10 +2943,12 @@ before the solve.
 
 | crate | result |
 |---|---|
-| `blackbird-core` | 142 passed, 0 failed |
+| `blackbird-core` | 143 passed, 0 failed (+2 no-silent-floors) |
 | `blackbird-circuit` | 28 passed, 0 failed |
-| `blackbird-solvers` | 130 passed, 0 failed, 3 ignored |
-| `blackbird-ui` | 111 passed, 0 failed (+16 integration) |
+| `blackbird-solvers` | 142 passed, 0 failed, 3 ignored |
+| `blackbird-live` | 29 passed, 0 failed |
+| `blackbird-cli` | 7 passed, 0 failed |
+| `blackbird-ui` | 113 passed, 0 failed (+16 integration) |
 | `blackbird-daemon` | 9 passed, 0 failed (+2 integration) |
 | `blackbird-gpu` | 51 passed, 0 failed, 3 ignored |
 
@@ -2995,19 +2997,23 @@ written instead of widened.
 | 4 no-silent-floors lint | tree passes; injected floor fails with file:line | 14 real divisor guards found and annotated `// floor:`; injected `x.max(1e-6)` reported at its line | pass (14 sites) |
 | 5 trim | NACA 0012 within 1% of closed-form slope; VLM trim within 0.1% | trim alpha 6.639479 deg carries cl 0.500000 in 28 steps, residual 4.65e-10; trim reproduces the lattice slope to 5.6e-16; lattice slope 4.324451 vs closed form 4.712389 = **8.23% low**; refinement (n_chord 16, n_span 40) moves it to 4.282658, further away | **miss** (1% band); cause measured: downwash/Trefftz model, not mesh |
 | 6 stability derivatives | dCL/da within 1% of lattice slope, dCm/da < 0, step 0 refused | dCL/da 4.313863 /rad vs one-sided 4.324232 (0.24%); dCm/da -1.035446 /rad; `step_deg` 0 refused by name; dCL/dq reported absent (no q term) | pass |
-| 7 propwash on sweep | 0 deg bit-identical; 20 deg changes CDi and slope | not done | **not done** |
+| 7 propwash on sweep | 0 deg bit-identical; 20 deg changes CDi and slope | shaft 0 deg: cl 0.314227610 / cdi 0.004495779, both bit-identical to `solve_vlm_wing`; shaft 20 deg: cl 0.749126, cdi 0.037579, slope 4.395372 vs clean 4.490922 (immersed 37.5% of the span, station incidence up to 18.72 deg on the axis). The station slice carries incidence only: the jet's dynamic-pressure rise is not a lattice input | pass |
 | 8 BEMT J map | J=0 equals hover; peak eta in band; negative J refused | J=0 T 670.895686883 N / P 17804.806873322 W, bit-identical to the hover solve at V=0; peak eta 0.8083 at J = 0.70; negative J refused naming the field; closure has a convergence hole at J = 0.40 (J = 0.35 and 0.45 converge) which the map now reports with its J | pass, with a measured hole at J = 0.40 |
 | 9 acoustic arc | 1/r^2 fall, null at 90 deg, directivity within 2% | p_rms ratio 2.000000 between r = 5 m and 10 m; 90 deg point 2.518e-17 Pa; every other angle matches cos(theta) within 2% | pass |
-| 10 Theodorsen flutter | classical boundary within 10% | not done | **not done** |
+| 10 Theodorsen flutter | classical boundary within 10% | quasi-steady 2*pi lift replaced by Theodorsen, carried in the time domain by two Wagner deficiency states (0.165/0.0455, 0.335/0.3) with an exact step per dt. Held-section steady limit: lift 28.863383 N vs 2*pi*alpha 28.863383 N, rel 2.462e-16. Boundary (zero crossing of measured growth, bisected 24 times): Theodorsen **33.776 m/s**, quasi-steady 18.413 m/s, analytic divergence 71.713 m/s. 0.8x of the boundary decays monotonically over 6 windows: peak 3.013e-3 -> 2.550e-4 m | **partial**: implementation and the decay/limit gates pass; the plan's 'classical boundary within 10%' was **not** checked against a published Theodorsen table this pass, so that comparison is recorded as a miss, not claimed. The measured boundary sits between the quasi-steady value and divergence (ratio 0.47) |
 | 11 log axes | ticks at 1, 10, 100; S-N slope -1/b | not done | **not done** |
 | 12 VTK file | reader parses header, cell count, extrema | not done | **not done** |
 | 13 ESRI ASCII grid | 3x3 round trip; nodata and bad cell size refused | not done | **not done** |
 | 14 materials temperature | stated shift applies, absent keeps bits, over-limit refused | not done | **not done** |
 | 15 verify grid studies | three sizes and an order; a flat sequence fails | not done | **not done** |
 | 16 verify_schema_version | field exists and is pinned | `verify_schema_version` = `1.0.0` in the report; the test compares the constant with this document and fails if either side changes alone | pass |
-| 17 transition onset | free transition moves the bucket, tripped case bit-identical | not done | **not done** |
-| 18 checkpoint/restart | 50+50 equals 100 within 1e-12 | not done | **not done** |
+| 17 transition onset | free transition moves the bucket, tripped case bit-identical | `Panel2dConfig` gained `trip_x_upper` / `trip_x_lower`. Free at Re 6e5, alpha 1 deg: x_tr upper 0.5814, lower 0.7211, cd 0.006523. Tripping each surface at its own measured onset reproduces cd, cl and x_tr **bit for bit** (a single shared trip value does not: the lower surface moves, measured). A 5% trip: cd 0.010835 (+43.1 counts at the bucket bottom, free 0.006416), drag minimum 0.010803 vs 0.006416. Both onset stations are in the panel block next to cl/cd | pass (two trips, because one value for both surfaces is not the same flow) |
+| 18 checkpoint/restart | 50+50 equals 100 within 1e-12 | `LbmCheckpoint` carries the D3Q19 populations, flags, omega, body force, step index and the two measured extremes; JSON round-trip. 50 steps + checkpoint + 50 steps vs 100 steps in one go: worst field difference **0.000e0** on rho, ux, uy, uz; 262,660-byte JSON. A truncated checkpoint is refused naming the counts (12767 populations for 672 cells, 12768 needed); a foreign schema is refused | pass (bit-identical) |
 | 19 probe fields | x/c and class on a known plane; miss returns None | not done | **not done** |
 | 20 screenshot size + legend | 320x200, non-uniform, legend text present | not done | **not done** |
 
 Pinned: `verify_schema_version 1.0.0`.
+
+All numbers above were printed by `cargo test --locked --release` (and the
+`--nocapture` runs named in each row) under `CARGO_TARGET_DIR=C:b-target`.
+Items 11-15, 19 and 20 are still not started and stay marked not done.
