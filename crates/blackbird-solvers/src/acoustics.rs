@@ -27,6 +27,17 @@ use thiserror::Error;
 /// caller received a list that started at the third.
 pub const MODE_EIGENVALUE_RELATIVE_FLOOR: f64 = 1.0e-10;
 
+/// Smallest pressure the level is evaluated at, pascals.
+///
+/// `20 log10(0 / p_ref)` is `-inf`, and `serde_json` cannot carry a non-finite
+/// float at all, so a history with no pressure fluctuation would either panic on
+/// serialisation or have to be reported as a finite level it does not have. The
+/// double-precision minimum positive normal is used as the evaluation point and
+/// `FwhResult::has_loading_noise` is `false`, so a reader is told there was no
+/// signal instead of being given a number that looks like one. This is a
+/// *numerical evaluation floor*, not a model of silence.
+const OASPL_P_RMS_FLOOR_PA: f64 = f64::MIN_POSITIVE;
+
 #[derive(Debug, Error)]
 pub enum AcousticsError {
     #[error("duct length must be positive and finite, got {0} m")]
@@ -111,14 +122,17 @@ pub fn solve_fwh_compact_dipole(
         p_hist.push(coeff * df_dt);
     }
 
-    let mean_sq = p_hist.iter().map(|p| p * p).sum::<f64>() / (p_hist.len().max(1) as f64);
+    // The history is known non-empty: an empty one was refused above, so the
+    // divisor needs no `max(1)`.
+    debug_assert!(!p_hist.is_empty());
+    let mean_sq = p_hist.iter().map(|p| p * p).sum::<f64>() / (p_hist.len() as f64);
     let p_rms_pa = mean_sq.sqrt();
     let p_ref = 20.0e-6_f64;
     let has_loading_noise = p_rms_pa > 0.0 && p_rms_pa.is_finite();
     // No special case for a quiet history: log10 reports the real (very
     // negative) level, and `has_loading_noise` says there was no signal. The
     // old `0.0` branch claimed the threshold of hearing for silence.
-    let oaspl_db = 20.0 * (p_rms_pa.max(f64::MIN_POSITIVE) / p_ref).log10();
+    let oaspl_db = 20.0 * (p_rms_pa.max(OASPL_P_RMS_FLOOR_PA) / p_ref).log10();
 
     Ok(FwhResult {
         observer_distance_m: r,
