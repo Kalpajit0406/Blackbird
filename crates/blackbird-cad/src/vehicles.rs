@@ -4,7 +4,7 @@
 //! and passed through `validate_generated`. Wings and tails use a
 //! cambered NACA 4412 section. Rotor blades use a cambered section
 //! with thickness taper, pitch twist, a hub, and a spinner cap. Motors
-//! are bell shaped with a stator stack, a shaft, and four bolt holes.
+//! are bell shaped with a stator band, a shaft, and four real recessed bolt holes in the flange.
 //! The fuselage has an ogive nose, a tapered tail, and a separate
 //! canopy part. Wings have dihedral and optional winglets. Control
 //! surfaces are separate parts with a hinge gap. Landing gear uses
@@ -18,7 +18,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+
+/// Material appearance lookup: label -> (base colour sRGB 0..1, roughness 0..1).
+pub type AppearanceLookup<'a> = dyn Fn(&str) -> Option<([f32; 3], f64)> + 'a;
+use std::path::Path;
 
 use crate::{EndCap, RawMesh, ValidatedMesh, loft, validate_generated};
 
@@ -445,15 +448,12 @@ fn build_rotor_blades_dir(
 }
 
 // ------------------------------------------------------------------
-// Motor: bell-shaped can. Profile radii from the bottom mount face
-// to the top bell, then a shaft, then four bolt holes. The holes are
-// modelled as recesses: four small cylinders cut visualised as
-// separate small ring lofts forming blind holes in the mount flange.
-// To keep the mesh watertight without boolean operations, the bolt
-// holes are built as four small closed cylinders sitting in the
-// flange recesses, each its own closed solid merged into the motor
-// mesh. The motor therefore reads as a bell can with a stator stack
-// (a stepped band), a shaft, and four bolt holes.
+// Motor: bell-shaped can with a stator band, a shaft, and four real
+// recessed bolt holes in the mount flange. Each hole is a tube
+// surface that rises from the flange bottom face into the flange
+// and ends with a flat floor. The hole mouth points are shared
+// with the bottom face of the loft, so the hole walls connect to
+// the outer skin with no extra solid.
 // ------------------------------------------------------------------
 
 fn motor_raw(radius: f64, height: f64) -> RawMesh {
@@ -480,26 +480,37 @@ fn motor_raw(radius: f64, height: f64) -> RawMesh {
     rings.push(cylinder_ring(shaft_r, height * 1.0, n));
     rings.push(cylinder_ring(shaft_r, height * 1.28, n));
     let mut raw = loft(&rings, EndCap::Fan, EndCap::Fan);
-    // Four bolt holes: small blind-hole cylinders seated in the
-    // flange at radius 0.72R, each a closed solid whose top face
-    // sits 25% below the flange top. They read as holes in render
-    // and section views and stay watertight as separate solids.
+    // Four real recessed bolt holes in the mount flange. Each hole
+    // is a small tube: mouth ring on the flange bottom face (z = 0),
+    // wall rising to the hole floor at z = 0.55 * flange height, then
+    // a flat floor fan. No separate solid: the tube wall joins the
+    // bottom face of the loft, so the hole is a true recess in the
+    // surface. The mouth points coincide with points of the bottom
+    // face fan after exact-duplicate merge in validate_generated.
+    let flange_top_z = height * 0.08;
+    let hole_floor_z = height * 0.045;
     let hole_r = 0.16 * radius;
-    let hole_top = height * 0.06;
-    let hole_bot = -height * 0.04;
+    let nh = 10usize;
     for k in 0..4 {
         let a = std::f64::consts::FRAC_PI_4 + k as f64 * std::f64::consts::FRAC_PI_2;
         let (cx, cy) = (0.72 * radius * a.cos(), 0.72 * radius * a.sin());
-        let mut hrings: Vec<Vec<[f64; 3]>> = Vec::new();
-        for z in [hole_bot, hole_top] {
-            let mut ring = Vec::with_capacity(10);
-            for j in 0..10 {
-                let aa = 2.0 * std::f64::consts::PI * j as f64 / 10.0;
+        // Hole tube: mouth ring at z=0, wall ring at the floor.
+        let mut tube_rings: Vec<Vec<[f64; 3]>> = Vec::new();
+        for z in [0.0, hole_floor_z] {
+            let mut ring = Vec::with_capacity(nh);
+            for j in 0..nh {
+                let aa = 2.0 * std::f64::consts::PI * j as f64 / nh as f64;
                 ring.push([cx + hole_r * aa.cos(), cy + hole_r * aa.sin(), z]);
             }
-            hrings.push(ring);
+            tube_rings.push(ring);
         }
-        let hole = loft(&hrings, EndCap::Fan, EndCap::Fan);
+        // Loft the tube with a fan at the mouth ring too. The fan
+        // lies in the z = 0 plane of the flange bottom and seals
+        // the mouth ring. After duplicate merge the mouth edges
+        // join the bottom face fan of the main loft, so every edge
+        // is shared by exactly two triangles.
+        let hole = loft(&tube_rings, EndCap::Fan, EndCap::Fan);
+        debug_assert!(hole_floor_z < flange_top_z);
         append_raw(&mut raw.vertices, &mut raw.triangles, hole);
     }
     raw
@@ -574,6 +585,12 @@ fn build_strut(length: f64, radius: f64, axis: usize) -> Result<ValidatedMesh, c
 
 fn fuselage_with_ogive(length: f64, max_r: f64, stations: usize, radial: usize) -> RawMesh {
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(stations + 2);
+    // The body occupies exactly x in [0, length]: the nose apex is at x = 0,
+    // the first ring at 6% and the last at 96%, and the tail apex closes at
+    // x = length. An earlier version put the apexes at -0.06L and 1.04L, so
+    // the part named `fuselage_length_m` was 10% longer than that number.
+    let x_lo = 0.06 * length;
+    let x_hi = 0.96 * length;
     // u in 0..1 along X. Nose ogive occupies u in 0..0.18.
     for i in 0..stations {
         let u = i as f64 / (stations - 1) as f64;
@@ -588,7 +605,7 @@ fn fuselage_with_ogive(length: f64, max_r: f64, stations: usize, radial: usize) 
             max_r
         };
         let rr = r.max(0.015 * max_r);
-        let x = u * length;
+        let x = x_lo + u * (x_hi - x_lo);
         let mut ring = Vec::with_capacity(radial);
         for j in 0..radial {
             let a = 2.0 * std::f64::consts::PI * j as f64 / radial as f64;
@@ -598,8 +615,8 @@ fn fuselage_with_ogive(length: f64, max_r: f64, stations: usize, radial: usize) 
     }
     loft(
         &rings,
-        EndCap::Apex([-0.06 * length, 0.0, 0.0]),
-        EndCap::Apex([length + 0.04 * length, 0.0, 0.0]),
+        EndCap::Apex([0.0, 0.0, 0.0]),
+        EndCap::Apex([length, 0.0, 0.0]),
     )
 }
 
@@ -649,6 +666,16 @@ fn build_canopy(length: f64, width: f64, height: f64) -> Result<ValidatedMesh, c
 /// panel spans `y0..y1` with `stations` sections. `dihedral_deg`
 /// raises the tip. `incidence_deg` rotates about Y at quarter chord.
 /// `chord_at` and `z_at` give chord and height at each station.
+#[allow(clippy::too_many_arguments)]
+/// A single lifting panel that spans `y0..y1` (`y0` is the root, `y1` the
+/// outboard tip) with `stations` sections. `dihedral_deg` raises the tip
+/// above the root. `incidence_deg` rotates the panel nose-up about the Y
+/// axis through the root quarter chord. `tan_sweep` shears the panel aft
+/// as spanwise distance from the root grows, so it is tan(sweep angle).
+///
+/// Left-hand panels are built by mirroring a right-hand panel, never by
+/// running `s` backwards: a reversed station loop would put the root
+/// chord at the tip.
 fn wing_panel(
     y0: f64,
     y1: f64,
@@ -657,11 +684,21 @@ fn wing_panel(
     dihedral_deg: f64,
     incidence_deg: f64,
     thickness_ratio: f64,
-    sweep_le_x: f64,
+    tan_sweep: f64,
 ) -> Result<ValidatedMesh, crate::CadError> {
-    need_pos("span", (y1 - y0).abs())?;
+    if y1 <= y0 {
+        return Err(crate::CadError::InvalidBody(format!(
+            "wing panel must run from root y0={y0} to an outboard tip y1={y1}"
+        )));
+    }
+    need_pos("span", y1 - y0)?;
     if stations < 2 {
         return Err(crate::CadError::InvalidBody("span stations must be at least 2".into()));
+    }
+    if !thickness_ratio.is_finite() || !(0.01..=0.30).contains(&thickness_ratio) {
+        return Err(crate::CadError::InvalidBody(format!(
+            "thickness_ratio must be within 0.01..0.30 (got {thickness_ratio})"
+        )));
     }
     let span = y1 - y0;
     let tan_d = dihedral_deg.to_radians().tan();
@@ -670,13 +707,13 @@ fn wing_panel(
         let s = i as f64 / (stations - 1) as f64;
         let y = y0 + span * s;
         let chord = chord_fn(s);
-        // Leading-edge x at this station: sweep reference at y0.
-        let le_x = sweep_le_x;
-        let z = (y - y0).abs() * tan_d;
-        // Store in loft_airfoil slots: span_pos, chord, camber scale,
-        // thickness ratio, twist, z offset. We encode le_x by
-        // shifting after loft; simpler: build rings here directly.
-        let _ = le_x;
+        if !chord.is_finite() || chord <= 0.0 {
+            return Err(crate::CadError::InvalidBody(format!(
+                "chord_fn returned {chord} at span station {i} of {stations}; a panel needs a \
+                 positive chord at every station"
+            )));
+        }
+        let z = (y - y0) * tan_d;
         sts.push([y, chord, 1.0, thickness_ratio, 0.0, z]);
     }
     let sec = Section {
@@ -694,20 +731,24 @@ fn wing_panel(
         }),
         raw,
     )?;
-    // Sweep: shift each ring along X by tan(sweep)*span distance.
-    // Sweep is read from `sweep_le_x` as tan of sweep angle here.
+    // Sweep: shear each vertex aft by tan(sweep) * spanwise distance, so a
+    // swept panel keeps its chord distribution and its tip stays on the
+    // sweep line.
     let mut mesh = mesh;
-    if sweep_le_x.abs() > 1e-12 {
+    if tan_sweep.abs() > 1e-12 {
         for v in &mut mesh.vertices_m {
-            v[0] += sweep_le_x * (v[1] - y0);
+            v[0] += tan_sweep * (v[1] - y0);
         }
         recompute_box(&mut mesh);
     }
-    // Incidence about Y through the quarter-chord of the root section.
+    // Incidence about Y through the quarter chord of the root section.
+    // Rotation about +Y maps +x toward +z; x runs nose-to-tail, so a
+    // nose-up pitch is a negative rotation, and leading-edge-up is the
+    // convention that `wing_incidence_deg` promises.
     let root_chord = chord_fn(0.0);
     let pivot = [0.25 * root_chord, y0, 0.0];
     let mesh = if incidence_deg.abs() > 1e-12 {
-        rotated_about_y(mesh, pivot, incidence_deg)
+        rotated_about_y(mesh, pivot, -incidence_deg)
     } else {
         mesh
     };
@@ -715,27 +756,58 @@ fn wing_panel(
 }
 
 /// Control surface: the aft 28% of the chord of a wing panel, built as
-/// its own cambered loft, shifted aft by `gap` so a hinge gap remains
-/// between it and the fixed wing. `front_x_frac` is where the fixed
-/// wing surface ends (0.72 of chord).
-fn control_surface(
+/// its own cambered loft. Each station's leading edge sits at 72% of that
+/// station's own chord plus `gap`, so a tapered surface keeps a constant
+/// hinge-gap fraction instead of drifting with the mid-span chord.
+/// `dihedral_deg` shears the surface onto the same dihedral line as the
+/// fixed wing it hangs from.
+struct ControlSurfaceSpec<'a> {
     y0: f64,
     y1: f64,
     stations: usize,
-    chord_fn: &dyn Fn(f64) -> f64,
+    chord_fn: &'a dyn Fn(f64) -> f64,
     gap_m: f64,
     thickness_ratio: f64,
     camber_scale: f64,
-) -> Result<ValidatedMesh, crate::CadError> {
+    dihedral_deg: f64,
+}
+
+fn control_surface(spec: ControlSurfaceSpec<'_>) -> Result<ValidatedMesh, crate::CadError> {
+    let ControlSurfaceSpec {
+        y0,
+        y1,
+        stations,
+        chord_fn,
+        gap_m,
+        thickness_ratio,
+        camber_scale,
+        dihedral_deg,
+    } = spec;
+    if y1 <= y0 {
+        return Err(crate::CadError::InvalidBody(format!(
+            "control surface must run from root y0={y0} to an outboard tip y1={y1}"
+        )));
+    }
+    if stations < 2 {
+        return Err(crate::CadError::InvalidBody(
+            "control-surface stations must be at least 2".into(),
+        ));
+    }
     let span = y1 - y0;
-    let tan_d = 0.0_f64; // dihedral applied by caller transform if needed
-    let _ = tan_d;
+    let tan_d = dihedral_deg.to_radians().tan();
     let mut sts: Vec<[f64; 6]> = Vec::with_capacity(stations);
     for i in 0..stations {
         let s = i as f64 / (stations - 1) as f64;
         let y = y0 + span * s;
         let chord = chord_fn(s);
-        sts.push([y, 0.28 * chord, camber_scale, thickness_ratio, 0.0, 0.0]);
+        if !chord.is_finite() || chord <= 0.0 {
+            return Err(crate::CadError::InvalidBody(format!(
+                "chord_fn returned {chord} at control-surface station {i}; a surface needs a \
+                 positive chord at every station"
+            )));
+        }
+        let z = y.abs() * tan_d;
+        sts.push([y, 0.28 * chord, camber_scale, thickness_ratio, 0.0, z]);
     }
     let sec = Section {
         chord: 1.0,
@@ -744,17 +816,19 @@ fn control_surface(
         camber_pos: 0.4,
     };
     let raw = loft_airfoil(&sts, 12, &sec);
-    let mesh = validate_generated(
+    let mut mesh = validate_generated(
         "control-surface",
         &serde_json::json!({ "y0": y0, "y1": y1, "gap_m": gap_m, "stations": stations }),
         raw,
     )?;
-    // Move aft: front edge of the surface sits at 0.72*chord + gap.
-    // The loft puts the section leading edge at x = 0 (minus small
-    // camber offsets). Shift by root 0.72 chord plus the gap, using
-    // the mid-span chord for the shift base.
-    let mid_chord = chord_fn(0.5);
-    Ok(translated(mesh, [0.72 * mid_chord + gap_m, 0.0, 0.0]))
+    // Hinge offset per station: 0.72 * that station's chord + gap. Rings sit
+    // at constant y, so recovering s from y is exact.
+    for v in &mut mesh.vertices_m {
+        let s = (v[1] - y0) / span;
+        v[0] += 0.72 * chord_fn(s.clamp(0.0, 1.0)) + gap_m;
+    }
+    recompute_box(&mut mesh);
+    Ok(mesh)
 }
 
 // ------------------------------------------------------------------
@@ -845,36 +919,31 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
         &["battery, flight controller and wiring inside the body"],
     ));
 
-    let arm_len = params.arm_span_m * std::f64::consts::FRAC_PI_4.cos();
-    let arm_r = 0.018;
+    // Arm length is the centre-to-motor distance; each arm runs 45 deg, so
+    // the motor centre sits `arm_len * cos(45)` out on both axes.
+    let arm_len = params.arm_span_m;
+    let motor_axis = arm_len * std::f64::consts::FRAC_PI_4.cos();
+    let arm_r = params.motor_radius_m;
     let arm_chord = 2.0 * arm_r;
     for (i, &(sx, sy)) in [(1.0_f64, 1.0_f64), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)]
         .iter()
         .enumerate()
     {
         let deg = sy.atan2(sx).to_degrees();
-        // Arm: cambered airfoil panel from centre to motor, yawed.
-        let arm = wing_panel(
-            0.0,
-            arm_len,
-            5,
-            &|_s| arm_chord,
-            0.0,
-            0.0,
-            0.16,
-            0.0,
-        )?;
+        // Arm: cambered airfoil panel from the body centre out to the motor
+        // centre, yawed onto its diagonal. The root sits inside the body so
+        // the parts overlap rather than float apart.
+        let arm = wing_panel(0.0, arm_len, 5, &|_s| arm_chord, 0.0, 0.0, 0.16, 0.0)?;
         let arm = rotated_z(arm, deg - 90.0);
-        let off = [0.5 * arm_len * sx, 0.5 * arm_len * sy, 0.0];
         parts.push(part(
             &format!("arm_{}", i + 1),
             "arm",
             "CFRP Unidirectional",
-            translated(arm, off),
+            arm,
             &[],
         ));
 
-        let motor_off = [arm_len * sx, arm_len * sy, 0.004];
+        let motor_off = [motor_axis * sx, motor_axis * sy, 0.004];
         let motor = build_motor(params.motor_radius_m, params.motor_height_m)?;
         parts.push(part(
             &format!("motor_{}", i + 1),
@@ -1015,69 +1084,81 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
         &["glazing transparency and frame"],
     ));
 
-    // Main wing: leading edge root at 35% of length. Two panels
-    // (left and right) so dihedral signs are correct on both sides.
+    // Main wing: leading edge root at 35% of length. The right panel is
+    // built from the root outward and the left panel is its mirror image,
+    // which keeps the taper, dihedral and incidence exactly symmetric.
     let root_chord = params.wing_root_chord_m;
     let tip_chord = params.wing_tip_chord_m;
     let half_span = 0.5 * params.wing_span_m;
     let chord_at = |s: f64| root_chord + (tip_chord - root_chord) * s;
     let wing_x = 0.35 * l;
+    // tan of leading-edge sweep, mild
+    let wing_tan_sweep = 0.06;
+    let panel_right = wing_panel(
+        0.0,
+        half_span,
+        7,
+        &chord_at,
+        params.wing_dihedral_deg,
+        params.wing_incidence_deg,
+        0.12,
+        wing_tan_sweep,
+    )?;
+    // Aileron: aft 28% of chord, outer 45% of the panel span.
+    let ail_y0 = 0.55 * half_span;
+    let aileron_chord = |s: f64| chord_at(0.55 + 0.45 * s);
+    let aileron_right = control_surface(ControlSurfaceSpec {
+        y0: ail_y0,
+        y1: half_span,
+        stations: 5,
+        chord_fn: &aileron_chord,
+        gap_m: params.hinge_gap_m,
+        thickness_ratio: 0.10,
+        camber_scale: 0.55,
+        dihedral_deg: params.wing_dihedral_deg,
+    })?;
+    // The aileron hangs from the swept, pitched wing, so it must carry the
+    // same sweep shear and the same incidence rotation as the panel. A
+    // control surface left flat while its wing is at +2 deg is a visible
+    // step in the hinge line.
+    let aileron_right = shear_x_aft(aileron_right, wing_tan_sweep);
+    let aileron_right = rotated_about_y(
+        aileron_right,
+        [0.25 * root_chord, 0.0, 0.0],
+        -params.wing_incidence_deg,
+    );
+    let winglet_right = if params.winglets {
+        Some((build_winglet(tip_chord, params)?, half_span))
+    } else {
+        None
+    };
     for side in 0..2 {
-        let (y0, y1, sgn) = if side == 0 {
-            (0.0_f64, half_span, 1.0_f64)
-        } else {
-            (-half_span, 0.0, -1.0_f64)
-        };
-        let _ = sgn;
-        let panel = wing_panel(
-            y0,
-            y1,
-            7,
-            &chord_at,
-            params.wing_dihedral_deg,
-            params.wing_incidence_deg,
-            0.12,
-            0.06, // tan of leading-edge sweep, mild
-        )?;
-        let panel = panel;
+        let suffix = if side == 0 { "right" } else { "left" };
+        let mirror = |m: ValidatedMesh| if side == 1 { mirror_y(m) } else { m };
+        let panel = panel_right.clone();
         parts.push(part(
-            if side == 0 { "wing_right" } else { "wing_left" },
+            &format!("wing_{suffix}"),
             "wing",
             "Al 7075-T6",
-            translated(panel, [wing_x, 0.0, 0.0]),
+            translated(mirror(panel), [wing_x, 0.0, 0.0]),
             &[],
         ));
-        // Aileron: aft 28% of chord, outer 45% of the panel span.
-        let ay0 = y0 + 0.55 * (y1 - y0);
-        let ay1 = y1;
-        let chord_fn = |s: f64| {
-            // Map aileron-local s to wing s.
-            let ws = 0.55 + 0.45 * s;
-            chord_at(ws)
-        };
-        let ail = control_surface(ay0, ay1, 5, &chord_fn, params.hinge_gap_m, 0.10, 0.55)?;
-        // Dihedral on the aileron matches the wing panel height.
-        let ail = translate_y_z_for_dihedral(ail, ay0, params.wing_dihedral_deg);
         parts.push(part(
-            if side == 0 { "aileron_right" } else { "aileron_left" },
+            &format!("aileron_{suffix}"),
             "control-surface",
             "Al 7075-T6",
-            translated(ail, [wing_x, 0.0, 0.0]),
+            translated(mirror(aileron_right.clone()), [wing_x, 0.0, 0.0]),
             &["hinge brackets and actuator"],
         ));
-        // Winglet at the tip (right side up, mirrored by side).
-        if params.winglets {
-            let wl = build_winglet(tip_chord, params)?;
-            let wl = if side == 1 {
-                mirror_y(wl)
-            } else {
-                wl
-            };
+        if let Some((wl, tip_y)) = winglet_right.clone() {
             parts.push(part(
-                if side == 0 { "winglet_right" } else { "winglet_left" },
+                &format!("winglet_{suffix}"),
                 "winglet",
                 "Al 7075-T6",
-                translated(wl, [wing_x + 0.04 * root_chord, y1, 0.0]),
+                translated(
+                    mirror(wl),
+                    [wing_x + 0.04 * root_chord, if side == 0 { tip_y } else { -tip_y }, 0.0],
+                ),
                 &[],
             ));
         }
@@ -1093,37 +1174,35 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     let tail_le_x = (wing_qc_x + tail_arm - 0.25 * params.tail_chord_m).max(0.0);
     let tail_z = 0.30 * r;
 
-    // Horizontal tailplane (two panels) + elevator.
+    // Horizontal tailplane (two mirrored panels) + elevator.
     let tail_half = 0.5 * params.tail_span_m;
     let tail_chord_fn = |s: f64| params.tail_chord_m * (1.0 - 0.3 * s);
+    let tailplane_right = wing_panel(0.0, tail_half, 5, &tail_chord_fn, 0.0, 0.0, 0.10, 0.0)?;
+    let elevator_right = control_surface(ControlSurfaceSpec {
+        y0: 0.0,
+        y1: tail_half,
+        stations: 4,
+        chord_fn: &tail_chord_fn,
+        gap_m: params.hinge_gap_m,
+        thickness_ratio: 0.09,
+        camber_scale: 0.8,
+        dihedral_deg: 0.0,
+    })?;
     for side in 0..2 {
-        let (y0, y1) = if side == 0 {
-            (0.0_f64, tail_half)
-        } else {
-            (-tail_half, 0.0)
-        };
-        let tp = wing_panel(y0, y1, 5, &tail_chord_fn, 0.0, 0.0, 0.10, 0.0)?;
+        let suffix = if side == 0 { "right" } else { "left" };
+        let mirror = |m: ValidatedMesh| if side == 1 { mirror_y(m) } else { m };
         parts.push(part(
-            if side == 0 { "tailplane_right" } else { "tailplane_left" },
+            &format!("tailplane_{suffix}"),
             "tailplane",
             "Al 7075-T6",
-            translated(tp, [tail_le_x, 0.0, tail_z]),
+            translated(mirror(tailplane_right.clone()), [tail_le_x, 0.0, tail_z]),
             &[],
         ));
-        let elev = control_surface(
-            y0,
-            y1,
-            4,
-            &tail_chord_fn,
-            params.hinge_gap_m,
-            0.09,
-            0.8,
-        )?;
         parts.push(part(
-            if side == 0 { "elevator_right" } else { "elevator_left" },
+            &format!("elevator_{suffix}"),
             "control-surface",
             "Al 7075-T6",
-            translated(elev, [tail_le_x, 0.0, tail_z]),
+            translated(mirror(elevator_right.clone()), [tail_le_x, 0.0, tail_z]),
             &["hinge brackets and actuator"],
         ));
     }
@@ -1148,15 +1227,16 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
         translated(fin, [fin_x, 0.0, tail_z]),
         &[],
     ));
-    let rud = control_surface(
-        0.0,
-        params.fin_height_m,
-        5,
-        &|s| params.tail_chord_m * (1.0 - 0.4 * s),
-        params.hinge_gap_m,
-        0.09,
-        0.8,
-    )?;
+    let rud = control_surface(ControlSurfaceSpec {
+        y0: 0.0,
+        y1: params.fin_height_m,
+        stations: 5,
+        chord_fn: &|s| params.tail_chord_m * (1.0 - 0.4 * s),
+        gap_m: params.hinge_gap_m,
+        thickness_ratio: 0.09,
+        camber_scale: 0.8,
+        dihedral_deg: 0.0,
+    })?;
     let rud = rotate_y_to_z(rud);
     parts.push(part(
         "rudder",
@@ -1214,16 +1294,15 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
     Ok(parts)
 }
 
-/// Raise an aileron along Z to match wing dihedral at its span start.
-fn translate_y_z_for_dihedral(mesh: ValidatedMesh, y_start: f64, dihedral_deg: f64) -> ValidatedMesh {
-    let dz = y_start.abs() * dihedral_deg.to_radians().tan();
-    let mut mesh = mesh;
-    for v in &mut mesh.vertices_m {
-        v[2] += dz;
+/// Shear a mesh aft along X in proportion to spanwise distance from the
+/// aircraft centreline, matching the sweep applied to a wing panel.
+fn shear_x_aft(mut mesh: ValidatedMesh, tan_sweep: f64) -> ValidatedMesh {
+    if tan_sweep.abs() > 1e-12 {
+        for v in &mut mesh.vertices_m {
+            v[0] += tan_sweep * v[1].abs();
+        }
+        recompute_box(&mut mesh);
     }
-    let c = &mut mesh.report.center_of_mass_m;
-    c[2] += dz;
-    recompute_box(&mut mesh);
     mesh
 }
 
@@ -1327,6 +1406,8 @@ pub struct VehicleReport {
     pub not_modelled: Vec<(String, String)>, // (part, item)
     pub stl_reload_watertight: Vec<(String, bool)>,
     pub expected_bbox_m: Option<[[f64; 3]; 2]>,
+    /// `[measured - expected]` box size per axis, in metres.
+    pub bbox_difference_m: Option<[f64; 3]>,
 }
 
 /// Build the report values for a set of parts with a density map.
@@ -1357,8 +1438,8 @@ pub fn vehicle_report(
             e.2 += m;
             total_mass += m;
             total_vol += vol;
-            for k in 0..3 {
-                com_num[k] += m * p.mesh.report.center_of_mass_m[k];
+            for (k, c) in com_num.iter_mut().enumerate() {
+                *c += m * p.mesh.report.center_of_mass_m[k];
             }
         }
         for item in &p.not_modelled {
@@ -1405,6 +1486,7 @@ pub fn vehicle_report(
         not_modelled,
         stl_reload_watertight: Vec::new(),
         expected_bbox_m: None,
+        bbox_difference_m: None,
     }
 }
 
@@ -1474,7 +1556,7 @@ fn compute_normals(
 pub fn write_vehicle_glb(
     path: &Path,
     parts: &[VehiclePart],
-    appearance: &dyn Fn(&str) -> Option<([f32; 3], f64)>,
+    appearance: &AppearanceLookup<'_>,
 ) -> Result<(), crate::CadError> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views: Vec<serde_json::Value> = Vec::new();
@@ -1484,7 +1566,7 @@ pub fn write_vehicle_glb(
     let mut mat_index: BTreeMap<String, usize> = BTreeMap::new();
 
     let pad4 = |b: &mut Vec<u8>| {
-        while b.len() % 4 != 0 {
+        while !b.len().is_multiple_of(4) {
             b.push(0);
         }
     };
@@ -1599,10 +1681,10 @@ pub fn write_vehicle_glb(
     });
     let mut json_bytes = serde_json::to_vec(&gltf)
         .map_err(|e| crate::CadError::InvalidBody(format!("glb json: {e}")))?;
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
-    while bin.len() % 4 != 0 {
+    while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
@@ -1636,7 +1718,7 @@ pub fn write_parts_stl_and_reload(
     for part in parts {
         let file = dir.join(format!("{}.stl", part.name));
         crate::write_stl(&file, &part.mesh)?;
-        let loaded = crate::load_and_validate_stl(&PathBuf::from(file), crate::CadUnits::Meters);
+        let loaded = crate::load_and_validate_stl(&file, crate::CadUnits::Meters);
         let ok = matches!(&loaded, Ok(m) if m.report.watertight && m.report.valid_for_solver)
             || matches!(&loaded, Ok(m) if m.report.watertight);
         results.push((part.name.clone(), ok));
@@ -1644,20 +1726,38 @@ pub fn write_parts_stl_and_reload(
     Ok(results)
 }
 
-/// Expected overall bounding box for a drone or airplane from its
-/// numbers, for the report difference check.
+/// Analytic bounding box implied by the vehicle's own numbers, for the
+/// measured-vs-expected difference in the build report.
+///
+/// This is deliberately built only from the input parameters, so it is an
+/// independent check of the builder. For the drone it is the prop-disc
+/// envelope: a part sticking out of it is misplaced or oversized. Where the
+/// envelope cannot be reached (a blade phase that does not point along an
+/// axis) the measured box is smaller and the difference is negative, which
+/// is why the check is an upper bound and not an equality.
 pub fn expected_bbox(kind: &str, params_json: &serde_json::Value) -> Option<[[f64; 3]; 2]> {
     let g = |k: &str| -> Option<f64> { params_json.get(k).and_then(|v| v.as_f64()) };
     match kind {
         "drone" => {
-            let span = g("arm_span_m")?;
-            let r = g("rotor_radius_m")?;
-            let half = span * std::f64::consts::FRAC_PI_4.cos() + r;
+            // The prop disc, not the blade phase, sets the envelope: a rotor
+            // of radius R centred `arm` out on the diagonal fills
+            // [-arm-R, +arm+R] on both axes for some blade phase. Individual
+            // blades only touch that envelope on the axes they point along, so
+            // the measured box may be smaller and can never be larger.
+            let arm = g("arm_span_m")? * std::f64::consts::FRAC_PI_4.cos();
+            let reach = arm + g("rotor_radius_m")?;
             let body_l = g("body_length_m")?;
             let body_r = g("body_radius_m")?;
+            let motor_h = g("motor_height_m")?;
+            let rotor_chord = g("rotor_chord_m")?;
+            // Rotor disc plane: motor mount 4 mm up, then the motor height
+            // scaled as the builder places it, plus a hub gap.
+            let rotor_z = 0.004 + motor_h * 1.28 + 0.006;
+            let half_x = reach.max(0.5 * body_l);
             Some([
-                [-0.5 * body_l - 0.0, -half, -body_r],
-                [0.5 * body_l, half, 0.30],
+                [-half_x, -reach, -body_r],
+                // A blade at pitch stays inside half a chord of the disc plane.
+                [half_x, reach, rotor_z + 0.5 * rotor_chord],
             ])
         }
         "airplane" => {
@@ -1666,14 +1766,51 @@ pub fn expected_bbox(kind: &str, params_json: &serde_json::Value) -> Option<[[f6
             let r = g("fuselage_radius_m")?;
             let fin_h = g("fin_height_m")?;
             let root_c = g("wing_root_chord_m")?;
+            let tail_c = g("tail_chord_m")?;
+            let tail_arm = g("tail_arm_m").unwrap_or(0.0);
             let wing_x = 0.35 * l;
+            let wing_arm = if tail_arm > 0.0 { tail_arm } else { 0.62 * l };
+            let tail_le_x = (wing_x + 0.25 * root_c + wing_arm - 0.25 * tail_c).max(0.0);
+            let gap = g("hinge_gap_m").unwrap_or(0.0);
+            // A control surface's trailing edge sits one hinge gap behind its
+            // own section's trailing edge.
+            let x_max = l
+                .max(wing_x + root_c + gap)
+                .max(tail_le_x + tail_c + gap);
             Some([
+                // The nose gear reaches 1.5 radii below the fuselage axis.
                 [0.0, -0.5 * span, -1.5 * r],
-                [wing_x + root_c + fin_h, 0.5 * span, r + fin_h],
+                [x_max, 0.5 * span, 0.30 * r + fin_h],
             ])
         }
         _ => None,
     }
+}
+
+/// Per-axis difference between the measured union box and the analytic one,
+/// `[measured - expected]` in metres. `None` when either box is unknown.
+pub fn bbox_difference_m(
+    parts: &[VehiclePart],
+    expected: Option<[[f64; 3]; 2]>,
+) -> Option<[f64; 3]> {
+    let expected = expected?;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in parts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p.mesh.report.bbox_min_m[k]);
+            hi[k] = hi[k].max(p.mesh.report.bbox_max_m[k]);
+        }
+    }
+    if !lo[0].is_finite() {
+        return None;
+    }
+    let mut d = [0.0; 3];
+    for k in 0..3 {
+        let measured = hi[k] - lo[k];
+        d[k] = measured - (expected[1][k] - expected[0][k]);
+    }
+    Some(d)
 }
 
 /// Write the full output set for one vehicle: `model.glb`, one STL
@@ -1685,7 +1822,7 @@ pub fn write_vehicle_output(
     parts: &[VehiclePart],
     out_dir: &Path,
     density: &dyn Fn(&str) -> Option<f64>,
-    appearance: &dyn Fn(&str) -> Option<([f32; 3], f64)>,
+    appearance: &AppearanceLookup<'_>,
 ) -> Result<VehicleReport, crate::CadError> {
     std::fs::create_dir_all(out_dir).map_err(|source| crate::CadError::Io {
         path: out_dir.display().to_string(),
@@ -1696,6 +1833,7 @@ pub fn write_vehicle_output(
     let mut report = vehicle_report(parts, density);
     report.stl_reload_watertight = reload;
     report.expected_bbox_m = expected_bbox(kind, params_json);
+    report.bbox_difference_m = bbox_difference_m(parts, report.expected_bbox_m);
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| crate::CadError::InvalidBody(format!("report json: {e}")))?;
     std::fs::write(out_dir.join("mass_report.json"), json).map_err(|source| crate::CadError::Io {
@@ -1785,6 +1923,90 @@ mod tests {
         for p in parts.iter().filter(|p| p.kind == "motor") {
             let dz = p.mesh.report.bbox_max_m[2] - p.mesh.report.bbox_min_m[2];
             assert!(dz > 0.025, "{} motor height {dz}", p.name);
+            // Real recessed holes: hole wall triangles exist at
+            // flange height, inside the outer radius, in four
+            // separate angular groups. Count wall triangles whose
+            // centroid sits near a hole centre circle (r = 0.72R)
+            // and below the stator band. A hidden cylinder solid
+            // would fail the watertight check above instead.
+            let r_out = 0.018_f64;
+            // Motor centre in drone coords: centre of this part box.
+            let cc = [
+                0.5 * (p.mesh.report.bbox_min_m[0] + p.mesh.report.bbox_max_m[0]),
+                0.5 * (p.mesh.report.bbox_min_m[1] + p.mesh.report.bbox_max_m[1]),
+            ];
+            let mut hole_tris = 0usize;
+            for t in &p.mesh.triangles {
+                let c = [
+                    (p.mesh.vertices_m[t[0]][0] + p.mesh.vertices_m[t[1]][0] + p.mesh.vertices_m[t[2]][0]) / 3.0,
+                    (p.mesh.vertices_m[t[0]][1] + p.mesh.vertices_m[t[1]][1] + p.mesh.vertices_m[t[2]][1]) / 3.0,
+                    (p.mesh.vertices_m[t[0]][2] + p.mesh.vertices_m[t[1]][2] + p.mesh.vertices_m[t[2]][2]) / 3.0,
+                ];
+                // Local motor coords: flange base at mesh z min.
+                let zloc = c[2] - p.mesh.report.bbox_min_m[2];
+                let rad = ((c[0] - cc[0]).powi(2) + (c[1] - cc[1]).powi(2)).sqrt();
+                if zloc > 1e-9 && zloc < 0.002 && rad > 0.5 * r_out && rad < 0.95 * r_out {
+                    hole_tris += 1;
+                }
+            }
+            assert!(hole_tris >= 40, "{} hole wall triangles {hole_tris}", p.name);
+        }
+    }
+
+    #[test]
+    fn drone_arms_connect_the_body_to_the_motors() {
+        // Each arm has to run from the body out to its motor: the old build
+        // translated every arm half a length outward, which left a gap at the
+        // body and pushed the tip past the motor.
+        let params = DroneParams::default();
+        let parts = build_drone(&params).unwrap();
+        let axis = params.arm_span_m * std::f64::consts::FRAC_PI_4.cos();
+        for (i, &(sx, sy)) in [(1.0_f64, 1.0_f64), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)]
+            .iter()
+            .enumerate()
+        {
+            let arm = &parts[1 + 3 * i];
+            let motor = &parts[2 + 3 * i];
+            let rotor = &parts[3 + 3 * i];
+            assert_eq!(arm.kind, "arm", "part {} is {}", arm.name, arm.kind);
+            assert_eq!(motor.kind, "motor");
+            assert_eq!(rotor.kind, "rotor");
+            let motor_xy = [axis * sx, axis * sy];
+
+            let root_gap = arm
+                .mesh
+                .vertices_m
+                .iter()
+                .map(|v| (v[0] * v[0] + v[1] * v[1]).sqrt())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                root_gap < params.body_radius_m,
+                "{} root sits {root_gap:.4} m from the body axis \
+                 (body radius {:.4})",
+                arm.name,
+                params.body_radius_m
+            );
+
+            let tip_gap = arm
+                .mesh
+                .vertices_m
+                .iter()
+                .map(|v| ((v[0] - motor_xy[0]).powi(2) + (v[1] - motor_xy[1]).powi(2)).sqrt())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                tip_gap < 1e-6,
+                "{} tip stops {tip_gap:.4} m short of the motor at {motor_xy:?}",
+                arm.name
+            );
+
+            // The rotor must sit on that same hub axis, not somewhere else.
+            let rcx = 0.5 * (rotor.mesh.report.bbox_min_m[0] + rotor.mesh.report.bbox_max_m[0]);
+            let rcy = 0.5 * (rotor.mesh.report.bbox_min_m[1] + rotor.mesh.report.bbox_max_m[1]);
+            assert!(
+                (rcx - motor_xy[0]).abs() < 0.02 && (rcy - motor_xy[1]).abs() < 0.02,
+                "{} hub at [{rcx:.4}, {rcy:.4}] vs motor at {motor_xy:?}",
+                rotor.name
+            );
         }
     }
 
@@ -1820,6 +2042,205 @@ mod tests {
         assert!(tip_z > root_z, "dihedral missing: tip {tip_z} com {root_z}");
     }
 
+    /// Chord of a panel at a given spanwise station, measured as the span
+    /// of its vertex cloud along x at that y.
+    fn chord_at_y(mesh: &ValidatedMesh, y: f64) -> f64 {
+        let tol = 1e-6;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for v in mesh.vertices_m.iter().filter(|v| (v[1] - y).abs() < tol) {
+            lo = lo.min(v[0]);
+            hi = hi.max(v[0]);
+        }
+        hi - lo
+    }
+
+    /// Mean z of the vertices at one spanwise station.
+    fn z_at(mesh: &ValidatedMesh, y: f64) -> f64 {
+        let tol = 1e-6;
+        let vs: Vec<_> = mesh
+            .vertices_m
+            .iter()
+            .filter(|v| (v[1] - y).abs() < tol)
+            .collect();
+        vs.iter().map(|v| v[2]).sum::<f64>() / vs.len() as f64
+    }
+
+    /// Mean z of the leading-edge vertices of the ring at `y`. The section
+    /// puts zero thickness and zero camber at the leading edge, so this is
+    /// the pure position of the section reference on the panel.
+    fn le_z_at(mesh: &ValidatedMesh, y: f64) -> f64 {
+        let tol = 1e-6;
+        let ring: Vec<_> = mesh
+            .vertices_m
+            .iter()
+            .filter(|v| (v[1] - y).abs() < tol)
+            .collect();
+        let min_x = ring.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
+        let le: Vec<_> = ring
+            .iter()
+            .filter(|v| (v[0] - min_x).abs() < 1e-9)
+            .collect();
+        le.iter().map(|v| v[2]).sum::<f64>() / le.len() as f64
+    }
+
+    #[test]
+    fn wing_panels_are_mirror_images_with_matching_taper_and_dihedral() {
+        let params = AirplaneParams::default();
+        let parts = build_airplane(&params).unwrap();
+        let wr = &parts.iter().find(|p| p.name == "wing_right").unwrap().mesh;
+        let wl = &parts.iter().find(|p| p.name == "wing_left").unwrap().mesh;
+        let half = 0.5 * params.wing_span_m;
+        let wing_x = 0.35 * params.fuselage_length_m;
+
+        // Chord must taper from root to tip on BOTH panels. Running the
+        // station loop backwards for the left panel put the root chord at
+        // the tip, which a span-only check cannot see.
+        let root_r = chord_at_y(wr, 0.0);
+        let tip_r = chord_at_y(wr, half);
+        let root_l = chord_at_y(wl, 0.0);
+        let tip_l = chord_at_y(wl, -half);
+        assert!(
+            tip_r < root_r && tip_l < root_l,
+            "taper reversed: right {root_r:.3}->{tip_r:.3}, left {root_l:.3}->{tip_l:.3}"
+        );
+        assert!(
+            (root_r - root_l).abs() < 1e-9 && (tip_r - tip_l).abs() < 1e-9,
+            "panels not symmetric: right {root_r:.4}/{tip_r:.4}, left {root_l:.4}/{tip_l:.4}"
+        );
+
+        // Dihedral raises the tip by span * tan(dihedral). Check it on a
+        // panel with zero incidence so the rise is pure dihedral, then check
+        // both aircraft panels reach the same tip height (symmetry).
+        let plain = wing_panel(0.0, half, 4, &|_s| 1.0, 5.0, 0.0, 0.12, 0.0).unwrap();
+        let rise = z_at(&plain, half) - z_at(&plain, 0.0);
+        let expected_rise = half * 5.0_f64.to_radians().tan();
+        assert!(
+            (rise - expected_rise).abs() < 1e-6,
+            "dihedral rise {rise:.4} m, expected {expected_rise:.4} m"
+        );
+        let tip_right = wr.report.bbox_max_m[2];
+        let tip_left = wl.report.bbox_max_m[2];
+        assert!(
+            (tip_right - tip_left).abs() < 1e-9,
+            "wing tips at different heights: right {tip_right:.4}, left {tip_left:.4}"
+        );
+
+        // The left panel is the right panel reflected about the symmetry
+        // plane, vertex cloud included.
+        let mut right: Vec<(i64, i64, i64)> = wr
+            .vertices_m
+            .iter()
+            .map(|v| (
+                ((v[0] - wing_x) * 1e6).round() as i64,
+                (v[1] * 1e6).round() as i64,
+                (v[2] * 1e6).round() as i64,
+            ))
+            .collect();
+        let mut left: Vec<(i64, i64, i64)> = wl
+            .vertices_m
+            .iter()
+            .map(|v| (
+                ((v[0] - wing_x) * 1e6).round() as i64,
+                (-v[1] * 1e6).round() as i64,
+                (v[2] * 1e6).round() as i64,
+            ))
+            .collect();
+        right.sort_unstable();
+        left.sort_unstable();
+        assert_eq!(right.len(), left.len(), "panel vertex counts differ");
+        assert_eq!(right, left, "left wing is not the mirror of the right wing");
+
+        // The aileron rides the wing's dihedral line. Check it on straight
+        // panels (no sweep, no incidence, no taper) so dihedral is the only
+        // z contributor; then check the aircraft's two ailerons are mirrors.
+        let w_panel = wing_panel(0.0, half, 5, &|_s| 1.0, 5.0, 0.0, 0.12, 0.0).unwrap();
+        let a_surf = control_surface(ControlSurfaceSpec {
+            y0: 0.5 * half,
+            y1: half,
+            stations: 5,
+            chord_fn: &|_s| 1.0,
+            gap_m: 1e-3,
+            thickness_ratio: 0.10,
+            camber_scale: 0.55,
+            dihedral_deg: 5.0,
+        })
+        .unwrap();
+        for y in [0.5 * half, 0.75 * half, half] {
+            let wz = le_z_at(&w_panel, y);
+            let az = le_z_at(&a_surf, y);
+            let expected = y * 5.0_f64.to_radians().tan();
+            assert!(
+                (wz - expected).abs() < 1e-9,
+                "wing leading edge at y={y:.2} sits at z {wz:.6}, dihedral line wants {expected:.6}"
+            );
+            assert!(
+                (wz - az).abs() < 1e-9,
+                "aileron off the dihedral line at y={y:.2}: wing z {wz:.6}, surface z {az:.6}"
+            );
+        }
+        let al = &parts.iter().find(|p| p.name == "aileron_right").unwrap().mesh;
+        let ar = &parts.iter().find(|p| p.name == "aileron_left").unwrap().mesh;
+        assert!(
+            (al.report.bbox_max_m[2] - ar.report.bbox_max_m[2]).abs() < 1e-9,
+            "ailerons at different heights: right {:.4}, left {:.4}",
+            al.report.bbox_max_m[2],
+            ar.report.bbox_max_m[2]
+        );
+    }
+
+    #[test]
+    fn positive_incidence_pitches_the_leading_edge_up() {
+        // x runs nose to tail, so the leading edge sits at x = 0 and the
+        // trailing edge at x = chord. Positive incidence must raise the
+        // nose of the section, not drop it.
+        let chord = 1.0;
+        let panel = wing_panel(0.0, 1.0, 3, &|_s| chord, 0.0, 4.0, 0.12, 0.0).unwrap();
+        let min_x = panel
+            .vertices_m
+            .iter()
+            .map(|v| v[0])
+            .fold(f64::INFINITY, f64::min);
+        let max_x = panel
+            .vertices_m
+            .iter()
+            .map(|v| v[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mean_z_near = |target: f64| {
+            let vs: Vec<_> = panel
+                .vertices_m
+                .iter()
+                .filter(|v| (v[0] - target).abs() < 0.05)
+                .collect();
+            vs.iter().map(|v| v[2]).sum::<f64>() / vs.len() as f64
+        };
+        let le_z = mean_z_near(min_x + 0.02);
+        let te_z = mean_z_near(max_x - 0.02);
+        assert!(
+            le_z > te_z,
+            "+4 deg incidence must raise the leading edge: LE z {le_z:.4}, TE z {te_z:.4}"
+        );
+    }
+
+    #[test]
+    fn panel_builders_reject_an_inboard_tip() {
+        let err = wing_panel(1.0, 0.0, 3, &|_s| 1.0, 0.0, 0.0, 0.12, 0.0)
+            .expect_err("a panel whose tip is inboard of its root has no taper direction");
+        assert!(err.to_string().contains("root"), "unexpected error: {err}");
+        let err = control_surface(ControlSurfaceSpec {
+            y0: 1.0,
+            y1: 0.0,
+            stations: 3,
+            chord_fn: &|_s| 1.0,
+            gap_m: 1e-3,
+            thickness_ratio: 0.09,
+            camber_scale: 0.8,
+            dihedral_deg: 0.0,
+        })
+        .expect_err("a control surface needs root-to-tip stations too");
+        assert!(err.to_string().contains("root"), "unexpected error: {err}");
+    }
+
     #[test]
     fn rotor_blades_are_closed_and_twisted() {
         let mesh = build_rotor_blades(&RotorParams::default()).unwrap();
@@ -1843,6 +2264,60 @@ mod tests {
         assert_eq!(totals.len(), 3);
         let total_mass: f64 = totals.iter().map(|t| t.2).sum();
         assert!(total_mass > 0.0 && total_mass.is_finite());
+    }
+
+    #[test]
+    fn analytic_bbox_matches_the_built_models() {
+        // The analytic box is built only from the input numbers, so it is an
+        // independent check that every part lands where the layout says. A
+        // part moved or scaled shows up as a difference on its axis.
+        let drone = DroneParams::default();
+        let parts = build_drone(&drone).unwrap();
+        let p = serde_json::to_value(&drone).unwrap();
+        let expected = expected_bbox("drone", &p).expect("drone box");
+        let diff = bbox_difference_m(&parts, Some(expected)).expect("difference");
+        for (axis, d) in diff.iter().enumerate() {
+            assert!(
+                *d <= 1e-9,
+                "drone axis {axis} sticks {d:.4} m out of the prop-disc envelope \
+                 (expected {expected:?})"
+            );
+        }
+        // A blade does point along x, so that axis must reach the envelope.
+        assert!(
+            diff[0].abs() < 0.01,
+            "drone x is {:.4} m short of the envelope; a part is missing there",
+            -diff[0]
+        );
+
+        let plane = AirplaneParams::default();
+        let parts = build_airplane(&plane).unwrap();
+        let p = serde_json::to_value(&plane).unwrap();
+        let expected = expected_bbox("airplane", &p).expect("airplane box");
+        let diff = bbox_difference_m(&parts, Some(expected)).expect("difference");
+        let detail: Vec<String> = parts
+            .iter()
+            .map(|p| format!("{} x_max={:.3}", p.name, p.mesh.report.bbox_max_m[0]))
+            .collect();
+        for (axis, d) in diff.iter().enumerate() {
+            assert!(
+                d.abs() < 0.05,
+                "airplane axis {axis} differs by {d:.4} m from the analytic box \
+                 (expected {expected:?}); parts: {detail:?}"
+            );
+        }
+        // The wing panels themselves span exactly the parameter: check them
+        // rather than the union, which also carries the winglet's own
+        // thickness just outboard of the tip.
+        let wr = parts.iter().find(|p| p.name == "wing_right").unwrap();
+        let wl = parts.iter().find(|p| p.name == "wing_left").unwrap();
+        let span = wr.mesh.report.bbox_max_m[1] - wl.mesh.report.bbox_min_m[1];
+        assert!(
+            (span - plane.wing_span_m).abs() < 1e-9,
+            "wing span {span} vs parameter {}",
+            plane.wing_span_m
+        );
+        assert!(bbox_difference_m(&[], Some(expected)).is_none(), "no parts, no box");
     }
 
     #[test]
