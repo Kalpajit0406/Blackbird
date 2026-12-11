@@ -1,0 +1,54 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "sun_cloud_render",
+  "operating_point": {
+    "angle_of_attack_deg": 4.0,
+    "reynolds_number": 1000000.0,
+    "mach": 0.0
+  },
+  "solver": {
+    "kind": "vlm"
+  },
+  "aircraft": {
+    "components": [
+      {
+        "kind": "wing",
+        "material": "Al 7075-T6",
+        "name": "main_wing",
+        "params": {
+          "chord_points": 24,
+          "kind": "wing",
+          "root_chord_m": 1.6,
+          "tip_chord_m": 0.8,
+          "span_m": 10.0,
+          "span_stations": 9,
+          "thickness_ratio": 0.12,
+          "sweep_deg": 25.0,
+          "dihedral_deg": 7.0
+        }
+      }
+    ]
+  },
+  "terrain": {
+    "extent_m": 120.0,
+    "nx": 48,
+    "ny": 48,
+    "hill_amplitude_m": 4.0,
+    "hill_wavelength_m": 60.0,
+    "seed": 3
+  },
+  "lighting": {
+    "sun": {
+      "latitude_deg": 51.5,
+      "longitude_deg": -0.13,
+      "year": 2026,
+      "month": 6,
+      "day": 21,
+      "hour_utc": 8.0
+    },
+    "cloud_cover": 0.7,
+    "cloud_advection_m_s": 10.0,
+    "cloud_wavelength_m": 40.0,
+    "time_s": 0.0
+  }
+}
