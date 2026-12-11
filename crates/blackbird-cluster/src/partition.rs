@@ -91,8 +91,15 @@ pub struct LbmSlab {
 
 /// Decomposes an `(nx, ny, nz)` LBM lattice into `n_ranks` contiguous X-slabs
 /// with periodic left/right neighbor ranks for halo exchange.
+///
+/// The rank count is capped at `nx` so every slab owns at least one plane; a
+/// caller asking for more ranks than planes gets fewer slabs and must read
+/// `len()` rather than assume `n_ranks`. An empty lattice yields no slabs.
 pub fn partition_lbm_slabs(nx: usize, ny: usize, nz: usize, n_ranks: usize) -> Vec<LbmSlab> {
-    let r = n_ranks.max(1).min(nx.max(1));
+    if nx == 0 {
+        return Vec::new();
+    }
+    let r = n_ranks.max(1).min(nx);
     let base = nx / r;
     let rem = nx % r;
     let mut slabs = Vec::with_capacity(r);
@@ -112,4 +119,59 @@ pub fn partition_lbm_slabs(nx: usize, ny: usize, nz: usize, n_ranks: usize) -> V
         cur += len;
     }
     slabs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slabs_cover_the_lattice_exactly_without_gaps_or_overlap() {
+        for (nx, ranks) in [(128usize, 4usize), (100, 3), (7, 8), (1, 4), (33, 1)] {
+            let slabs = partition_lbm_slabs(nx, 16, 8, ranks);
+            assert!(!slabs.is_empty(), "nx={nx} ranks={ranks}");
+            assert_eq!(slabs[0].x_start, 0, "nx={nx}");
+            assert_eq!(slabs.last().unwrap().x_end, nx, "nx={nx}");
+            assert_eq!(
+                slabs.iter().map(|s| s.nx_local).sum::<usize>(),
+                nx,
+                "nx={nx} ranks={ranks}"
+            );
+            for pair in slabs.windows(2) {
+                assert_eq!(pair[0].x_end, pair[1].x_start, "gap at nx={nx}");
+            }
+            // Every rank owns at least one plane once ranks are capped at nx.
+            assert!(slabs.iter().all(|s| s.nx_local >= 1), "nx={nx}");
+            // Periodic ring: neighbours wrap in both directions.
+            assert_eq!(slabs[0].left_neighbor, slabs.len() - 1);
+            assert_eq!(slabs.last().unwrap().right_neighbor, 0);
+            for s in &slabs {
+                assert_eq!(slabs[s.left_neighbor].right_neighbor, s.rank);
+                assert_eq!(slabs[s.right_neighbor].left_neighbor, s.rank);
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_lattice_yields_no_slabs() {
+        assert!(partition_lbm_slabs(0, 8, 8, 4).is_empty());
+    }
+
+    #[test]
+    fn rcb_balances_an_axis_aligned_cloud() {
+        // 4x4x4 lattice of cell centres, 4 parts -> 16 cells each.
+        let mut pts = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
+                    pts.push([i as f64, j as f64, k as f64]);
+                }
+            }
+        }
+        let part = partition_mesh_rcb(&pts, 4);
+        assert_eq!(part.num_parts, 4);
+        assert_eq!(part.part_counts, vec![16, 16, 16, 16]);
+        assert!(part.cell_to_part.iter().all(|&p| p < 4));
+        assert_eq!(part.cell_to_part.len(), 64);
+    }
 }
