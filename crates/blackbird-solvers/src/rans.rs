@@ -100,10 +100,13 @@ pub struct RansResult {
     pub residual_history: Vec<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RansError {
     EmptyMesh,
     BadReynolds,
+    // A zero or NaN freestream sets the reference viscosity and every turbulence
+    // freestream value, so it is refused rather than floored.
+    BadFreestream(f64),
     SingularPressureSystem,
 }
 
@@ -114,6 +117,10 @@ impl std::fmt::Display for RansError {
             RansError::BadReynolds => {
                 write!(f, "RANS Reynolds number must be finite and positive")
             }
+            RansError::BadFreestream(u) => write!(
+                f,
+                "RANS freestream velocity must be positive and finite, got {u} m/s"
+            ),
             RansError::SingularPressureSystem => {
                 write!(f, "pressure-correction system is singular")
             }
@@ -243,10 +250,30 @@ impl RansMesh {
                         }
                     }
 
+                    let wall_dist = if solid[idx] {
+                        // A cell centre inside the obstacle sits at distance zero
+                        // from the wall it is part of. Its fields are never
+                        // solved, but the number is stored, so it gets a named
+                        // placeholder rather than a zero that a later divide
+                        // would amplify.
+                        SOLID_CELL_WALL_DIST_M
+                    } else {
+                        // A fluid cell centre is at least half a cell from every
+                        // wall, and `dy > 0` because the mesh refuses a zero
+                        // height. The old `d.max(1e-4)` capped the *measured*
+                        // distance at 0.1 mm, so any mesh finer than 0.2 mm
+                        // silently used a wall distance twice its real one -- and
+                        // `nu_t` is quadratic in it near the wall.
+                        debug_assert!(
+                            d > 0.0,
+                            "fluid cell ({i},{j},{k}) at ({x},{y},{z}) has zero wall distance"
+                        );
+                        d
+                    };
                     cells.push(FvmCell {
                         center: [x, y, z],
                         volume: vol,
-                        wall_dist: d.max(1e-4),
+                        wall_dist,
                         is_solid_adjacent: adjacent,
                         neighbors,
                     });
@@ -618,7 +645,7 @@ fn solve_transport(
 
             let vol = mesh.cells[idx].volume;
             ap += sp[idx] * vol;
-            ap = ap.max(1e-30);
+            ap = ap.max(SOLVER_DIAGONAL_MIN);
             b += sc[idx] * vol;
 
             // Under-relaxation as a source linearisation.
@@ -689,6 +716,37 @@ const OMEGA_GUARD_1_S: f64 = 1e-6;
 const OMEGA_KD_GUARD: f64 = 1e-8;
 /// Guard on the cross-diffusion denominator (Menter's `CD_kw`).
 const CD_KW_GUARD: f64 = 1e-10;
+
+/// Smallest wall distance the `omega` initial guess divides by, metres.
+///
+/// An *initial condition* guard only: a mesh cell with a zero measured wall
+/// distance would divide by zero before the first iteration. It is never applied
+/// to a solved field, so it cannot change a converged answer.
+const RANS_INIT_WALL_DIST_FLOOR_M: f64 = 1.0e-2;
+
+/// Relative size of the deterministic cross-stream seed that breaks the symmetric
+/// fixed point of a uniform start. A *numerical* device, not a physical
+/// perturbation: it is `1e-4 u_ref`, four orders below the flow, and it exists
+/// because a perfectly symmetric initial field on a symmetric mesh can sit in the
+/// symmetric solution forever and report no separation.
+const RANS_SYMMETRY_SEED: f64 = 1.0e-4;
+
+/// Placeholder wall distance stored in a cell that lies inside a solid
+/// obstacle, metres.
+///
+/// Not a physical distance: the cell has no fluid neighbour by construction and
+/// its fields are never solved. It exists so the stored number is a named
+/// constant instead of a bare floor applied to every cell in the mesh.
+const SOLID_CELL_WALL_DIST_M: f64 = 1.0e-4;
+
+/// Smallest diagonal the linear solvers will divide by.
+///
+/// A guard for the case a matrix row has no contribution at all (an isolated
+/// cell), which would make the convergence test `0 / 0`. On every assembled
+/// system in this file the diagonal is positive, so this should never act; when
+/// it does, the solve is reported as `SingularPressureSystem` rather than
+/// returning a finite-looking answer.
+const SOLVER_DIAGONAL_MIN: f64 = 1.0e-30;
 
 /// Freestream turbulence intensity. `k_in = (I * u_ref)^2`, so `I = 1%` is
 /// exactly the `1e-4 * u_ref^2` that was written inline.
@@ -808,7 +866,15 @@ fn solve_rans_core(
         return Err(RansError::BadReynolds);
     }
 
-    let u_ref = cfg.freestream_u.abs().max(1e-9);
+    // The freestream sets the reference viscosity and every turbulence freestream
+    // value, so it is checked, not floored. `abs().max(1e-9)` silently turned a
+    // zero into a 1e-9 m/s case with a near-zero viscosity (a different, and
+    // singular, problem) and turned a NaN into 1e-9 as well, because `f64::max`
+    // ignores NaN.
+    if !cfg.freestream_u.is_finite() || cfg.freestream_u <= 0.0 {
+        return Err(RansError::BadFreestream(cfg.freestream_u));
+    }
+    let u_ref = cfg.freestream_u;
     let nu = u_ref * mesh.height / cfg.reynolds;
     let mut faces = build_faces(mesh);
     let cell_faces = build_cell_faces(mesh, &faces);
@@ -833,8 +899,10 @@ fn solve_rans_core(
         nu_tilde[idx] = 3.0 * nu;
         nu_t[idx] = 0.1 * nu;
         tke[idx] = 1e-4 * u_ref * u_ref;
-        omega[idx] = 5.0 * u_ref / d.max(1e-2);
-        d_cell[idx] = mesh.cells[idx].volume / nu.max(1e-30);
+        omega[idx] = 5.0 * u_ref / d.max(RANS_INIT_WALL_DIST_FLOOR_M);
+        // `nu` is positive: the freestream and the Reynolds number were both
+        // checked above. No floor, so a broken viscosity would show here.
+        d_cell[idx] = mesh.cells[idx].volume / nu;
     }
     // A tiny, deterministic disturbance lets the wake break symmetry from a
     // uniform start (otherwise a perfectly symmetric initial field can sit in
@@ -842,7 +910,8 @@ fn solve_rans_core(
     for (idx, vi) in v.iter_mut().enumerate() {
         if !mesh.solid[idx] {
             let c = mesh.cells[idx].center;
-            *vi = 1e-4 * u_ref * (c[0] * std::f64::consts::TAU / mesh.length).sin();
+            *vi =
+                RANS_SYMMETRY_SEED * u_ref * (c[0] * std::f64::consts::TAU / mesh.length).sin();
         }
     }
 
@@ -1264,10 +1333,13 @@ fn solve_pressure_cg(
     let mut p = vec![0.0f64; n];
     let mut ap = vec![0.0f64; n];
 
-    let b_norm = b.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-30);
+    let b_norm = b
+        .iter()
+        .fold(0.0f64, |a, v| a.max(v.abs()))
+        .max(SOLVER_DIAGONAL_MIN);
     let mut rz = 0.0f64;
     for i in 0..n {
-        let d = diag[i].max(1e-30);
+        let d = diag[i].max(SOLVER_DIAGONAL_MIN);
         z[i] = r[i] / d;
         p[i] = z[i];
         rz += r[i] * z[i];
@@ -1290,7 +1362,7 @@ fn solve_pressure_cg(
         }
         let mut rz_new = 0.0f64;
         for i in 0..n {
-            let d = diag[i].max(1e-30);
+            let d = diag[i].max(SOLVER_DIAGONAL_MIN);
             z[i] = r[i] / d;
             rz_new += r[i] * z[i];
         }
