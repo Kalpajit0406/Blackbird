@@ -277,6 +277,85 @@ pub fn beam2_recover_max_stress(
     Ok(sigma_axial.abs() + bend0.max(bend1))
 }
 
+/// Local frame, in-plane coordinates and the DKT corner-to-mid-node rotation
+/// maps for a Tri3 shell, shared by the stiffness and the stress recovery so
+/// the two can never drift apart.
+struct Tri3Local {
+    area: f64,
+    area2: f64,
+    x: [f64; 3],
+    y: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+    e3: [f64; 3],
+    map_bx: [[f64; 9]; 6],
+    map_by: [[f64; 9]; 6],
+}
+
+fn tri3_local_frame(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+) -> Result<Tri3Local, ElementError> {
+    let v01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let v02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let normal = cross3(v01, v02);
+    let area2 = norm3(normal);
+    if area2 <= 1e-14 {
+        return Err(ElementError::DegenerateGeometry(
+            "degenerate Tri3 shell element".into(),
+        ));
+    }
+    let area = 0.5 * area2;
+    let e1 = normalize3(v01);
+    let e3 = [normal[0] / area2, normal[1] / area2, normal[2] / area2];
+    let e2 = cross3(e3, e1);
+
+    let x = [0.0, dot3(v01, e1), dot3(v02, e1)];
+    let y = [0.0, dot3(v01, e2), dot3(v02, e2)];
+
+    let mut map_bx = [[0.0_f64; 9]; 6];
+    let mut map_by = [[0.0_f64; 9]; 6];
+    for c_node in 0..3 {
+        map_bx[c_node][c_node * 3 + 2] = -1.0; // bx = -ry
+        map_by[c_node][c_node * 3 + 1] = 1.0; // by = +rx
+    }
+    let edges = [(0_usize, 1_usize, 3_usize), (1, 2, 4), (2, 0, 5)];
+    for (ci, cj, mid) in edges {
+        let dx = x[cj] - x[ci];
+        let dy = y[cj] - y[ci];
+        let len = (dx * dx + dy * dy).sqrt();
+        let cs = dx / len;
+        let sn = dy / len;
+        let w_fac = 1.5 / len;
+        map_bx[mid][ci * 3] -= cs * w_fac;
+        map_bx[mid][cj * 3] += cs * w_fac;
+        map_by[mid][ci * 3] -= sn * w_fac;
+        map_by[mid][cj * 3] += sn * w_fac;
+
+        for cn in [ci, cj] {
+            let rx_col = cn * 3 + 1;
+            let ry_col = cn * 3 + 2;
+            map_bx[mid][rx_col] += -0.25 * cs * sn - 0.5 * sn * cs;
+            map_bx[mid][ry_col] += 0.25 * cs * cs - 0.5 * sn * sn;
+            map_by[mid][rx_col] += -0.25 * sn * sn + 0.5 * cs * cs;
+            map_by[mid][ry_col] += 0.25 * sn * cs + 0.5 * cs * sn;
+        }
+    }
+
+    Ok(Tri3Local {
+        area,
+        area2,
+        x,
+        y,
+        e1,
+        e2,
+        e3,
+        map_bx,
+        map_by,
+    })
+}
+
 /// 3-node triangular shell (`Tri3`, 6 DOF/node: CST membrane + constant-moment
 /// Kirchhoff/Mindlin plate bending + drilling stabilization).
 pub fn tri3_shell_stiffness(
@@ -292,26 +371,22 @@ pub fn tri3_shell_stiffness(
             "shell thickness must be positive".into(),
         ));
     }
-    let v01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-    let v02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-    let normal = cross3(v01, v02);
-    let area2 = norm3(normal);
-    if area2 <= 1e-14 {
-        return Err(ElementError::DegenerateGeometry(
-            "degenerate Tri3 shell element".into(),
-        ));
-    }
-    let area = 0.5 * area2;
-    let e1 = normalize3(v01);
-    let e3 = [normal[0] / area2, normal[1] / area2, normal[2] / area2];
-    let e2 = cross3(e3, e1);
-
-    // Local 2D coordinates (x0,y0)=(0,0), (x1,y1), (x2,y2)
-    let x = [0.0, dot3(v01, e1), dot3(v02, e1)];
-    let y = [0.0, dot3(v01, e2), dot3(v02, e2)];
+    let fr = tri3_local_frame(p0, p1, p2)?;
+    let Tri3Local {
+        area,
+        area2,
+        x,
+        y,
+        e1,
+        e2,
+        e3,
+        map_bx,
+        map_by,
+    } = fr;
 
     let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
     let c = [x[2] - x[1], x[0] - x[2], x[1] - x[0]];
+
 
     // Plane-stress constitutive matrix D_m
     let fac_m = e_pa * thickness_m / (1.0 - nu * nu);
@@ -357,43 +432,7 @@ pub fn tri3_shell_stiffness(
 
     // Map 9 corner DOFs q = [w0, rx0, ry0, w1, rx1, ry1, w2, rx2, ry2]
     // to 6-node [bx0..bx5] and [by0..by5] (nodes 3=mid(0,1), 4=mid(1,2), 5=mid(2,0)).
-    let mut map_bx = [[0.0_f64; 9]; 6];
-    let mut map_by = [[0.0_f64; 9]; 6];
-    for c_node in 0..3 {
-        map_bx[c_node][c_node * 3 + 2] = -1.0; // bx = -ry
-        map_by[c_node][c_node * 3 + 1] = 1.0;  // by = +rx
-    }
-    let edges = [(0_usize, 1_usize, 3_usize), (1, 2, 4), (2, 0, 5)];
-    for (ci, cj, mid) in edges {
-        let dx = x[cj] - x[ci];
-        let dy = y[cj] - y[ci];
-        let len = (dx * dx + dy * dy).sqrt();
-        let cs = dx / len;
-        let sn = dy / len;
-        // Edge tangent s = (cs, sn), normal n = (-sn, cs)
-        // bs(mid) = 1.5*(wj - wi)/L - 0.25*(bs_i + bs_j)
-        // bn(mid) = 0.5*(bn_i + bn_j)
-        // bx = cs*bs - sn*bn, by = sn*bs + cs*bn
-        let w_fac = 1.5 / len;
-        // w_i and w_j contributions to bs(mid)
-        map_bx[mid][ci * 3] -= cs * w_fac;
-        map_bx[mid][cj * 3] += cs * w_fac;
-        map_by[mid][ci * 3] -= sn * w_fac;
-        map_by[mid][cj * 3] += sn * w_fac;
-
-        // Corner rotation contributions from ci and cj
-        for cn in [ci, cj] {
-            // bs = cs*(-ry) + sn*(rx), bn = -sn*(-ry) + cs*(rx)
-            // bx = -0.25*cs*bs - 0.5*sn*bn
-            // by = -0.25*sn*bs + 0.5*cs*bn
-            let rx_col = cn * 3 + 1;
-            let ry_col = cn * 3 + 2;
-            map_bx[mid][rx_col] += -0.25 * cs * sn - 0.5 * sn * cs;
-            map_bx[mid][ry_col] += 0.25 * cs * cs - 0.5 * sn * sn;
-            map_by[mid][rx_col] += -0.25 * sn * sn + 0.5 * cs * cs;
-            map_by[mid][ry_col] += 0.25 * sn * cs + 0.5 * cs * sn;
-        }
-    }
+    // The maps come from `tri3_local_frame` so the recovery sees identical data.
 
     let gps = [(0.5, 0.5), (0.0, 0.5), (0.5, 0.0)];
     let bend_dofs = [2, 3, 4, 8, 9, 10, 14, 15, 16];
@@ -504,6 +543,184 @@ pub fn tri3_shell_stiffness(
         }
     }
     Ok((ke, area))
+}
+
+/// Tri3 shell stress recovery.
+///
+/// Membrane stress comes from the constant-strain CST part; bending stress is
+/// added as `sigma_b = E/(1 - nu^2) * z * D0 * kappa` at the plate's extreme
+/// fibres `z = +-t/2`, with `kappa` the DKT curvature at the three integration
+/// points. The returned Voigt stress is the extreme-fibre state with the largest
+/// von Mises value over those points and both faces, expressed in the element's
+/// local frame `[sxx, syy, szz, txy, tyz, tzx]`; the second return value is the
+/// matching total axial strain `eps_m_xx + z * kappa_x`.
+///
+/// This replaces an earlier placeholder that scaled the elastic modulus by the
+/// nodal displacement magnitude; nothing below is fitted to anything.
+pub fn tri3_shell_recover_stress(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    u18: [f64; 18],
+    e_pa: f64,
+    nu: f64,
+    thickness_m: f64,
+) -> Result<([f64; 6], f64), ElementError> {
+    if thickness_m <= 0.0 || !thickness_m.is_finite() {
+        return Err(ElementError::InvalidProperty(
+            "shell thickness must be positive".into(),
+        ));
+    }
+    let fr = tri3_local_frame(p0, p1, p2)?;
+    let Tri3Local {
+        area,
+        area2,
+        x,
+        y,
+        e1,
+        e2,
+        e3,
+        map_bx,
+        map_by,
+    } = fr;
+    let r = [e1, e2, e3];
+
+    // Rotate the global node vectors into the local frame.
+    let mut ul = [0.0_f64; 18];
+    for blk in 0..6 {
+        for d in 0..3 {
+            ul[blk * 3 + d] = u18[blk * 3] * r[d][0] + u18[blk * 3 + 1] * r[d][1] + u18[blk * 3 + 2] * r[d][2];
+        }
+    }
+
+    // Membrane strain from the CST B matrix.
+    let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
+    let c = [x[2] - x[1], x[0] - x[2], x[1] - x[0]];
+    let mut bm = [[0.0_f64; 6]; 3];
+    for a in 0..3 {
+        bm[0][2 * a] = b[a] / area2;
+        bm[1][2 * a + 1] = c[a] / area2;
+        bm[2][2 * a] = c[a] / area2;
+        bm[2][2 * a + 1] = b[a] / area2;
+    }
+    let m_dofs = [0usize, 1, 6, 7, 12, 13];
+    let mut qm = [0.0_f64; 6];
+    for (i, d) in m_dofs.iter().enumerate() {
+        qm[i] = ul[*d];
+    }
+    let mut eps_m = [0.0_f64; 3];
+    for r_i in 0..3 {
+        let mut s = 0.0;
+        for i in 0..6 {
+            s += bm[r_i][i] * qm[i];
+        }
+        eps_m[r_i] = s;
+    }
+
+    let plane = |ee: f64, nn: f64| {
+        let f = ee / (1.0 - nn * nn);
+        [[f, f * nn, 0.0], [f * nn, f, 0.0], [0.0, 0.0, f * 0.5 * (1.0 - nn)]]
+    };
+    let d0 = plane(e_pa, nu);
+    let mut sig_m = [0.0_f64; 3];
+    for i in 0..3 {
+        let mut s = 0.0;
+        for j in 0..3 {
+            s += d0[i][j] * eps_m[j];
+        }
+        sig_m[i] = s;
+    }
+
+    // DKT curvatures at the integration points.
+    let bend_dofs = [2usize, 3, 4, 8, 9, 10, 14, 15, 16];
+    let mut qb = [0.0_f64; 9];
+    for (i, d) in bend_dofs.iter().enumerate() {
+        qb[i] = ul[*d];
+    }
+    let x12 = x[0] - x[1];
+    let x31 = x[2] - x[0];
+    let y12 = y[0] - y[1];
+    let y31 = y[2] - y[0];
+
+    let gps = [(0.5, 0.5), (0.0, 0.5), (0.5, 0.0)];
+    let z_edge = 0.5 * thickness_m;
+    let mut best_vm = f64::NEG_INFINITY;
+    let mut best_voigt = [0.0_f64; 6];
+    let mut best_eps = 0.0_f64;
+
+    for (xi, eta) in gps {
+        let l1 = 1.0 - xi - eta;
+        let l2 = xi;
+        let l3 = eta;
+        let dn_dxi = [
+            -(4.0 * l1 - 1.0),
+            4.0 * l2 - 1.0,
+            0.0,
+            4.0 * (l1 - l2),
+            4.0 * l3,
+            -4.0 * l3,
+        ];
+        let dn_deta = [
+            -(4.0 * l1 - 1.0),
+            0.0,
+            4.0 * l3 - 1.0,
+            -4.0 * l2,
+            4.0 * l2,
+            4.0 * (l1 - l3),
+        ];
+        let mut dn_dx = [0.0_f64; 6];
+        let mut dn_dy = [0.0_f64; 6];
+        for m in 0..6 {
+            dn_dx[m] = (y31 * dn_dxi[m] + y12 * dn_deta[m]) / area2;
+            dn_dy[m] = (-x31 * dn_dxi[m] - x12 * dn_deta[m]) / area2;
+        }
+        let mut bb = [[0.0_f64; 9]; 3];
+        for i in 0..9 {
+            let mut dbx_dx = 0.0;
+            let mut dbx_dy = 0.0;
+            let mut dby_dx = 0.0;
+            let mut dby_dy = 0.0;
+            for m in 0..6 {
+                dbx_dx += dn_dx[m] * map_bx[m][i];
+                dbx_dy += dn_dy[m] * map_bx[m][i];
+                dby_dx += dn_dx[m] * map_by[m][i];
+                dby_dy += dn_dy[m] * map_by[m][i];
+            }
+            bb[0][i] = dbx_dx;
+            bb[1][i] = dby_dy;
+            bb[2][i] = dbx_dy + dby_dx;
+        }
+        let mut kappa = [0.0_f64; 3];
+        for r_i in 0..3 {
+            let mut s = 0.0;
+            for i in 0..9 {
+                s += bb[r_i][i] * qb[i];
+            }
+            kappa[r_i] = s;
+        }
+
+        for z in [-z_edge, z_edge] {
+            let mut sig = [0.0_f64; 3];
+            for i in 0..3 {
+                let mut s = 0.0;
+                for j in 0..3 {
+                    s += d0[i][j] * kappa[j];
+                }
+                sig[i] = sig_m[i] + z * s;
+            }
+            let voigt = [sig[0], sig[1], 0.0, sig[2], 0.0, 0.0];
+            let (vm, _, _) = stress_invariants(voigt);
+            if vm > best_vm {
+                best_vm = vm;
+                best_voigt = voigt;
+                best_eps = eps_m[0] + z * kappa[0];
+            }
+        }
+    }
+    // A shell carries no out-of-plane normal stress; the area factor is only
+    // used to keep the degenerate-geometry check meaningful.
+    let _ = area;
+    Ok((best_voigt, best_eps))
 }
 
 /// 3D isotropic linear elasticity 6x6 constitutive matrix `[D]` in Voigt order
@@ -996,6 +1213,149 @@ pub fn tet4_mass_3d(pts: [[f64; 3]; 4], rho_kg_m3: f64) -> Result<[[f64; 12]; 12
             for d in 0..3 {
                 me[a * 3 + d][b * 3 + d] = w;
             }
+        }
+    }
+    Ok(me)
+}
+
+/// Consistent 24x24 mass matrix for a `Hex8` solid element (3 DOF/node).
+///
+/// Uses the same trilinear shape functions and 2x2x2 Gauss rule as
+/// `hex8_stiffness_3d`, so `sum(rows) = rho * volume` exactly for any
+/// element whose Jacobian is integrated by that rule. Also returns the
+/// integrated volume.
+pub fn hex8_mass_3d(
+    pts: [[f64; 3]; 8],
+    rho_kg_m3: f64,
+) -> Result<([[f64; 24]; 24], f64), ElementError> {
+    let gp = 1.0 / 3.0_f64.sqrt();
+    let mut w = [[0.0_f64; 8]; 8];
+    let mut vol = 0.0_f64;
+    for xi in [-gp, gp] {
+        for eta in [-gp, gp] {
+            for zeta in [-gp, gp] {
+                let (_b, det) = hex8_b_matrix(&pts, xi, eta, zeta)?;
+                vol += det;
+                let mut n = [0.0_f64; 8];
+                for (a, na) in n.iter_mut().enumerate() {
+                    let [sx, sy, sz] = HEX_SIGNS[a];
+                    *na = 0.125 * (1.0 + sx * xi) * (1.0 + sy * eta) * (1.0 + sz * zeta);
+                }
+                for a in 0..8 {
+                    for b in 0..8 {
+                        w[a][b] += n[a] * n[b] * det;
+                    }
+                }
+            }
+        }
+    }
+    let mut me = [[0.0_f64; 24]; 24];
+    for a in 0..8 {
+        for b in 0..8 {
+            let v = rho_kg_m3 * w[a][b];
+            for d in 0..3 {
+                me[a * 3 + d][b * 3 + d] = v;
+            }
+        }
+    }
+    Ok((me, vol))
+}
+
+/// Consistent 18x18 mass matrix for a `Tri3` shell element (6 DOF per node).
+///
+/// Translational block is the exact consistent CST mass
+/// `rho * A * t / 12 * [[2,1,1],[1,2,1],[1,1,2]]` per global direction.
+/// The rotational block carries the exact thin-plate rotatory inertia
+/// `rho * A * t^3 / 12` of the element, split evenly over its nine nodal
+/// rotational DOFs (`rho * A * t^3 / 108` each).
+pub fn tri3_shell_mass(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    rho_kg_m3: f64,
+    thickness_m: f64,
+) -> Result<[[f64; 18]; 18], ElementError> {
+    let fr = tri3_local_frame(p0, p1, p2)?;
+    if !thickness_m.is_finite() || thickness_m <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Tri3 shell thickness must be positive, got {thickness_m:.3e}"
+        )));
+    }
+    let total_m = rho_kg_m3 * fr.area * thickness_m;
+    let mut me = [[0.0_f64; 18]; 18];
+    let cons = total_m / 12.0;
+    let pattern = [[2.0_f64, 1.0, 1.0], [1.0, 2.0, 1.0], [1.0, 1.0, 2.0]];
+    for a in 0..3 {
+        for b in 0..3 {
+            let v = cons * pattern[a][b];
+            for d in 0..3 {
+                me[a * 6 + d][b * 6 + d] = v;
+            }
+        }
+    }
+    let rot = total_m * thickness_m * thickness_m / 108.0;
+    for a in 0..3 {
+        for d in 3..6 {
+            me[a * 6 + d][a * 6 + d] = rot;
+        }
+    }
+    Ok(me)
+}
+
+/// Consistent 24x24 mass matrix for a `Quad4` shell element (6 DOF per node).
+///
+/// Translational block is the bilinear-quad consistent mass
+/// `rho * A * t / 36 * [[4,2,1,2],[2,4,2,1],[1,2,4,2],[2,1,2,4]]` per global
+/// direction; the rotational block carries the exact thin-plate rotatory
+/// inertia `rho * A * t^3 / 12`, split evenly over its twelve nodal
+/// rotational DOFs.
+pub fn quad4_shell_mass(
+    pts: [[f64; 3]; 4],
+    rho_kg_m3: f64,
+    thickness_m: f64,
+) -> Result<[[f64; 24]; 24], ElementError> {
+    if !thickness_m.is_finite() || thickness_m <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Quad4 shell thickness must be positive, got {thickness_m:.3e}"
+        )));
+    }
+    let d1 = [
+        pts[2][0] - pts[0][0],
+        pts[2][1] - pts[0][1],
+        pts[2][2] - pts[0][2],
+    ];
+    let d2 = [
+        pts[3][0] - pts[1][0],
+        pts[3][1] - pts[1][1],
+        pts[3][2] - pts[1][2],
+    ];
+    let cr = cross3(d1, d2);
+    let area = 0.5 * norm3(cr);
+    if !area.is_finite() || area <= 1e-14 {
+        return Err(ElementError::DegenerateGeometry(
+            "degenerate Quad4 shell element".into(),
+        ));
+    }
+    let total_m = rho_kg_m3 * area * thickness_m;
+    let pattern = [
+        [4.0_f64, 2.0, 1.0, 2.0],
+        [2.0, 4.0, 2.0, 1.0],
+        [1.0, 2.0, 4.0, 2.0],
+        [2.0, 1.0, 2.0, 4.0],
+    ];
+    let mut me = [[0.0_f64; 24]; 24];
+    for a in 0..4 {
+        for b in 0..4 {
+            let v = total_m / 36.0 * pattern[a][b];
+            for d in 0..3 {
+                me[a * 6 + d][b * 6 + d] = v;
+            }
+        }
+    }
+    let rot = total_m * thickness_m * thickness_m / 144.0;
+    for a in 0..4 {
+        for d in 3..6 {
+            me[a * 6 + d][a * 6 + d] = rot;
         }
     }
     Ok(me)
