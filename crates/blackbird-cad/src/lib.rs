@@ -537,11 +537,22 @@ fn ply_row_to_mesh(
             if indices.len() < 3 {
                 return Err(parse_err(path, "PLY face has fewer than 3 vertex indices"));
             }
-            // Negative indices become usize::MAX; validation rejects them.
-            let idx: Vec<usize> = indices
-                .iter()
-                .map(|&i| usize::try_from(i).unwrap_or(usize::MAX))
-                .collect();
+            // A PLY index is unsigned; a negative value means the file is
+            // corrupt. It used to be mapped to `usize::MAX`, so validation
+            // reported an out-of-range index of 18446744073709551615 instead of
+            // the file's actual `-3`. Refuse it here with the real number.
+            let mut idx: Vec<usize> = Vec::with_capacity(indices.len());
+            for &i in indices.iter() {
+                match usize::try_from(i) {
+                    Ok(v) => idx.push(v),
+                    Err(_) => {
+                        return Err(parse_err(
+                            path,
+  format!("PLY face has a negative vertex index ({i}); PLY indices are unsigned"),
+                        ))
+                    }
+                }
+            }
             for w in 1..idx.len() - 1 {
                 mesh.triangles.push([idx[0], idx[w], idx[w + 1]]);
             }
@@ -1402,7 +1413,7 @@ fn loft(rings: &[Vec<[f64; 3]>], start: EndCap, end: EndCap) -> RawMesh {
                 vertices: Vec::new(),
                 triangles: Vec::new(),
                 notes: vec![format!(
-                    "loft refused: ring {i} has {} points but ring 0 has {n}; every ring of a                      loft must share one section count",
+   "loft refused: ring {i} has {} points but ring 0 has {n}; every ring of a loft must share one section count",
                     ring.len()
                 )],
             };
@@ -1510,6 +1521,14 @@ pub fn build_wing(params: &WingParams) -> Result<ValidatedMesh, CadError> {
     validate_generated("wing", params, raw)
 }
 
+/// The nose ring of a parametric fuselage is drawn at this fraction of
+/// `max_radius_m` rather than at the zero radius the profile has at the tip.
+/// A ring of radius 0 is every point on the axis, so the loft would emit
+/// degenerate faces; the apex point sits just ahead of the first ring and
+/// closes the remaining nose. 2 % is a display choice, named here because it
+/// changes the drawn shape (the same rule as the vehicle bodies).
+const NOSE_RING_MIN_RADIUS_FRACTION: f64 = 0.02;
+
 /// Builds a closed fuselage tube and validates it. The nose is a
 /// rounded point, the middle is a cylinder, and the tail tapers to
 /// 35% of the largest radius.
@@ -1525,7 +1544,8 @@ pub fn build_fuselage(params: &FuselageParams) -> Result<ValidatedMesh, CadError
         let x = u * params.length_m;
         let radius = if u < 0.2 {
             let v = (0.2 - u) / 0.2;
-            params.max_radius_m * (1.0 - v * v).max(0.0).sqrt()
+            // `v in [0, 1]` so `1 - v*v` is exactly non-negative: no clamp.
+            params.max_radius_m * (1.0 - v * v).sqrt()
         } else if u > 0.75 {
             params.max_radius_m * (1.0 - 0.65 * (u - 0.75) / 0.25)
         } else {
@@ -1533,7 +1553,7 @@ pub fn build_fuselage(params: &FuselageParams) -> Result<ValidatedMesh, CadError
         };
         // Keep the first ring off zero radius so no face degenerates;
         // the apex point sits just ahead of it.
-        let radius = radius.max(0.02 * params.max_radius_m);
+        let radius = radius.max(NOSE_RING_MIN_RADIUS_FRACTION * params.max_radius_m);
         if i == 0 {
             nose_x = x;
         }
@@ -2045,6 +2065,34 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
         assert_valid_cube(&res);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_ply_negative_index_names_the_value_instead_of_mapping_it_to_usize_max() {
+        // PLY indices are unsigned. A negative one used to become `usize::MAX`,
+        // so the failure surfaced from validation as "index
+        // 18446744073709551615 is out of range" and never mentioned the file's
+        // actual `-3`.
+  let path = temp_path("cube_neg.ply");
+        let mut text = String::from(
+   "ply\nformat ascii 1.0\nelement vertex 8\n\
+             property float x\nproperty float y\nproperty float z\n\
+  element face 1\nproperty list uchar int vertex_indices\nend_header\n",
+        );
+        for v in &CUBE_VERTICES {
+  text.push_str(&format!("{} {} {}\n", v[0], v[1], v[2]));
+        }
+  text.push_str("3 -3 1 2\n");
+        std::fs::write(&path, text).unwrap();
+        let err = load_and_validate_mesh(&path, CadUnits::Meters)
+  .expect_err("a negative PLY index must be refused");
+        let msg = err.to_string();
+  assert!(msg.contains("-3"), "message must name the value: {msg}");
+        assert!(
+  !msg.contains("18446744073709551615"),
+   "message must not report the synthetic usize::MAX: {msg}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
