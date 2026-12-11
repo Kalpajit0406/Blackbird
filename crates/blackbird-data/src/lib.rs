@@ -25,7 +25,22 @@ pub enum DataError {
 pub struct FrozenWeatherProvenance {
     pub source: String,
     pub url: String,
-    pub fetched_utc: String,
+    /// The source's own time stamp for the sample these numbers come from.
+    ///
+    /// This field was called `fetched_utc` and held exactly this value -- the
+    /// hourly stamp of the Open-Meteo sample, or the METAR observation time -- so
+    /// every frozen file claimed to record when it was fetched and recorded the
+    /// weather's time instead. On the committed samples the two are days apart.
+    /// `alias = "fetched_utc"` keeps those files readable, and they are read
+    /// correctly now because the old value really was the sample time.
+    #[serde(default, alias = "fetched_utc")]
+    pub sample_utc: String,
+    /// When this process froze the sample, from the system clock, `YYYY-MM-DDTHH:MM:SSZ`.
+    ///
+    /// Empty for files frozen before the field existed; a reader must treat empty
+    /// as "not recorded", never as "now".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub frozen_at_utc: String,
     pub sha256: String,
 }
 
@@ -89,7 +104,7 @@ pub fn import_open_meteo(lat: f64, lon: f64) -> Result<FrozenWeatherData, DataEr
             message: format!("Open-Meteo response has no usable '{key}' value"),
         })
     };
-    let fetched_utc = hourly
+    let sample_utc = hourly
         .get("time")
         .and_then(|arr| arr.as_array())
         .and_then(|arr| arr.first())
@@ -128,7 +143,8 @@ pub fn import_open_meteo(lat: f64, lon: f64) -> Result<FrozenWeatherData, DataEr
         provenance: FrozenWeatherProvenance {
             source: "open-meteo.com/v1/forecast".to_string(),
             url,
-            fetched_utc,
+            sample_utc,
+            frozen_at_utc: utc_now_iso8601(),
             sha256: sha256_hex(body_str.as_bytes()),
         },
         latitude: lat,
@@ -179,7 +195,10 @@ pub fn import_metar(icao: &str) -> Result<FrozenWeatherData, DataError> {
     // in the Gulf of Guinea and look like real data.
     let lat = required(obj, "lat", &code)?;
     let lon = required(obj, "lon", &code)?;
-    let obs_time = obj
+    // `reportTime` is when the station made the observation. An absent one is
+    // recorded as `unknown` with the field documented as free text, and the freeze
+    // time is written separately so provenance still says when we fetched.
+    let sample_utc = obj
         .get("reportTime")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
@@ -189,7 +208,8 @@ pub fn import_metar(icao: &str) -> Result<FrozenWeatherData, DataError> {
         provenance: FrozenWeatherProvenance {
             source: "aviationweather.gov/api/data/metar".to_string(),
             url,
-            fetched_utc: obs_time,
+            sample_utc,
+            frozen_at_utc: utc_now_iso8601(),
             sha256: sha256_hex(body_str.as_bytes()),
         },
         latitude: lat,
@@ -230,6 +250,38 @@ pub fn check_era5_credentials() -> Result<(), DataError> {
         }
     }
     Err(DataError::MissingCredentials)
+}
+
+/// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+///
+/// Implemented here rather than by adding a date library: it is the days-to-civil
+/// algorithm from Howard Hinnant's `chrono`-compatible date paper, applied to the
+/// Unix epoch seconds. A clock before the epoch yields an empty string, which the
+/// provenance field documents as "not recorded".
+pub fn utc_now_iso8601() -> String {
+    let secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => return String::new(),
+    };
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // days -> civil date (Hinnant): shift the epoch to 0000-03-01.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
 }
 
 /// Freezes imported weather data to `<dir>/weather_<hash12>.json` and returns the path.
@@ -295,7 +347,8 @@ mod tests {
             provenance: FrozenWeatherProvenance {
                 source: "unit-test".into(),
                 url: "https://example.invalid/data".into(),
-                fetched_utc: "2026-12-11T00:00".into(),
+                sample_utc: "2026-12-11T00:00".into(),
+                frozen_at_utc: "2026-12-11T03:04:05Z".into(),
                 sha256: "0123456789abcdef0123456789abcdef".into(),
             },
             latitude: 51.5,
@@ -317,9 +370,54 @@ mod tests {
             .is_some_and(|n| n.starts_with("weather_0123456789ab")));
         let back = load_frozen_weather(&path).expect("load");
         assert_eq!(back.provenance.sha256, data.provenance.sha256);
-        assert_eq!(back.provenance.fetched_utc, data.provenance.fetched_utc);
+        assert_eq!(back.provenance.sample_utc, data.provenance.sample_utc);
+        assert_eq!(back.provenance.frozen_at_utc, data.provenance.frozen_at_utc);
         assert!((back.surface_temperature_k - 283.15).abs() < 1e-12);
         assert_eq!(back.pressure_levels.len(), 1);
         assert!((back.pressure_levels[0].wind_speed_m_s - 9.0).abs() < 1e-12);
+    }
+
+    /// A file frozen before the rename still reads, and its `fetched_utc` is
+    /// understood as the sample time it always was.
+    #[test]
+    fn an_old_fetched_utc_reads_back_as_the_sample_time() {
+        let raw = r#"{
+            "provenance": {
+                "source": "open-meteo.com/v1/forecast",
+                "url": "https://api.open-meteo.com/v1/forecast?latitude=22.5",
+                "fetched_utc": "2026-12-09T00:00",
+                "sha256": "45c47514a8a23a5157259aa6b19991776b32e4556f9730e6371ed11e32e6b494"
+            },
+            "latitude": 22.5,
+            "longitude": 88.3,
+            "surface_temperature_k": 291.55,
+            "surface_pressure_pa": 101320.0,
+            "reference_wind_10m_m_s": 0.61,
+            "wind_direction_10m_deg": 256.0,
+            "pressure_levels": []
+        }"#;
+        let back: FrozenWeatherData = serde_json::from_str(raw).expect("old file parses");
+        assert_eq!(back.provenance.sample_utc, "2026-12-09T00:00");
+        // An old file has no fetch time, and that is reported as absent rather than
+        // being invented from the sample time.
+        assert!(back.provenance.frozen_at_utc.is_empty());
+    }
+
+    /// The clock stamp is a real UTC date in the 20th/21st century, not a template.
+    #[test]
+    fn the_freeze_stamp_is_a_plausible_iso8601_utc_date() {
+        let s = utc_now_iso8601();
+        assert_eq!(s.len(), 20, "{s}");
+        assert!(s.ends_with('Z'), "{s}");
+        assert_eq!(&s[4..5], "-");
+        assert_eq!(&s[10..11], "T");
+        let year: i32 = s[..4].parse().expect("year");
+        assert!((2020..2100).contains(&year), "{s}");
+        let month: u32 = s[5..7].parse().expect("month");
+        assert!((1..=12).contains(&month), "{s}");
+        let day: u32 = s[8..10].parse().expect("day");
+        assert!((1..=31).contains(&day), "{s}");
+        let hour: u32 = s[11..13].parse().expect("hour");
+        assert!(hour < 24, "{s}");
     }
 }
