@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::comm::{RankCommunicator, ThreadRankTeam};
+use crate::comm::{ClusterError, RankCommunicator, ThreadRankTeam};
 use crate::partition::partition_lbm_slabs;
 
 /// Result of one distributed slab diffusion run.
@@ -36,8 +36,20 @@ pub fn run_slab_diffusion(
     ranks: usize,
     alpha: f64,
     initial: &[f64],
-) -> SlabDiffusionResult {
-    assert_eq!(initial.len(), nx, "initial field length must equal nx");
+) -> Result<SlabDiffusionResult, ClusterError> {
+    if initial.len() != nx {
+        return Err(ClusterError::LengthMismatch {
+            field: "initial",
+            expected: nx,
+            got: initial.len(),
+        });
+    }
+    if let Some(i) = initial.iter().position(|v| !v.is_finite()) {
+        return Err(ClusterError::NonFiniteFieldSample(i));
+    }
+    if !(alpha.is_finite() && alpha > 0.0) {
+        return Err(ClusterError::BadSu2Input { field: "alpha", value: alpha });
+    }
     // Serial reference.
     let mut u_ref = initial.to_vec();
     let mut u_next = vec![0.0_f64; nx];
@@ -62,21 +74,23 @@ pub fn run_slab_diffusion(
         .zip(slabs)
         .map(|(comm, slab)| {
             let init_local: Vec<f64> = initial[slab.x_start..slab.x_end].to_vec();
-            std::thread::spawn(move || {
+            std::thread::spawn(move || -> Result<(f64, Vec<f64>), ClusterError> {
                 let mut u = init_local;
                 let n_loc = u.len();
                 let mut un = vec![0.0_f64; n_loc];
                 for s in 0..steps {
                     let tag = s as u32;
                     if n_loc > 0 {
-                        comm.send_f64(slab.left_neighbor, tag * 2, &[u[0]])
-                            .expect("halo send left");
-                        comm.send_f64(slab.right_neighbor, tag * 2 + 1, &[u[n_loc - 1]])
-                            .expect("halo send right");
-                        let halo_r = comm.recv_f64(slab.right_neighbor, tag * 2)
-                            .expect("halo recv right")[0];
-                        let halo_l = comm.recv_f64(slab.left_neighbor, tag * 2 + 1)
-                            .expect("halo recv left")[0];
+                        comm.send_f64(slab.left_neighbor, tag * 2, &[u[0]])?;
+                        comm.send_f64(slab.right_neighbor, tag * 2 + 1, &[u[n_loc - 1]])?;
+                        let halo_r = *comm
+                            .recv_f64(slab.right_neighbor, tag * 2)?
+                            .first()
+                            .ok_or(ClusterError::EmptyHalo(tag * 2))?;
+                        let halo_l = *comm
+                            .recv_f64(slab.left_neighbor, tag * 2 + 1)?
+                            .first()
+                            .ok_or(ClusterError::EmptyHalo(tag * 2 + 1))?;
                         for i in 0..n_loc {
                             let l = if i == 0 { halo_l } else { u[i - 1] };
                             let r = if i + 1 == n_loc { halo_r } else { u[i + 1] };
@@ -86,8 +100,8 @@ pub fn run_slab_diffusion(
                     }
                 }
                 let local_e: f64 = u.iter().map(|v| v * v).sum();
-                let total = comm.all_reduce_sum_f64(local_e).expect("all reduce");
-                (total, u)
+                let total = comm.all_reduce_sum_f64(local_e)?;
+                Ok((total, u))
             })
         })
         .collect();
@@ -95,7 +109,7 @@ pub fn run_slab_diffusion(
     let mut gathered: Vec<f64> = Vec::with_capacity(nx);
     let mut distributed_energy = 0.0_f64;
     for h in handles {
-        let (total, part) = h.join().expect("slab thread panicked");
+        let (total, part) = h.join().map_err(|_| ClusterError::WorkerPanicked)??;
         distributed_energy = total;
         gathered.extend(part);
     }
@@ -105,7 +119,7 @@ pub fn run_slab_diffusion(
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f64, f64::max);
 
-    SlabDiffusionResult {
+    Ok(SlabDiffusionResult {
         nx,
         steps,
         ranks: slab_counts.len(),
@@ -114,11 +128,12 @@ pub fn run_slab_diffusion(
         serial_energy,
         distributed_energy,
         slab_cell_counts: slab_counts,
-    }
+    })
 }
 
 /// Write an LBM/cell field as a VTK legacy ASCII structured-points file
 /// (public Kitware format). `field` is row-major over (nx, ny, nz).
+#[allow(clippy::too_many_arguments)]
 pub fn export_field_vtk(
     title: &str,
     nx: usize,
@@ -128,8 +143,18 @@ pub fn export_field_vtk(
     spacing: [f64; 3],
     name: &str,
     field: &[f64],
-) -> String {
-    assert_eq!(field.len(), nx * ny * nz, "field length mismatch");
+) -> Result<String, ClusterError> {
+    if field.len() != nx * ny * nz {
+        return Err(ClusterError::LengthMismatch {
+            field: "field",
+            expected: nx * ny * nz,
+            got: field.len(),
+        });
+    }
+    // A `nan` in a VTK scalar block is accepted by readers and looks like data.
+    if let Some((i, _)) = field.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(ClusterError::NonFiniteFieldSample(i));
+    }
     let mut out = String::new();
     let _ = writeln!(out, "# vtk DataFile Version 3.0");
     let _ = writeln!(out, "{}", title);
@@ -149,7 +174,7 @@ pub fn export_field_vtk(
             let _ = write!(out, " ");
         }
     }
-    out
+    Ok(out)
 }
 
 /// Parse the scalar block back out of a VTK legacy text written by
@@ -187,13 +212,13 @@ pub struct Job9Report {
     pub su2_cfg_present: bool,
 }
 
-pub fn run_job9_report() -> Job9Report {
+pub fn run_job9_report() -> Result<Job9Report, ClusterError> {
     let nx = 96usize;
     let initial: Vec<f64> = (0..nx)
         .map(|i| (2.0 * std::f64::consts::PI * i as f64 / nx as f64).sin()
             + 0.3 * (4.0 * std::f64::consts::PI * i as f64 / nx as f64).cos())
         .collect();
-    let slab = run_slab_diffusion(nx, 60, 4, 0.2, &initial);
+    let slab = run_slab_diffusion(nx, 60, 4, 0.2, &initial)?;
 
     // VTK round trip on a small analytic field.
     let (tx, ty, tz) = (12usize, 10usize, 6usize);
@@ -213,21 +238,25 @@ pub fn run_job9_report() -> Job9Report {
         [1.0, 1.0, 1.0],
         "rho",
         &field,
-    );
-    let back = parse_field_vtk_scalars(&text).expect("vtk parse");
+    )?;
+    let back = parse_field_vtk_scalars(&text).map_err(ClusterError::VtkParse)?;
     let max_err = back
         .iter()
         .zip(field.iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f64, f64::max);
 
-    Job9Report {
+    // The SU2 config is a real export, not a probe: a refusal is an error, not
+    // a `false` that reads like "the config is absent".
+    let su2_cfg = crate::export::export_su2_case("job9", 0.2, 6.0e6, 2.0)?;
+
+    Ok(Job9Report {
         slab,
         inventory: crate::comm::probe_multi_gpu_inventory(),
         vtk_roundtrip_max_err: max_err,
         vtk_values: back.len(),
-        su2_cfg_present: !crate::export::export_su2_case("job9", 0.2, 6.0e6, 2.0).is_empty(),
-    }
+        su2_cfg_present: su2_cfg.contains("MESH_FILENAME="),
+    })
 }
 
 #[cfg(test)]
@@ -240,7 +269,7 @@ mod tests {
         let initial: Vec<f64> = (0..nx)
             .map(|i| (2.0 * std::f64::consts::PI * i as f64 / nx as f64).cos())
             .collect();
-        let r = run_slab_diffusion(nx, 50, 4, 0.2, &initial);
+        let r = run_slab_diffusion(nx, 50, 4, 0.2, &initial).unwrap();
         assert_eq!(r.slab_cell_counts.iter().sum::<usize>(), nx);
         assert!(r.max_abs_diff_vs_serial < 1e-12, "diff {}", r.max_abs_diff_vs_serial);
         assert!((r.serial_energy - r.distributed_energy).abs() < 1e-9);
@@ -249,11 +278,76 @@ mod tests {
     #[test]
     fn vtk_round_trip_is_close() {
         let field = vec![0.1_f64, -2.5, 3.75, 1.0e-6];
-        let text = export_field_vtk("t", 4, 1, 1, [0.0; 3], [1.0; 3], "u", &field);
+        let text = export_field_vtk("t", 4, 1, 1, [0.0; 3], [1.0; 3], "u", &field).unwrap();
         let back = parse_field_vtk_scalars(&text).unwrap();
         assert_eq!(back.len(), 4);
         for (a, b) in back.iter().zip(field.iter()) {
             assert!((a - b).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn slab_diffusion_refuses_bad_input_instead_of_running_it() {
+        let nx = 16usize;
+        let initial = vec![0.5_f64; nx];
+        assert!(matches!(
+            run_slab_diffusion(nx, 3, 2, 0.2, &initial[..nx - 1]),
+            Err(ClusterError::LengthMismatch {
+                field: "initial",
+                ..
+            })
+        ));
+        let mut bad = initial.clone();
+        bad[5] = f64::NAN;
+        assert!(matches!(
+            run_slab_diffusion(nx, 3, 2, 0.2, &bad),
+            Err(ClusterError::NonFiniteFieldSample(5))
+        ));
+        // Zero, negative, infinite and NaN diffusivity all have no meaning here;
+        // a naive run would quietly return a plausible-looking field.
+        for alpha in [0.0, -0.1, f64::INFINITY, f64::NAN] {
+            assert!(matches!(
+                run_slab_diffusion(nx, 3, 2, alpha, &initial),
+                Err(ClusterError::BadSu2Input { field: "alpha", .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn vtk_export_refuses_a_wrong_length_or_non_finite_field() {
+        assert!(matches!(
+            export_field_vtk("t", 3, 1, 1, [0.0; 3], [1.0; 3], "u", &[1.0, 2.0]),
+            Err(ClusterError::LengthMismatch {
+                field: "field",
+                expected: 3,
+                got: 2
+            })
+        ));
+        assert!(matches!(
+            export_field_vtk("t", 2, 1, 1, [0.0; 3], [1.0; 3], "u", &[1.0, f64::NAN]),
+            Err(ClusterError::NonFiniteFieldSample(1))
+        ));
+    }
+
+    #[test]
+    fn vtk_parse_failure_is_reported_as_a_parse_error() {
+        assert!(parse_field_vtk_scalars("# vtk DataFile Version 3.0\nASCII\n").is_err());
+        let bad = "# vtk DataFile Version 3.0\nASCII\nSCALARS u float 1\n\
+                   LOOKUP_TABLE default\n1.0 oops\n";
+        let msg = parse_field_vtk_scalars(bad).expect_err("bad token must fail");
+        assert!(msg.contains("oops"), "message was {msg}");
+    }
+
+    #[test]
+    fn job9_report_round_trips_the_vtk_field() {
+        let r = run_job9_report().expect("job9 report");
+        assert_eq!(r.vtk_values, 12 * 10 * 6);
+        assert!(
+            r.vtk_roundtrip_max_err < 1e-6,
+            "err {}",
+            r.vtk_roundtrip_max_err
+        );
+        assert!(r.su2_cfg_present);
+        assert_eq!(r.slab.slab_cell_counts.iter().sum::<usize>(), r.slab.nx);
     }
 }
