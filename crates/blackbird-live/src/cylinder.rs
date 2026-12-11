@@ -22,6 +22,18 @@ pub struct CylinderLiveStepper {
     cd_history: Vec<f64>,
     pub particles: Vec<[f64; 2]>,
     pub streaklines: Vec<Vec<[f64; 2]>>,
+    /// Optional 3-component wind field (Job C). The lattice field is in
+    /// lattice units, so the field's fluctuation is scaled by
+    /// `u_inlet / wind_reference_speed_m_s` on advection only — the mean
+    /// profile never enters the lattice solve. `None` reproduces the exact
+    /// pre-wind behaviour.
+    wind: Option<blackbird_core::WindField>,
+    /// Height at which the wind field is sampled [m].
+    pub wind_height_m: f64,
+    /// Physical wind speed that maps to the current lattice inlet speed [m/s].
+    pub wind_reference_speed_m_s: f64,
+    /// Wind fluctuation applied on the last step, lattice units, [u, v].
+    pub last_wind_fluctuation_lattice: [f64; 2],
 }
 
 impl CylinderLiveStepper {
@@ -54,7 +66,56 @@ impl CylinderLiveStepper {
             cd_history: Vec::new(),
             particles,
             streaklines,
+            wind: None,
+            wind_height_m: 10.0,
+            wind_reference_speed_m_s: 10.0,
+            last_wind_fluctuation_lattice: [0.0; 2],
         })
+    }
+
+    /// Attach a 3-component wind field. The deterministic seed in `cfg`
+    /// reproduces the same gust sequence for the same step size.
+    pub fn set_wind_field(&mut self, cfg: blackbird_core::WindConfig) {
+        self.wind = Some(blackbird_core::WindField::new(cfg));
+        self.last_wind_fluctuation_lattice = [0.0; 2];
+    }
+
+    /// Detach the wind field; tracers then advect in the lattice field alone.
+    pub fn clear_wind_field(&mut self) {
+        self.wind = None;
+        self.last_wind_fluctuation_lattice = [0.0; 2];
+    }
+
+    /// Sample height for the wind field [m] (clamped above the roughness).
+    pub fn set_wind_height_m(&mut self, z_m: f64) {
+        if z_m.is_finite() {
+            self.wind_height_m = z_m.max(0.1);
+        }
+    }
+
+    /// Physical wind speed that maps to the current lattice inlet speed [m/s]
+    /// (kept positive so the scale factor stays finite).
+    pub fn set_wind_reference_speed_m_s(&mut self, speed: f64) {
+        if speed.is_finite() && speed > 0.0 {
+            self.wind_reference_speed_m_s = speed;
+        }
+    }
+
+    /// Advance the wind field one step and return its fluctuation in lattice
+    /// units, [u, v] (mean profile removed, lateral part unused here).
+    /// Zero when no field is attached.
+    fn advance_wind(&mut self) -> [f64; 2] {
+        let scale = self.inner.u_inlet / self.wind_reference_speed_m_s.max(1e-6);
+        let fluct = match self.wind.as_mut() {
+            Some(wf) => {
+                let s = wf.sample(self.wind_height_m, self.dt_s);
+                let mean = wf.config().mean_speed_at(self.wind_height_m);
+                [(s[0] - mean) * scale, s[1] * scale]
+            }
+            None => [0.0; 2],
+        };
+        self.last_wind_fluctuation_lattice = fluct;
+        fluct
     }
 
     pub fn compute_q_criterion(nx: usize, ny: usize, ux: &[f64], uy: &[f64]) -> Vec<f64> {
@@ -183,15 +244,15 @@ impl CylinderLiveStepper {
         Some(0.5 * (max_cl - min_cl))
     }
 
-    fn advect_tracers(&mut self, ux: &[f64], uy: &[f64]) {
+    fn advect_tracers(&mut self, ux: &[f64], uy: &[f64], wind_fluct: [f64; 2]) {
         let nx = self.inner.nx;
         let ny = self.inner.ny;
         let dt_adv = self.substeps_per_frame as f64;
         for p in &mut self.particles {
             let ix = (p[0].round() as isize).clamp(0, nx as isize - 1) as usize;
             let iy = (p[1].round() as isize).clamp(0, ny as isize - 1) as usize;
-            p[0] += ux[iy * nx + ix] * dt_adv;
-            p[1] += uy[iy * nx + ix] * dt_adv;
+            p[0] += (ux[iy * nx + ix] + wind_fluct[0]) * dt_adv;
+            p[1] += (uy[iy * nx + ix] + wind_fluct[1]) * dt_adv;
             if p[0] >= (nx - 2) as f64 || p[0] < 1.0 {
                 p[0] = 4.0;
             }
@@ -201,8 +262,8 @@ impl CylinderLiveStepper {
             for pt in sl.iter_mut() {
                 let ix = (pt[0].round() as isize).clamp(0, nx as isize - 1) as usize;
                 let iy = (pt[1].round() as isize).clamp(0, ny as isize - 1) as usize;
-                pt[0] += ux[iy * nx + ix] * dt_adv;
-                pt[1] += uy[iy * nx + ix] * dt_adv;
+                pt[0] += (ux[iy * nx + ix] + wind_fluct[0]) * dt_adv;
+                pt[1] += (uy[iy * nx + ix] + wind_fluct[1]) * dt_adv;
             }
             sl.retain(|pt| pt[0] < (nx - 2) as f64);
             let y_rake = (ny as f64) * (0.25 + 0.5 * (k as f64) / 7.0);
@@ -248,7 +309,10 @@ impl LiveStepper for CylinderLiveStepper {
             self.cd_history.remove(0);
         }
 
-        self.advect_tracers(&data.ux, &data.uy);
+        // Job C: wind fluctuation advects the tracers (display-side only;
+        // the lattice field itself is untouched).
+        let wind_fluct = self.advance_wind();
+        self.advect_tracers(&data.ux, &data.uy, wind_fluct);
         let q_crit = Self::compute_q_criterion(self.inner.nx, self.inner.ny, &data.ux, &data.uy);
         // No estimate yet (fewer than two zero crossings) is reported as an
         // absent monitor, not as `St = 0`, which would claim steady flow.
@@ -400,6 +464,31 @@ mod tests {
         assert!(
             out.monitors.aux_metric.is_none(),
             "a Strouhal monitor must be absent, not zero, before shedding is measured"
+        );
+    }
+
+    #[test]
+    fn wind_advects_tracers_deterministically() {
+        let mk = |with_wind: bool| {
+            let mut st = CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01).unwrap();
+            if with_wind {
+                st.set_wind_field(blackbird_core::WindConfig { seed: 13, ..Default::default() });
+            }
+            st
+        };
+        let mut a = mk(true);
+        let mut b = mk(true);
+        let mut c = mk(false);
+        for _ in 0..5 {
+            a.step().unwrap();
+            b.step().unwrap();
+            c.step().unwrap();
+        }
+        assert_eq!(a.particles, b.particles, "same seed must reproduce tracer paths");
+        assert_ne!(a.particles, c.particles, "wind must change tracer paths");
+        assert_ne!(
+            a.last_wind_fluctuation_lattice, [0.0, 0.0],
+            "wind fluctuation must be applied"
         );
     }
 }
