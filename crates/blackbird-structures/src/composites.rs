@@ -108,14 +108,27 @@ fn ply_failure_indices(
     let fi_12 = t12.abs() / st.s12_pa;
     let max_stress_fi = fi_1.max(fi_2).max(fi_12);
 
-    // 2. Max Strain
+    // 2. Max Strain. The limit depends on the sign of the strain: a ply in
+    // compression must be judged against `xc` (or `yc`), not `xt`. Using the
+    // tensile limits for both signs scored a compressive ply against a strength
+    // it does not have -- for CFRP `xt = 2.28 GPa` but `xc = 1.44 GPa`, and
+    // `yc = 0.228 GPa` against `yt = 0.057 GPa`, so a transverse compression
+    // was *under*-predicted by 4x.
     let nu21 = el.nu12 * (el.e2_pa / el.e1_pa);
     let e1 = s1 / el.e1_pa - nu21 * s2 / el.e2_pa;
     let e2 = s2 / el.e2_pa - el.nu12 * s1 / el.e1_pa;
     let g12 = t12 / el.g12_pa;
-    let max_strain_fi = (e1.abs() / (st.xt_pa / el.e1_pa))
-        .max(e2.abs() / (st.yt_pa / el.e2_pa))
-        .max(g12.abs() / (st.s12_pa / el.g12_pa));
+    let fi_e1 = if e1 >= 0.0 {
+        e1 / (st.xt_pa / el.e1_pa)
+    } else {
+        -e1 / (st.xc_pa / el.e1_pa)
+    };
+    let fi_e2 = if e2 >= 0.0 {
+        e2 / (st.yt_pa / el.e2_pa)
+    } else {
+        -e2 / (st.yc_pa / el.e2_pa)
+    };
+    let max_strain_fi = fi_e1.max(fi_e2).max(g12.abs() / (st.s12_pa / el.g12_pa));
 
     // 3. Tsai-Wu
     let f1 = 1.0 / st.xt_pa - 1.0 / st.xc_pa;
@@ -429,6 +442,51 @@ mod tests {
         // Symmetric stacking: zero bending-extension coupling, so a pure
         // in-plane load leaves the laminate flat.
         assert!(axial.curvature.iter().all(|k| k.abs() < 1e-12));
+    }
+
+    #[test]
+    fn the_max_strain_criterion_uses_the_compressive_limits() {
+        // A unidirectional CFRP ply loaded in transverse compression must be
+        // judged against `yc = 0.228 GPa`, not `yt = 0.057 GPa`. The old
+        // `e2.abs() / (yt / E2)` scored it 4x too low, so a laminate that had
+        // already failed read as comfortable.
+        let el = OrthotropicElastic {
+            e1_pa: 142.0e9,
+            e2_pa: 10.3e9,
+            g12_pa: 7.2e9,
+            nu12: 0.27,
+        };
+        let st = OrthotropicStrength {
+            xt_pa: 2.28e9,
+            xc_pa: 1.44e9,
+            yt_pa: 0.057e9,
+            yc_pa: 0.228e9,
+            s12_pa: 0.071e9,
+        };
+        // Exactly at the transverse compressive strength: FI = 1.
+        let at_yc = ply_failure_indices([0.0, -st.yc_pa, 0.0], el, st);
+        assert!(
+            (at_yc.1 - 1.0).abs() < 1e-12,
+            "max-strain FI at -yc must be 1.0, got {}",
+            at_yc.1
+        );
+        // Half the compressive strength: FI = 0.5 (a tensile limit would say 2.0).
+        let half = ply_failure_indices([0.0, -0.5 * st.yc_pa, 0.0], el, st);
+        assert!((half.1 - 0.5).abs() < 1e-12, "FI at -yc/2 = {}", half.1);
+        // At the tensile limit it is still 1.0, and above it > 1.
+        let at_yt = ply_failure_indices([0.0, st.yt_pa, 0.0], el, st);
+        assert!((at_yt.1 - 1.0).abs() < 1e-12, "FI at +yt = {}", at_yt.1);
+        // Fibre compression likewise uses `xc`.
+        let fibre_c = ply_failure_indices([-st.xc_pa, 0.0, 0.0], el, st);
+        assert!(
+            (fibre_c.1 - 1.0).abs() < 1e-12,
+            "max-strain FI at -xc must be 1.0, got {}",
+            fibre_c.1
+        );
+        // The max-stress criterion already switched on sign; check it agrees so
+        // the two criteria are not 4x apart on a compressive transverse load.
+        assert!((at_yc.0 - 1.0).abs() < 1e-12, "max-stress FI at -yc = {}", at_yc.0);
+        assert!((fibre_c.0 - 1.0).abs() < 1e-12, "max-stress FI at -xc = {}", fibre_c.0);
     }
 
     #[test]
