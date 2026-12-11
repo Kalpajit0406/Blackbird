@@ -6,7 +6,8 @@
 //! solver logic: every number here comes from `blackbird-gpu` or
 //! `blackbird-cluster`.
 
-use blackbird_cluster::{export_field_vtk, run_job9_report, run_truth_sweep};
+use blackbird_cluster::{run_job9_report, run_truth_sweep};
+use blackbird_solvers::LbmPoiseuilleStepper;
 use blackbird_gpu::{
     LbmCase, marching_cubes_mesh, mesh_signed_volume, mesh_total_area,
     run_lbm_case_checkpointed, run_lbm_case_from_checkpoint, sphere_mesh, voxelize_mesh_gpu,
@@ -230,31 +231,50 @@ pub fn build_slab_and_export() -> Result<(String, String), String> {
         report.su2_cfg_present,
     );
 
-    // Export one analytic density-like field as VTK legacy text. It is a
-    // synthetic `1 + 0.1 sin(2 pi x)` field used to exercise the writer.
-    let (tx, ty, tz) = (24usize, 16usize, 10usize);
-    let mut field = vec![0.0_f64; tx * ty * tz];
-    for z in 0..tz {
-        for y in 0..ty {
-            for x in 0..tx {
-                field[(z * ty + y) * tx + x] =
-                    1.0 + 0.1 * (x as f64 / tx as f64 * std::f64::consts::TAU).sin();
-            }
-        }
-    }
-    let vtk = export_field_vtk(
-        "Blackbird synthetic sin field (Job 9 writer check, not a solve)",
-        tx, ty, tz,
-        [0.0, 0.0, 0.0],
-        [1.0, 1.0, 1.0],
-        "rho",
-        &field,
-    )
-    .map_err(|e| e.to_string())?;
+    // Export the *solved* lattice, not a sketch. `LbmPoiseuilleStepper` holds a
+    // real 3D field (backed by `blackbird-solvers`), so the file carries the
+    // velocity, density and pressure the solve produced; `vtu.rs` writes VTK XML
+    // and its reader is what proves the arrays survived the trip.
+    let field = real_slab_field()?;
+    let [tx, ty, tz] = field.dims;
+    let vtu = field.to_vtu()?;
+    let n_values = field.velocity.len() * 3 + field.density.len() + field.pressure.len();
     Ok((
-        format!("{text}\nfield: synthetic sin(x) writer check, {tx}x{ty}x{tz} cells"),
-        vtk,
+        format!(
+            "{text}
+field: solved LBM Poiseuille channel, {tx}x{ty}x{tz} cells, {n_values}              values in .vtu (velocity, density, pressure)"
+        ),
+        vtu,
     ))
+}
+
+/// A real solved field on a small lattice, for the export.
+///
+/// Pure and fast: a 24x16x10 channel run long enough to reach its parabolic
+/// profile. Solid cells carry the fluid mean density so a reader draws a wall
+/// rather than a hole.
+pub fn real_slab_field() -> Result<crate::vtu::VtuField, String> {
+    let (nx, ny, nz) = (24usize, 16usize, 10usize);
+    let mut solver = LbmPoiseuilleStepper::new(nx, ny, nz, 1.7, 1.0e-5);
+    for _ in 0..300 {
+        solver.step();
+    }
+    let f = solver.field();
+    let mean = f.fluid_mean_rho();
+    let n = nx * ny * nz;
+    Ok(crate::vtu::VtuField {
+        title: "Blackbird LBM Poiseuille channel, solved field".to_string(),
+        dims: [nx, ny, nz],
+        origin: [0.0, 0.0, 0.0],
+        spacing: [1.0, 1.0, 1.0],
+        velocity: (0..n).map(|i| [f.ux[i], f.uy[i], f.uz[i]]).collect(),
+        density: (0..n)
+            .map(|i| if f.fluid[i] { f.rho[i] } else { mean })
+            .collect(),
+        pressure: (0..n)
+            .map(|i| if f.fluid[i] { f.pressure(i) } else { mean / 3.0 })
+            .collect(),
+    })
 }
 
 /// Job 9 action: build the report and write the VTK file into `out_dir`.
@@ -264,7 +284,7 @@ pub fn run_slab_and_export(out_dir: &std::path::Path) -> PanelAction {
         Ok(pair) => pair,
         Err(e) => return (format!("JOB9 refused: {e}"), None),
     };
-    let path = out_dir.join("job9_field.vtk");
+    let path = out_dir.join("job9_field.vtu");
     let note = match std::fs::write(&path, &vtk) {
         Ok(()) => format!("wrote {}", path.display()),
         Err(e) => format!("VTK write error at {}: {e}", path.display()),
@@ -328,9 +348,19 @@ mod tests {
         let (report, vtk) = build_slab_and_export().expect("job9 build");
         assert!(report.contains("max diff vs serial:"), "report:\n{report}");
         assert!(report.contains("VTK round-trip max err:"), "report:\n{report}");
-        assert!(report.contains("synthetic"), "the report must label the field");
-        assert!(vtk.contains("rho"), "vtk text:\n{vtk}");
-        assert!(vtk.contains("synthetic"), "the VTK title must not claim a solve");
+        // The file is now the solve, so it says so and carries the arrays.
+        assert!(
+            report.contains("solved LBM Poiseuille channel"),
+            "the report must label the field:\n{report}"
+        );
+        assert!(vtk.contains("<VTKFile type=\"UnstructuredGrid\""), "vtu text:\n{vtk}");
+        assert!(vtk.contains("Name=\"velocity\""), "the file needs velocity");
+        assert!(vtk.contains("Name=\"density\""), "the file needs density");
+        assert!(vtk.contains("Name=\"pressure\""), "the file needs pressure");
+        assert!(
+            vtk.contains("solved field"),
+            "the title must claim the solve it is"
+        );
     }
 
     #[test]
@@ -339,5 +369,43 @@ mod tests {
         assert!(mesh.is_none());
         assert!(report.contains("row  1:"), "report:\n{report}");
         assert!(report.contains("row 39:"), "report:\n{report}");
+    }
+
+    /// The exported file must be the solve, and must differ from the old
+    /// synthetic `sin(x)` one in a way a reader can see.
+    #[test]
+    fn job9_writes_the_solved_field_and_not_a_synthetic_one() {
+        let field = real_slab_field().expect("a real lattice field");
+        let vtu = field.to_vtu().expect("valid .vtu");
+        let back = crate::vtu::read_vtu(&vtu).expect("our reader parses it");
+        assert_eq!(back.dims, field.dims);
+        assert_eq!(back.density, field.density);
+        assert_eq!(back.velocity, field.velocity);
+
+        // The synthetic field the writer used to be fed.
+        let n = field.density.len();
+        let synthetic: Vec<f64> = (0..n)
+            .map(|i| {
+                let x = (i % field.dims[0]) as f64 / field.dims[0] as f64;
+                1.0 + 0.1 * (x * std::f64::consts::TAU).sin()
+            })
+            .collect();
+        let worst = synthetic
+            .iter()
+            .zip(field.density.iter())
+            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        println!("job9: solved vs synthetic density differ by at most {worst:.3e}");
+        assert!(
+            worst > 1.0e-3,
+            "the solved file must not be the synthetic field"
+        );
+
+        // The Poiseuille profile is real: the centreline moves and the wall does not.
+        let (nx, ny, _) = (field.dims[0], field.dims[1], field.dims[2]);
+        let idx = |x: usize, y: usize| y * nx + x;
+        let centre = field.velocity[idx(nx / 2, ny / 2)][0].abs();
+        let wall = field.velocity[idx(nx / 2, 0)][0].abs();
+        println!("job9: centreline u {centre:.3e}, wall u {wall:.3e}");
+        assert!(centre > wall, "a channel profile must be faster at the centre");
     }
 }
