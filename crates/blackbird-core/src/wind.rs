@@ -208,6 +208,17 @@ struct GaussStream {
 }
 
 impl GaussStream {
+    /// Smallest uniform sample Box-Muller may take.
+    ///
+    /// `ln(0)` is `-inf`, so the transform needs a strictly positive argument.
+    /// The generator is a 53-bit integer divided by `2^53`, so zero has
+    /// probability `2^-53` per draw; this bound truncates the standard-normal
+    /// tail at `sqrt(-2 ln 1e-12) = 7.43` sigma, far outside anything a
+    /// turbulence filter is asked to carry. A *numerical guard*, not a physical
+    /// cut-off -- the same constant and the same reason as
+    /// `blackbird_solvers::gust::DrydenGustFilter::BOX_MULLER_U1_MIN`.
+    const BOX_MULLER_U1_MIN: f64 = 1.0e-12;
+
     fn new(seed: u64) -> Self {
         Self { state: seed ^ 0x9e37_79b9_7f4a_7c15 | 1, spare: None }
     }
@@ -223,7 +234,8 @@ impl GaussStream {
         if let Some(v) = self.spare.take() {
             return v;
         }
-        let u1 = ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64).max(1e-12);
+        let u1 = ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64)
+            .max(Self::BOX_MULLER_U1_MIN);
         let u2 = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
         let r = (-2.0 * u1.ln()).sqrt();
         let th = 2.0 * std::f64::consts::PI * u2;
@@ -253,6 +265,11 @@ pub enum WindError {
          time scale, so it cannot be zero"
     )]
     BadAdvection { advection_m_s: f64 },
+    #[error(
+        "a wind sample height must be finite, got z_m = {z_m} m; an infinite or NaN \
+         height has no mean speed and no turbulence scale, so the sample would be NaN"
+    )]
+    BadSampleHeight { z_m: f64 },
     #[error("WindConfig field `{field}` must be {reason}, got {value}")]
     BadConfig {
         field: &'static str,
@@ -350,6 +367,15 @@ impl WindField {
         if !(dt_s.is_finite() && dt_s >= 0.0) {
             return Err(WindError::BadTimeStep { dt_s });
         }
+        // The height decides both the mean (shear law) and the fluctuation scale.
+        // A non-finite one made `sigma_at` answer NaN, which was then written to
+        // `last_out` and handed back as an `Ok` sample -- a NaN gust that every
+        // later `sample_frozen` call repeated. A finite height below the ground
+        // plane is not refused: the shear law gives it zero mean speed and the
+        // named sigma floor, which is a defined answer.
+        if !z_m.is_finite() {
+            return Err(WindError::BadSampleHeight { z_m });
+        }
         let advection = self.cfg.advection_m_s;
         if !(advection.is_finite() && advection > 0.0) {
             return Err(WindError::BadAdvection {
@@ -394,7 +420,16 @@ impl WindField {
         let ref_sigma = self.cfg.sigma_at(self.last_z);
         let mut out = [mean, 0.0, 0.0];
         for i in 0..3 {
-            let ratio = scale[i] / ref_sigma[i].max(1e-12);
+            // A zero reference sigma means the stored fluctuation is exactly zero,
+            // because the filter was driven with `b = sigma = 0` when it was taken;
+            // there is nothing to rescale. The old `.max(1e-12)` reached the same
+            // number by dividing 0 by a floor, which would have scaled a *non-zero*
+            // stored gust by 1e12 if one had ever coexisted with a zero sigma.
+            let ratio = if ref_sigma[i] > 0.0 {
+                scale[i] / ref_sigma[i]
+            } else {
+                0.0
+            };
             out[i] += self.last_out[i] * ratio;
         }
         out
@@ -559,6 +594,38 @@ mod tests {
             sig[0],
             SIGMA_SCALE_MIN_MEAN_M_S
         );
+    }
+
+    /// Calm air is a configuration, not a division: zero turbulence intensity
+    /// must sample a steady wind and freeze to a finite fluctuation.
+    #[test]
+    fn a_zero_turbulence_intensity_samples_calm_air_and_freezes_finite() {
+        let cfg = WindConfig { turbulence_intensity: 0.0, mean_speed_m_s: 7.0, ..Default::default() };
+        let mut wf = WindField::new(cfg).expect("calm air is a valid config");
+        for _ in 0..20 {
+            let s = wf.sample(10.0, 0.02).expect("finite height");
+            assert_eq!(s, [7.0, 0.0, 0.0], "calm air must have no fluctuation");
+            let f = wf.sample_frozen(10.0);
+            assert!(f.iter().all(|v| v.is_finite()), "frozen sample {f:?}");
+            assert_eq!(f[0], 7.0);
+        }
+    }
+
+    /// A height the model cannot evaluate is refused, never returned as a NaN gust.
+    #[test]
+    fn a_non_finite_sample_height_is_refused() {
+        let cfg = WindConfig::default();
+        let mut wf = WindField::new(cfg).expect("valid wind config");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = wf.sample(bad, 0.01).expect_err("a non-finite height must be refused");
+            assert!(matches!(err, WindError::BadSampleHeight { z_m } if z_m.is_nan() || z_m.is_infinite()));
+        }
+        // The field is still usable afterwards: the refused call drew no random
+        // number and advanced no state.
+        let before = wf.time();
+        let s = wf.sample(10.0, 0.0).expect("finite height");
+        assert!(s.iter().all(|v| v.is_finite()), "{s:?}");
+        assert_eq!(wf.time(), before);
     }
 
     #[test]
