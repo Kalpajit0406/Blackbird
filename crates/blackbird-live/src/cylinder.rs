@@ -75,9 +75,18 @@ impl CylinderLiveStepper {
 
     /// Attach a 3-component wind field. The deterministic seed in `cfg`
     /// reproduces the same gust sequence for the same step size.
-    pub fn set_wind_field(&mut self, cfg: blackbird_core::WindConfig) {
-        self.wind = Some(blackbird_core::WindField::new(cfg));
+    pub fn set_wind_field(
+        &mut self,
+        cfg: blackbird_core::WindConfig,
+    ) -> Result<(), String> {
+        // A bad wind config is refused at the point the caller attaches it, not
+        // silently replaced by a field that produces `NaN` on the first step.
+        self.wind = Some(
+            blackbird_core::WindField::new(cfg)
+                .map_err(|e| format!("live cylinder wind config: {e}"))?,
+        );
         self.last_wind_fluctuation_lattice = [0.0; 2];
+        Ok(())
     }
 
     /// Detach the wind field; tracers then advect in the lattice field alone.
@@ -86,11 +95,12 @@ impl CylinderLiveStepper {
         self.last_wind_fluctuation_lattice = [0.0; 2];
     }
 
-    /// Sample height for the wind field [m] (clamped above the roughness).
+    /// Sample height for the wind field [m].
+    ///
+    /// Stored as given; `step` refuses a height that is not a real one. It used to
+    /// be floored to `0.1 m`, which moved a ground-level tracer's gust to 0.1 m.
     pub fn set_wind_height_m(&mut self, z_m: f64) {
-        if z_m.is_finite() {
-            self.wind_height_m = z_m.max(0.1);
-        }
+        self.wind_height_m = z_m;
     }
 
     /// Physical wind speed that maps to the current lattice inlet speed [m/s]
@@ -104,18 +114,36 @@ impl CylinderLiveStepper {
     /// Advance the wind field one step and return its fluctuation in lattice
     /// units, [u, v] (mean profile removed, lateral part unused here).
     /// Zero when no field is attached.
-    fn advance_wind(&mut self) -> [f64; 2] {
-        let scale = self.inner.u_inlet / self.wind_reference_speed_m_s.max(1e-6);
+    fn advance_wind(&mut self) -> Result<[f64; 2], LiveError> {
+        let z = self.wind_height_m;
+        if !(z.is_finite() && z >= 0.0) {
+            return Err(LiveError::Solver(format!(
+                "wind_height_m must be finite and not below the ground, got {z}; \
+                 the log wind profile is undefined there"
+            )));
+        }
+        // The field is in m/s and the lattice in cells; the reference speed is the
+        // mapping. `max(1e-6)` used to turn a zero reference into a 1e6 amplification
+        // of the gust, which then reached the tracer advection as real motion.
+        let speed_ref = self.wind_reference_speed_m_s;
+        if !(speed_ref.is_finite() && speed_ref > 0.0) {
+            return Err(LiveError::Solver(format!(
+                "wind_reference_speed_m_s must be finite and positive, got {speed_ref}"
+            )));
+        }
+        let scale = self.inner.u_inlet / speed_ref;
         let fluct = match self.wind.as_mut() {
             Some(wf) => {
-                let s = wf.sample(self.wind_height_m, self.dt_s);
-                let mean = wf.config().mean_speed_at(self.wind_height_m);
+                let s = wf
+                    .sample(z, self.dt_s)
+                    .map_err(|e| LiveError::Solver(e.to_string()))?;
+                let mean = wf.config().mean_speed_at(z);
                 [(s[0] - mean) * scale, s[1] * scale]
             }
             None => [0.0; 2],
         };
         self.last_wind_fluctuation_lattice = fluct;
-        fluct
+        Ok(fluct)
     }
 
     pub fn compute_q_criterion(nx: usize, ny: usize, ux: &[f64], uy: &[f64]) -> Vec<f64> {
@@ -297,7 +325,12 @@ impl LiveStepper for CylinderLiveStepper {
 
     fn step(&mut self) -> Result<StepOutput, LiveError> {
         let t0 = Instant::now();
-        let data = self.inner.step_n(self.substeps_per_frame);
+        // A lattice that collapsed is reported, not streamed: a coefficient
+        // computed from a cell that lost its mass is not a drag measurement.
+        let data = self
+            .inner
+            .step_n(self.substeps_per_frame)
+            .map_err(|e| LiveError::Solver(e.to_string()))?;
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.frame_step += 1;
         self.sim_time_s += self.dt_s;
@@ -311,7 +344,7 @@ impl LiveStepper for CylinderLiveStepper {
 
         // Job C: wind fluctuation advects the tracers (display-side only;
         // the lattice field itself is untouched).
-        let wind_fluct = self.advance_wind();
+        let wind_fluct = self.advance_wind()?;
         self.advect_tracers(&data.ux, &data.uy, wind_fluct);
         let q_crit = Self::compute_q_criterion(self.inner.nx, self.inner.ny, &data.ux, &data.uy);
         // No estimate yet (fewer than two zero crossings) is reported as an
@@ -472,7 +505,8 @@ mod tests {
         let mk = |with_wind: bool| {
             let mut st = CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01).unwrap();
             if with_wind {
-                st.set_wind_field(blackbird_core::WindConfig { seed: 13, ..Default::default() });
+                st.set_wind_field(blackbird_core::WindConfig { seed: 13, ..Default::default() })
+        .expect("valid wind config");
             }
             st
         };
