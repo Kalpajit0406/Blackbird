@@ -8,6 +8,8 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
+use blackbird_core::lattice::{MAX_LATTICE_SPEED, MIN_LATTICE_RHO};
+
 use crate::{GpuError, block_on_ready, request_compute_device, validate_lattice_budget};
 
 #[repr(C)]
@@ -20,7 +22,10 @@ struct ExtLbmParams {
     omega_0: f32,
     cs_smag: f32,
     u_inlet: f32,
-    _pad: f32,
+    /// Density below which a cell is left at rest instead of divided by.
+    /// Filled from [`blackbird_core::lattice::MIN_LATTICE_RHO`] so the shader
+    /// and the CPU reference kernel refuse at the same value.
+    rho_floor: f32,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -115,6 +120,18 @@ pub struct ExternalLbmResult {
     /// a CPURayon answer that came from a failed GPU attempt says so here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_fallback_reason: Option<String>,
+    /// Lowest fluid-cell density measured in the final lattice state.
+    ///
+    /// `Some` on the CPU reference path, which holds the whole distribution
+    /// field. `None` on the GPU path, whose readback carries the force and the
+    /// cell speed but not the density: a runner that cannot see the density
+    /// must say so rather than report a value it did not measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rho: Option<f64>,
+    /// Peak fluid-cell speed measured in the same state (`None` for the same
+    /// reason as [`Self::min_rho`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_speed: Option<f64>,
 }
 
 const W19: [f32; 19] = [
@@ -781,8 +798,14 @@ pub fn solve_external_lbm_cpu(
                         uy += fv * CY[q] as f32;
                         uz += fv * CZ[q] as f32;
                     }
-                    let inv_r = 1.0 / rho.max(1e-4);
-                    let (vx, vy, vz) = (ux * inv_r, uy * inv_r, uz * inv_r);
+                    // Same guard as the fluid branch: a collapsed upstream
+                    // cell is extrapolated as rest, never amplified.
+                    let (vx, vy, vz) = if rho.is_finite() && rho > MIN_LATTICE_RHO as f32 {
+                        let inv_r = 1.0 / rho;
+                        (ux * inv_r, uy * inv_r, uz * inv_r)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
                     let uu_o = 1.5 * (vx * vx + vy * vy + vz * vz);
                     let mut arr = [0.0_f32; 19];
                     for q in 0..19 {
@@ -802,10 +825,26 @@ pub fn solve_external_lbm_cpu(
                     uy += f_loc[q] * CY[q] as f32;
                     uz += f_loc[q] * CZ[q] as f32;
                 }
-                let inv_rho = 1.0 / rho.max(1e-4);
-                ux *= inv_rho;
-                uy *= inv_rho;
-                uz *= inv_rho;
+                // A collapsed cell is left at rest and reported at the end of
+                // the run. `rho.max(1e-4)` turned a 1e-20 cell into a 1e16
+                // velocity, so one bad cell produced an enormous drag. The same
+                // `inv_rho` feeds the Smagorinsky term below, where 0 is the
+                // safe value: no eddy viscosity is added to a cell that has no
+                // density to make one from.
+                let inv_rho = if rho.is_finite() && rho > MIN_LATTICE_RHO as f32 {
+                    1.0 / rho
+                } else {
+                    0.0
+                };
+                if inv_rho > 0.0 {
+                    ux *= inv_rho;
+                    uy *= inv_rho;
+                    uz *= inv_rho;
+                } else {
+                    ux = 0.0;
+                    uy = 0.0;
+                    uz = 0.0;
+                }
                 let uu = 1.5 * (ux * ux + uy * uy + uz * uz);
                 let mut pi_sq = 0.0_f32;
                 let mut feq_arr = [0.0_f32; 19];
@@ -852,6 +891,47 @@ pub fn solve_external_lbm_cpu(
         }
     }
 
+    // The final state is the one whose forces are reported (over the second
+    // half of the window), so it is the state that has to be readable as a
+    // flow. A collapsed cell there means the coefficient came from a lattice
+    // that no longer conserves mass.
+    let final_f: &[f32] = if steps % 2 == 1 { &f_b } else { &f_a };
+    let mut min_rho = f64::INFINITY;
+    let mut max_speed = 0.0_f64;
+    for idx in 0..n_cells {
+        if grid.flags[idx] == 1 {
+            continue;
+        }
+        let (mut rho, mut ux, mut uy, mut uz) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        for q in 0..19 {
+            let fv = final_f[q * n_cells + idx];
+            rho += fv;
+            ux += fv * CX[q] as f32;
+            uy += fv * CY[q] as f32;
+            uz += fv * CZ[q] as f32;
+        }
+        let rho = rho as f64;
+        min_rho = min_rho.min(rho);
+        if rho > MIN_LATTICE_RHO {
+            let speed =
+                ((ux as f64).powi(2) + (uy as f64).powi(2) + (uz as f64).powi(2)).sqrt() / rho;
+            max_speed = max_speed.max(speed);
+        }
+    }
+    // `<=` rather than a negated `>`, so a `NaN` density is caught by the same
+    // branch as a collapse (a negated comparison reads as "not greater than",
+    // and clippy is right that the positive test is clearer).
+    if !min_rho.is_finite() || min_rho <= MIN_LATTICE_RHO
+        || !max_speed.is_finite()
+        || max_speed > MAX_LATTICE_SPEED
+    {
+        return Err(GpuError::Diverged {
+            step: steps,
+            min_rho,
+            max_speed,
+        });
+    }
+
     let fx_total = fx_total / window_len;
     let fy_total = fy_total / window_len;
     let fz_total = fz_total / window_len;
@@ -887,22 +967,32 @@ pub fn solve_external_lbm_cpu(
         cd_window_second,
         cd_window_drift: relative_drift(cd_window_first, cd_window_second),
         gpu_fallback_reason: None,
+        min_rho: Some(min_rho),
+        max_speed: Some(max_speed),
     })
 }
 
 /// Drag coefficient over each half of the averaging window from the two
-/// per-half force sums. Empty halves fall back to the other half's mean so the
-/// struct always carries a finite, meaningful number.
+/// per-half force sums.
+///
+/// The two halves are reported as measured, always. This used to replace a half
+/// that summed exactly zero with the *other* half's mean:
+///
+/// ```text
+/// if fx_half[0] == 0.0 && fx_half[1] != 0.0 { (second, second) }
+/// ```
+///
+/// so a window whose first half recorded no force and whose second half
+/// recorded some reported two equal halves and a `cd_window_drift` of zero --
+/// a perfectly settled window, from the most unsettled window there is. That is
+/// the failure mode the settling check exists to catch (an under-converged
+/// window reading closer to a reference than the converged one), inverted:
+/// here the check reported convergence from a signal that had not converged.
+/// A zero sum is a measurement of zero force, not an absent sample; the sample
+/// counts are the caller's `.max(1)` step counts and both halves are divided by
+/// their own length.
 fn window_halves_cd(fx_half: [f64; 2], first_len: f64, second_len: f64, q_dyn: f64) -> (f64, f64) {
-    let first = fx_half[0] / first_len / q_dyn;
-    let second = fx_half[1] / second_len / q_dyn;
-    if fx_half[0] == 0.0 && fx_half[1] != 0.0 {
-        (second, second)
-    } else if fx_half[1] == 0.0 && fx_half[0] != 0.0 {
-        (first, first)
-    } else {
-        (first, second)
-    }
+    (fx_half[0] / first_len / q_dyn, fx_half[1] / second_len / q_dyn)
 }
 
 /// Relative drift between the two window halves: the settling diagnostic.
@@ -985,7 +1075,7 @@ fn try_solve_gpu(
             omega_0: flow.omega_0 as f32,
             cs_smag,
             u_inlet: u_in,
-            _pad: 0.0,
+            rho_floor: MIN_LATTICE_RHO as f32,
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -1195,6 +1285,9 @@ fn try_solve_gpu(
         cd_window_second,
         cd_window_drift: relative_drift(cd_window_first, cd_window_second),
         gpu_fallback_reason: None,
+        // The GPU readback carries force and cell speed, not density.
+        min_rho: None,
+        max_speed: None,
     })
 }
 
@@ -1218,6 +1311,48 @@ mod tests {
             [1, 2, 6], [1, 6, 5],
         ];
         (pos, tris)
+    }
+
+    #[test]
+    fn a_window_half_without_force_is_not_copied_from_the_other_half() {
+        // The settling check is what separates a converged drag number from an
+        // under-converged one. It used to answer "perfectly settled" when a
+        // half of the averaging window summed exactly zero force: the other
+        // half's mean was copied into both slots, so `cd_window_drift` was 0.
+        // A zero sum is a measurement of zero force; the halves must be
+        // reported as they came out.
+        let q_dyn = 1.0;
+        let (first, second) = window_halves_cd([0.0, 5.0], 10.0, 10.0, q_dyn);
+        assert_eq!(first, 0.0, "the first half measured no force");
+        assert!(
+            (second - 0.5).abs() < 1e-12,
+            "the second half measured 5.0 over 10 steps: {second}"
+        );
+        let drift = relative_drift(first, second);
+        assert!(
+            drift > 0.5,
+            "halves of 0 and 0.5 are not settled, but drift read {drift}"
+        );
+
+        // The mirror case: a first half with force and an empty second half.
+        let (first, second) = window_halves_cd([5.0, 0.0], 10.0, 10.0, q_dyn);
+        assert!((first - 0.5).abs() < 1e-12);
+        assert_eq!(second, 0.0);
+        assert!(
+            relative_drift(first, second) > 0.5,
+            "halves of 0.5 and 0 are not settled"
+        );
+
+        // A genuinely settled window still reads as settled, so the fix did not
+        // simply make every window look unsettled.
+        let (first, second) = window_halves_cd([5.0, 5.1], 10.0, 10.0, q_dyn);
+        let drift = relative_drift(first, second);
+        assert!(drift < 0.05, "a 2% half-to-half change is settled: {drift}");
+
+        // And the ordinary two-sided case keeps its own means.
+        let (first, second) = window_halves_cd([4.0, 6.0], 10.0, 10.0, q_dyn);
+        assert!((first - 0.4).abs() < 1e-12);
+        assert!((second - 0.6).abs() < 1e-12);
     }
 
     /// The voxelizers refuse inputs that used to produce a plausible-looking
@@ -1403,8 +1538,34 @@ mod tests {
         assert_eq!(cpu.backend, "cpu_rayon");
         assert!(cpu.cd.is_finite() && cpu.cd > 0.2 && cpu.cd < 4.0, "cpu cd={}", cpu.cd);
 
+        // The CPU reference path holds the whole field, so it must report the
+        // validity bounds it measured. It used to divide every cell by
+        // `rho.max(1e-4)`, which turned a collapsed cell into a huge velocity
+        // and a plausible-looking drag on a lattice that had lost its mass.
+        let min_rho = cpu
+            .min_rho
+            .expect("the CPU path reads the density back and reports it");
+        let max_speed = cpu
+            .max_speed
+            .expect("the CPU path reports the peak speed it measured");
+        assert!(
+            min_rho > MIN_LATTICE_RHO && min_rho < 1.2,
+            "a healthy run keeps min_rho near 1, got {min_rho}"
+        );
+        assert!(
+            max_speed > 0.0 && max_speed <= MAX_LATTICE_SPEED,
+            "a healthy run stays inside the BGK speed band, got {max_speed}"
+        );
+
         let flow = ExternalLbmFlow::new(0.04, 25_000.0, 9.6).expect("valid lattice flow");
         if let Ok(gpu) = try_solve_gpu(&grid, &flow, 9.6 * 9.6, 0.14, 300) {
+            // The GPU readback carries force and cell speed, not density. An
+            // absent measurement is `None`; inventing a bound here would be the
+            // same class of error the guard exists to prevent.
+            assert!(
+                gpu.min_rho.is_none() && gpu.max_speed.is_none(),
+                "the GPU path cannot measure density and must not claim it"
+            );
             let rel = (gpu.cd - cpu.cd).abs() / cpu.cd.max(1e-6);
             assert!(
                 rel < 0.03,
