@@ -4,6 +4,8 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
+use blackbird_core::lattice::{MAX_LATTICE_SPEED, MIN_LATTICE_RHO};
+
 use crate::external_lbm::MAX_LATTICE_INLET_VELOCITY;
 use crate::{GpuError, block_on_ready, probe_gpu, request_compute_device, validate_lattice_budget};
 
@@ -21,16 +23,40 @@ struct CylParams {
     cyl_r: f32,
     _pad1: f32,
     _pad2: f32,
-    _pad3: f32,
+    /// Density below which the shader leaves a cell at rest instead of
+    /// dividing by it. Shared with the host through
+    /// [`blackbird_core::lattice::MIN_LATTICE_RHO`] so the two cannot drift.
+    rho_floor: f32,
 }
 
+/// One `step_n` result: the momentum-exchange force, the mid-plane velocity
+/// slice, and the two numbers that say whether the lattice can be read at all.
 #[derive(Debug, Clone)]
 pub struct CylinderStepData {
+    /// Momentum-exchange drag coefficient over the cylinder.
     pub cd: f64,
+    /// Momentum-exchange lift coefficient over the cylinder.
     pub cl: f64,
+    /// Sum of lattice density over the fluid cells (a mass diagnostic).
     pub total_mass: f64,
+    /// `z = 0` plane, x component of lattice velocity.
     pub ux: Vec<f64>,
+    /// `z = 0` plane, y component of lattice velocity.
     pub uy: Vec<f64>,
+    /// Lowest fluid-cell density in the step that produced this result.
+    ///
+    /// A lattice is incompressible only while this stays near 1. `step_n`
+    /// refuses a value at or below
+    /// [`blackbird_core::lattice::MIN_LATTICE_RHO`] instead of returning a
+    /// coefficient computed from a collapsed cell.
+    pub min_rho: f64,
+    /// Peak fluid-cell speed in the same step.
+    ///
+    /// Both backends report the speed they can measure: the CPU path uses
+    /// `sqrt(ux^2 + uy^2 + uz^2)`, the GPU path `sqrt(ux^2 + uy^2)` because
+    /// `uz` is not in the readback buffer. That is exact for the shipped
+    /// `nz = 1` live slice, where the flow is two-dimensional.
+    pub max_speed: f64,
 }
 
 const CX: [i32; 19] = [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0];
@@ -89,7 +115,11 @@ pub enum CylinderBackend {
         // back serially. Every cell's (populations, macroscopic) pair is fully
         // overwritten each substep (solid cells get mac = 0 explicitly), so
         // reuse is safe and bit-identical for the kernel output.
-        next_vals: Vec<([f32; 19], [f32; 4])>,
+        /// `mac[0..2]` = `(ux, uy)`, `mac[2..4]` = the momentum-exchange
+        /// force, `mac[4]` = the density the collision used and `mac[5]` = `uz`.
+        /// The last two are what let `step_n` report a collapse instead of
+        /// dividing by a floor.
+        next_vals: Vec<([f32; 19], [f32; 6])>,
     },
 }
 
@@ -206,7 +236,7 @@ impl CylinderLbmStepper {
             Err(GpuError::NoAdapter) => CylinderBackend::Cpu {
                 f_in: f_init.clone(),
                 f_out: f_init,
-                next_vals: vec![([0.0_f32; 19], [0.0_f32; 4]); n_cells],
+                next_vals: vec![([0.0_f32; 19], [0.0_f32; 6]); n_cells],
             },
             Err(e) => return Err(e),
         };
@@ -311,7 +341,7 @@ impl CylinderLbmStepper {
                 cyl_r,
                 _pad1: 0.0,
                 _pad2: 0.0,
-                _pad3: 0.0,
+                rho_floor: MIN_LATTICE_RHO as f32,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -452,15 +482,42 @@ impl CylinderLbmStepper {
                 cyl_r: (0.5 * self.cyl_diameter) as f32,
                 _pad1: 0.0,
                 _pad2: 0.0,
-                _pad3: 0.0,
+                rho_floor: MIN_LATTICE_RHO as f32,
             };
             queue.write_buffer(uni_buf, 0, bytemuck::bytes_of(&p));
         }
     }
 
     /// Advances `n_substeps` LBM steps (fast GPU ping-pong) and reads back the
-    /// mid-plane macroscopic `(ux, uy)` + momentum-exchange `(Cd, Cl)` on the last substep.
-    pub fn step_n(&mut self, n_substeps: usize) -> CylinderStepData {
+    /// mid-plane macroscopic `(ux, uy)`, the momentum-exchange `(Cd, Cl)` and
+    /// the validity bounds on the last substep.
+    ///
+    /// Returns [`GpuError::Diverged`] when a fluid cell fell to
+    /// [`MIN_LATTICE_RHO`] or the peak speed passed [`MAX_LATTICE_SPEED`].
+    /// Before this check the CPU kernel divided every cell by `rho.max(1e-4)`,
+    /// so a collapsed cell produced a huge velocity and a `Cd` from a lattice
+    /// that no longer conserved mass — a plausible number from a broken state.
+    pub fn step_n(&mut self, n_substeps: usize) -> Result<CylinderStepData, GpuError> {
+        let data = self.step_n_raw(n_substeps);
+        Self::check_lattice(self.step_index, data.min_rho, data.max_speed)?;
+        Ok(data)
+    }
+
+    /// Refuses a step the lattice cannot support.
+    fn check_lattice(step: usize, min_rho: f64, max_speed: f64) -> Result<(), GpuError> {
+        let bad_density = !min_rho.is_finite() || min_rho <= MIN_LATTICE_RHO;
+        let bad_speed = !max_speed.is_finite() || max_speed > MAX_LATTICE_SPEED;
+        if bad_density || bad_speed {
+            return Err(GpuError::Diverged {
+                step,
+                min_rho,
+                max_speed,
+            });
+        }
+        Ok(())
+    }
+
+    fn step_n_raw(&mut self, n_substeps: usize) -> CylinderStepData {
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
@@ -505,22 +562,36 @@ impl CylinderLbmStepper {
                 let mut uy = Vec::with_capacity(nx * ny);
                 let mut fx_sum = 0.0_f64;
                 let mut fy_sum = 0.0_f64;
+                let mut max_speed = 0.0_f64;
                 for (i, v) in vec4s.iter().enumerate() {
                     if i < nx * ny {
                         ux.push(v[0] as f64);
                         uy.push(v[1] as f64);
                     }
+                    if self.flags[i] != 1 {
+                        let speed =
+                            ((v[0] as f64).powi(2) + (v[1] as f64).powi(2)).sqrt();
+                        max_speed = max_speed.max(speed);
+                    }
                     fx_sum += v[2] as f64;
                     fy_sum += v[3] as f64;
                 }
-                // Mass diagnostic: sum of density over non-solid cells, the
-                // same quantity the CPU backend reports.
-                let total_mass: f64 = rhos
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| self.flags[*i] != 1)
-                    .map(|(_, &r)| r as f64)
-                    .sum();
+                // Mass diagnostic and the density bound come from the same
+                // readback: `rho_out` is the raw sum of populations the shader
+                // wrote, so a collapsed cell shows up here even though the
+                // shader left its velocity at rest.
+                let mut total_mass = 0.0_f64;
+                let mut min_rho = f64::INFINITY;
+                for (i, &r) in rhos.iter().enumerate() {
+                    if self.flags[i] == 1 {
+                        continue;
+                    }
+                    let rho = r as f64;
+                    total_mass += rho;
+                    if rho < min_rho {
+                        min_rho = rho;
+                    }
+                }
                 drop(data);
                 readback_buf.unmap();
 
@@ -530,6 +601,8 @@ impl CylinderLbmStepper {
                     total_mass,
                     ux,
                     uy,
+                    min_rho,
+                    max_speed,
                 }
             }
             CylinderBackend::Cpu {
@@ -545,6 +618,8 @@ impl CylinderLbmStepper {
                 let mut ux_out = vec![0.0_f64; nx * ny];
                 let mut uy_out = vec![0.0_f64; nx * ny];
                 let mut total_mass = 0.0_f64;
+                let mut min_rho = f64::INFINITY;
+                let mut max_speed = 0.0_f64;
 
                 for sub in 0..n_substeps.max(1) {
                     let is_last = sub + 1 == n_substeps.max(1);
@@ -560,7 +635,7 @@ impl CylinderLbmStepper {
                             // Required: `next_vals` is reused across substeps,
                             // so mac must be written explicitly here (a fresh
                             // allocation used to zero it for free).
-                            *mac = [0.0; 4];
+                            *mac = [0.0; 6];
                             return;
                         }
                         if flag == 2 {
@@ -569,7 +644,7 @@ impl CylinderLbmStepper {
                                 let cu = CX[q] as f32 * u_in;
                                 out_q[q] = wq * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu);
                             }
-                            *mac = [u_in, 0.0, 0.0, 0.0];
+                            *mac = [u_in, 0.0, 0.0, 0.0, 1.0, 0.0];
                             return;
                         }
                         if flag == 3 {
@@ -578,7 +653,7 @@ impl CylinderLbmStepper {
                             for q in 0..19 {
                                 out_q[q] = f_in[q * n_cells + nb];
                             }
-                            *mac = [u_in, 0.0, 0.0, 0.0];
+                            *mac = [u_in, 0.0, 0.0, 0.0, 1.0, 0.0];
                             return;
                         }
                         let mut f_loc = [0.0_f32; 19];
@@ -617,17 +692,27 @@ impl CylinderLbmStepper {
                             uy += fq * CY[q] as f32;
                             uz += fq * CZ[q] as f32;
                         }
-                        let inv_rho = 1.0 / rho.max(1e-4);
-                        ux *= inv_rho;
-                        uy *= inv_rho;
-                        uz *= inv_rho;
+                        // A collapsed cell is left at rest, never rescaled.
+                        // `rho.max(1e-4)` turned a `1e-20` cell into a `1e16`
+                        // velocity, so one bad cell reported an enormous drag
+                        // instead of a divergence.
+                        if rho.is_finite() && rho > MIN_LATTICE_RHO as f32 {
+                            let inv_rho = 1.0 / rho;
+                            ux *= inv_rho;
+                            uy *= inv_rho;
+                            uz *= inv_rho;
+                        } else {
+                            ux = 0.0;
+                            uy = 0.0;
+                            uz = 0.0;
+                        }
                         let uu = 1.5 * (ux * ux + uy * uy + uz * uz);
                         for q in 0..19 {
                             let cu = CX[q] as f32 * ux + CY[q] as f32 * uy + CZ[q] as f32 * uz;
                             let feq = W[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu);
                             out_q[q] = f_loc[q] - omega * (f_loc[q] - feq);
                         }
-                        *mac = [ux, uy, fx_c, fy_c];
+                        *mac = [ux, uy, fx_c, fy_c, rho, uz];
                     });
 
                     // Blocked transpose: process `next_vals` in ~1024-cell blocks so each
@@ -649,24 +734,39 @@ impl CylinderLbmStepper {
                         // force. Summation order differs from the old serial
                         // loop, so results agree to ~1e-12 relative, well
                         // inside the St / Cd / Cl gate bands.
-                        let (mass, fx, fy) = next_vals
+                        let (mass, fx, fy, lo, hi) = next_vals
                             .par_iter()
                             .enumerate()
                             .map(|(idx, (cell, mac))| {
-                                let m = if flags[idx] != 1 {
-                                    cell.iter().map(|&v| v as f64).sum::<f64>()
-                                } else {
-                                    0.0
-                                };
-                                (m, mac[2] as f64, mac[3] as f64)
+                                if flags[idx] == 1 {
+                                    // A solid cell carries no fluid, so it has
+                                    // no density to bound.
+                                    return (0.0, 0.0, 0.0, f64::INFINITY, 0.0);
+                                }
+                                let m = cell.iter().map(|&v| v as f64).sum::<f64>();
+                                let speed = ((mac[0] as f64).powi(2)
+                                    + (mac[1] as f64).powi(2)
+                                    + (mac[5] as f64).powi(2))
+                                .sqrt();
+                                (m, mac[2] as f64, mac[3] as f64, m, speed)
                             })
                             .reduce(
-                                || (0.0, 0.0, 0.0),
-                                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                                || (0.0, 0.0, 0.0, f64::INFINITY, 0.0),
+                                |a, b| {
+                                    (
+                                        a.0 + b.0,
+                                        a.1 + b.1,
+                                        a.2 + b.2,
+                                        a.3.min(b.3),
+                                        a.4.max(b.4),
+                                    )
+                                },
                             );
                         total_mass = mass;
                         fx_sum = fx;
                         fy_sum = fy;
+                        min_rho = lo;
+                        max_speed = hi;
                         // Mid-plane (z = 0) macroscopic velocities.
                         ux_out
                             .par_iter_mut()
@@ -687,8 +787,187 @@ impl CylinderLbmStepper {
                     total_mass,
                     ux: ux_out,
                     uy: uy_out,
+                    min_rho,
+                    max_speed,
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blackbird_core::lattice::{MAX_LATTICE_SPEED, MIN_LATTICE_RHO};
+
+    /// A CPU-backed stepper, built the same way `new` builds its fallback.
+    /// `new` prefers the GPU, and a unit gate must not depend on an adapter
+    /// being present (or on a dispatch per assertion).
+    fn cpu_stepper(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        r: f64,
+        u_inlet: f64,
+    ) -> CylinderLbmStepper {
+        let cx = (nx as f64) * 0.25;
+        let cy = (ny as f64) * 0.5;
+        let diam = 2.0 * r + 1.0;
+        let nu = u_inlet * diam / 100.0;
+        let omega = 1.0 / (3.0 * nu + 0.5);
+        let flags = build_cylinder_flags(nx, ny, nz, cx, cy, r);
+        let n_cells = nx * ny * nz;
+        let mut f_init = vec![0.0_f32; 19 * n_cells];
+        let uu = (1.5 * u_inlet * u_inlet) as f32;
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let idx = z * nx * ny + y * nx + x;
+                    let ux0 = if flags[idx] == 1 { 0.0 } else { u_inlet as f32 };
+                    let uu0 = 1.5 * ux0 * ux0;
+                    for q in 0..19 {
+                        let cui = CX[q] as f32 * u_inlet as f32;
+                        f_init[q * n_cells + idx] = if flags[idx] == 2 {
+                            W[q] * (1.0 + 3.0 * cui + 4.5 * cui * cui - uu)
+                        } else {
+                            let cu = CX[q] as f32 * ux0;
+                            W[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - uu0)
+                        };
+                    }
+                }
+            }
+        }
+        CylinderLbmStepper {
+            nx,
+            ny,
+            nz,
+            cyl_cx: cx,
+            cyl_cy: cy,
+            cyl_diameter: diam,
+            omega,
+            u_inlet,
+            step_index: 0,
+            flags,
+            backend: CylinderBackend::Cpu {
+                f_in: f_init.clone(),
+                f_out: f_init,
+                next_vals: vec![([0.0_f32; 19], [0.0_f32; 6]); n_cells],
+            },
+        }
+    }
+
+    /// The same floor and speed bound the CPU solver uses, applied to a step
+    /// that reported them. Before this, `step_n` returned a `Cd` from a lattice
+    /// in which a cell had lost its mass.
+    #[test]
+    fn a_collapsed_cylinder_cell_is_refused_not_reported_as_drag() {
+        let (nx, ny, r, u_inlet) = (48_usize, 32_usize, 4.0_f64, 0.05_f64);
+        let mut stepper = cpu_stepper(nx, ny, 1, r, u_inlet);
+
+        // A healthy start: density stays near 1 and the speed stays well below
+        // the BGK band, so the step is accepted and the bounds are reported.
+        let ok = stepper.step_n(3).expect("a fresh cylinder lattice is valid");
+        // This grid is deliberately tiny (the cylinder blocks ~19 % of the
+        // channel), so the density dips a few percent within three steps. The
+        // bound under test is "nowhere near the 1e-2 collapse floor", not a
+        // precise incompressibility figure — that belongs to the settled
+        // cylinder gate on a resolved grid.
+        assert!(
+            ok.min_rho > 0.8 && ok.min_rho < 1.2,
+            "min_rho must stay near 1, got {}",
+            ok.min_rho
+        );
+        assert!(
+            ok.max_speed < MAX_LATTICE_SPEED,
+            "peak speed must stay inside the BGK band, got {}",
+            ok.max_speed
+        );
+        assert!(ok.cd.is_finite() && ok.cl.is_finite());
+
+        // Now drain the interior. Collapse everything past the first few
+        // columns so the collapse cannot be refilled by the inlet in one step.
+        let mut drained = cpu_stepper(nx, ny, 1, r, u_inlet);
+        let n_cells = nx * ny;
+        if let CylinderBackend::Cpu { f_in, .. } = &mut drained.backend {
+            for y in 0..ny {
+                for x in 4..nx {
+                    let idx = y * nx + x;
+                    if drained.flags[idx] == 1 {
+                        continue;
+                    }
+                    for q in 0..19 {
+                        f_in[q * n_cells + idx] = 1.0e-8;
+                    }
+                }
+            }
+        }
+
+        // The raw step must report the collapse and leave the drained cells at
+        // rest. The old `1.0 / rho.max(1e-4)` reported a speed of order 1e4
+        // here - a drag coefficient from nothing. Two different checks:
+        //  * a cell surrounded by collapsed cells is exactly at rest, because
+        //    the guard skips the division instead of rescaling it;
+        //  * the whole step stays finite. The first fluid column still samples
+        //    the (healthy) inlet, so it sees a truncated population set and a
+        //    velocity of order one - which is itself why the step is refused.
+        let raw = drained.step_n_raw(1);
+        assert!(
+            raw.min_rho < MIN_LATTICE_RHO,
+            "the drained cells must be visible in min_rho, got {}",
+            raw.min_rho
+        );
+        let y_mid = ny / 2;
+        for x in 10..nx - 2 {
+            let idx = y_mid * nx + x;
+            assert_eq!(
+                raw.ux[idx], 0.0,
+                "a collapsed cell at x={x} must be left at rest, got {}",
+                raw.ux[idx]
+            );
+            assert_eq!(raw.uy[idx], 0.0, "collapsed cell at x={x} has a y velocity");
+        }
+        assert!(
+            raw.ux.iter().all(|v| v.is_finite()) && raw.uy.iter().all(|v| v.is_finite()),
+            "the reported slice must stay finite"
+        );
+        assert!(
+            raw.max_speed.is_finite() && raw.max_speed < 2.0,
+            "a collapsed field must not produce an amplified speed: {}",
+            raw.max_speed
+        );
+
+        // `step_n` refuses it, naming the step, the density and the floor.
+        let err = drained
+            .step_n(1)
+            .expect_err("a collapsed lattice is not a drag measurement");
+        let msg = err.to_string();
+        assert!(msg.contains("lattice diverged"), "{msg}");
+        assert!(msg.contains("density"), "{msg}");
+        assert!(
+            matches!(err, GpuError::Diverged { min_rho, .. } if min_rho < MIN_LATTICE_RHO),
+            "{msg}"
+        );
+    }
+
+    /// The bounds are one shared definition, not a per-crate copy: the GPU
+    /// stepper, the CPU fallback and the CPU solver must refuse at the same
+    /// density. A mismatch here is what let the cylinder divide by `1e-4`
+    /// while the channel solver refused at `1e-2`.
+    #[test]
+    fn the_cylinder_uses_the_shared_lattice_bounds() {
+        assert_eq!(MIN_LATTICE_RHO, 1.0e-2);
+        assert_eq!(MAX_LATTICE_SPEED, 0.3);
+        // A healthy step is accepted; one below the floor or above the band is
+        // not, and the boundary itself counts as a collapse (a cell exactly at
+        // the floor has already lost 99 % of its mass).
+        assert!(CylinderLbmStepper::check_lattice(10, 1.0, 0.1).is_ok());
+        assert!(CylinderLbmStepper::check_lattice(10, MIN_LATTICE_RHO * 0.5, 0.1).is_err());
+        assert!(CylinderLbmStepper::check_lattice(10, MIN_LATTICE_RHO, 0.1).is_err());
+        assert!(CylinderLbmStepper::check_lattice(10, 1.0, MAX_LATTICE_SPEED * 1.5).is_err());
+        assert!(CylinderLbmStepper::check_lattice(10, f64::NAN, 0.1).is_err());
+        assert!(CylinderLbmStepper::check_lattice(10, 1.0, f64::INFINITY).is_err());
+        let err = CylinderLbmStepper::check_lattice(7, 1.0e-9, 0.2).unwrap_err();
+        assert!(err.to_string().contains("step 7"), "{err}");
     }
 }
