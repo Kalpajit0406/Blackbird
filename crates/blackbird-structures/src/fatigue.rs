@@ -18,6 +18,23 @@ pub enum FatigueError {
     Json(#[from] serde_json::Error),
     #[error("invalid fatigue input: {0}")]
     InvalidInput(String),
+    /// The mean stress is at or past the static strength, so the correction's
+    /// denominator is zero or negative. That is a *failed* part, not a clamp:
+    /// the Goodman/Soderberg/Gerber line reaches `sigma_a = 0` there, so no
+    /// alternating amplitude has a finite equivalent.
+    #[error(
+        "mean stress {s_mean_pa:.4e} Pa is at or above {strength_name} {strength_pa:.4e} Pa \
+         for the {model:?} correction, so the equivalent reversed stress is unbounded: the part \
+         has already failed under the mean load. Reduce the mean stress or use a stronger \
+         material; the amplitude {s_amp_pa:.4e} Pa cannot be corrected against a static failure"
+    )]
+    StaticFailureAtMeanStress {
+        s_amp_pa: f64,
+        s_mean_pa: f64,
+        strength_name: &'static str,
+        strength_pa: f64,
+        model: MeanStressModel,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -134,31 +151,64 @@ pub fn rainflow_count(history: &[f64]) -> Vec<FatigueCycle> {
 /// (`sigma_ar = s_amp`). That is the conservative convention used by most
 /// design codes: the beneficial effect of a compressive mean is ignored
 /// rather than credited.
+///
+/// Returns `Err(FatigueError::StaticFailureAtMeanStress)` when the mean stress
+/// reaches the strength that correction divides by (`S_u` for Goodman and
+/// Gerber, `S_y` for Soderberg). At that point the correction line ends at
+/// `sigma_a = 0`: the part is statically failed and **no** alternating
+/// amplitude has a finite equivalent. The old code clamped the denominator to
+/// `1e-6`, which turned a failed part into an enormous but plausible-looking
+/// equivalent stress (and then into a finite, quotable life).
 pub fn equivalent_reversed_stress(
     s_amp: f64,
     s_mean: f64,
     yield_pa: f64,
     ultimate_pa: f64,
     model: MeanStressModel,
-) -> f64 {
+) -> Result<f64, FatigueError> {
+    if !s_amp.is_finite() || s_amp < 0.0 {
+        return Err(FatigueError::InvalidInput(format!(
+            "stress amplitude must be finite and non-negative, got {s_amp}"
+        )));
+    }
+    if !s_mean.is_finite() {
+        return Err(FatigueError::InvalidInput(format!(
+            "mean stress must be finite, got {s_mean}"
+        )));
+    }
     if s_mean <= 0.0 || model == MeanStressModel::None {
-        return s_amp;
+        return Ok(s_amp);
     }
-    match model {
-        MeanStressModel::None => s_amp,
-        MeanStressModel::Goodman => {
-            let denom = (1.0 - s_mean / ultimate_pa).max(1e-6);
-            s_amp / denom
-        }
-        MeanStressModel::Soderberg => {
-            let denom = (1.0 - s_mean / yield_pa).max(1e-6);
-            s_amp / denom
-        }
-        MeanStressModel::Gerber => {
-            let denom = (1.0 - (s_mean / ultimate_pa).powi(2)).max(1e-6);
-            s_amp / denom
-        }
+    // The denominator of every correction below divides by one of these, so a
+    // non-positive or non-finite strength is refused here rather than producing
+    // a sign-flipped or NaN correction.
+    let (strength_name, strength_pa) = match model {
+        MeanStressModel::None => return Ok(s_amp),
+        MeanStressModel::Goodman | MeanStressModel::Gerber => ("ultimate strength", ultimate_pa),
+        MeanStressModel::Soderberg => ("yield strength", yield_pa),
+    };
+    if !strength_pa.is_finite() || strength_pa <= 0.0 {
+        return Err(FatigueError::InvalidInput(format!(
+            "{strength_name} for the {model:?} correction must be finite and positive, got \
+             {strength_pa}"
+        )));
     }
+    let ratio = s_mean / strength_pa;
+    let denom = match model {
+        MeanStressModel::None => 1.0,
+        MeanStressModel::Goodman | MeanStressModel::Soderberg => 1.0 - ratio,
+        MeanStressModel::Gerber => 1.0 - ratio * ratio,
+    };
+    if denom <= 0.0 {
+        return Err(FatigueError::StaticFailureAtMeanStress {
+            s_amp_pa: s_amp,
+            s_mean_pa: s_mean,
+            strength_name,
+            strength_pa,
+            model,
+        });
+    }
+    Ok(s_amp / denom)
 }
 
 /// Log-log S-N life `N(sigma_ar)` from tabulated points.
@@ -222,7 +272,7 @@ pub fn run_fatigue_analysis(
             strength.yield_pa,
             strength.ultimate_pa,
             scene.mean_stress_model,
-        );
+        )?;
         let n_f = sn_cycles_for_stress(sn, s_eq);
         damage += c.count / n_f;
         total_cycles += c.count;
@@ -251,4 +301,88 @@ pub fn run_fatigue_analysis(
         scatter_band_note: "S-N log-log interpolation; typical metallic fatigue scatter band is +/- 2x on life".to_string(),
         results_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YS: f64 = 900.0e6;
+    const UTS: f64 = 1_100.0e6;
+
+    #[test]
+    fn a_mean_stress_at_the_static_strength_is_a_failed_part_not_a_clamp() {
+        // Goodman: sigma_a / S_e + sigma_m / S_u = 1. At a mean of exactly S_u the
+        // line ends at sigma_a = 0, so the equivalent reversed stress is
+        // unbounded. The old `denom.max(1e-6)` returned 1e6 * sigma_a here and
+        // then a finite, quotable life for a part that had already failed.
+        let err = equivalent_reversed_stress(50.0e6, UTS, YS, UTS, MeanStressModel::Goodman)
+            .expect_err("a mean at the ultimate strength must be refused");
+        assert!(
+            matches!(err, FatigueError::StaticFailureAtMeanStress { .. }),
+            "wrong error: {err}"
+        );
+        assert!(err.to_string().contains("already failed"), "{err}");
+        assert!(err.to_string().contains("ultimate strength"), "{err}");
+
+        // Just below it the correction is finite and grows steeply.
+        let near = equivalent_reversed_stress(50.0e6, 0.99 * UTS, YS, UTS, MeanStressModel::Goodman)
+            .expect("0.99 S_u is a valid mean");
+        assert!((near - 50.0e6 / 0.01).abs() < 1.0, "near {near}");
+
+        // Soderberg divides by the yield strength, so it fails earlier.
+        let err = equivalent_reversed_stress(50.0e6, YS, YS, UTS, MeanStressModel::Soderberg)
+            .expect_err("Soderberg at the yield strength must be refused");
+        assert!(err.to_string().contains("yield strength"), "{err}");
+
+        // Gerber divides by 1 - (sigma_m/S_u)^2: the same endpoint.
+        let err = equivalent_reversed_stress(50.0e6, UTS, YS, UTS, MeanStressModel::Gerber)
+            .expect_err("Gerber at the ultimate strength must be refused");
+        assert!(err.to_string().contains("ultimate strength"), "{err}");
+    }
+
+    #[test]
+    fn the_corrections_order_themselves_and_ignore_a_compressive_mean() {
+        // Soderberg is the most conservative (smallest denominator), then
+        // Goodman, then Gerber: the same mean stress must give
+        // sigma_ar(Soderberg) > sigma_ar(Goodman) > sigma_ar(Gerber).
+        let mean = 200.0e6;
+        let amp = 100.0e6;
+        let sod = equivalent_reversed_stress(amp, mean, YS, UTS, MeanStressModel::Soderberg)
+            .expect("valid Soderberg mean");
+        let good = equivalent_reversed_stress(amp, mean, YS, UTS, MeanStressModel::Goodman)
+            .expect("valid Goodman mean");
+        let ger = equivalent_reversed_stress(amp, mean, YS, UTS, MeanStressModel::Gerber)
+            .expect("valid Gerber mean");
+        assert!(sod > good && good > ger, "S {sod} G {good} Ger {ger}");
+        assert!((good - amp / (1.0 - mean / UTS)).abs() < 1e-6, "Goodman {good}");
+
+        // A compressive mean is ignored (conservative) and needs no strength.
+        assert_eq!(
+            equivalent_reversed_stress(amp, -80.0e6, YS, UTS, MeanStressModel::Goodman).unwrap(),
+            amp
+        );
+        // `None` returns the amplitude as given.
+        assert_eq!(
+            equivalent_reversed_stress(amp, mean, YS, UTS, MeanStressModel::None).unwrap(),
+            amp
+        );
+    }
+
+    #[test]
+    fn non_physical_inputs_are_refused_by_name() {
+        for (amp, mean, y, u, model, what) in [
+            (f64::NAN, 10.0e6, YS, UTS, MeanStressModel::Goodman, "stress amplitude"),
+            (-1.0, 10.0e6, YS, UTS, MeanStressModel::Goodman, "stress amplitude"),
+            (10.0e6, f64::INFINITY, YS, UTS, MeanStressModel::Goodman, "mean stress"),
+            (10.0e6, 10.0e6, YS, 0.0, MeanStressModel::Goodman, "ultimate strength"),
+            (10.0e6, 10.0e6, f64::NAN, UTS, MeanStressModel::Soderberg, "yield strength"),
+        ] {
+            let err = equivalent_reversed_stress(amp, mean, y, u, model).expect_err(what);
+            assert!(
+                err.to_string().contains(what),
+                "{what}: unexpected message {err}"
+            );
+        }
+    }
 }
