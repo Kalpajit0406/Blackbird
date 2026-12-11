@@ -38,6 +38,19 @@ pub const STYLED_NECKING: egui::Color32 = egui::Color32::from_rgb(255, 140, 60);
 pub const PLOT_GRID_POINTS_MIN: f32 = 16.0;
 pub const PLOT_GRID_POINTS_MAX: f32 = 110.0;
 
+/// Smallest box a styled plot may shrink to. A materials panel is a narrow
+/// column, and the old 120 x 90 px floor let the chart collapse far enough that
+/// the axis labels overlapped the ticks and the curve.
+pub const PLOT_MIN_WIDTH_PX: f32 = 260.0;
+/// See [`PLOT_MIN_WIDTH_PX`].
+pub const PLOT_MIN_HEIGHT_PX: f32 = 140.0;
+
+/// The floor handed to `egui_plot::Plot::min_size`. Kept as a function so a
+/// test reads the same value the widget is given, rather than a folded constant.
+pub fn plot_min_size() -> egui::Vec2 {
+    egui::vec2(PLOT_MIN_WIDTH_PX, PLOT_MIN_HEIGHT_PX)
+}
+
 fn plot_grid_points() -> Rangef {
     Rangef::new(PLOT_GRID_POINTS_MIN, PLOT_GRID_POINTS_MAX)
 }
@@ -193,7 +206,7 @@ fn peak_of(points: &[(f64, f64)], is_min: bool) -> Option<(f64, f64)> {
 fn base_plot<'a>(id: &'a str, x_label: &str, y_label: &str, cfg: &StyledPlotConfig) -> Plot<'a> {
     let mut plot = Plot::new(id)
         .height(cfg.height)
-        .min_size(egui::vec2(120.0, 90.0))
+        .min_size(plot_min_size())
         .x_axis_label(x_label)
         .y_axis_label(y_label)
         .legend(Legend::default())
@@ -296,20 +309,43 @@ pub fn styled_multi_line_plot(
     readout
 }
 
-/// Draw the engineering stress-strain curve of one material.
+/// Legend rows a stress-strain chart is allowed to add.
 ///
-/// Three series share the axes: the rising curve (elastic toe plus strain
-/// hardening), the falling branch past the ultimate stress, and the 0.2%
-/// offset construction line that defines where yield is read. The yield and
-/// ultimate stresses are drawn as labelled reference lines so the chart states
-/// the two numbers a datasheet quotes.
-pub fn stress_strain_plot(
-    ui: &mut egui::Ui,
-    id: &str,
-    curve: &StressStrainCurve,
-    material_name: &str,
-    cfg: &StyledPlotConfig,
-) -> String {
+/// The chart once produced **seven**: the curve, the necking branch, the 0.2%
+/// offset construction line, two named datum dots and two named reference
+/// lines. In a 240 px box the legend covered the curve. Five rows (three named
+/// series plus the yield and ultimate reference lines) is the full set that
+/// carries information; the datum dots stay unnamed because the reference lines
+/// already name those levels.
+pub const STRESS_STRAIN_LEGEND_MAX_ROWS: usize = 5;
+
+/// Everything the stress-strain chart draws, computed without a `Ui`.
+///
+/// The painter and the tests read the same numbers, so a change to the series
+/// set cannot pass a test that separately re-derives the bounds.
+pub struct StressStrainChart {
+    /// The lines, in draw order: rising curve, necking branch, 0.2% offset.
+    pub series: Vec<StyledSeries>,
+    /// 0.2%-offset yield datum `(strain %, stress MPa)`.
+    pub yield_marker: (f64, f64),
+    /// Ultimate datum `(strain %, stress MPa)`.
+    pub ultimate_marker: (f64, f64),
+    /// Upper x bound; the chart always includes `0`.
+    pub x_hi: f64,
+    /// Upper y bound; the chart always includes `0`.
+    pub y_hi: f64,
+}
+
+impl StressStrainChart {
+    /// Legend rows this chart produces: named series plus the two reference
+    /// lines the painter adds.
+    pub fn legend_rows(&self) -> usize {
+        self.series.iter().filter(|s| !s.name.is_empty()).count() + 2
+    }
+}
+
+/// Build the stress-strain chart for `curve`.
+pub fn stress_strain_chart(curve: &StressStrainCurve) -> StressStrainChart {
     let branches = curve.chart_points_by_branch();
     let mut rising: Vec<(f64, f64)> = branches[0].clone();
     rising.extend(branches[1].iter().copied());
@@ -333,6 +369,51 @@ pub fn stress_strain_plot(
         STYLED_ELASTIC,
     ));
 
+    // The view is fitted to what is actually drawn. `include_y(ultimate)` alone
+    // clipped both the model's own peak when it overshoots the catalogue
+    // ultimate and the whole falling branch when a fracture strain is recorded,
+    // so the chart could show a curve that stops before its own last point.
+    let x_max = series
+        .iter()
+        .flat_map(|s| s.points.iter().map(|p| p.0))
+        .fold(0.0_f64, f64::max);
+    let y_max = series
+        .iter()
+        .flat_map(|s| s.points.iter().map(|p| p.1))
+        .fold(0.0_f64, f64::max)
+        .max(curve.ultimate_pa * 1.0e-6);
+
+    StressStrainChart {
+        series,
+        yield_marker: (
+            curve.yield_offset_strain() * 100.0,
+            curve.yield_pa * 1.0e-6,
+        ),
+        ultimate_marker: (
+            curve.strain_at_ultimate * 100.0,
+            curve.ultimate_pa * 1.0e-6,
+        ),
+        x_hi: x_max * 1.02,
+        y_hi: y_max * 1.06,
+    }
+}
+
+/// Draw the engineering stress-strain curve of one material.
+///
+/// Three series share the axes: the rising curve (elastic toe plus strain
+/// hardening), the falling branch past the ultimate stress, and the 0.2%
+/// offset construction line that defines where yield is read. The yield and
+/// ultimate stresses are drawn as labelled reference lines so the chart states
+/// the two numbers a datasheet quotes.
+pub fn stress_strain_plot(
+    ui: &mut egui::Ui,
+    id: &str,
+    curve: &StressStrainCurve,
+    material_name: &str,
+    cfg: &StyledPlotConfig,
+) -> String {
+
+    let chart = stress_strain_chart(curve);
     let mut local = *cfg;
     local.show_peak = false;
     local.include_zero_y = true;
@@ -341,10 +422,19 @@ pub fn stress_strain_plot(
     local.x_unit = "%";
     local.y_unit = "Pa";
 
+    let radius = 4.0 * ui.ctx().pixels_per_point();
+    // Take the width the panel offers. Previously the plot kept its intrinsic
+    // size inside an auto-sized window, so the chart was a narrow box with a
+    // legend wider than the curve.
+    ui.set_min_width(PLOT_MIN_WIDTH_PX);
     let mut plot = base_plot(id, "engineering strain (%)", "engineering stress (MPa)", &local);
-    plot = plot.include_y(curve.ultimate_pa * 1.0e-6);
+    plot = plot
+        .include_x(0.0)
+        .include_x(chart.x_hi)
+        .include_y(0.0)
+        .include_y(chart.y_hi);
     plot.show(ui, |plot_ui| {
-        for s in &series {
+        for s in &chart.series {
             let pts: PlotPoints = s.points.iter().copied().map(|p| [p.0, p.1]).collect();
             let mut line = Line::new(s.name.as_str(), pts).color(s.color).width(s.width);
             if s.dashed {
@@ -352,6 +442,25 @@ pub fn stress_strain_plot(
             }
             plot_ui.line(line);
         }
+        // An empty name keeps a marker out of the legend (the legend filters
+        // unnamed items): the dotted `yield` / `ultimate` lines below already
+        // label those levels, and the readout states the strains.
+        plot_ui.points(
+            Points::new("", PlotPoints::from(vec![[
+                chart.yield_marker.0,
+                chart.yield_marker.1,
+            ]]))
+            .color(STYLED_REF)
+            .radius(radius),
+        );
+        plot_ui.points(
+            Points::new("", PlotPoints::from(vec![[
+                chart.ultimate_marker.0,
+                chart.ultimate_marker.1,
+            ]]))
+            .color(STYLED_PEAK)
+            .radius(radius),
+        );
         plot_ui.hline(
             HLine::new("yield", curve.yield_pa * 1.0e-6)
                 .color(STYLED_REF)
@@ -538,5 +647,102 @@ mod tests {
         // The curve must end at the recorded elongation.
         let last = branches[2].last().copied().unwrap();
         assert!((last.0 - 11.0).abs() < 1e-6, "ends at {}%", last.0);
+    }
+
+    /// The view has to contain everything the chart draws. It used to be fitted
+    /// from `include_y(ultimate)` alone, so a recorded fracture strain fell off
+    /// the right edge (and a model peak above the catalogue ultimate fell off
+    /// the top). This reads the *same* bounds the painter uses, through
+    /// [`stress_strain_chart`], so a change to the series set cannot pass by
+    /// re-deriving the bounds differently in the test.
+    #[test]
+    fn the_stress_strain_view_contains_every_series_it_draws() {
+        for (e, sy, su, elong) in [
+            (71.7e9, 503e6, 572e6, Some(0.11)),   // Al 7075-T6
+            (200e9, 250e6, 400e6, Some(0.25)),    // mild steel, long elongation
+            (110e9, 900e6, 1100e6, None),         // no elongation recorded
+        ] {
+            let curve = StressStrainCurve::from_numbers(e, sy, su, elong, 160).unwrap();
+            let chart = stress_strain_chart(&curve);
+            assert!(chart.x_hi > 0.0 && chart.y_hi > 0.0, "a chart needs a positive view");
+            for series in &chart.series {
+                for (x, y) in &series.points {
+                    assert!(
+                        *x >= -1e-9 && *x <= chart.x_hi,
+                        "{} point at strain {x}% falls outside the 0..{} % view",
+                        series.name,
+                        chart.x_hi
+                    );
+                    assert!(
+                        *y >= -1e-9 && *y <= chart.y_hi,
+                        "{} point at stress {y} MPa falls outside the 0..{} MPa view",
+                        series.name,
+                        chart.y_hi
+                    );
+                }
+            }
+            // And both marked datums are inside it too.
+            for (name, (x, y)) in [
+                ("yield", chart.yield_marker),
+                ("ultimate", chart.ultimate_marker),
+            ] {
+                assert!(
+                    x >= -1e-9 && x <= chart.x_hi && y >= -1e-9 && y <= chart.y_hi,
+                    "the {name} marker ({x}%, {y} MPa) is outside the view"
+                );
+            }
+        }
+    }
+
+    /// The chart drew seven legend rows for five lines, which covered the curve
+    /// in a 240 px box. Every named series and both reference lines are rows;
+    /// the datum dots are deliberately unnamed. This pins the count so a new
+    /// named element has to be an intentional decision.
+    #[test]
+    fn the_stress_strain_legend_lists_only_the_lines_it_draws() {
+        let curve = StressStrainCurve::from_numbers(71.7e9, 503e6, 572e6, Some(0.11), 160).unwrap();
+        let chart = stress_strain_chart(&curve);
+        let named: Vec<&str> = chart
+            .series
+            .iter()
+            .map(|s| s.name.as_str())
+            .filter(|n| !n.is_empty())
+            .collect();
+        assert_eq!(
+            named,
+            vec!["stress-strain", "necking (model, not measured)", "0.2% offset"],
+            "the three drawn lines are the three named series"
+        );
+        assert_eq!(
+            chart.legend_rows(),
+            STRESS_STRAIN_LEGEND_MAX_ROWS,
+            "legend rows = named series + the yield and ultimate reference lines"
+        );
+        // The painter adds exactly two named reference lines, no more.
+        assert_eq!(STRESS_STRAIN_LEGEND_MAX_ROWS - named.len(), 2);
+        // Every line carries points, so no legend row describes an empty series.
+        assert!(chart.series.iter().all(|s| !s.points.is_empty()));
+    }
+
+    /// A plot that can shrink to 120 px is the state the materials panel showed
+    /// as an unreadable square: the axis labels overlapped the ticks and the
+    /// curve. The floor is a real number now, and it is exercised through the
+    /// value the plot is actually given (a `Rangef`-style trip, not a bare
+    /// `assert!` on a constant, which the compiler folds away).
+    #[test]
+    fn a_styled_plot_keeps_a_readable_minimum_size() {
+        let min = plot_min_size();
+        assert!(
+            min.x >= 240.0,
+            "min width {} px is narrow enough to overlap the axis labels",
+            min.x
+        );
+        assert!(min.y >= 120.0, "min height {} px", min.y);
+        let default_height = StyledPlotConfig::default().height;
+        assert!(
+            default_height >= min.y,
+            "the default height {default_height} px must not be below the minimum {} px",
+            min.y
+        );
     }
 }
