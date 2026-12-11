@@ -143,6 +143,70 @@ pub fn solve_fwh_compact_dipole(
     })
 }
 
+/// One observer on an arc: angle from the force axis, and the level there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectivityPoint {
+    /// Angle from the force direction (`+z`), degrees. 90 deg is broadside.
+    pub angle_deg: f64,
+    pub observer_pos_m: [f64; 3],
+    pub p_rms_pa: f64,
+    pub oaspl_db: f64,
+}
+
+/// Far-field directivity of the same compact dipole seen from many angles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectivitySweep {
+    pub radius_m: f64,
+    pub points: Vec<DirectivityPoint>,
+    /// Angle of the loudest point, degrees.
+    pub peak_angle_deg: f64,
+    pub peak_oaspl_db: f64,
+}
+
+/// Sweeps one force history over an observer arc in the `x`-`z` plane.
+///
+/// The force is along `+z`, so the compact-dipole pattern `cos(theta)` has a
+/// null broadside (90 deg) and is loudest on the axis. Each observer is the
+/// same retarded-time solve, so the arc is a measurement of the model's own
+/// directivity rather than a curve fitted to it.
+pub fn solve_fwh_observer_arc(
+    force_history_n: &[f64],
+    dt_s: f64,
+    radius_m: f64,
+    n_angles: usize,
+    c_sound_m_s: f64,
+) -> Result<DirectivitySweep, AcousticsError> {
+    if !(radius_m.is_finite() && radius_m > 0.0) {
+        return Err(AcousticsError::BadObserverDistance(radius_m));
+    }
+    if n_angles < 2 {
+        return Err(AcousticsError::BadHistory(n_angles as f64));
+    }
+    let mut points = Vec::with_capacity(n_angles);
+    for i in 0..n_angles {
+        let angle_deg = 180.0 * i as f64 / (n_angles - 1) as f64;
+        let th = angle_deg.to_radians();
+        let pos = [radius_m * th.sin(), 0.0, radius_m * th.cos()];
+        let r = solve_fwh_compact_dipole(force_history_n, dt_s, pos, c_sound_m_s)?;
+        points.push(DirectivityPoint {
+            angle_deg,
+            observer_pos_m: pos,
+            p_rms_pa: r.p_rms_pa,
+            oaspl_db: r.oaspl_db,
+        });
+    }
+    let peak = points
+        .iter()
+        .max_by(|a, b| a.p_rms_pa.total_cmp(&b.p_rms_pa))
+        .expect("at least two points");
+    Ok(DirectivitySweep {
+        radius_m,
+        peak_angle_deg: peak.angle_deg,
+        peak_oaspl_db: peak.oaspl_db,
+        points,
+    })
+}
+
 /// Computes natural acoustic frequencies `f_n` (Hz) of a 1D closed-closed duct of length `L`
 /// via linear FEM (`K * p = omega^2 * M * p`) using `faer` eigendecomposition.
 ///
@@ -361,5 +425,61 @@ mod tests {
         let far = solve_fwh_compact_dipole(&make(1.0), dt, [0.0, 0.0, 10.0], 343.0).expect("far");
         let d2 = a.oaspl_db - far.oaspl_db;
         assert!((d2 - 6.0206).abs() < 0.01, "range delta={d2} dB");
+    }
+
+    /// Item 9 gate: inverse-square fall, a broadside null, and the closed-form
+    /// `cos(theta)` directivity.
+    #[test]
+    fn an_observer_arc_measures_the_compact_dipole_directivity() {
+        // A steady sinusoidal force: one tone, no broadband content.
+        let dt = 1.0e-4;
+        let n = 400;
+        let hist: Vec<f64> = (0..n)
+            .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 200.0 * i as f64 * dt).sin())
+            .collect();
+        let c = 343.0;
+
+        let near = solve_fwh_observer_arc(&hist, dt, 5.0, 19, c).unwrap();
+        let far = solve_fwh_observer_arc(&hist, dt, 10.0, 19, c).unwrap();
+        let ratio = near.points[0].p_rms_pa / far.points[0].p_rms_pa;
+        println!("arc: r 5 vs 10 m on axis: p_rms ratio {ratio:.6} (expect 2)");
+        assert!(
+            (ratio - 2.0).abs() / 2.0 < 0.01,
+            "far field must fall as 1/r, got a ratio of {ratio}"
+        );
+
+        let broadside = near
+            .points
+            .iter()
+            .min_by(|a, b| (a.angle_deg - 90.0).abs().total_cmp(&(b.angle_deg - 90.0).abs()))
+            .unwrap();
+        println!("broadside point: {} deg, p_rms {:.3e}", broadside.angle_deg, broadside.p_rms_pa);
+        assert!(
+            broadside.p_rms_pa < 1e-9 * near.peak_oaspl_db.abs().max(1.0),
+            "the dipole must have a null at 90 deg, got p_rms {}",
+            broadside.p_rms_pa
+        );
+
+        // Directivity: p(theta) / p(0) = cos(theta), within 2%.
+        let on_axis = near.points.first().unwrap().p_rms_pa;
+        for p in &near.points {
+            if p.angle_deg > 80.0 && p.angle_deg < 100.0 {
+                continue;
+            }
+            let expected = p.angle_deg.to_radians().cos().abs();
+            // Near the null the relative error is meaningless: skip those
+            // angles instead of dividing by a floored cosine.
+            if expected < 1e-2 {
+                continue;
+            }
+            let got = p.p_rms_pa / on_axis;
+            let rel = (got - expected).abs() / expected;
+            assert!(
+                rel < 0.02,
+                "at {} deg the sweep gives {got:.6}, closed form {expected:.6} ({:.2}%)",
+                p.angle_deg,
+                100.0 * rel
+            );
+        }
     }
 }
