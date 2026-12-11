@@ -30,6 +30,9 @@ pub struct ScriptTaskSubmission {
 }
 
 /// Resolves a project-relative path, rejecting `..` escapes and absolute paths.
+///
+/// When the path exists, its canonical form must still sit under the canonical project
+/// root, so a symlink inside the tree cannot redirect a read outside it.
 pub fn resolve_project_script_path(project_root: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if p.is_absolute() {
@@ -40,7 +43,73 @@ pub fn resolve_project_script_path(project_root: &Path, rel: &str) -> Result<Pat
             return Err(format!("path '{rel}' escapes project directory"));
         }
     }
-    Ok(project_root.join(p))
+    let joined = project_root.join(p);
+    if joined.exists() {
+        let root = project_root
+            .canonicalize()
+            .map_err(|e| format!("project root '{}' is unusable: {e}", project_root.display()))?;
+        let real = joined
+            .canonicalize()
+            .map_err(|e| format!("path '{rel}' cannot be resolved: {e}"))?;
+        if !real.starts_with(&root) {
+            return Err(format!(
+                "path '{rel}' escapes project directory through a link ({})",
+                real.display()
+            ));
+        }
+    }
+    Ok(joined)
+}
+
+/// Reads an optional numeric argument, refusing a key that is present but not a
+/// finite number.
+///
+/// The physics tools used `args.get(k).and_then(|v| v.as_f64()).unwrap_or(d)`,
+/// so `{"alpha_deg": "4"}` (a string) or `{"alpha": 4}` (a typo) silently solved
+/// at the default angle and returned a plausible coefficient. A present key with
+/// the wrong type is now an error naming the key and the type found.
+fn num_arg(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => match v.as_f64() {
+            Some(x) if x.is_finite() => Ok(x),
+            Some(x) => Err(format!("'{key}' must be finite, got {x}")),
+            None => Err(format!(
+                "'{key}' must be a number, got {}",
+                value_kind(v)
+            )),
+        },
+    }
+}
+
+/// Reads an optional non-negative integer argument (counts, step counts, seeds).
+///
+/// Same contract as [`num_arg`]: a key that is present but not a non-negative
+/// integer is an error naming the key, not a silent fall back to the default
+/// count. `2.5` and `-3` are refused rather than truncated.
+fn count_arg(args: &Value, key: &str, default: u64) -> Result<u64, String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => match v.as_u64() {
+            Some(x) => Ok(x),
+            None => match v.as_f64() {
+                Some(x) if x.is_finite() => Err(format!("'{key}' must be a non-negative integer, got {x}")),
+                Some(_) => Err(format!("'{key}' must be finite, got {}", v)),
+                None => Err(format!("'{key}' must be an integer, got {}", value_kind(v))),
+            },
+        },
+    }
+}
+
+fn value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 fn load_source(project_root: &Path, input: &ScriptSourceInput) -> Result<String, String> {
@@ -277,7 +346,7 @@ impl McpServer {
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rep).unwrap() }] }))
             }
             "script.run" => {
-                let seed = args.get("seed").and_then(|s| s.as_u64()).unwrap_or(0);
+                let seed = count_arg(&args, "seed", 0)?;
                 let input: ScriptSourceInput = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let (sub, handle) = mcp_script_run(&self.daemon_cfg, &self.project_root, &input, seed)?;
                 let tid = sub.task_id.clone();
@@ -307,8 +376,8 @@ impl McpServer {
             }
             "vlm.avl" => {
                 let avl_path = args.get("avl_path").and_then(|s| s.as_str()).ok_or("missing 'avl_path'")?;
-                let alpha = args.get("alpha_deg").and_then(|a| a.as_f64()).unwrap_or(5.0);
-                let mach = args.get("mach").and_then(|m| m.as_f64()).unwrap_or(0.0);
+                let alpha = num_arg(&args, "alpha_deg", 5.0)?;
+                let mach = num_arg(&args, "mach", 0.0)?;
                 let out = mcp_vlm_avl(&self.project_root, avl_path, alpha, mach)?;
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
             }
@@ -324,8 +393,8 @@ impl McpServer {
                     }
                     None => UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5),
                 };
-                let re = args.get("re").and_then(|v| v.as_f64()).unwrap_or(1e5);
-                let iters = args.get("iters").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+                let re = num_arg(&args, "re", 1e5)?;
+                let iters = count_arg(&args, "iters", 25)? as usize;
                 let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh_str).map_err(|e| e.to_string())?;
                 let res = solve_unstructured_rans(
                     &mesh,
@@ -336,40 +405,120 @@ impl McpServer {
                         ref_area: 1.0,
                         ref_chord: 1.0,
                         iterations: iters,
+                        moment_ref_m: [0.0; 3],
                     },
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
             }
             "cfd.lbm_external" => {
-                use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
-                let nx = args.get("nx").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
-                let ny = args.get("ny").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
-                let nz = args.get("nz").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
-                let re = args.get("re").and_then(|v| v.as_f64()).unwrap_or(1000.0);
-                let steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(15) as usize;
-                let pos = [
-                    [0.4, 0.35, 0.35], [0.6, 0.35, 0.35], [0.6, 0.65, 0.35], [0.4, 0.65, 0.35],
-                    [0.4, 0.35, 0.65], [0.6, 0.35, 0.65], [0.6, 0.65, 0.65], [0.4, 0.65, 0.65],
-                ];
-                let tris = [
-                    [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
-                    [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
-                    [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
-                ];
-                let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0; 3], [1.0; 3], nx, ny, nz);
-                let res = solve_external_lbm_3d(&grid, 0.05, re, (ny as f64) * 0.25, (ny * nz) as f64 * 0.06, steps)
+                use blackbird_gpu::external_lbm::{
+                    DEFAULT_INLET_VELOCITY, external_lattice_for_bounds, mesh_bounds,
+                    solve_external_lbm_3d, voxelize_mesh_to_grid,
+                };
+                if args.get("nx").is_some() || args.get("ny").is_some() || args.get("nz").is_some()
+                {
+                    return Err("'nx'/'ny'/'nz' are no longer accepted: the lattice spacing follows from 'res' (cells across the body) so that cells stay cubic; pass 'res' instead".to_string());
+                }
+                let cells_across = count_arg(&args, "res", 20)? as usize;
+                let re = num_arg(&args, "re", 1000.0)?;
+                let steps = count_arg(&args, "steps", 15)? as usize;
+                // Real geometry when the caller supplies a validated mesh file; otherwise the
+                // built-in demo cube, and the answer says so.
+                let (positions, triangles, input_source, input_note) =
+                    match args.get("mesh_path").and_then(|s| s.as_str()) {
+                        Some(rel) => {
+                            let units_flag = args
+                                .get("units")
+                                .and_then(|u| u.as_str())
+                                .ok_or("'units' is required with 'mesh_path' (m | mm | in); units are never guessed")?;
+                            let units = blackbird_cad::CadUnits::from_flag(units_flag)
+                                .map_err(|e| e.to_string())?;
+                            let path = resolve_project_script_path(&self.project_root, rel)?;
+                            let mesh = blackbird_cad::load_and_validate_mesh(&path, units)
+                                .map_err(|e| e.to_string())?;
+                            (
+                                mesh.vertices_m,
+                                mesh.triangles,
+                                format!("mesh:{rel}"),
+                                format!(
+                                    "validated mesh (watertight={}, volume_m3={:.6e})",
+                                    mesh.report.watertight, mesh.report.volume_m3
+                                ),
+                            )
+                        }
+                        None => {
+                            let pos = [
+                                [0.4, 0.35, 0.35], [0.6, 0.35, 0.35], [0.6, 0.65, 0.35], [0.4, 0.65, 0.35],
+                                [0.4, 0.35, 0.65], [0.6, 0.35, 0.65], [0.6, 0.65, 0.65], [0.4, 0.65, 0.65],
+                            ];
+                            let tris = [
+                                [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                                [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+                                [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+                            ];
+                            (
+                                pos.to_vec(),
+                                tris.to_vec(),
+                                "built-in demo cube".to_string(),
+                                "no mesh_path given: a 0.2-cube, not user geometry".to_string(),
+                            )
+                        }
+                    };
+                let bounds = mesh_bounds(&positions).ok_or(
+                    "mesh has no finite vertices to voxelise".to_string(),
+                )?;
+                let frame = external_lattice_for_bounds(bounds, cells_across)
                     .map_err(|e| e.to_string())?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+                let grid = voxelize_mesh_to_grid(
+                    &positions,
+                    &triangles,
+                    frame.domain_min,
+                    frame.domain_max,
+                    frame.nx,
+                    frame.ny,
+                    frame.nz,
+                )
+                .map_err(|e| e.to_string())?;
+                // Reference length and area come from the voxelised body, so cd
+                // is a coefficient for this geometry rather than for the box.
+                let ref_len_cells = grid.projected_height_cells();
+                let ref_area_cells = grid.frontal_area_cells();
+                if ref_len_cells <= 0.0 || ref_area_cells <= 0.0 {
+                    return Err("voxelisation produced no solid cells; raise 'res' or check that the mesh encloses a volume".to_string());
+                }
+                let res = solve_external_lbm_3d(
+                    &grid,
+                    DEFAULT_INLET_VELOCITY,
+                    re,
+                    ref_len_cells,
+                    ref_area_cells,
+                    steps,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut payload = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+                payload["input_source"] = json!(input_source);
+                payload["input_note"] = json!(input_note);
+                payload["grid"] = json!([frame.nx, frame.ny, frame.nz]);
+                payload["lattice"] = json!({
+                    "cells_across_body": cells_across,
+                    "h": frame.h,
+                    "domain_min": frame.domain_min,
+                    "domain_max": frame.domain_max,
+                });
+                payload["s4_gate_note"] = json!(
+                    "external-flow LBM is a benchmark: the S4 cylinder gate (Cd within 5% at Re 25,000) is NOT met on this host"
+                );
+                Ok(json!({ "content": [{ "type": "text", "text": payload.to_string() }] }))
             }
             "cfd.vlm_viscous" => {
                 use blackbird_solvers::vlm::{VlmWingConfig, solve_vlm_viscous_wing};
-                let span_m = args.get("span_m").and_then(|v| v.as_f64()).unwrap_or(8.0);
-                let chord_m = args.get("chord_m").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                let alpha_deg = args.get("alpha_deg").and_then(|v| v.as_f64()).unwrap_or(4.0);
-                let mach = args.get("mach").and_then(|v| v.as_f64()).unwrap_or(0.45);
-                let re = args.get("reynolds").and_then(|v| v.as_f64()).unwrap_or(3e6);
-                let tc = args.get("thickness_ratio").and_then(|v| v.as_f64()).unwrap_or(0.12);
+                let span_m = num_arg(&args, "span_m", 8.0)?;
+                let chord_m = num_arg(&args, "chord_m", 1.0)?;
+                let alpha_deg = num_arg(&args, "alpha_deg", 4.0)?;
+                let mach = num_arg(&args, "mach", 0.45)?;
+                let re = num_arg(&args, "reynolds", 3e6)?;
+                let tc = num_arg(&args, "thickness_ratio", 0.12)?;
                 let res = solve_vlm_viscous_wing(
                     &VlmWingConfig {
                         span_m,
@@ -385,36 +534,101 @@ impl McpServer {
                     tc,
                 )
                 .map_err(|e| e.to_string())?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+                let mut out = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "inputs".to_string(),
+                        json!({
+                            "span_m": span_m, "chord_m": chord_m, "alpha_deg": alpha_deg,
+                            "mach": mach, "reynolds": re, "thickness_ratio": tc,
+                        }),
+                    );
+                }
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
             }
             "multiphysics.cht" => {
                 use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
+                let wall_thickness_m = 0.01;
+                let k_solid_w_mk = num_arg(&args, "k_solid", 160.0)?;
+                let h_conv_w_m2k = num_arg(&args, "h_conv", 450.0)?;
+                let t_base_k = num_arg(&args, "t_base", 450.0)?;
+                let t_fluid_inf_k = num_arg(&args, "t_inf", 300.0)?;
+                let n_solid_cells = 24;
                 let res = solve_conjugate_heat_transfer(&ChtConfig {
-                    wall_thickness_m: 0.01,
-                    k_solid_w_mk: args.get("k_solid").and_then(|v| v.as_f64()).unwrap_or(160.0),
-                    h_conv_w_m2k: args.get("h_conv").and_then(|v| v.as_f64()).unwrap_or(450.0),
-                    t_base_k: args.get("t_base").and_then(|v| v.as_f64()).unwrap_or(450.0),
-                    t_fluid_inf_k: args.get("t_inf").and_then(|v| v.as_f64()).unwrap_or(300.0),
-                    n_solid_cells: 24,
-                });
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+                    wall_thickness_m,
+                    k_solid_w_mk,
+                    h_conv_w_m2k,
+                    t_base_k,
+                    t_fluid_inf_k,
+                    n_solid_cells,
+                })
+                .map_err(|e| e.to_string())?;
+                let mut out = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "inputs".to_string(),
+                        json!({
+                            "wall_thickness_m": wall_thickness_m, "k_solid": k_solid_w_mk,
+                            "h_conv": h_conv_w_m2k, "t_base": t_base_k,
+                            "t_inf": t_fluid_inf_k, "n_solid_cells": n_solid_cells,
+                        }),
+                    );
+                }
+                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
             }
             "multiphysics.acoustics" => {
                 use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
-                let duct_l = args.get("duct_length_m").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                let c_s = args.get("c_sound_m_s").and_then(|v| v.as_f64()).unwrap_or(343.0);
-                let f_hist: Vec<f64> = (0..64)
-                    .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
-                    .collect();
-                let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], c_s);
-                let modes = solve_helmholtz_duct_modes_hz(duct_l, c_s, 40);
-                Ok(json!({ "content": [{ "type": "text", "text": json!({"fwh": fwh, "helmholtz_modes_hz": modes}).to_string() }] }))
+                let duct_l = num_arg(&args, "duct_length_m", 1.0)?;
+                let c_s = num_arg(&args, "c_sound_m_s", 343.0)?;
+                // Real force history when supplied; otherwise a labelled demo
+                // signal, because an FWH integral over invented data is not a measurement.
+                // Units matter: the compact dipole takes a FORCE history in newtons.
+                let (f_hist, dt_s, excitation) = match args.get("force_hist_n") {
+                    Some(v) => {
+                        let hist: Vec<f64> = v
+                            .as_array()
+                            .ok_or("'force_hist_n' must be an array of numbers")?
+                            .iter()
+                            .map(|x| x.as_f64().ok_or("'force_hist_n' must contain only numbers"))
+                            .collect::<Result<_, _>>()?;
+                        if hist.len() < 8 {
+                            return Err("'force_hist_n' needs at least 8 samples".to_string());
+                        }
+                        let dt = args
+                            .get("dt_s")
+                            .and_then(|d| d.as_f64())
+                            .filter(|d| *d > 0.0)
+                            .ok_or("'dt_s' (positive sample spacing) is required with 'force_hist_n'")?;
+                        (hist, dt, "caller-supplied force_hist_n".to_string())
+                    }
+                    None => {
+                        let hist: Vec<f64> = (0..64)
+                            .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
+                            .collect();
+                        (
+                            hist,
+                            1e-3,
+                            "built-in 10 N, 50 Hz sine demo signal (not measured data; pass 'force_hist_n' + 'dt_s' for a real force history)"
+                                .to_string(),
+                        )
+                    }
+                };
+                let fwh = solve_fwh_compact_dipole(&f_hist, dt_s, [0.0, 0.0, 10.0], c_s);
+                let modes = solve_helmholtz_duct_modes_hz(duct_l, c_s, 40)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "content": [{ "type": "text", "text": json!({
+                    "fwh": fwh,
+                    "helmholtz_modes_hz": modes,
+                    "excitation_source": excitation,
+                }).to_string() }] }))
             }
             "multiphysics.emag" => {
                 use blackbird_emag::{eddy_current_skin_depth_and_loss, solve_magnetostatics_2d};
-                let freq = args.get("freq_hz").and_then(|v| v.as_f64()).unwrap_or(400.0);
-                let jz = args.get("jz").and_then(|v| v.as_f64()).unwrap_or(1e6);
-                let (delta_m, p_eddy) = eddy_current_skin_depth_and_loss(freq, 1000.0, 2.0e6, 1.2, 0.00035);
+                let freq = num_arg(&args, "freq_hz", 400.0)?;
+                let jz = num_arg(&args, "jz", 1e6)?;
+                let (delta_m, p_eddy) =
+                    eddy_current_skin_depth_and_loss(freq, 1000.0, 2.0e6, 1.2, 0.00035)
+                        .map_err(|e| e.to_string())?;
                 let emag = solve_magnetostatics_2d(
                     &[[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1], [0.05, 0.05]],
                     &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
@@ -423,28 +637,39 @@ impl McpServer {
                     &[true, true, true, true, false],
                 )
                 .map_err(|e| e.to_string())?;
-                Ok(json!({ "content": [{ "type": "text", "text": json!({"magnetostatics": emag, "skin_depth_m": delta_m, "eddy_loss_w_m3": p_eddy}).to_string() }] }))
+                Ok(json!({ "content": [{ "type": "text", "text": json!({
+                    "magnetostatics": emag,
+                    "skin_depth_m": delta_m,
+                    "eddy_loss_w_m3": p_eddy,
+                    "geometry_source": "built-in 5-node square demo mesh (x, y in metres); not caller geometry",
+                }).to_string() }] }))
             }
             "multiphysics.fsi" => {
                 use blackbird_live::fsi::{AeroelasticConfig, solve_typical_section_flutter};
-                let u_max = args.get("velocity_m_s").and_then(|v| v.as_f64()).unwrap_or(25.0);
-                let n_speeds = args.get("n_speeds").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                let u_max = num_arg(&args, "velocity_m_s", 25.0)?;
+                let n_speeds = count_arg(&args, "n_speeds", 10)? as usize;
                 let res = solve_typical_section_flutter(&AeroelasticConfig::default(), u_max, n_speeds);
                 Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
             }
             "opt.doe_nsga2" => {
                 use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
-                let samples = args.get("samples").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
-                let gens = args.get("generations").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                let samples = count_arg(&args, "samples", 16)? as usize;
+                let gens = count_arg(&args, "generations", 20)? as usize;
                 let bounds = [(0.0, 1.0), (0.0, 1.0)];
-                let x = latin_hypercube_sample(&bounds, samples, 42);
+                let x = latin_hypercube_sample(&bounds, samples, 42).map_err(|e| e.to_string())?;
                 let y: Vec<f64> = x.iter().map(|v| (v[0] - 0.3).powi(2) + (v[1] - 0.7).powi(2)).collect();
-                let rbf = RbfSurrogate::fit(&x, &y, 0.5);
+                let rbf = RbfSurrogate::fit(&x, &y, 0.5).map_err(|e| e.to_string())?;
                 let pareto = nsga2_minimize(&bounds, 24, gens, 7, |v| {
                     vec![v[0].powi(2) + v[1].powi(2), (v[0] - 1.0).powi(2) + v[1].powi(2)]
-                });
+                })
+                .map_err(|e| e.to_string())?;
                 let front0: Vec<_> = pareto.into_iter().filter(|i| i.rank == 0).collect();
-                Ok(json!({ "content": [{ "type": "text", "text": json!({"lhs_samples": x.len(), "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]), "pareto_front_0": front0}).to_string() }] }))
+                Ok(json!({ "content": [{ "type": "text", "text": json!({
+                    "lhs_samples": x.len(),
+                    "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]).map_err(|e| e.to_string())?,
+                    "pareto_front_0": front0,
+                    "objective": "built-in demo objective (distance to (0.3,0.7) for the RBF; two shifted circles for NSGA-II), not a solver case",
+                }).to_string() }] }))
             }
             "cluster.inventory" => {
                 let inv = blackbird_cluster::probe_multi_gpu_inventory();
@@ -452,8 +677,8 @@ impl McpServer {
             }
             "cad.sketch" => {
                 use blackbird_cad::sketch::{Sketch2d, SketchConstraint, SketchPoint};
-                let leg_a = args.get("leg_a").and_then(|v| v.as_f64()).unwrap_or(3.0);
-                let leg_b = args.get("leg_b").and_then(|v| v.as_f64()).unwrap_or(4.0);
+                let leg_a = num_arg(&args, "leg_a", 3.0)?;
+                let leg_b = num_arg(&args, "leg_b", 4.0)?;
                 let mut sk = Sketch2d {
                     points: vec![
                         SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
@@ -468,12 +693,16 @@ impl McpServer {
                     ],
                 };
                 let rep = sk.solve(40, 1e-9).map_err(|e| e.to_string())?;
-                Ok(json!({ "content": [{ "type": "text", "text": json!({"report": rep, "points": sk.points}).to_string() }] }))
+                Ok(json!({ "content": [{ "type": "text", "text": json!({
+                    "report": rep,
+                    "points": sk.points,
+                    "geometry_source": "built-in right-triangle sketch (leg_a x leg_b); horizontal + vertical + two distance constraints",
+                }).to_string() }] }))
             }
             "cad.feature_tree" => {
                 use blackbird_cad::feature_tree::{FeatureNode, FeatureOp, FeatureTree};
-                let count = args.get("pattern_count").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
-                let pitch = args.get("pitch_m").and_then(|v| v.as_f64()).unwrap_or(0.25);
+                let count = count_arg(&args, "pattern_count", 4)? as usize;
+                let pitch = num_arg(&args, "pitch_m", 0.25)?;
                 let mut tree = FeatureTree::default();
                 tree.features.push(FeatureNode {
                     id: "BaseExtrude".into(),
@@ -486,15 +715,20 @@ impl McpServer {
                     op: FeatureOp::LinearPattern { count: count.max(1), spacing_x_m: pitch.max(0.01) },
                 });
                 let body = tree.evaluate().map_err(|e| e.to_string())?;
-                Ok(json!({ "content": [{ "type": "text", "text": json!({"active_feature_count": body.active_feature_count, "vertex_count": body.positions.len(), "triangle_count": body.triangles.len()}).to_string() }] }))
+                Ok(json!({ "content": [{ "type": "text", "text": json!({
+                    "active_feature_count": body.active_feature_count,
+                    "vertex_count": body.positions.len(),
+                    "triangle_count": body.triangles.len(),
+                    "geometry_source": "built-in 1x0.2x0.5 m extrude + linear pattern demo",
+                }).to_string() }] }))
             }
             "cad.mates" => {
                 use blackbird_cad::mates::{
                     AssemblyMate, PartInstance, project_orthographic_svg, sheet_metal_flat_length,
                     solve_mates_and_check_interference,
                 };
-                let gap = args.get("gap_m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let angle = args.get("bend_angle_deg").and_then(|v| v.as_f64()).unwrap_or(90.0);
+                let gap = num_arg(&args, "gap_m", 0.0)?;
+                let angle = num_arg(&args, "bend_angle_deg", 90.0)?;
                 let mut parts = vec![
                     PartInstance { name: "Spar".into(), min_local: [-0.5, -0.1, -0.1], max_local: [0.5, 0.1, 0.1], translation: [0.0; 3] },
                     PartInstance { name: "Rib".into(), min_local: [-0.1, -0.1, -0.1], max_local: [0.1, 0.1, 0.1], translation: [0.2, 0.0, 0.0] },
@@ -505,7 +739,12 @@ impl McpServer {
                 );
                 let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, angle.clamp(1.0, 179.0), 0.4);
                 let svg = project_orthographic_svg(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.5, 0.2]], &[[0, 1, 2]], "AssemblyDrawing");
-                Ok(json!({ "content": [{ "type": "text", "text": json!({"interference_pairs": overlaps, "sheet_metal_flat_length_m": flat, "svg_bytes": svg.len()}).to_string() }] }))
+                Ok(json!({ "content": [{ "type": "text", "text": json!({
+                    "interference_pairs": overlaps,
+                    "sheet_metal_flat_length_m": flat,
+                    "svg_bytes": svg.len(),
+                    "geometry_source": "built-in spar/rib boxes + one triangle for the drawing, not caller geometry",
+                }).to_string() }] }))
             }
             other => Err(format!("unknown tool '{other}'")),
         }
@@ -673,6 +912,130 @@ mod tests {
         let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vlm.avl","arguments":{"avl_path":"../outside.avl"}}}).to_string();
         let resp = srv.handle_jsonrpc_line(&bad).unwrap();
         assert!(resp.get("error").is_some(), "escape must fail: {resp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_that_use_demo_inputs_say_so() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_demo_labels");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+
+        let call = |id: u32, tool: &str, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+
+        // External LBM without a mesh: the payload names the demo cube and the S4 gate status.
+        let resp = call(1, "cfd.lbm_external", json!({"res":12,"steps":4}));
+        assert!(resp.get("error").is_none(), "lbm_external failed: {resp}");
+        let out: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(out["input_source"], "built-in demo cube");
+        assert!(out["s4_gate_note"].as_str().unwrap().contains("NOT met"));
+        // cd is a coefficient for the voxelised body: the reference area must be
+        // the body's frontal area, a fraction of the box cross-section.
+        let area = out["reference_area_cells"].as_f64().unwrap();
+        let grid = out["grid"].as_array().unwrap();
+        let box_area = grid[1].as_f64().unwrap() * grid[2].as_f64().unwrap();
+        assert!(area > 0.0 && area < 0.1 * box_area, "area {area} vs box {box_area}");
+
+        // The old rectangular counts are refused rather than silently ignored.
+        let resp = call(9, "cfd.lbm_external", json!({"nx":12,"steps":2}));
+        assert!(resp.get("error").is_some(), "nx must be refused: {resp}");
+        assert!(resp["error"]["message"].as_str().unwrap().contains("res"));
+
+        // A mesh path without units is refused: units are never guessed.
+        std::fs::write(dir.join("blob.stl"), b"solid x\nendsolid x\n").unwrap();
+        let resp = call(2, "cfd.lbm_external", json!({"mesh_path":"blob.stl","res":8,"steps":2}));
+        assert!(resp.get("error").is_some(), "missing units must fail: {resp}");
+        assert!(resp["error"]["message"].as_str().unwrap().contains("units"));
+
+        // Acoustics: demo excitation is labelled; a caller history needs dt_s.
+        let resp = call(3, "multiphysics.acoustics", json!({}));
+        let out: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(out["excitation_source"].as_str().unwrap().contains("demo"));
+
+        let resp = call(4, "multiphysics.acoustics", json!({"force_hist_n":[0.0,1.0,0.0,-1.0,0.0,1.0,0.0,-1.0]}));
+        assert!(resp.get("error").is_some(), "history without dt_s must fail: {resp}");
+
+        let resp = call(5, "multiphysics.acoustics", json!({"force_hist_n":[0.0,1.0,0.0,-1.0,0.0,1.0,0.0,-1.0],"dt_s":0.001}));
+        assert!(resp.get("error").is_none(), "history with dt_s failed: {resp}");
+        let out: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(out["excitation_source"].as_str().unwrap().contains("caller-supplied"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `{"alpha_deg": "4"}` used to fall back to the default 4.0 and return a
+    /// plausible coefficient. A present key with the wrong type must be an error
+    /// naming the key, so a typo cannot masquerade as a solved case.
+    #[test]
+    fn physics_args_with_the_wrong_type_are_refused() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_arg_types");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let call = |id: u32, tool: &str, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+
+        for (id, tool, args, key) in [
+            (1, "cfd.vlm_viscous", json!({"alpha_deg": "4"}), "alpha_deg"),
+            (2, "cfd.vlm_viscous", json!({"mach": true}), "mach"),
+            (3, "multiphysics.cht", json!({"k_solid": null}), "k_solid"),
+            (4, "multiphysics.acoustics", json!({"duct_length_m": [1.0]}), "duct_length_m"),
+            (5, "multiphysics.emag", json!({"freq_hz": "400"}), "freq_hz"),
+            (6, "multiphysics.fsi", json!({"velocity_m_s": {}}), "velocity_m_s"),
+        ] {
+            let resp = call(id, tool, args);
+            let err = resp["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} accepted a bad {key}: {resp}"));
+            assert!(err.contains(key), "{tool} error must name {key}: {err}");
+            assert!(err.contains("number"), "{tool} error must say it wants a number: {err}");
+        }
+
+        // Integer arguments follow the same contract: a key that is present but
+        // not a non-negative integer is refused by name, never truncated or
+        // replaced by the default count.
+        for (id, tool, args, key) in [
+            (8, "opt.doe_nsga2", json!({"samples": "12"}), "samples"),
+            (9, "opt.doe_nsga2", json!({"generations": 2.5}), "generations"),
+            (10, "cad.feature_tree", json!({"pattern_count": -3}), "pattern_count"),
+            (11, "cfd.lbm_external", json!({"steps": "15"}), "steps"),
+        ] {
+            let resp = call(id, tool, args);
+            let err = resp["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} accepted a bad {key}: {resp}"));
+            assert!(err.contains(key), "{tool} error must name {key}: {err}");
+            assert!(
+                err.contains("integer"),
+                "{tool} error must say it wants an integer: {err}"
+            );
+        }
+
+        // A wrong-typed *number* is still refused with the number wording.
+        let resp = call(12, "cfd.vlm_viscous", json!({"reynolds": "1e6"}));
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("reynolds"),
+            "reynolds must be named: {resp}"
+        );
+
+        // Non-finite numbers are refused too, and a correct call still works and
+        // reports the inputs it actually used.
+        let resp = call(7, "cfd.vlm_viscous", json!({"alpha_deg": 6.0}));
+        assert!(resp.get("error").is_none(), "valid call failed: {resp}");
+        let out: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(out["inputs"]["alpha_deg"].as_f64().unwrap(), 6.0);
+        assert_eq!(out["inputs"]["mach"].as_f64().unwrap(), 0.45);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
