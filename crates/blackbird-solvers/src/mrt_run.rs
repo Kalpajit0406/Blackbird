@@ -58,8 +58,8 @@ fn moment_matrix() -> [[f64; 19]; 19] {
 
 fn invert_19(mut a: [[f64; 19]; 19]) -> [[f64; 19]; 19] {
     let mut inv = [[0.0_f64; 19]; 19];
-    for i in 0..19 {
-        inv[i][i] = 1.0;
+    for (i, row) in inv.iter_mut().enumerate() {
+        row[i] = 1.0;
     }
     for col in 0..19 {
         // Partial pivot.
@@ -123,12 +123,12 @@ pub fn run_mrt_channel(
     rates[5] = s_bulk * 0.0 + s_nu; // e moment follows shear here
     rates[6] = s_nu;
     rates[7] = s_nu;
-    for i in 8..=10 {
-        rates[i] = s_nu;
+    for r in rates.iter_mut().take(11).skip(8) {
+        *r = s_nu;
     }
     rates[11] = 1.0;
-    for i in 12..=14 {
-        rates[i] = 1.0;
+    for r in rates.iter_mut().take(15).skip(12) {
+        *r = 1.0;
     }
     rates[15] = 1.0;
     rates[16] = 1.0;
@@ -237,7 +237,7 @@ pub fn run_mrt_channel(
     let mx = nx / 2;
     let mz = nz / 2;
     let mut prof = vec![0.0_f64; ny];
-    for y in 0..ny {
+    for (y, p) in prof.iter_mut().enumerate() {
         let cell = idx(mx, y, mz);
         let mut rho = 0.0;
         let mut jx = 0.0;
@@ -245,7 +245,7 @@ pub fn run_mrt_channel(
             rho += f[q * n + cell];
             jx += f[q * n + cell] * CX[q] as f64;
         }
-        prof[y] = jx / rho.max(1e-12);
+        *p = jx / rho.max(1e-12);
     }
     prof
 }
@@ -256,6 +256,7 @@ mod tests {
     use crate::d2q9_mrt::{mrt_viscosity, poiseuille_profile, poiseuille_umax};
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn moment_matrix_roundtrip_is_identity() {
         let m = moment_matrix();
         let minv = invert_19(m);
