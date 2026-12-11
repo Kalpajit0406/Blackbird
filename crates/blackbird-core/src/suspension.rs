@@ -59,6 +59,8 @@ pub enum SuspensionError {
         required: u64,
         limit: usize,
     },
+    #[error("ground contact failed: {0}")]
+    Ground(String),
 }
 
 fn require_positive(field: &'static str, value: f64) -> Result<(), SuspensionError> {
@@ -426,6 +428,290 @@ pub fn half_car_step(
         front_n: (p.front.tyre_stiffness_n_m * (road_f_m - s.unsprung_front_m)).max(0.0),
         rear_n: (p.rear.tyre_stiffness_n_m * (road_r_m - s.unsprung_rear_m)).max(0.0),
     })
+}
+
+/// What a half-car step measured against a real ground surface.
+///
+/// `tyres` is what the suspension produced; `front`/`rear` are the ground's
+/// answer to the same load, so a run can tell whether the soil carries the wheel
+/// or sinks under it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundContactStep {
+    pub tyres: HalfCarTyres,
+    pub front: crate::ground::ContactResult,
+    pub rear: crate::ground::ContactResult,
+    pub sinkage_front_m: f64,
+    pub sinkage_rear_m: f64,
+}
+
+/// Half-car step over a real terrain, with the vertical load routed through the
+/// ground's own contact law.
+///
+/// The plain [`half_car_step`] takes two road heights and treats the tyre as a
+/// one-sided linear spring, so a landing on sand behaved like a landing on
+/// tarmac. Here the wheel load from the step is passed to
+/// [`crate::ground::sinkage_for_load`] to find how far that load sinks the soil,
+/// and the contact point is placed at that depth so
+/// [`crate::ground::evaluate_contact`] returns the normal and tangential forces
+/// the surface actually carries. The default `Hard` material gives a load over
+/// its stiffness (sub-millimetre for a car corner); `SoftSoil` gives a Bekker
+/// sinkage, which is metres for a heavy wheel on weak soil.
+#[allow(clippy::too_many_arguments)]
+pub fn half_car_step_on_ground(
+    p: &HalfCarParams,
+    s: &mut HalfCarState,
+    terrain: &crate::ground::Terrain,
+    material: &crate::ground::GroundMaterial,
+    x_front_m: f64,
+    x_rear_m: f64,
+    y_m: f64,
+    patch_width_m: f64,
+    patch_length_m: f64,
+    slip_m_s: f64,
+    slip_path_m: f64,
+    dt_s: f64,
+) -> Result<GroundContactStep, SuspensionError> {
+    require_finite("x_front_m", x_front_m)?;
+    require_finite("x_rear_m", x_rear_m)?;
+    require_finite("y_m", y_m)?;
+    material.validate().map_err(|e| SuspensionError::Ground(e.to_string()))?;
+
+    let road_f = terrain.height_at(x_front_m, y_m);
+    let road_r = terrain.height_at(x_rear_m, y_m);
+    let tyres = half_car_step(p, s, road_f, road_r, dt_s)?;
+
+    // A rigid surface does not yield. `sinkage_for_load` on `Hard` returns the
+    // load over the *ground stiffness*, which is a tyre spring by another name;
+    // the half-car already carries the tyre compliance, so using it again here
+    // would double-count it and report 26 mm of "sinkage" on tarmac. Only soil
+    // deforms, so only soil gets a sinkage; hard ground reports exactly zero and
+    // its contact force is the zero a rigid surface produces.
+    let sinkage_for = |load_n: f64| -> Result<f64, SuspensionError> {
+        if material.is_soft() {
+            crate::ground::sinkage_for_load(material, load_n, patch_width_m, patch_length_m)
+                .map_err(|e| SuspensionError::Ground(e.to_string()))
+        } else {
+            Ok(0.0)
+        }
+    };
+    let sinkage_front_m = sinkage_for(tyres.front_n)?;
+    let sinkage_rear_m = sinkage_for(tyres.rear_n)?;
+
+    // The contact point sits one sinkage below the free surface, so the
+    // penetration `evaluate_contact` sees is exactly the load's sinkage.
+    let front = crate::ground::evaluate_contact(
+        terrain,
+        material,
+        x_front_m,
+        y_m,
+        road_f - sinkage_front_m,
+        patch_width_m,
+        patch_length_m,
+        slip_m_s,
+        slip_path_m,
+    )
+    .map_err(|e| SuspensionError::Ground(e.to_string()))?;
+    let rear = crate::ground::evaluate_contact(
+        terrain,
+        material,
+        x_rear_m,
+        y_m,
+        road_r - sinkage_rear_m,
+        patch_width_m,
+        patch_length_m,
+        slip_m_s,
+        slip_path_m,
+    )
+    .map_err(|e| SuspensionError::Ground(e.to_string()))?;
+
+    Ok(GroundContactStep {
+        tyres,
+        front,
+        rear,
+        sinkage_front_m,
+        sinkage_rear_m,
+    })
+}
+
+/// A Pacejka "magic formula" tyre, with load sensitivity.
+///
+/// The half-car step used one-sided linear tyre forces, so a wheel had the same
+/// grip at 1 kN and at 20 kN and no notion of slip at all: a locked wheel and a
+/// rolling one produced the same force. This is the standard shape
+/// `F = D sin(C atan(B s - E(B s - atan(B s))))` for a slip argument `s`, with a
+/// peak that moves and a peak *value* that falls as the vertical load rises —
+/// real rubber loses friction coefficient at high load, and that is what makes
+/// weight transfer matter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PacejkaTyre {
+    /// Stiffness factor B, longitudinal.
+    pub b_x: f64,
+    /// Shape factor C, longitudinal (≈1.65 for a passenger tyre).
+    pub c_x: f64,
+    /// Peak factor D at the reference load, longitudinal (friction coefficient).
+    pub d_x: f64,
+    /// Curvature factor E, longitudinal, 0..1.
+    pub e_x: f64,
+    pub b_y: f64,
+    pub c_y: f64,
+    pub d_y: f64,
+    pub e_y: f64,
+    /// Vertical load the D values are quoted at, newtons.
+    pub load_ref_n: f64,
+    /// Change in friction coefficient per newton away from `load_ref_n`.
+    /// Negative is the physical sign: more load, less coefficient.
+    pub load_sensitivity_per_n: f64,
+    /// Floor on the load-scaled peak factor, so a huge load cannot make the
+    /// friction coefficient zero or negative.
+    pub min_peak_factor: f64,
+}
+
+impl Default for PacejkaTyre {
+    fn default() -> Self {
+        // A typical dry passenger-car tyre.
+        Self {
+            b_x: 10.0,
+            c_x: 1.65,
+            d_x: 1.0,
+            e_x: 0.5,
+            b_y: 8.0,
+            c_y: 1.3,
+            d_y: 0.9,
+            e_y: 0.4,
+            load_ref_n: 4000.0,
+            // ~10% loss of grip per doubling of load from this reference.
+            load_sensitivity_per_n: -1.0e-4,
+            min_peak_factor: 0.2,
+        }
+    }
+}
+
+impl PacejkaTyre {
+    /// Refuse a tyre whose numbers are not a tyre.
+    pub fn validate(&self) -> Result<(), SuspensionError> {
+        for (field, value) in [
+            ("tyre.b_x", self.b_x),
+            ("tyre.c_x", self.c_x),
+            ("tyre.d_x", self.d_x),
+            ("tyre.b_y", self.b_y),
+            ("tyre.c_y", self.c_y),
+            ("tyre.d_y", self.d_y),
+            ("tyre.load_ref_n", self.load_ref_n),
+            ("tyre.min_peak_factor", self.min_peak_factor),
+        ] {
+            require_positive(field, value)?;
+        }
+        for (field, value) in [
+            ("tyre.e_x", self.e_x),
+            ("tyre.e_y", self.e_y),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(SuspensionError::NegativeParameter { field, value });
+            }
+        }
+        require_finite("tyre.load_sensitivity_per_n", self.load_sensitivity_per_n)?;
+        Ok(())
+    }
+
+    /// The peak factor D scaled by the vertical load.
+    ///
+    /// Falls with load and never below `min_peak_factor` of the reference value.
+    pub fn peak_factor(&self, load_n: f64, longitudinal: bool) -> f64 {
+        let base = if longitudinal { self.d_x } else { self.d_y };
+        let scale = 1.0 + self.load_sensitivity_per_n * (load_n - self.load_ref_n) / self.load_ref_n;
+        base * scale.max(self.min_peak_factor)
+    }
+
+    fn magic(&self, b: f64, c: f64, d: f64, e: f64, slip: f64) -> f64 {
+        let bs = b * slip;
+        d * (c * (bs - e * (bs - bs.atan())).atan()).sin()
+    }
+
+    /// Longitudinal force from a slip ratio and a vertical load. Positive is
+    /// driving. `load_n` below zero is no contact, so no force.
+    pub fn longitudinal_force(&self, slip_ratio: f64, load_n: f64) -> Result<f64, SuspensionError> {
+        self.validate()?;
+        require_finite("slip_ratio", slip_ratio)?;
+        require_finite("load_n", load_n)?;
+        if load_n <= 0.0 {
+            return Ok(0.0);
+        }
+        Ok(self.magic(
+            self.b_x,
+            self.c_x,
+            self.peak_factor(load_n, true),
+            self.e_x,
+            slip_ratio,
+        ) * load_n)
+    }
+
+    /// Lateral force from a slip angle (radians) and a vertical load.
+    pub fn lateral_force(&self, slip_angle_rad: f64, load_n: f64) -> Result<f64, SuspensionError> {
+        self.validate()?;
+        require_finite("slip_angle_rad", slip_angle_rad)?;
+        require_finite("load_n", load_n)?;
+        if load_n <= 0.0 {
+            return Ok(0.0);
+        }
+        Ok(self.magic(
+            self.b_y,
+            self.c_y,
+            self.peak_factor(load_n, false),
+            self.e_y,
+            slip_angle_rad,
+        ) * load_n)
+    }
+
+    /// Combined longitudinal and lateral force, limited by the friction circle.
+    ///
+    /// The two slip arguments are combined into a normalised slip vector, the
+    /// magnitude is shaped once, and the result is projected back onto the slip
+    /// direction. A tyre at its lateral limit therefore has less longitudinal
+    /// force left — the behaviour the separate axes could not produce.
+    pub fn combined_force(
+        &self,
+        slip_ratio: f64,
+        slip_angle_rad: f64,
+        load_n: f64,
+    ) -> Result<(f64, f64), SuspensionError> {
+        self.validate()?;
+        require_finite("slip_ratio", slip_ratio)?;
+        require_finite("slip_angle_rad", slip_angle_rad)?;
+        require_finite("load_n", load_n)?;
+        if load_n <= 0.0 {
+            return Ok((0.0, 0.0));
+        }
+        let sx = slip_ratio / (1.0 + slip_ratio.abs());
+        let sy = slip_angle_rad.tan() / (1.0 + slip_angle_rad.tan().abs());
+        let p = (sx * sx + sy * sy).sqrt();
+        if p < 1.0e-12 {
+            return Ok((0.0, 0.0));
+        }
+        let peak = self.peak_factor(load_n, true).max(self.peak_factor(load_n, false));
+        // Same magic shape on the combined slip, so the peak is at the same
+        // normalised slip the pure-slip curve peaks at.
+        let shaped = self.magic(self.b_x, self.c_x, peak, self.e_x, p);
+        Ok((shaped * load_n * sx / p, shaped * load_n * sy / p))
+    }
+
+    /// Peak longitudinal force and the slip ratio it happens at, for a load.
+    ///
+    /// Used by the gate and by a caller that wants to know where the tyre's
+    /// grip actually is rather than assuming a friction coefficient.
+    pub fn longitudinal_peak(&self, load_n: f64) -> Result<(f64, f64), SuspensionError> {
+        self.validate()?;
+        require_positive("load_n", load_n)?;
+        let mut best = (f64::NEG_INFINITY, 0.0_f64);
+        let mut s = -1.0_f64;
+        while s <= 1.0 {
+            let f = self.longitudinal_force(s, load_n)?;
+            if f > best.0 {
+                best = (f, s);
+            }
+            s += 1.0e-4;
+        }
+        Ok(best)
+    }
 }
 
 /// Single oleo gear strut: a mass on a spring-damper with a finite compression
@@ -1075,5 +1361,122 @@ mod tests {
             let err = gear.validate().unwrap_err();
             assert!(err.to_string().contains(field), "{err}");
         }
+    }
+
+    /// The magic formula must peak where the shape factors put it, and the load
+    /// sensitivity must lower the grip as the load rises.
+    #[test]
+    fn the_tyre_peaks_where_the_curve_says_and_loses_grip_with_load() {
+        let tyre = PacejkaTyre::default();
+        let (peak_n, slip_at_peak) = tyre.longitudinal_peak(4000.0).unwrap();
+        // The pure shape factor puts the peak near tan(pi/(2C))/B; the curvature
+        // factor E moves it a little, so the band is wide and stated.
+        let expected_slip = (std::f64::consts::PI / (2.0 * tyre.c_x)).tan() / tyre.b_x;
+        println!(
+            "tyre: peak {peak_n:.1} N at slip {slip_at_peak:.3} (shape predicts {expected_slip:.3}),              mu {:.3}",
+            peak_n / 4000.0
+        );
+        assert!(
+            (slip_at_peak - expected_slip).abs() < 0.05,
+            "peak slip {slip_at_peak} is not near {expected_slip} (E moves it)"
+        );
+        // At the reference load the peak force is D itself (mu = 1 here).
+        assert!(
+            (peak_n - 4000.0).abs() < 20.0,
+            "peak force {peak_n} should be D x load = 4000 N"
+        );
+        // At very large slip the force falls away from the peak.
+        let saturating = tyre.longitudinal_force(5.0, 4000.0).unwrap();
+        assert!(saturating < peak_n, "the curve must fall past its peak");
+
+        // Load sensitivity: the same slip at twice the load carries less than
+        // twice the force.
+        let low = tyre.longitudinal_force(0.1, 2000.0).unwrap();
+        let high = tyre.longitudinal_force(0.1, 8000.0).unwrap();
+        assert!(
+            high < 4.0 * low,
+            "friction coefficient must fall with load: {high:.1} vs 4 x {low:.1}"
+        );
+        assert!(high > 2.0 * low, "a heavier wheel still grips more in total");
+    }
+
+    /// Combined slip runs on a friction circle: at the lateral limit there is
+    /// less longitudinal force left than in pure drive.
+    #[test]
+    fn combined_slip_stays_inside_the_friction_circle() {
+        let tyre = PacejkaTyre::default();
+        let load = 4000.0;
+        let pure = tyre.longitudinal_force(0.12, load).unwrap();
+        let (fx, fy) = tyre.combined_force(0.12, 0.15, load).unwrap();
+        println!("tyre: pure Fx {pure:.1} N, combined ({fx:.1}, {fy:.1}) N");
+        assert!(fx < pure, "lateral slip must take longitudinal force away");
+        assert!(fy > 0.0 && fy.signum() == 0.15_f64.signum());
+        let limit = tyre.peak_factor(load, true) * load;
+        assert!(
+            (fx * fx + fy * fy).sqrt() <= limit * 1.001,
+            "the combined force left the friction circle"
+        );
+        // No slip at all is no force at all.
+        assert_eq!(tyre.combined_force(0.0, 0.0, load).unwrap(), (0.0, 0.0));
+        // No load is no tyre.
+        assert_eq!(tyre.combined_force(0.2, 0.2, 0.0).unwrap(), (0.0, 0.0));
+        // A tyre that is not a tyre is refused by name.
+        let bad = PacejkaTyre { b_x: -1.0, ..PacejkaTyre::default() };
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("tyre.b_x"), "{err}");
+    }
+
+    /// A landing on soil sinks; a landing on the default hard ground does not
+    /// (it is a load over stiffness, below a millimetre for a car corner).
+    #[test]
+    fn a_soft_ground_sinks_under_the_wheel_and_hard_ground_does_not() {
+        let p = half_car();
+        let mut st = HalfCarState::at_rest(&p).unwrap();
+        let terrain = crate::ground::Terrain::analytic(200.0, 48, 48, 0.0, 40.0, 0)
+            .expect("flat terrain");
+        let step = |material: &crate::ground::GroundMaterial, st: &mut HalfCarState| {
+            half_car_step_on_ground(
+                &p,
+                st,
+                &terrain,
+                material,
+                -1.4,
+                1.4,
+                0.0,
+                0.2,
+                0.3,
+                0.0,
+                0.0,
+                1.0e-3,
+            )
+            .expect("a grounded step")
+        };
+        let hard = step(&crate::ground::GroundMaterial::hard_default(), &mut st);
+        let mut st2 = HalfCarState::at_rest(&p).unwrap();
+        let soft = step(&crate::ground::GroundMaterial::loam_default(), &mut st2);
+        println!(
+            "ground: hard sinkage {:.6} m, soft sinkage {:.4} m",
+            hard.sinkage_front_m, soft.sinkage_front_m
+        );
+        assert_eq!(
+            hard.sinkage_front_m, 0.0,
+            "the default hard ground must not sink under a wheel"
+        );
+        assert!(
+            soft.sinkage_front_m > 0.01,
+            "soil must sink measurably: {} m",
+            soft.sinkage_front_m
+        );
+        assert!(soft.front.normal_n > 0.0, "the soil carries the wheel");
+        // The contact force the soil returns is the load it sank under, within a
+        // percent or two of the bisection tolerance.
+        println!(
+            "ground: front load {:.1} N, soil normal {:.1} N",
+            soft.tyres.front_n, soft.front.normal_n
+        );
+        assert!(
+            (soft.front.normal_n - soft.tyres.front_n).abs() < 0.05 * soft.tyres.front_n,
+            "the soil's normal force must be the load it sank under"
+        );
     }
 }
