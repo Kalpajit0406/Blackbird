@@ -518,15 +518,13 @@ mod display_wing_tests {
     }
 }
 
-/// Resolve a scene's ground description into a display terrain.
+/// The viewport light a scene asks for.
 ///
-/// A case that names hills must be drawn on those hills, or the view is showing
-/// a different world from the one that was solved. `TerrainSpec::to_terrain` is
-/// the single authority for whether the numbers are a terrain at all, so an
-/// invalid spec is reported and the flat shadow-catcher quad is used *with the
-/// reason attached* rather than quietly substituting a plane that looks fine.
-/// The viewport light a scene asks for. A scene with no `lighting` block keeps
-/// the built-in light, so old scenes look the same.
+/// A scene with no `lighting` block keeps the built-in light, so old scenes look
+/// the same. A block that states a cloud advection or wavelength of zero means
+/// what it says: the fields are optional, so "still air" and "not mentioned"
+/// are different, and a stated zero is used as zero instead of being read as
+/// "unset" and replaced with the default.
 fn lighting_from_scene(scene: &CaseScene) -> Lighting {
     let mut light = Lighting::default();
     let Some(spec) = scene.lighting else {
@@ -542,20 +540,23 @@ fn lighting_from_scene(scene: &CaseScene) -> Lighting {
         light.sun_elevation_deg = el as f32;
     }
     light.cloud_cover = spec.cloud_cover as f32;
-    light.cloud_advection_m_s = if spec.cloud_advection_m_s > 0.0 {
-        spec.cloud_advection_m_s as f32
-    } else {
-        light.cloud_advection_m_s
-    };
-    light.cloud_wavelength_m = if spec.cloud_wavelength_m > 0.0 {
-        spec.cloud_wavelength_m as f32
-    } else {
-        light.cloud_wavelength_m
-    };
+    if let Some(v) = spec.cloud_advection_m_s {
+        light.cloud_advection_m_s = v as f32;
+    }
+    if let Some(v) = spec.cloud_wavelength_m {
+        light.cloud_wavelength_m = v as f32;
+    }
     light.time_s = spec.time_s as f32;
     light
 }
 
+/// Resolve a scene's ground description into a display terrain.
+///
+/// A case that names hills must be drawn on those hills, or the view is showing
+/// a different world from the one that was solved. `TerrainSpec::to_terrain` is
+/// the single authority for whether the numbers are a terrain at all, so an
+/// invalid spec is reported and the flat shadow-catcher quad is used *with the
+/// reason attached* rather than quietly substituting a plane that looks fine.
 fn scene_terrain(
     scene: &CaseScene,
 ) -> (
@@ -595,6 +596,13 @@ fn first_flight_snapshot(colormap: ColorMap) -> (Arc<DisplaySnapshot>, CaseScene
         0.0,
         wing,
         terrain.as_ref(),
+    );
+    // No solve has run, so there is no `cl` to seed the schematic flow field
+    // with. Drawing it anyway would put uniform air through a wing at incidence.
+    let mut snap = snap;
+    snap.drop_schematic_flow(
+        "Streamlines and the mid-span slice are built from a bound-vortex model seeded by a \
+         solved cl, and no solve has run; open a saved run file to see a flow field.",
     );
     (Arc::new(snap), scene, range)
 }
@@ -1209,6 +1217,15 @@ impl BlackbirdApp {
             wing,
             terrain.as_ref(),
         );
+        // Opening a scene is not a solve, so there is no `cl` to seed the
+        // schematic flow field with. Draw the geometry and say the flow needs a
+        // run, rather than putting a uniform freestream through the wing.
+        let mut snap = snap;
+        snap.drop_schematic_flow(
+            "Streamlines and the mid-span slice are built from a bound-vortex model seeded by a \
+             solved cl, and this scene was opened without a run; open a saved run file to see a \
+             flow field.",
+        );
         let snap = Arc::new(snap);
         self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
         self.snapshot = snap;
@@ -1217,12 +1234,19 @@ impl BlackbirdApp {
         for note in planform_note.into_iter().chain(terrain_note).chain(foil_note) {
             self.logs.push(note);
         }
-        // Item 2: the ground under the wing is not decoration. Print the slope
-        // the VLM will turn into station incidence, so the picture and the
-        // solver number can be read together.
+        // Item 2: the ground under the wing is not decoration. Print the upwash
+        // the VLM will actually turn into station incidence, so the picture and
+        // the solver number can be read together.
+        //
+        // This used to print `atan(peak slope)` and call it "the slope the ground
+        // adds to the wing". That is the `z = 0` contact limit, and on this very
+        // case (8 m hills, 90 m wavelength) it printed 30.73 deg while the solver
+        // applied 0.71 deg at the stated 30 m height. A view that quotes a number
+        // 43x the one solved is worse than a view that quotes none, so the decay
+        // is the same `blackbird_core` function the solver calls.
         if let Some(t) = &terrain {
             let cell = t.extent_m / (t.nx.max(2) - 1) as f64;
-            let mut peak = 0.0_f64;
+            let mut peak_slope = 0.0_f64;
             let mut ix = 0;
             while ix < t.nx.saturating_sub(1) {
                 let x = -0.5 * t.extent_m + (ix as f64 + 0.5) * cell;
@@ -1230,18 +1254,48 @@ impl BlackbirdApp {
                 while iy < t.ny {
                     let y = -0.5 * t.extent_m + (iy as f64 + 0.5) * cell;
                     let slope = (t.height_at(x + cell, y) - t.height_at(x, y)) / cell;
-                    peak = peak.max(slope.abs());
+                    peak_slope = peak_slope.max(slope.abs());
                     iy += 3;
                 }
                 ix += 3;
             }
-            self.logs.push(format!(
-                "Terrain {}x{} over {:.0} m: peak |dh/dx| {peak:.4} = {:.2} deg of VLM station                  incidence (the slope the ground adds to the wing)",
-                t.nx,
-                t.ny,
-                t.extent_m,
-                peak.atan().to_degrees()
-            ));
+            let wavelength = scene
+                .terrain
+                .as_ref()
+                .map(|s| s.hill_wavelength_m)
+                .unwrap_or(0.0);
+            match scene.flight_height_agl_m() {
+                Some(height) => {
+                    let decay = blackbird_core::orographic_slope_decay(height, wavelength);
+                    let peak_deg = blackbird_core::orographic_incidence_rad(
+                        peak_slope,
+                        height,
+                        wavelength,
+                    )
+                    .to_degrees();
+                    self.logs.push(format!(
+                        "Terrain {}x{} over {:.0} m, wavelength {wavelength:.0} m: steepest surface \
+                         slope |dh/dx| {peak_slope:.4} = {:.2} deg; at the stated {height:.0} m \
+                         height exp(-2*pi*z/L) = {decay:.4} of it, so the model sees up to \
+                         {peak_deg:.2} deg of station incidence",
+                        t.nx,
+                        t.ny,
+                        t.extent_m,
+                        peak_slope.atan().to_degrees()
+                    ));
+                }
+                None => self.logs.push(format!(
+                    "Terrain {}x{} over {:.0} m, wavelength {wavelength:.0} m: steepest surface \
+                     slope |dh/dx| {peak_slope:.4} = {:.2} deg at ground level. The case states no \
+                     flight height, so the orographic upwash has no decay to apply and `run` \
+                     will refuse it (terrain_without_flight_height). Add flight_height_m to the \
+                     scene.",
+                    t.nx,
+                    t.ny,
+                    t.extent_m,
+                    peak_slope.atan().to_degrees()
+                )),
+            }
         }
         self.logs.push(format!(
             "Opened scene '{}' from {} ({}), drawn without a solve",
@@ -2185,8 +2239,11 @@ impl BlackbirdApp {
 impl eframe::App for BlackbirdApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let t0 = Instant::now();
-        // The cloud pattern is carried by the scene's wind. Advancing the scene
-        // clock every frame moves the shadow, so the sky is not frozen.
+        // The scene clock, not the wall clock: advancing it every frame is what
+        // moves the cloud shadow, so a weather block with cloud in it is not a
+        // still photograph. The scene has no wind field of its own - the drift
+        // speed is the lighting block's `cloud_advection_m_s`, and a stated zero
+        // means the shadow really is still.
         if self.lighting.cloud_cover > 0.0 {
             self.lighting.time_s += (self.last_frame_ms / 1000.0).min(0.1);
         }
@@ -2656,7 +2713,7 @@ impl eframe::App for BlackbirdApp {
                         LiveSimMode::CylinderLbm => 10.0,
                         LiveSimMode::UvlmWing => 20.0,
                     };
-                    let rt_ratio = dt_ms / f.wall_time_ms.max(1e-4);
+                    let rt_ratio = dt_ms / f.wall_time_ms.max(1e-4); // floor: a zero wall time means the sample was not timed; the readout says so
                     let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-motion" };
                     ui.label(format!(
                         "Step {} | sim_t = {:.3} s | wall = {:.2} ms ({:.2}x {rt_tag})",
@@ -2769,8 +2826,21 @@ impl eframe::App for BlackbirdApp {
             ui.separator();
             ui.label("View");
             ui.checkbox(&mut self.show_grid, "Ground grid & axes");
-            ui.checkbox(&mut self.show_streamlines, "Streamlines / Wake / Vectors");
-            ui.checkbox(&mut self.show_slice, "Mid-span slice");
+            // With no solved field these two toggles have nothing to show. They
+            // are disabled rather than left looking live, and the reason is
+            // printed under them.
+            let has_flow = self.snapshot.flow_note().is_none();
+            ui.add_enabled_ui(has_flow, |ui| {
+                ui.checkbox(&mut self.show_streamlines, "Streamlines / Wake / Vectors");
+                ui.checkbox(&mut self.show_slice, "Mid-span slice");
+            });
+            if let Some(note) = self.snapshot.flow_note() {
+                ui.label(
+                    egui::RichText::new(note)
+                        .small()
+                        .color(egui::Color32::from_rgb(217, 184, 77)),
+                );
+            }
             ui.checkbox(&mut self.show_wireframe, "Wireframe");
             // Both budgets report themselves. The wireframe note used to be the
             // only one, and it is gated on the wireframe toggle, so a surface cut
@@ -3673,6 +3743,41 @@ mod aircraft_geometry_tests {
 
     fn scene_with(json: &str) -> CaseScene {
         serde_json::from_str(json).expect("scene parses")
+    }
+
+    /// The viewport must take a scene's stated cloud speed at face value.
+    ///
+    /// It used to map `0` to the built-in 10 m/s, because a plain `f64` could not
+    /// say "not set". A scene with calm air therefore animated a shadow moving at
+    /// 10 m/s - the view contradicting its own weather block, with no note.
+    #[test]
+    fn a_scene_that_states_still_air_gets_still_air() {
+        let calm = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"calm","operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},
+               "lighting":{"cloud_cover":0.6,"cloud_advection_m_s":0.0,"cloud_wavelength_m":250.0}}"#,
+        );
+        let light = lighting_from_scene(&calm);
+        assert_eq!(light.cloud_advection_m_s, 0.0, "stated 0 must stay 0");
+        assert_eq!(light.cloud_wavelength_m, 250.0);
+        assert_eq!(light.cloud_cover, 0.6);
+        // With no advection the pattern must not move at all: the phase term is
+        // the only clock, so a frozen pattern is the correct answer here.
+        let a = light.cloud_shadow(120.0, 0.0);
+        let mut later = light;
+        later.time_s = 600.0;
+        assert_eq!(a, later.cloud_shadow(120.0, 0.0), "still air must not drift");
+
+        // A scene that says nothing keeps the built-in light, unchanged.
+        let silent = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"silent","operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},
+               "lighting":{"cloud_cover":0.6}}"#,
+        );
+        let light = lighting_from_scene(&silent);
+        assert_eq!(
+            light.cloud_advection_m_s,
+            blackbird_ui::viewport::Lighting::default().cloud_advection_m_s
+        );
+        assert_eq!(light.cloud_cover, 0.6);
     }
 
     #[test]
