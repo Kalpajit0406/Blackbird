@@ -22,6 +22,7 @@ struct CylParams {
 @group(0) @binding(2) var<storage, read_write> f_out: array<f32>;
 @group(0) @binding(3) var<storage, read> flags: array<u32>; // 0=fluid, 1=solid_cyl, 2=inlet, 3=outlet
 @group(0) @binding(4) var<storage, read_write> macro_out: array<vec4<f32>>; // (ux, uy, fx_cyl, fy_cyl)
+@group(0) @binding(5) var<storage, read_write> rho_out: array<f32>; // per-cell density, for the mass-conservation diagnostic
 
 const CX: array<i32, 19> = array<i32, 19>(0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0);
 const CY: array<i32, 19> = array<i32, 19>(0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1);
@@ -71,6 +72,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             f_out[q * n_cells + idx] = W[q];
         }
         macro_out[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        rho_out[idx] = 0.0;
         return;
     }
 
@@ -81,6 +83,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             f_out[q * n_cells + idx] = feq_q(q, 1.0, params.u_inlet, 0.0, 0.0, uu);
         }
         macro_out[idx] = vec4<f32>(params.u_inlet, 0.0, 0.0, 0.0);
+        rho_out[idx] = 1.0;
         return;
     }
 
@@ -88,10 +91,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Outlet: zero-gradient copy from x - 1
         let prev_x = max(x - 1, 0);
         let nb = u32(z) * params.nx * params.ny + u32(y) * params.nx + u32(prev_x);
+        var rho_o: f32 = 0.0;
         for (var q: u32 = 0u; q < 19u; q = q + 1u) {
-            f_out[q * n_cells + idx] = f_in[q * n_cells + nb];
+            let fv = f_in[q * n_cells + nb];
+            f_out[q * n_cells + idx] = fv;
+            rho_o = rho_o + fv;
         }
         macro_out[idx] = vec4<f32>(params.u_inlet, 0.0, 0.0, 0.0);
+        rho_out[idx] = rho_o;
         return;
     }
 
@@ -151,4 +158,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         f_out[q * n_cells + idx] = f_loc[q] - params.omega * (f_loc[q] - feq);
     }
     macro_out[idx] = vec4<f32>(ux, uy, fx_cyl, fy_cyl);
+    rho_out[idx] = rho;
 }
