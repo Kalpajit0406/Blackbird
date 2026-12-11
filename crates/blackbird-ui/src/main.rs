@@ -1123,7 +1123,10 @@ impl BlackbirdApp {
     /// colour swatch); clicking a row shows the full record below
     /// the list. Display only.
     fn show_materials_window(&mut self, ui: &mut egui::Ui) {
-        egui::Window::new("Materials").show(ui, |ui| {
+        egui::Window::new("Materials")
+            .default_width(560.0)
+            .resizable(true)
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Materials directory:");
                 ui.text_edit_singleline(&mut self.materials_dir_text);
@@ -1225,11 +1228,15 @@ impl BlackbirdApp {
                                 &cfg,
                             );
                             ui.label(format!(
-                                "Ramberg-Osgood fit: n = {:.4}, K = {} | model peak is \
-                                 {:.1e} relative from the catalogue ultimate",
+                                "Ramberg-Osgood: n = {:.4}, K = {} | model peak {} \
+                                 ({:.3}% from the catalogue ultimate)",
                                 curve.n,
                                 blackbird_ui::styled_plot::format_si(curve.k_pa, "Pa"),
-                                curve.fit_residual.abs()
+                                blackbird_ui::styled_plot::format_si(
+                                    curve.model_peak_stress_pa(),
+                                    "Pa"
+                                ),
+                                curve.fit_residual.abs() * 100.0
                             ));
                         }
                         Err(err) => {
@@ -1256,7 +1263,13 @@ impl BlackbirdApp {
             .map(|matched| &matched.scene)
             .unwrap_or(&self.demo_scene);
         let rows = named_selection_rows(scene);
-        egui::Window::new("Named Selections").show(ui, |ui| {
+        egui::Window::new("Named Selections")
+            // Five labels plus the material on one row: the default window is
+            // narrower than that, so the row was clipped mid-word and the
+            // resolved/unresolved flag could be cut off entirely.
+            .default_width(520.0)
+            .resizable(true)
+            .show(ui, |ui| {
             ui.label("Read-only: edit selections with `blackbird selection add/remove`.");
             if rows.is_empty() {
                 ui.label(SELECTIONS_EMPTY_TEXT);
@@ -2427,6 +2440,17 @@ impl eframe::App for BlackbirdApp {
             ui.checkbox(&mut self.show_streamlines, "Streamlines / Wake / Vectors");
             ui.checkbox(&mut self.show_slice, "Mid-span slice");
             ui.checkbox(&mut self.show_wireframe, "Wireframe");
+            // Both budgets report themselves. The wireframe note used to be the
+            // only one, and it is gated on the wireframe toggle, so a surface cut
+            // by the display budget said nothing at all when the wireframe was
+            // off — and its own total was the already-cut surface count.
+            if let Some(note) = self.snapshot.surface_note() {
+                ui.label(
+                    egui::RichText::new(note)
+                        .small()
+                        .color(egui::Color32::from_rgb(217, 184, 77)),
+                );
+            }
             if self.show_wireframe {
                 if let Some(note) = self.snapshot.wireframe_note() {
                     // A truncated wireframe must say so: edges silently missing
