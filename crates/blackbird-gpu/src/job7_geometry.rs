@@ -16,6 +16,15 @@
 //! welding); it is a data product for the UI mesh view, not a
 //! renderer by itself.
 
+/// Length below which a gradient has no direction.
+///
+/// `1e-300` is just above the smallest normal `f64`, so this only absorbs a
+/// gradient that is exactly zero (or denormal); a real gradient of `1e-12` is
+/// normalised to unit length as usual. See its use site: it is a numerical
+/// guard for a flat field, not a physical scale.
+const DEGENERATE_GRADIENT_LEN: f64 = 1.0e-300;
+
+
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -402,7 +411,16 @@ pub fn marching_cubes_mesh(
                             ga[1] + t * (gb[1] - ga[1]),
                             ga[2] + t * (gb[2] - ga[2]),
                         ];
-                        let len = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt().max(1e-300);
+                        // A field that is flat along this edge has no normal
+                        // direction. Dividing the (zero) gradient by this
+                        // denormal-level length keeps the result exactly zero
+                        // instead of fabricating a direction, and the winding test
+                        // further down reads `gdot == 0` as "no opinion" and keeps
+                        // the fan winding. Named so the value is not mistaken for
+                        // a physical tolerance.
+                        let len = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2])
+                            .sqrt()
+                            .max(DEGENERATE_GRADIENT_LEN);
                         en[e] = [g[0] / len, g[1] / len, g[2] / len];
                     }
                 }
