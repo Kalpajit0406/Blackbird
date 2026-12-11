@@ -153,7 +153,7 @@ enum Commands {
     /// rectangular wing built from `--span`/`--chord` (F8).
     Vlm {
         /// Import an AVL `.avl` geometry file; conflicts with --span/--chord
-        #[arg(long, conflicts_with_all = ["span", "chord"])]
+        #[arg(long, conflicts_with_all = ["span", "chord", "gust_amp"])]
         avl: Option<PathBuf>,
         /// Wing span in metres
         #[arg(long, default_value_t = 6.0)]
@@ -167,6 +167,18 @@ enum Commands {
         mach: f64,
         #[arg(long)]
         ground_height: Option<f64>,
+        /// Peak spanwise gust incidence at the wing, degrees. With this set the
+        /// run reports a rolling moment; without it none is measured.
+        #[arg(long)]
+        gust_amp: Option<f64>,
+        /// Wavelength of the gust along the span, metres. Required with
+        /// --gust-amp: there is no default shear scale.
+        #[arg(long)]
+        gust_wavelength: Option<f64>,
+        /// Phase of the gust at the centreline, degrees. -90 puts one tip up and
+        /// the other down.
+        #[arg(long, default_value_t = 0.0)]
+        gust_phase: f64,
     },
     /// Run propeller BEMT + actuator-disk propwash superposition on VLM wing
     Propwash {
@@ -245,6 +257,13 @@ enum Commands {
     Unsteady {
         #[arg(long, default_value_t = 0.10)]
         k: f64,
+        /// Altitude above ground for the Dryden gust, metres (the CLI case's own
+        /// flight condition; a scene states its own and preflight requires it)
+        #[arg(long, default_value_t = blackbird_solvers::unsteady::DEMO_UNSTEADY_ALTITUDE_M)]
+        altitude: f64,
+        /// Mean wind at 20 ft for the Dryden gust, m/s (RMS vertical gust is 0.1x)
+        #[arg(long, default_value_t = blackbird_solvers::unsteady::DEMO_UNSTEADY_WIND_20FT_M_S)]
+        wind_20ft: f64,
     },
     /// Structural FEA, modal, thermal, buckling, fatigue, fracture, and optimization
     Struct {
@@ -1747,6 +1766,9 @@ fn main() -> Result<()> {
             alpha,
             mach,
             ground_height,
+            gust_amp,
+            gust_wavelength,
+            gust_phase,
         } => {
             if let Some(avl_path) = avl {
                 let text = std::fs::read_to_string(&avl_path)
@@ -1782,7 +1804,32 @@ fn main() -> Result<()> {
                 ground_height_m: ground_height,
                 ..Default::default()
             };
-            let res = blackbird_solvers::solve_vlm_wing(&cfg)?;
+            let res = match gust_amp {
+                None => {
+                    anyhow::ensure!(
+                        gust_wavelength.is_none(),
+                        "--gust-wavelength has no meaning without --gust-amp"
+                    );
+                    blackbird_solvers::solve_vlm_wing(&cfg)?
+                }
+                Some(amplitude_deg) => {
+                    // No default shear scale. A wavelength invented here would be
+                    // a guess about the air the caller is asking about, and the
+                    // whole point of the flag is that the gradient is theirs.
+                    let wavelength_m = gust_wavelength.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--gust-amp needs --gust-wavelength <metres>: the gust gradient \
+                             has no default wavelength"
+                        )
+                    })?;
+                    let gust = blackbird_solvers::VlmGust {
+                        amplitude_deg,
+                        wavelength_m,
+                        phase_deg: gust_phase,
+                    };
+                    blackbird_solvers::solve_vlm_wing_with_gust(&cfg, &gust)?
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -1856,7 +1903,11 @@ fn main() -> Result<()> {
         }
         Commands::Vehicle { kind, out_dir, materials_dir, params } => {
             use blackbird_cad::{AirplaneParams, DroneParams, VehiclePart};
-            let mat_dir = materials_dir.unwrap_or_else(|| PathBuf::from("materials"));
+            // `materials/` beside the working directory is the documented
+            // default database location, not a silent guess: it is named in
+            // `--help`, and a missing file inside it fails by name in
+            // `load_material` rather than resolving to a default density.
+            let mat_dir = materials_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_MATERIALS_DIR));
             let materials = blackbird_structures::list_materials(Some(&mat_dir))
                 .map_err(|e| anyhow::anyhow!("materials in {}: {e}", mat_dir.display()))?;
             let density = |name: &str| -> Option<f64> {
@@ -1917,9 +1968,15 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Scenario { name, out_dir, seed } => cmd_scenario(&name, &out_dir, seed),
-        Commands::Unsteady { k } => {
+        Commands::Unsteady {
+            k,
+            altitude,
+            wind_20ft,
+        } => {
             let cfg = blackbird_solvers::unsteady::UnsteadyPitchConfig {
                 reduced_freq_k: k,
+                altitude_m: altitude,
+                wind_20ft_m_s: wind_20ft,
                 ..Default::default()
             };
             let res = blackbird_solvers::unsteady::solve_unsteady_pitch_gust(&cfg)?;
@@ -1930,6 +1987,9 @@ fn main() -> Result<()> {
                     "min_cl": res.min_cl,
                     "hysteresis_delta_cl_at_mean": res.hysteresis_delta_cl_at_mean,
                     "sample_count": res.samples.len(),
+                    // What the gust was, not just what the pitch schedule was:
+                    // a hysteresis loop is only meaningful with its turbulence.
+                    "gust": res.gust,
                 }))?
             );
             Ok(())
@@ -2479,8 +2539,22 @@ fn cmd_prefs_set(key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The directory the command was invoked from, as a `Result`.
+///
+/// Three commands used `std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))`.
+/// When the process has no readable current directory — a deleted working
+/// directory, or a parent that went away — that substitution silently switched
+/// every relative path in the command to a guess. The project rule is that a
+/// command never writes into an invented directory, so the failure is named
+/// instead: the caller is told to pass an explicit path.
+fn project_root() -> Result<PathBuf> {
+    std::env::current_dir().context(
+        "the current directory is not readable, so every relative path would be a guess;          run the command from a real directory or pass an explicit path",
+    )
+}
+
 fn cmd_reference_list() -> Result<()> {
-    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_root = project_root()?;
     let manifest = load_reference_manifest(&project_root).map_err(anyhow::Error::msg)?;
     println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())
@@ -3246,7 +3320,7 @@ fn cmd_verify(group: Option<&str>, list_groups: bool) -> Result<()> {
 }
 
 fn cmd_report() -> Result<()> {
-    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_root = project_root()?;
     let (verify_report, verify_green, _) = build_verify_report()?;
 
     // 2D realism benchmarks: Mcr, Cl_max (0012 & 2412), eN transition (10 points), Dryden gust
@@ -3365,7 +3439,7 @@ fn build_verify_report() -> Result<(serde_json::Value, bool, &'static str)> {
 fn build_verify_report_for(
     groups: &[VerifyGroup],
 ) -> Result<(serde_json::Value, bool, &'static str)> {
-    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_root = project_root()?;
     let selected = |group: VerifyGroup| groups.contains(&group);
     let skipped =
         || serde_json::json!({"checked": false, "skipped": true, "reason": "not selected"});
@@ -4030,6 +4104,14 @@ const PAD_HEIGHT_SEARCH_M: f64 = 1.0;
 /// The command prints one JSON row per frame, so the limit protects stdout
 /// from a mistyped count. A value outside `1..=this` is refused, not clamped.
 const LIVE_CYLINDER_MAX_FRAMES: usize = 10;
+
+/// Default materials-database directory, relative to the working directory.
+///
+/// Named here so `--help`, this constant, and `load_material` agree on one
+/// string. It is a *location*, never a density: a material missing from it
+/// fails by name.
+const DEFAULT_MATERIALS_DIR: &str = "materials";
+
 /// Bisection iterations for each equilibrium unknown.
 const PAD_SOLVE_ITERATIONS: usize = 40;
 
