@@ -87,16 +87,15 @@ pub struct RansResult {
     /// Wall station where the near-wall velocity recovers to positive behind
     /// the body (mean reattachment point).
     pub reattachment_x: Option<f64>,
-    /// Cell-visits whose `k`, `omega` or `nu_t` had to be bounded by the
-    /// turbulence model's numerical guards, summed over every outer iteration.
+    /// How often each turbulence guard acted, summed over every outer iteration.
     ///
-    /// Zero means the closure was never the thing that produced the answer; a
-    /// large count means the reported coefficients rest on a bound, and the
-    /// bounds are named constants in this module. It is a diagnostic, not a
-    /// failure: a `k-omega` transport sweep legitimately overshoots
-    /// transiently.
+    /// All-zero means the closure never produced the answer through a bound. A
+    /// non-zero count names *which* bound, so a run whose coefficients rest on a
+    /// clamp is visible instead of plausible. It is a diagnostic, not a failure:
+    /// a `k-omega` transport sweep overshoots transiently, and the guards bound
+    /// denominators.
     #[serde(default)]
-    pub turbulence_bound_cells: usize,
+    pub turbulence_bounds: TurbulenceBounds,
     pub iterations_used: usize,
     pub residual_history: Vec<f64>,
 }
@@ -671,9 +670,22 @@ fn sst_gamma() -> f64 {
 // and `OMEGA_BAND_OUT_1_S`; `advance_turbulence` counts how many cells needed
 // them and `RansResult::turbulence_bound_cells` reports the count, so a run
 // whose answer is clamp-driven is visible instead of silent.
-const TKE_GUARD_M2_S2: f64 = 1e-12;
+/// Floor on `omega` before it is used as a divisor in `F1`, `F2` and the
+/// production/dissipation terms.
+///
+/// `omega` is a genuine divisor there, so a zero `omega` would produce an
+/// infinity. This is a **numerical divisor guard**, not a physics floor, and
+/// `advance_turbulence` counts every time it acts.
+///
+/// `k` deliberately has **no** such guard. `solve_transport` already applies
+/// `max(0.0)`, `sqrt(0)` is `0`, and every expression that multiplies by `k`
+/// also vanishes with it (`P_k ~ nu_t ~ k`), so the `1e-12` that used to sit
+/// here changed nothing numerically — but it turned a converged laminar channel,
+/// where `k = 0` is the correct answer, into 20,807 "bounded cells" and made a
+/// clean run look clamp-driven.
 const OMEGA_GUARD_1_S: f64 = 1e-6;
-/// Guard on the `k / omega` quotient in the omega production term.
+/// Guard on the `k / omega` quotient in the omega production term. `P_k`
+/// vanishes with `k`, so this only prevents `0/0`.
 const OMEGA_KD_GUARD: f64 = 1e-8;
 /// Guard on the cross-diffusion denominator (Menter's `CD_kw`).
 const CD_KW_GUARD: f64 = 1e-10;
@@ -699,16 +711,55 @@ const SST_PRODUCTION_LIMITER: f64 = 10.0;
 const SST_F2_SATURATION: f64 = 100.0;
 const SST_F1_SATURATION: f64 = 50.0;
 
-/// Post-sweep band on `k`, in units of `u_ref^2`: `(0, 1e3]`. The upper end is
-/// a real ceiling (a hundred times the freestream dynamic head) and a cell that
-/// needs it is counted, not silenced.
-const TKE_BAND_U_REF_SQ: (f64, f64) = (1e-12, 1e3);
+/// Post-sweep ceiling on `k` in units of `u_ref^2`. A hundred times the
+/// freestream dynamic head is a modelling ceiling on a resolved `k`, not a
+/// guard: a cell that needs it is counted, never silenced.
+const TKE_CEILING_U_REF_SQ: f64 = 1e3;
 /// Post-sweep band on `omega` in 1/s, `[1e-3, 1e7]`.
 const OMEGA_BAND_OUT_1_S: (f64, f64) = (1e-3, 1e7);
 
 /// Eddy-viscosity cap `nu_t <= K nu + u_ref * h`, the "what the grid can
 /// resolve" bound documented in AGENTS.md section 6. The molecular factor is 1e3.
 const NU_T_CAP_MOLECULAR_FACTOR: f64 = 1e3;
+
+/// How often each turbulence guard had to act, summed over the run.
+///
+/// One opaque "cells bounded" total cannot tell a caller *which* bound produced
+/// the answer, so a laminar channel whose `omega` sat on its floor looks the
+/// same as one whose eddy viscosity hit the grid cap. The five counts are
+/// separate for that reason, and every one of them is named by a constant above.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurbulenceBounds {
+    /// `k` came out of the transport sweep **negative** and had to be zeroed.
+    ///
+    /// `solve_transport` already applies `max(0.0)`, so this must stay zero: a
+    /// non-zero count names a defect upstream of the turbulence model. A *zero*
+    /// `k` is the correct laminar answer and is deliberately not counted.
+    pub tke_negative: usize,
+    /// `k` exceeded `TKE_CEILING_U_REF_SQ * u_ref^2`.
+    pub tke_ceiling: usize,
+    /// `omega` was below `OMEGA_BAND_OUT_1_S.0`.
+    pub omega_floor: usize,
+    /// `omega` exceeded `OMEGA_BAND_OUT_1_S.1`.
+    pub omega_ceiling: usize,
+    /// `nu_t` exceeded `NU_T_CAP_MOLECULAR_FACTOR * nu + u_ref * h`.
+    pub nu_t_cap: usize,
+}
+
+impl TurbulenceBounds {
+    /// Sum of every guard, for a caller that wants one number.
+    pub fn total(&self) -> usize {
+        self.tke_negative + self.tke_ceiling + self.omega_floor + self.omega_ceiling + self.nu_t_cap
+    }
+
+    fn accumulate(&mut self, other: &Self) {
+        self.tke_negative += other.tke_negative;
+        self.tke_ceiling += other.tke_ceiling;
+        self.omega_floor += other.omega_floor;
+        self.omega_ceiling += other.omega_ceiling;
+        self.nu_t_cap += other.nu_t_cap;
+    }
+}
 
 /// Solves the blunt-body channel ([`RansMesh::backward_facing_step`]) on an
 /// `nx x ny x nz` grid.
@@ -805,7 +856,7 @@ fn solve_rans_core(
     let mut momentum_res = f64::INFINITY;
     let mut continuity_res = f64::INFINITY;
     let mut used = 0usize;
-    let mut turbulence_bound_cells = 0usize;
+    let mut turbulence_bounds = TurbulenceBounds::default();
 
     let mut ap = vec![0.0f64; n];
     let mut bu = vec![0.0f64; n];
@@ -1061,7 +1112,7 @@ fn solve_rans_core(
         continuity_res = imbalance / ref_flux;
 
         // ---- 7. Turbulence transport ----
-        turbulence_bound_cells += advance_turbulence(
+        let turb_bounds = advance_turbulence(
             cfg,
             mesh,
             &faces,
@@ -1077,6 +1128,7 @@ fn solve_rans_core(
             &mut tke,
             &mut omega,
         );
+        turbulence_bounds.accumulate(&turb_bounds);
 
         let res = if momentum_res.is_finite() && continuity_res.is_finite() {
             momentum_res.max(continuity_res)
@@ -1161,7 +1213,7 @@ fn solve_rans_core(
         final_residual: momentum_res.max(continuity_res),
         continuity_residual: continuity_res,
         reattachment_x,
-        turbulence_bound_cells,
+        turbulence_bounds,
         iterations_used: used,
         residual_history: history,
     };
@@ -1307,13 +1359,13 @@ fn advance_turbulence(
     nu_tilde: &mut [f64],
     tke: &mut [f64],
     omega: &mut [f64],
-) -> usize {
+) -> TurbulenceBounds {
     let n = mesh.n();
     let mut diff = vec![0.0f64; n];
     let mut sp = vec![0.0f64; n];
     let mut sc = vec![0.0f64; n];
-    // Cells that needed a bound this call. Reported, never silently applied.
-    let mut bounded = 0usize;
+    // Guards that acted this call. Reported per bound, never silently applied.
+    let mut bounds = TurbulenceBounds::default();
     let (om_wall_lo, om_wall_hi) = OMEGA_WALL_BAND_1_S;
     let omega_wall = (6.0 * nu / (BETA_STAR * (0.5 * mesh.dy).powi(2)))
         .clamp(om_wall_lo, om_wall_hi);
@@ -1386,7 +1438,9 @@ fn advance_turbulence(
                 let (i, j, k) = cell_of(mesh, idx);
                 let (strain, _) = strain_vorticity(u, v, w, mesh, i, j, k);
                 let d = mesh.cells[idx].wall_dist;
-                let kk = tke[idx].max(TKE_GUARD_M2_S2);
+                // No guard on `kk`: `sqrt(0) = 0` and every term it appears in
+                // vanishes with it. `solve_transport` already keeps it >= 0.
+                let kk = tke[idx].max(0.0);
                 let om = omega[idx].max(OMEGA_GUARD_1_S);
                 let arg2 = (2.0 * kk.sqrt() / (BETA_STAR * om * d))
                     .max(500.0 * nu / (d * d * om));
@@ -1402,7 +1456,7 @@ fn advance_turbulence(
                 let (i, j, k) = cell_of(mesh, idx);
                 let (strain, _) = strain_vorticity(u, v, w, mesh, i, j, k);
                 let om = omega[idx].max(OMEGA_GUARD_1_S);
-                let kk = tke[idx].max(TKE_GUARD_M2_S2);
+                let kk = tke[idx].max(0.0);
                 let f1 = blend_f1(mesh, tke, omega, nu, i, j, k);
                 let sigma_k = f1 * SST_SIGMA_K_1 + (1.0 - f1) * SST_SIGMA_K_2;
                 let pk = (nu_t[idx] * strain * strain)
@@ -1432,7 +1486,7 @@ fn advance_turbulence(
                 }
                 let (i, j, k) = cell_of(mesh, idx);
                 let (strain, _) = strain_vorticity(u, v, w, mesh, i, j, k);
-                let kk = tke[idx].max(TKE_GUARD_M2_S2);
+                let kk = tke[idx].max(0.0);
                 let om = omega[idx].max(OMEGA_GUARD_1_S);
                 let f1 = blend_f1(mesh, tke, omega, nu, i, j, k);
                 let beta = f1 * SST_BETA_1 + (1.0 - f1) * SST_BETA_2;
@@ -1468,20 +1522,29 @@ fn advance_turbulence(
                 sweeps,
             );
 
-            let (k_lo, k_hi) = TKE_BAND_U_REF_SQ;
-            let k_hi = k_hi * u_ref * u_ref;
+            let k_hi = TKE_CEILING_U_REF_SQ * u_ref * u_ref;
             let (om_lo, om_hi) = OMEGA_BAND_OUT_1_S;
             for idx in 0..n {
                 if mesh.solid[idx] {
                     continue;
                 }
-                if !(k_lo..=k_hi).contains(&tke[idx]) {
-                    bounded += 1;
-                    tke[idx] = tke[idx].clamp(k_lo, k_hi);
+                // A negative `k` is a defect, not a physical state:
+                // `solve_transport` already clamps to `max(0.0)`, so this is a
+                // counter, not a fix. A *zero* `k` is the correct laminar
+                // answer and passes through untouched.
+                if tke[idx] < 0.0 {
+                    bounds.tke_negative += 1;
+                    tke[idx] = 0.0;
+                } else if tke[idx] > k_hi {
+                    bounds.tke_ceiling += 1;
+                    tke[idx] = k_hi;
                 }
-                if !(om_lo..=om_hi).contains(&omega[idx]) {
-                    bounded += 1;
-                    omega[idx] = omega[idx].clamp(om_lo, om_hi);
+                if omega[idx] < om_lo {
+                    bounds.omega_floor += 1;
+                    omega[idx] = om_lo;
+                } else if omega[idx] > om_hi {
+                    bounds.omega_ceiling += 1;
+                    omega[idx] = om_hi;
                 }
             }
         }
@@ -1494,12 +1557,16 @@ fn advance_turbulence(
             *nt = 0.0;
         } else {
             if *nt > cap {
-                bounded += 1;
+                bounds.nu_t_cap += 1;
             }
-            *nt = nt.clamp(0.0, cap);
+            if *nt < 0.0 {
+                *nt = 0.0;
+            } else if *nt > cap {
+                *nt = cap;
+            }
         }
     }
-    bounded
+    bounds
 }
 
 fn blend_f1(
@@ -1513,7 +1580,7 @@ fn blend_f1(
 ) -> f64 {
     let idx = mesh.idx(i, j, k);
     let d = mesh.cells[idx].wall_dist;
-    let kk = tke[idx].max(TKE_GUARD_M2_S2);
+    let kk = tke[idx].max(0.0);
     let om = omega[idx].max(OMEGA_GUARD_1_S);
     let gk = grad(tke, mesh, i, j, k);
     let go = grad(omega, mesh, i, j, k);
@@ -1589,9 +1656,15 @@ mod tests {
             (gamma - 0.55).abs() > 1e-3,
             "the published gamma must differ from the truncated literal"
         );
-        // Both blend sets are the published pairs, and `F1` interpolates them.
-        assert!(SST_SIGMA_K_1 < SST_SIGMA_K_2 && SST_SIGMA_W_1 < SST_SIGMA_W_2);
-        assert!(SST_BETA_1 < SST_BETA_2);
+        // The blend must reproduce the published sets at both ends of `F1`:
+        // F1 = 1 is the near-wall k-omega branch, F1 = 0 the outer one.
+        let blend = |f1: f64, a: f64, b: f64| f1 * a + (1.0 - f1) * b;
+        assert!((blend(1.0, SST_SIGMA_K_1, SST_SIGMA_K_2) - 0.85).abs() < 1e-12);
+        assert!((blend(0.0, SST_SIGMA_K_1, SST_SIGMA_K_2) - 1.0).abs() < 1e-12);
+        assert!((blend(1.0, SST_SIGMA_W_1, SST_SIGMA_W_2) - 0.5).abs() < 1e-12);
+        assert!((blend(0.0, SST_SIGMA_W_1, SST_SIGMA_W_2) - 0.856).abs() < 1e-12);
+        assert!((blend(1.0, SST_BETA_1, SST_BETA_2) - 0.075).abs() < 1e-12);
+        assert!((blend(0.0, SST_BETA_1, SST_BETA_2) - 0.0828).abs() < 1e-12);
     }
 
     /// The turbulence guards bound a denominator, and the shipped gates must not
@@ -1617,12 +1690,26 @@ mod tests {
             report.final_residual
         );
         // A laminar Re=50 channel carries no production, so the eddy viscosity
-        // must stay at the freestream level and no cell may need a bound.
+        // must stay at the freestream level and no cell may need a bound. The
+        // per-guard breakdown is printed on failure, so the next reader knows
+        // which bound fired instead of only that one did.
+        let b = report.turbulence_bounds;
         assert!(
-            report.turbulence_bound_cells == 0,
-            "the guards must be idle on the shipped Re=50 channel, but {} cell-visits \
-             needed one",
-            report.turbulence_bound_cells
+            b.total() == 0,
+            "the guards must be idle on the shipped Re=50 channel, but tke_negative={} \
+             tke_ceiling={} omega_floor={} omega_ceiling={} nu_t_cap={} ({} cell-visits)",
+            b.tke_negative,
+            b.tke_ceiling,
+            b.omega_floor,
+            b.omega_ceiling,
+            b.nu_t_cap,
+            b.total()
+        );
+        // `k` reaching exactly zero is the *correct* laminar answer: no
+        // production, full dissipation. It must not be reported as a bound.
+        assert!(
+            report.turbulence_bounds.tke_negative == 0,
+            "a zero k is physical, a negative k is a defect"
         );
         assert!(
             u.iter().all(|x| x.is_finite()),
