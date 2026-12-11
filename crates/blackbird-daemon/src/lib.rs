@@ -471,6 +471,28 @@ fn handle_connection(mut stream: TcpStream, queue: &PersistentJobQueue) {
                 serde_json::json!({ "error": format!("invalid scene JSON: {e}") }).to_string(),
             ),
         },
+        _ if method == "GET" && path.starts_with("/jobs/") && path.ends_with("/results") => {
+            let job_id = &path["/jobs/".len()..path.len() - "/results".len()];
+            match queue.get(job_id) {
+                Ok(rec) => match rec.results {
+                    Some(results) => (200, "OK", results.to_string()),
+                    None => (
+                        202,
+                        "Accepted",
+                        serde_json::json!({
+                            "status": format!("{:?}", rec.status).to_lowercase(),
+                            "results": serde_json::Value::Null,
+                        })
+                        .to_string(),
+                    ),
+                },
+                Err(_) => (
+                    404,
+                    "Not Found",
+                    serde_json::json!({ "error": format!("job '{job_id}' not found") }).to_string(),
+                ),
+            }
+        }
         _ if method == "GET" && path.starts_with("/jobs/") => {
             let job_id = &path["/jobs/".len()..];
             match queue.get(job_id) {
