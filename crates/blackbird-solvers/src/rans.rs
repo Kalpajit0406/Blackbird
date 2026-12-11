@@ -629,23 +629,24 @@ const ALPHA_T: f64 = 0.6;
 const RESIDUAL_TARGET: f64 = 1e-5;
 
 /// Solves the blunt-body channel ([`RansMesh::backward_facing_step`]) on an
-/// `nx x ny x nz` grid. Returns a zeroed report only if the mesh is unusable.
-pub fn solve_rans_3d(cfg: &RansConfig, nx: usize, ny: usize, nz: usize) -> RansResult {
+/// `nx x ny x nz` grid.
+///
+/// A failed solve is an error, never a result. This used to return
+/// `RansResult { cd_total: 0.0, separated_cells: 0, ... }` for any failure --
+/// bad Reynolds number, a singular pressure system, a mesh with no fluid --
+/// with only `final_residual: INFINITY` hinting otherwise. A zero drag is not
+/// a failure code: read as a result it says the body is attached and
+/// frictionless, which is exactly what a caller cannot tell from a body that
+/// happened to produce no drag. The residual is a diagnostic, and a caller
+/// that only reads coefficients would never see it.
+pub fn solve_rans_3d(
+    cfg: &RansConfig,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> Result<RansResult, RansError> {
     let mesh = RansMesh::backward_facing_step(nx, ny, nz);
-    solve_rans_on_mesh(&mesh, cfg).unwrap_or_else(|_| RansResult {
-        model: cfg.model,
-        num_cells: mesh.n(),
-        cd_total: 0.0,
-        cd_pressure: 0.0,
-        cd_friction: 0.0,
-        separated_cells: 0,
-        max_eddy_viscosity_ratio: 0.0,
-        final_residual: f64::INFINITY,
-        continuity_residual: f64::INFINITY,
-        reattachment_x: None,
-        iterations_used: 0,
-        residual_history: Vec::new(),
-    })
+    solve_rans_on_mesh(&mesh, cfg)
 }
 
 /// Runs the SIMPLE loop on an arbitrary [`RansMesh`].
@@ -1625,6 +1626,49 @@ mod tests {
             )
             .unwrap_err(),
             RansError::BadReynolds
+        );
+    }
+
+    #[test]
+    fn a_failed_solve_is_an_error_not_a_zeroed_drag_report() {
+        // `solve_rans_3d` used to swallow every `RansError` into a `RansResult`
+        // with `cd_total: 0.0`, `cd_pressure: 0.0`, `separated_cells: 0` and
+        // `final_residual: INFINITY`. A caller reading coefficients saw a body
+        // with no drag at all -- an attached, frictionless one -- and the only
+        // clue was a residual most callers never look at. The public entry
+        // point now refuses, so the bad input cannot be mistaken for a result.
+        let bad = RansConfig {
+            reynolds: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            solve_rans_3d(&bad, 4, 4, 1).unwrap_err(),
+            RansError::BadReynolds,
+            "a zero Reynolds number must be refused, not reported as zero drag"
+        );
+
+        let nan_reynolds = RansConfig {
+            reynolds: f64::NAN,
+            ..Default::default()
+        };
+        assert_eq!(
+            solve_rans_3d(&nan_reynolds, 4, 4, 1).unwrap_err(),
+            RansError::BadReynolds
+        );
+
+        // A usable configuration still returns a report, so the refusal did not
+        // simply make the entry point fail for everything.
+        let ok = RansConfig {
+            reynolds: 1_000.0,
+            freestream_u: 1.0,
+            iterations: 12,
+            ..Default::default()
+        };
+        let report = solve_rans_3d(&ok, 12, 8, 1).expect("a valid grid must solve");
+        assert_eq!(report.num_cells, 12 * 8);
+        assert!(
+            report.final_residual.is_finite(),
+            "a returned report must carry a finite residual"
         );
     }
 }
