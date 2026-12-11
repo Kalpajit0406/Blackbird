@@ -902,11 +902,17 @@ fn airfoil_msh2_text(
         } else if mx > 0.5 * far_radius {
             2usize
         } else {
-            // Top/bottom arcs: symmetry (slip) boundary. The solver prescribes
-            // full freestream velocity on `farfield` faces, which over-drives
-            // the top/bottom of an O-grid; slip is the honest far-boundary
-            // condition there and keeps the pressure anchored at the outlet.
-            6usize
+            // Top/bottom arcs: far field, not a slip wall.
+            //
+            // They used to be `symmetry`. A slip wall on the top and bottom of an
+            // O-grid turns the domain into a nozzle: the streamlines converge
+            // towards the axis, the outlet flow leaves 5.4 % fast in x, and the
+            // control-volume momentum balance then reports the nozzle's
+            // acceleration instead of the body's drag (measured: 27.51 of
+            // x-momentum out for 25.97 of mass in). A far-field face carries the
+            // freestream, so the outer boundary is a stream surface of the
+            // undisturbed flow and the balance closes on the body.
+            3usize
         };
         gmsh_edge(&mut s, &mut eid, tag, node_id(i, n_radial), node_id(i2, n_radial));
     }
@@ -1247,6 +1253,46 @@ fn sst_f1(nu: f64, k: f64, omega: f64, d: f64, grad_k_dot_grad_w: f64) -> f64 {
 
 /// Velocity at a face: averaged across an interior face, prescribed by the
 /// boundary condition on a boundary face.
+/// Tangential wall traction on one boundary face, in newtons: the force the
+/// fluid exerts on the wall.
+///
+/// One function for both users: the body force integral and the control-volume
+/// momentum balance. Two copies of this formula would let the two routes drift
+/// apart, which is exactly what the balance is meant to detect.
+fn wall_traction(
+    face: &FvmFace,
+    u_own: [f64; 3],
+    mu_eff: f64,
+    dist: f64,
+    nu: f64,
+    use_wall_function: bool,
+) -> [f64; 3] {
+    let n_area = face.normal_area;
+    let n2 = dot(n_area, n_area);
+    let u_normal = if n2 > 0.0 { dot(u_own, n_area) / n2 } else { 0.0 };
+    let u_tang = [
+        u_own[0] - u_normal * n_area[0],
+        u_own[1] - u_normal * n_area[1],
+        u_own[2] - u_normal * n_area[2],
+    ];
+    let diffuse = [
+        mu_eff * u_tang[0] / dist * face.area,
+        mu_eff * u_tang[1] / dist * face.area,
+        mu_eff * u_tang[2] / dist * face.area,
+    ];
+    if !use_wall_function {
+        return diffuse;
+    }
+    let u_t_mag = dot(u_tang, u_tang).sqrt();
+    let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu);
+    if y_plus > WALL_FUNCTION_MIN_Y_PLUS && u_t_mag > 1e-12 {
+        let c = u_tau * u_tau * face.area / u_t_mag;
+        [c * u_tang[0], c * u_tang[1], c * u_tang[2]]
+    } else {
+        diffuse
+    }
+}
+
 fn face_velocity(face: &FvmFace, u: &[f64], v: &[f64], w: &[f64], freestream: f64) -> [f64; 3] {
     let own = face.owner;
     if let Some(nbr) = face.neighbor {
@@ -2294,6 +2340,26 @@ pub fn solve_unstructured_rans(
             p[i] += alpha_p * p_corr[i];
         }
 
+        // The pressure level is **not** re-referenced here.
+        //
+        // A shift was added to cancel the force a drifting level puts on the
+        // fixed-pressure outlet: `p_face` at an outlet face is
+        // `OUTLET_PRESSURE_PA` while interior faces use `p[own]`, so the outlet
+        // cell sees `-(OUTLET_PRESSURE_PA - p[own]) * A * n`. Moving the level
+        // after the correction does remove that force, but it also moves the
+        // pressure the *next* momentum predictor starts from without moving the
+        // outlet Dirichlet it is anchored to, so each SIMPLE cycle shifts the
+        // interior and the outlet BC pulls it back. Measured on the 16x8 channel
+        // at Re = 1000 over 80 iterations, the continuity residual stalled at
+        // 4.47e-4 with the shift and settles to 1.4e-8 without it: a convergence
+        // limiter, not a cure.
+        //
+        // The gauge is right without a shift. `p_face` on the outlet *is* the
+        // anchor, and both the surface-force integral and the control-volume
+        // momentum balance subtract an area-weighted `p_ref` (see below), so the
+        // numbers they report are level-invariant by construction and cannot be
+        // biased by the level's absolute value.
+
         // Correct the face flux itself so it is divergence-free, and carry it into
         // the next iteration's momentum convection. The correction sign is the one
         // the pressure-correction matrix assumed: an interior face gains
@@ -2382,44 +2448,14 @@ pub fn solve_unstructured_rans(
             p[own] * face.normal_area[2],
         ];
         let mu_eff = nu + turb.nu_t[own];
-        let n_area = face.normal_area;
-        let n2 = dot(n_area, n_area);
-        let u_own = [u[own], v[own], w[own]];
-        let u_normal = if n2 > 0.0 {
-            dot(u_own, n_area) / n2
-        } else {
-            0.0
-        };
-        let u_tang = [
-            u_own[0] - u_normal * n_area[0],
-            u_own[1] - u_normal * n_area[1],
-            u_own[2] - u_normal * n_area[2],
-        ];
-        // Wall shear: sublayer diffusion normally; log-law `u_tau^2` where the
-        // wall function was active for this face's cell.
-        let tau = if cfg.use_wall_function {
-            let u_t_mag = dot(u_tang, u_tang).sqrt();
-            // y+ uses molecular viscosity and the same face-centre distance the
-            // momentum equation used, so the integrated shear is the shear the
-            // solve applied (see the momentum-side comment).
-            let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu);
-            if y_plus > WALL_FUNCTION_MIN_Y_PLUS && u_t_mag > 1e-12 {
-                let c = u_tau * u_tau * face.area / u_t_mag;
-                [c * u_tang[0], c * u_tang[1], c * u_tang[2]]
-            } else {
-                [
-                    mu_eff * u_tang[0] / dist * face.area,
-                    mu_eff * u_tang[1] / dist * face.area,
-                    mu_eff * u_tang[2] / dist * face.area,
-                ]
-            }
-        } else {
-            [
-                mu_eff * u_tang[0] / dist * face.area,
-                mu_eff * u_tang[1] / dist * face.area,
-                mu_eff * u_tang[2] / dist * face.area,
-            ]
-        };
+        let tau = wall_traction(
+            face,
+            [u[own], v[own], w[own]],
+            mu_eff,
+            dist,
+            nu,
+            cfg.use_wall_function,
+        );
         for k in 0..3 {
             f_pressure[k] += p_force[k];
             f_viscous[k] += tau[k];
@@ -2488,7 +2524,6 @@ pub fn solve_unstructured_rans(
         .iter()
         .map(|f| face_velocity(f, &u, &v, &w, freestream))
         .collect();
-    let mut momentum_x = 0.0_f64;
     let mut flux_sum = 0.0_f64;
     let mut geometric_flux_sum = 0.0_f64;
     let mut surface_x = 0.0_f64;
@@ -2505,8 +2540,26 @@ pub fn solve_unstructured_rans(
         flux_sum += phi[fid];
         geometric_flux_sum += dot(face_velocity(f, &u, &v, &w, freestream), f.normal_area);
         surface_x += phi[fid] * uv[0] + (p[f.owner] - p_ref) * f.normal_area[0];
+        // The boundary also exchanges momentum by wall shear. Without this term
+        // a channel's drag goes into its own walls and the balance reports a
+        // number the body never sees (the block channel read cd 0.85 against
+        // 5.48 from the body faces).
+        if matches!(f.bc, Some(FluidBcKind::Wall)) && f.neighbor.is_none() {
+            let mu_eff = nu + turb.nu_t[f.owner];
+            let tau = wall_traction(
+                f,
+                [u[f.owner], v[f.owner], w[f.owner]],
+                mu_eff,
+                face_dist[fid],
+                nu,
+                cfg.use_wall_function,
+            );
+            // `tau` is the force the fluid exerts on the wall. The balance needs
+            // the traction the wall exerts on the fluid, which is its negative.
+            surface_x -= tau[0];
+        }
     }
-    momentum_x = surface_x;
+    let momentum_x = surface_x;
     if std::env::var("BLACKBIRD_RANS_DEBUG").is_ok() {
         let mut kinds: std::collections::BTreeMap<String, (f64, f64, f64, f64)> =
             std::collections::BTreeMap::new();
@@ -2521,7 +2574,30 @@ pub fn solve_unstructured_rans(
             e.1 += phi[fid] * uv[0];
             e.2 += (p[f.owner] - p_ref) * f.normal_area[0];
             e.3 += f.area;
-            let _ = &uv;
+        }
+        {
+            // Per-face budget on the outlet arc: where does the x-momentum per
+            // unit mass come from?
+            let mut rows: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+            for (fid, f) in mesh.faces.iter().enumerate() {
+                if f.neighbor.is_some() || !matches!(f.bc, Some(FluidBcKind::Outlet)) {
+                    continue;
+                }
+                let a = f.area;
+                let un = dot(face_vel[fid], f.normal_area) / a;
+                rows.push((f.center[1], phi[fid], face_vel[fid][0], un, a));
+            }
+            rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let mut acc_q = 0.0;
+            let mut acc_m = 0.0;
+            for (y, q, ux, un, a) in &rows {
+                acc_q += q;
+                acc_m += q * ux;
+                eprintln!(
+                    "  outlet y {y:+.3} area {a:.4} phi {q:+.4} u_x {ux:+.4} u.n {un:+.4}                      running ratio {:.4}",
+                    acc_m / acc_q
+                );
+            }
         }
         {
             let mut neg = 0;
@@ -2550,6 +2626,11 @@ pub fn solve_unstructured_rans(
         }
     }
     if std::env::var("BLACKBIRD_RANS_DEBUG").is_ok() {
+        eprintln!(
+            "residuals: velocity change {:.3e} (last), continuity {:.3e}",
+            residual_history.last().copied().unwrap_or(f64::NAN),
+            continuity_history.last().copied().unwrap_or(f64::NAN)
+        );
         eprintln!(
             "momentum balance: cd {cd:.6} world, cd {:.6} balance; boundary mass flux              {flux_sum:.3e} (flux) vs {geometric_flux_sum:.3e} (u.nA), p_ref {p_ref:.3e},              net {momentum_x:.3e}",
             -momentum_x / q_dyn
