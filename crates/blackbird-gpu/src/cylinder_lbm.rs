@@ -523,6 +523,13 @@ impl CylinderLbmStepper {
         let nz = self.nz;
         let n_cells = nx * ny * nz;
         let q_dyn = 0.5 * 1.0 * self.u_inlet * self.u_inlet * self.cyl_diameter * (nz as f64);
+        debug_assert!(
+            q_dyn > 0.0,
+            "the reference dynamic pressure is positive by construction: \
+             u_inlet = {}, diameter = {}, nz = {nz}",
+            self.u_inlet,
+            self.cyl_diameter
+        );
 
         match &mut self.backend {
             CylinderBackend::Gpu {
@@ -596,8 +603,14 @@ impl CylinderLbmStepper {
                 readback_buf.unmap();
 
                 CylinderStepData {
-                    cd: fx_sum / q_dyn.max(1e-12),
-                    cl: fy_sum / q_dyn.max(1e-12),
+                    // No floor on `q_dyn`: `u_inlet` is validated positive in
+                    // `new`, the diameter is `2r + 1 > 0` and `nz > 0`, so the
+                    // reference dynamic pressure is positive by construction --
+                    // both step paths (GPU and CPU fallback) state it here. The
+                    // old `.max(1e-12)` could never fire and would have reported a
+                    // plausible coefficient for a zero reference area.
+                    cd: fx_sum / q_dyn,
+                    cl: fy_sum / q_dyn,
                     total_mass,
                     ux,
                     uy,
@@ -782,8 +795,14 @@ impl CylinderLbmStepper {
                 }
 
                 CylinderStepData {
-                    cd: fx_sum / q_dyn.max(1e-12),
-                    cl: fy_sum / q_dyn.max(1e-12),
+                    // No floor on `q_dyn`: `u_inlet` is validated positive in
+                    // `new`, the diameter is `2r + 1 > 0` and `nz > 0`, so the
+                    // reference dynamic pressure is positive by construction --
+                    // both step paths (GPU and CPU fallback) state it here. The
+                    // old `.max(1e-12)` could never fire and would have reported a
+                    // plausible coefficient for a zero reference area.
+                    cd: fx_sum / q_dyn,
+                    cl: fy_sum / q_dyn,
                     total_mass,
                     ux: ux_out,
                     uy: uy_out,
