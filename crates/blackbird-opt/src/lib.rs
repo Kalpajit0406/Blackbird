@@ -41,6 +41,10 @@ pub enum OptError {
     NonFiniteObjective { index: usize, value: f64 },
     #[error("an evaluation returned no objectives")]
     NoObjectives,
+    #[error(
+        "population size must be >= 2 (one parent cannot breed), got {0}"
+    )]
+    BadPopulationSize(usize),
 }
 
 /// Deterministic LCG-seeded Latin Hypercube Sample in `[bounds[d].0, bounds[d].1]`.
@@ -226,7 +230,15 @@ where
             return Err(OptError::BadBounds { index, lo, hi });
         }
     }
-    let n = pop_size.max(8);
+    let n = pop_size;
+    // The population size is a resolution the caller chose. `pop_size.max(8)`
+    // silently solved an 8-individual problem for a request of 4, so the returned
+    // Pareto front described a search the caller did not ask for. Two is the only
+    // real lower bound (binary tournament needs a second individual); below that
+    // is refused by name.
+    if n < 2 {
+        return Err(OptError::BadPopulationSize(n));
+    }
     let dim = bounds.len();
     let mut expected_objectives: Option<usize> = None;
     let mut evaluate = |x: &[f64]| -> Result<Vec<f64>, OptError> {
@@ -512,6 +524,22 @@ mod tests {
             nsga2_minimize(&[(0.0, 1.0)], 8, 1, 0, |_| vec![f64::INFINITY]),
             Err(OptError::NonFiniteObjective { .. })
         ));
+        // The population size is a resolution, not a hint: a request of 4 used to
+        // be silently raised to 8 by `pop_size.max(8)`, and a request of 1 is
+        // refused rather than bred from itself. With 0 generations the evaluation
+        // count is exactly the initial population.
+        assert_eq!(
+            nsga2_minimize(&[(0.0, 1.0)], 1, 1, 0, |_| vec![0.0]).unwrap_err(),
+            OptError::BadPopulationSize(1)
+        );
+        let evals = std::cell::Cell::new(0usize);
+        let front = nsga2_minimize(&[(0.0, 1.0)], 4, 0, 0, |_| {
+            evals.set(evals.get() + 1);
+            vec![0.0]
+        })
+        .unwrap();
+        assert_eq!(evals.get(), 4, "a population of 4 must evaluate 4 designs");
+        assert_eq!(front.len(), 4, "all-equal objectives are one front");
     }
 
     #[test]
