@@ -7,14 +7,20 @@ use std::time::Instant;
 use faer::Mat;
 
 use crate::{
-    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, ParameterUpdate,
-    StepOutput,
+    BcChangeEvent, LiveError, LiveFieldSnapshot, LiveStepper, MonitorSample, NamedMonitor,
+    ParameterUpdate, StepOutput,
 };
+
+/// Upper bound on `a / W` for the Feddersen finite-width correction
+/// `Y = sqrt(sec(pi a / 2W))`. Past it the secant turns over and the factor
+/// blows up (and the LEFM small-scale-yielding assumption fails). The correction
+/// is evaluated at this bound and `step()` refuses to advance a crack beyond it,
+/// so the clamp is never a silent answer that looks physical.
+pub const MAX_HALF_WIDTH_RATIO: f64 = 0.92;
 
 /// Live slow-rate incremental Paris crack-growth stepper:
 /// `solve K_I(a) -> da = C * (Delta_K)^m * dN -> advance a -> re-solve`.
-pub struct ParisCrackStepper {
-    pub a_m: f64,
+pub struct ParisCrackStepper {    pub a_m: f64,
     pub half_width_m: f64,
     pub delta_sigma_pa: f64,
     pub paris_c: f64,
@@ -63,12 +69,21 @@ impl ParisCrackStepper {
     /// `sqrt(sec(pi * a / (2 W)))` otherwise.
     pub fn current_delta_k(&self) -> f64 {
         let y = if self.half_width_m.is_finite() {
-            let ratio = (self.a_m / self.half_width_m).clamp(0.0, 0.92);
+            let ratio = (self.a_m / self.half_width_m).clamp(0.0, MAX_HALF_WIDTH_RATIO);
             (1.0 / (std::f64::consts::FRAC_PI_2 * ratio).cos()).sqrt()
         } else {
             1.0
         };
         y * self.delta_sigma_pa * (std::f64::consts::PI * self.a_m).sqrt()
+    }
+
+    /// `a / W`, or 0 for an infinite-width plate.
+    pub fn half_width_ratio(&self) -> f64 {
+        if self.half_width_m.is_finite() {
+            self.a_m / self.half_width_m
+        } else {
+            0.0
+        }
     }
 }
 
@@ -90,6 +105,14 @@ impl LiveStepper for ParisCrackStepper {
 
     fn step(&mut self) -> Result<StepOutput, LiveError> {
         let t0 = Instant::now();
+        if self.half_width_ratio() > MAX_HALF_WIDTH_RATIO {
+            return Err(LiveError::Solver(format!(
+                "crack half-length a = {:.6e} m reaches a/W = {:.3} > {MAX_HALF_WIDTH_RATIO}: \
+                 the Feddersen finite-width K_I correction is out of range here",
+                self.a_m,
+                self.half_width_ratio()
+            )));
+        }
         let dk = self.current_delta_k();
         if !self.fractured {
             if dk >= self.k_ic_pa_sqrt_m {
@@ -127,11 +150,19 @@ impl LiveStepper for ParisCrackStepper {
                 sim_time_s: self.sim_time_s,
                 primary_metric: self.a_m,
                 secondary_metric: dk_after / 1.0e6,
-                residual_or_error: if self.fractured { 1.0 } else { 0.0 },
+                residual_or_error: 0.0,
                 mass_or_energy: self.total_cycles,
+                aux_metric: Some(NamedMonitor {
+                    name: "fractured_flag".to_string(),
+                    value: if self.fractured { 1.0 } else { 0.0 },
+                }),
                 wall_time_ms: wall_ms,
             },
-            field: LiveFieldSnapshot::PoiseuilleProfile(vec![self.a_m, dk_after / 1.0e6]),
+            field: LiveFieldSnapshot::ScalarTrace {
+                label: "crack half-length a (m) / delta_K (MPa*sqrt(m))".to_string(),
+                primary: self.a_m,
+                secondary: dk_after / 1.0e6,
+            },
         })
     }
 
@@ -227,11 +258,19 @@ impl LiveStepper for MinerFatigueStepper {
                 sim_time_s: self.sim_time_s,
                 primary_metric: self.damage,
                 secondary_metric: nf,
-                residual_or_error: if self.damage >= 1.0 { 1.0 } else { 0.0 },
+                residual_or_error: 0.0,
                 mass_or_energy: self.total_cycles,
+                aux_metric: Some(NamedMonitor {
+                    name: "failed_flag".to_string(),
+                    value: if self.damage >= 1.0 { 1.0 } else { 0.0 },
+                }),
                 wall_time_ms: wall_ms,
             },
-            field: LiveFieldSnapshot::PoiseuilleProfile(vec![self.damage, nf]),
+            field: LiveFieldSnapshot::ScalarTrace {
+                label: "Miner damage / cycles to failure".to_string(),
+                primary: self.damage,
+                secondary: nf,
+            },
         })
     }
 
