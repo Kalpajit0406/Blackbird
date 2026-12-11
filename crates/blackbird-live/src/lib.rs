@@ -4,6 +4,8 @@
 //! fixed-timestep accumulator, and live verification gates.
 
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,15 +30,29 @@ pub enum LiveError {
     Disconnected,
 }
 
+/// One solver-defined auxiliary monitor: a named number that is neither a
+/// residual nor an energy, such as the live Strouhal estimate or the current
+/// lift force. Named so a JSON consumer never reads it as an error.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NamedMonitor {
+    pub name: String,
+    pub value: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MonitorSample {
     pub step_index: usize,
     pub sim_time_s: f64,
     pub wall_time_ms: f64,
+    /// Solver residual or L2 error where one is tracked; `0.0` when the stepper
+    /// has no residual (a direct solve has none). Never a stand-in for another
+    /// quantity.
     pub residual_or_error: f64,
     pub primary_metric: f64,
     pub secondary_metric: f64,
     pub mass_or_energy: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_metric: Option<NamedMonitor>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -60,6 +76,13 @@ pub struct BcChangeEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum LiveFieldSnapshot {
     PoiseuilleProfile(Vec<f64>),
+    /// A scalar history, not a spatial field: crack length, Miner damage, and
+    /// the like. Labelled so it is never rendered or reported as a flow profile.
+    ScalarTrace {
+        label: String,
+        primary: f64,
+        secondary: f64,
+    },
     Flow2dSlice {
         nx: usize,
         ny: usize,
@@ -169,11 +192,19 @@ impl FixedDtAccumulator {
 }
 
 /// Owns the solver thread and bounded channels to the UI.
+///
+/// A stepper error is never swallowed: it is stored in `last_error` (readable
+/// from any thread) and ends the worker loop, so a diverged solver cannot keep
+/// "running" while emitting nothing. A rejected `ParameterUpdate` is recorded in
+/// `last_error` and the run continues, so one bad slider value does not kill a
+/// live session silently either.
 pub struct LiveHandle {
     cmd_tx: SyncSender<LiveCommand>,
     frame_rx: Receiver<LiveFrame>,
     monitor_rx: Receiver<MonitorSample>,
     join: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl LiveHandle {
@@ -182,15 +213,24 @@ impl LiveHandle {
         let (frame_tx, frame_rx) = sync_channel::<LiveFrame>(2);
         let (monitor_tx, monitor_rx) = sync_channel::<MonitorSample>(128);
         let (cmd_tx, cmd_rx) = sync_channel::<LiveCommand>(32);
+        let stop = Arc::new(AtomicBool::new(false));
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+        let worker_stop = Arc::clone(&stop);
+        let worker_error = Arc::clone(&last_error);
         let join = thread::spawn(move || {
             let mut running = start_running;
             let mut speed = 1.0_f64;
             let mut bc_log: Vec<BcChangeEvent> = Vec::new();
             let mut acc = FixedDtAccumulator::new(stepper.dt_s());
             let mut last_tick = Instant::now();
+            let record = |err: &Arc<Mutex<Option<String>>>, msg: String| {
+                if let Ok(mut slot) = err.lock() {
+                    *slot = Some(msg);
+                }
+            };
 
-            loop {
+            while !worker_stop.load(Ordering::Relaxed) {
                 let mut step_once = false;
                 loop {
                     let msg = if running || step_once {
@@ -216,9 +256,15 @@ impl LiveHandle {
                         }
                         Ok(LiveCommand::SetSpeed(s)) => speed = s.max(0.01),
                         Ok(LiveCommand::UpdateParam(upd)) => {
-                            if let Ok(events) = stepper.apply_parameter_update(&upd) {
-                                bc_log.extend(events);
-                                acc.invalidate_on_bc_change();
+                            match stepper.apply_parameter_update(&upd) {
+                                Ok(events) => {
+                                    bc_log.extend(events);
+                                    acc.invalidate_on_bc_change();
+                                }
+                                Err(e) => record(
+                                    &worker_error,
+                                    format!("{} rejected {upd:?}: {e}", stepper.name()),
+                                ),
                             }
                         }
                         Ok(LiveCommand::Shutdown) | Err(TryRecvError::Disconnected) => return,
@@ -237,17 +283,28 @@ impl LiveHandle {
                 }
 
                 for _ in 0..steps_to_run {
-                    if let Ok(out) = stepper.step() {
-                        let _ = monitor_tx.try_send(out.monitors);
-                        let frame = LiveFrame {
-                            step_index: out.step_index,
-                            sim_time_s: out.sim_time_s,
-                            wall_time_ms: out.wall_time_ms,
-                            fidelity_label: stepper.fidelity_label(),
-                            field: out.field,
-                            bc_log: bc_log.clone(),
-                        };
-                        let _ = frame_tx.try_send(frame);
+                    match stepper.step() {
+                        Ok(out) => {
+                            let _ = monitor_tx.try_send(out.monitors);
+                            let frame = LiveFrame {
+                                step_index: out.step_index,
+                                sim_time_s: out.sim_time_s,
+                                wall_time_ms: out.wall_time_ms,
+                                fidelity_label: stepper.fidelity_label(),
+                                field: out.field,
+                                bc_log: bc_log.clone(),
+                            };
+                            let _ = frame_tx.try_send(frame);
+                        }
+                        Err(e) => {
+                            // A failed step ends the run. Continuing would leave
+                            // the UI showing "running" while nothing advances.
+                            record(
+                                &worker_error,
+                                format!("{} step failed: {e}", stepper.name()),
+                            );
+                            return;
+                        }
                     }
                 }
 
@@ -262,7 +319,15 @@ impl LiveHandle {
             frame_rx,
             monitor_rx,
             join: Some(join),
+            stop,
+            last_error,
         }
+    }
+
+    /// The first error the worker recorded, if any (stepper failure or a
+    /// rejected parameter update). `None` while the run is healthy.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub fn send(&self, cmd: LiveCommand) -> Result<(), LiveError> {
@@ -292,9 +357,121 @@ impl LiveHandle {
 
 impl Drop for LiveHandle {
     fn drop(&mut self) {
+        // The stop flag is what guarantees the join returns. `try_send` can fail
+        // when the command ring is full, and then the thread would never see a
+        // Shutdown message and `join` would block forever.
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.try_send(LiveCommand::Shutdown);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ProbeStepper {
+        fail_step: bool,
+        steps: usize,
+    }
+
+    impl LiveStepper for ProbeStepper {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn fidelity_label(&self) -> String {
+            "test".to_string()
+        }
+        fn dt_s(&self) -> f64 {
+            0.01
+        }
+        fn step(&mut self) -> Result<StepOutput, LiveError> {
+            if self.fail_step {
+                return Err(LiveError::Solver("forced divergence".to_string()));
+            }
+            self.steps += 1;
+            Ok(StepOutput {
+                step_index: self.steps,
+                sim_time_s: self.steps as f64 * 0.01,
+                wall_time_ms: 0.0,
+                monitors: MonitorSample {
+                    step_index: self.steps,
+                    sim_time_s: 0.0,
+                    wall_time_ms: 0.0,
+                    residual_or_error: 0.0,
+                    primary_metric: 1.0,
+                    secondary_metric: 2.0,
+                    mass_or_energy: 0.0,
+                    aux_metric: None,
+                },
+                field: LiveFieldSnapshot::ScalarTrace {
+                    label: "probe".to_string(),
+                    primary: 1.0,
+                    secondary: 2.0,
+                },
+            })
+        }
+        fn apply_parameter_update(
+            &mut self,
+            upd: &ParameterUpdate,
+        ) -> Result<Vec<BcChangeEvent>, LiveError> {
+            match upd {
+                ParameterUpdate::Viscosity(v) => Err(LiveError::UnsupportedParameter(format!(
+                    "viscosity = {v}"
+                ))),
+                _ => Ok(Vec::new()),
+            }
+        }
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    /// A diverged stepper must surface its error and stop the worker. The old
+    /// code did `if let Ok(out) = stepper.step()`, so a failing solver spun
+    /// forever and the UI still said "running".
+    #[test]
+    fn a_failed_step_is_reported_and_ends_the_worker() {
+        let handle = LiveHandle::spawn(ProbeStepper { fail_step: true, steps: 0 }, true);
+        assert!(
+            wait_until(|| handle.last_error().is_some()),
+            "the stepper error was swallowed"
+        );
+        let msg = handle.last_error().unwrap();
+        assert!(msg.contains("forced divergence"), "error message: {msg}");
+        // Worker is gone: dropping joins without hanging, and no frames arrive.
+        assert!(handle.poll_latest_frame().is_none());
+        drop(handle);
+    }
+
+    /// A rejected parameter update is recorded, not silently dropped, and the
+    /// session keeps stepping.
+    #[test]
+    fn a_rejected_parameter_update_is_recorded_and_the_run_continues() {
+        let handle = LiveHandle::spawn(ProbeStepper { fail_step: false, steps: 0 }, false);
+        handle
+            .send(LiveCommand::UpdateParam(ParameterUpdate::Viscosity(1e-5)))
+            .unwrap();
+        assert!(
+            wait_until(|| handle.last_error().is_some()),
+            "the rejected update was swallowed"
+        );
+        assert!(handle.last_error().unwrap().contains("viscosity"));
+
+        handle.send(LiveCommand::StepOnce).unwrap();
+        assert!(
+            wait_until(|| !handle.poll_monitors().is_empty()),
+            "the session stopped after a rejected update"
+        );
+        drop(handle);
     }
 }
