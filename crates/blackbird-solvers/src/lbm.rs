@@ -76,7 +76,84 @@ pub struct LbmPoiseuilleStepper {
     next_vals: Vec<[f64; 19]>,
 }
 
+/// The solved lattice, cell by cell, for export and inspection.
+///
+/// Density and velocity are the moments of the current populations, so this is
+/// the field the solver holds and not a reconstruction. Pressure is the lattice
+/// equation of state `p = c_s^2 rho = rho / 3`, in lattice units.
+pub struct LatticeField {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub rho: Vec<f64>,
+    pub ux: Vec<f64>,
+    pub uy: Vec<f64>,
+    pub uz: Vec<f64>,
+    /// Fluid/solid mask: `true` where the cell is fluid.
+    pub fluid: Vec<bool>,
+}
+
+impl LatticeField {
+    /// Lattice pressure `rho / 3` at a cell.
+    pub fn pressure(&self, index: usize) -> f64 {
+        self.rho[index] / 3.0
+    }
+
+    /// Solid cells reported at the fluid's mean density, so a reader does not
+    /// see a wall as a vacuum.
+    pub fn fluid_mean_rho(&self) -> f64 {
+        let (sum, n) = self
+            .rho
+            .iter()
+            .zip(self.fluid.iter())
+            .filter(|(_, f)| **f)
+            .fold((0.0, 0usize), |(s, n), (v, _)| (s + v, n + 1));
+        if n == 0 { 0.0 } else { sum / n as f64 }
+    }
+}
+
 impl LbmPoiseuilleStepper {
+    /// Moments of the current populations: the field the solver holds.
+    pub fn field(&self) -> LatticeField {
+        let n_cells = self.nx * self.ny * self.nz;
+        let mut rho = vec![0.0_f64; n_cells];
+        let mut ux = vec![0.0_f64; n_cells];
+        let mut uy = vec![0.0_f64; n_cells];
+        let mut uz = vec![0.0_f64; n_cells];
+        let mut fluid = vec![false; n_cells];
+        for idx in 0..n_cells {
+            if self.flags[idx] != 0 {
+                continue;
+            }
+            fluid[idx] = true;
+            let mut r = 0.0_f64;
+            let mut j = [0.0_f64; 3];
+            for q in 0..19 {
+                let f = self.f_in[q * n_cells + idx];
+                r += f;
+                j[0] += f * CX[q] as f64;
+                j[1] += f * CY[q] as f64;
+                j[2] += f * CZ[q] as f64;
+            }
+            rho[idx] = r;
+            if r > MIN_LATTICE_RHO {
+                ux[idx] = j[0] / r;
+                uy[idx] = j[1] / r;
+                uz[idx] = j[2] / r;
+            }
+        }
+        LatticeField {
+            nx: self.nx,
+            ny: self.ny,
+            nz: self.nz,
+            rho,
+            ux,
+            uy,
+            uz,
+            fluid,
+        }
+    }
+
     pub fn new(nx: usize, ny: usize, nz: usize, omega: f64, body_fx: f64) -> Self {
         init_solver_rayon_pool();
         let n_cells = nx * ny * nz;
