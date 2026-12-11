@@ -931,6 +931,56 @@ pub fn avl_to_vlm_config(
     })
 }
 
+/// The parsed surface as lattice stations: leading-edge sweep and dihedral
+/// included, mirrored when the surface is duplicated.
+///
+/// `VlmWingConfig` carries one span, root chord and tip chord. That is enough
+/// for a straight tapered wing, and not enough for a file whose sections have
+/// different leading-edge `x` and `z`: solving such a file as a flat unswept
+/// sheet solves a different aircraft. This maps every section to the station the
+/// lattice needs, and mirrors the right half about `YDUPLICATE` so the lattice
+/// spans the whole wing.
+pub fn avl_to_vlm_stations(surface: &AvlSurface) -> Vec<crate::vlm::VlmStation> {
+    let mut right: Vec<crate::vlm::VlmStation> = Vec::new();
+    for section in &surface.sections {
+        let station = crate::vlm::VlmStation {
+            y_m: effective_abs_y(section, surface),
+            chord_m: section.chord_m,
+            x_le_m: section.x_le,
+            z_le_m: section.z_le,
+            ainc_deg: section.ainc_deg,
+        };
+        // Two sections at the same station (a duplicate line) are one station;
+        // keep the first, which is the order the file listed them in.
+        if right
+            .last()
+            .is_some_and(|prev| (prev.y_m - station.y_m).abs() < 1.0e-9)
+        {
+            continue;
+        }
+        right.push(station);
+    }
+    right.sort_by(|a, b| a.y_m.partial_cmp(&b.y_m).unwrap_or(std::cmp::Ordering::Equal));
+
+    let starts_at_root = right.first().is_some_and(|s| s.y_m.abs() < 1.0e-9);
+    if !surface.duplicated && starts_at_root {
+        return right;
+    }
+    // Mirror the right half onto the left. A station on the centreline is not
+    // duplicated, or the list would not be strictly increasing.
+    let mut left: Vec<crate::vlm::VlmStation> = right
+        .iter()
+        .rev()
+        .filter(|s| s.y_m.abs() >= 1.0e-9)
+        .map(|s| crate::vlm::VlmStation {
+            y_m: -s.y_m,
+            ..*s
+        })
+        .collect();
+    left.extend(right);
+    left
+}
+
 /// Emit an AVL file that re-parses to the same surface and body geometry.
 pub fn emit_avl(file: &AvlFile) -> String {
     let mut output = String::new();
@@ -1047,8 +1097,11 @@ pub fn avl_solve_json(
     // warnings in the same "warnings" array the CLI and MCP return.
     let mut warnings = file.warnings.clone();
     let cfg = avl_to_vlm_config(first, alpha_deg, mach, &mut warnings)?;
-    let vlm = crate::vlm::solve_vlm_wing(&cfg).map_err(|e| AvlError::InvalidMapping {
-        detail: format!("VLM solve failed for surface '{}': {e}", first.name),
+    let stations = avl_to_vlm_stations(first);
+    let vlm = crate::vlm::solve_vlm_wing_with_stations(&cfg, &stations, None).map_err(|e| {
+        AvlError::InvalidMapping {
+            detail: format!("VLM solve failed for surface '{}': {e}", first.name),
+        }
     })?;
     let unsolved: Vec<&str> = file
         .surfaces
@@ -1063,7 +1116,7 @@ pub fn avl_solve_json(
         "solved_surface": first.name,
         "unsolved_surfaces": unsolved,
         "vlm": vlm,
-        "notes": "Only the first lifting surface is solved; other surfaces are parsed and listed. The VLM is a flat-plate lattice: section airfoil shapes are recorded for provenance and do not affect the solve. Sweep/dihedral are recorded on each surface (max_sweep_m/max_dihedral_m) and solved unswept/flat.",
+        "notes": "Only the first lifting surface is solved; other surfaces are parsed and listed. The VLM is a flat-plate lattice: section airfoil shapes are recorded for provenance and do not affect the solve. Sweep and dihedral are applied per span station: each station's leading edge sits at the x/z the file gives it, and the collocation points move with the planform.",
     }))
 }
 
@@ -1405,6 +1458,9 @@ fn finalize_surface(
     let mut max_sweep_m = 0.0f64;
     let mut max_dihedral_m = 0.0f64;
     for pair in builder.surface.sections.windows(2) {
+        // Reported, not warned about: `avl_to_vlm_stations` now places each
+        // station's leading edge where the file puts it, so a swept or raised
+        // surface is solved as the geometry it is.
         let sweep = (pair[1].x_le - pair[0].x_le).abs();
         let dihedral = (pair[1].z_le - pair[0].z_le).abs();
         if sweep > max_sweep_m {
@@ -1416,23 +1472,6 @@ fn finalize_surface(
     }
     builder.surface.max_sweep_m = max_sweep_m;
     builder.surface.max_dihedral_m = max_dihedral_m;
-
-    if max_sweep_m > 1.0e-6 || max_dihedral_m > 1.0e-6 {
-        let mut parts: Vec<String> = Vec::new();
-        if max_sweep_m > 1.0e-6 {
-            parts.push(format!("sweep {:.6} m", max_sweep_m));
-        }
-        if max_dihedral_m > 1.0e-6 {
-            parts.push(format!("dihedral {:.6} m", max_dihedral_m));
-        }
-        warnings.push(format!(
-            "surface '{}' has {} which the straight tapered-wing VLM \
-             cannot represent - values are recorded, geometry is solved \
-             unswept/flat",
-            builder.surface.name,
-            parts.join(" / ")
-        ));
-    }
 
     if let Some(airfoil) = builder
         .first_airfoil
@@ -1700,11 +1739,24 @@ Fuselage
 ";
         let file = parse_avl(text).unwrap();
         assert!((file.surfaces[0].max_sweep_m - 0.5).abs() < 1.0e-12);
+        // Sweep is no longer a warning: `avl_to_vlm_stations` places each
+        // station's leading edge where the file puts it, so the lattice solves
+        // the swept planform. A "parsed but not solved" warning here would be a
+        // lie, and the section geometry below is the evidence.
         assert!(
-            file.warnings.iter().any(|warning| warning.contains("sweep")),
-            "{:?}",
+            !file
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("sweep")),
+            "sweep is solved now; it must not still warn: {:?}",
             file.warnings
         );
+        let stations = avl_to_vlm_stations(&file.surfaces[0]);
+        assert!(
+            stations.iter().any(|s| s.x_le_m.abs() > 0.1),
+            "the stations must carry the file's leading-edge sweep: {stations:?}"
+        );
+        // A body is still parsed and not solved, and still says so.
         assert!(
             file.warnings
                 .iter()
