@@ -403,7 +403,21 @@ fn check_rans_poiseuille() -> CaseVerificationResult {
                 es += (u[mesh.idx(0, j, 0)] - exact).powi(2);
                 rs += exact.powi(2);
             }
-            let err = (es / rs.max(1e-300)).sqrt();
+            // A zero reference norm is not a perfect score. The old
+            // `rs.max(1e-300)` turned it into one: a channel driven by a non-zero
+            // force that returned an all-zero velocity field would divide 0 by
+            // 1e-300 and be reported as an exact match to the parabola.
+            if rs <= 0.0 {
+                return fail(
+                    name,
+                    "profile_rel_l2_error",
+                    f64::INFINITY,
+                    tol,
+                    "the analytic reference has zero norm, so no comparison is possible"
+                        .to_string(),
+                );
+            }
+            let err = (es / rs).sqrt();
             CaseVerificationResult {
                 name: name.to_string(),
                 passed: err < tol && report.final_residual.is_finite(),
@@ -689,6 +703,10 @@ fn verify_lid_driven_cavity_re100() -> CaseVerificationResult {
     let mid_i = n / 2;
     let mut sq_err = 0.0_f64;
     for &(y_ref, u_ref) in &ghia_y_u {
+        // Samples are bracketed by interior nodes: the wall rows carry the no-slip
+        // boundary value exactly, so `y_ref = 0` is read at the first interior node
+        // `y = h`, a first-order offset of one cell in a profile whose error there
+        // is `O(u^2 / h)`.
         let j_f = y_ref / h;
         let j0 = (j_f.floor() as usize).clamp(1, n - 2);
         let j1 = (j0 + 1).min(n - 2);
