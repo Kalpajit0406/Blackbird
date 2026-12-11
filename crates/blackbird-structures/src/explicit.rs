@@ -107,6 +107,13 @@ pub struct TaylorImpactResult {
     pub initial_length_m: f64,
     pub final_length_m: f64,
     pub eroded_elements: usize,
+    /// Elements removed because they were crushed to zero length or inverted
+    /// (the current length went negative). Distinct from `eroded_elements`,
+    /// which counts plastic-strain erosion: a collapsed element is a step-size
+    /// event, and folding it into the plastic count would hide how the rod lost
+    /// material. `#[serde(default)]` keeps an older stored result parseable.
+    #[serde(default)]
+    pub collapsed_elements: usize,
     pub failure_model: String,
     pub results_hash: String,
 }
@@ -172,6 +179,7 @@ pub fn run_taylor_impact_1d(
     let mut eps_p = vec![0.0_f64; n_el];
     let mut active = vec![true; n_el];
     let mut eroded_elements = 0_usize;
+    let mut collapsed_elements = 0_usize;
     let steps = (duration_s / dt_courant).ceil() as usize;
 
     for _ in 0..steps {
@@ -180,7 +188,18 @@ pub fn run_taylor_impact_1d(
             if !active[e] {
                 continue;
             }
-            let len_cur = (x[e + 1] - x[e]).max(1e-4 * dx0);
+            // An element crushed to zero length or inverted has passed through
+            // itself: its "strain" is -1 or less, which no constitutive law can
+            // integrate. The old `(x[e+1] - x[e]).max(1e-4 * dx0)` replaced that
+            // with a small positive length, i.e. a plausible -99.99 % strain, and
+            // the element then survived one more step looking intact. Retire it
+            // and count it instead.
+            let len_cur = x[e + 1] - x[e];
+            if len_cur <= 0.0 {
+                active[e] = false;
+                collapsed_elements += 1;
+                continue;
+            }
             let eng_strain = (len_cur - dx0) / dx0;
             let s_trial = e_pa * (eng_strain - eps_p[e]);
             let stress = if s_trial.abs() <= sigma_y_pa + e_tan_pa * eps_p[e].abs() {
@@ -233,7 +252,18 @@ pub fn run_taylor_impact_1d(
         initial_length_m: length_m,
         final_length_m,
         eroded_elements,
-        failure_model: format!("equivalent_plastic_strain >= {erosion_strain}"),
+        collapsed_elements,
+        failure_model: format!(
+            "equivalent_plastic_strain >= {erosion_strain}{}",
+            if collapsed_elements == 0 {
+                String::new()
+            } else {
+                format!(
+                    "; {collapsed_elements} element(s) also retired on collapse (length <= 0), \
+                     which is a step-size event: reduce the Courant factor or the impact speed"
+                )
+            }
+        ),
         results_hash,
     })
 }
@@ -334,5 +364,48 @@ mod tests {
         assert!(res.eroded_elements <= 40, "eroded {}", res.eroded_elements);
         assert!(res.eroded_elements > 0, "expected some erosion");
         assert!(res.failure_model.contains("1e-4") || res.failure_model.contains("0.0001"));
+    }
+
+    /// A step long enough to crush an element through itself must be visible.
+    ///
+    /// `v0 = 40 km/s` is about 11x the elastic wave speed, so one Courant step
+    /// moves the free node further than a whole element length and element 0
+    /// inverts. The old `(x[e+1] - x[e]).max(1e-4 * dx0)` replaced that
+    /// inversion with a small positive length -- a plausible -99.99 % strain --
+    /// and the element survived another step looking intact.
+    #[test]
+    fn a_crushed_element_is_retired_and_counted_not_given_a_fake_length() {
+        let res = run_taylor_impact_1d(
+            0.0324, 0.0032, 8930.0, 117.0e9, 400.0e6, 0.0, 2.0, 40_000.0, 20, 1.0, 1.2e-5,
+        )
+        .unwrap();
+        assert!(
+            res.collapsed_elements > 0,
+            "an inverted element must be counted: {res:?}"
+        );
+        assert!(
+            res.failure_model.contains("collapse"),
+            "the failure model must name the collapse: {}",
+            res.failure_model
+        );
+        assert!(
+            res.final_length_m.is_finite() && res.final_length_m >= 0.0,
+            "final length {} must stay physical",
+            res.final_length_m
+        );
+
+        // With a realistic erosion strain the elements retire on plastic strain
+        // before they can invert, so the collapse counter stays at zero: the two
+        // removal paths are distinct and a collapse means the step was too long.
+        let eroding = run_taylor_impact_1d(
+            0.0324, 0.0032, 8930.0, 117.0e9, 400.0e6, 0.0, 0.05, 200.0, 40, 1.0, 1.2e-4,
+        )
+        .unwrap();
+        assert_eq!(
+            eroding.collapsed_elements, 0,
+            "{}",
+            eroding.failure_model
+        );
+        assert!(eroding.eroded_elements > 0, "{}", eroding.failure_model);
     }
 }
