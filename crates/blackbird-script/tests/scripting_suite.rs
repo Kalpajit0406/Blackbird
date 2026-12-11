@@ -56,6 +56,51 @@ fn module_surface_all_functions_work() {
 }
 
 #[test]
+fn a_scene_the_cli_would_refuse_is_not_reported_valid_to_a_script() {
+    // `scene::validate()` used to answer `"valid": true` for every scene: it
+    // hashed the scene and evaluated the atmosphere but never ran
+    // `blackbird_core::preflight`. A script could therefore set Reynolds to
+    // zero, be told the scene was valid, and submit a run that
+    // `blackbird scene validate` refuses with `bad_reynolds`. This checks the
+    // script sees the same blocker the CLI prints.
+    let src = r#"
+        pub fn main() {
+            let sc = scene::load("cases/naca0012_re1e6/case.blackbird.json");
+            let good = scene::validate();
+            scene::set("/operating_point/reynolds_number", 0.0);
+            let bad = scene::validate();
+            #{
+                good_valid: good.valid,
+                bad_valid: bad.valid,
+                good_blockers: good.preflight.blockers.len(),
+                bad_blockers: bad.preflight.blockers.len(),
+                first_code: bad.preflight.blockers[0].code,
+                first_message: bad.preflight.blockers[0].message,
+            }
+        }
+    "#;
+    check_script(src).expect("admission check should pass");
+    let out = run_script(src, None, &default_cfg()).expect("validate script should run");
+    let r = &out.return_value;
+    assert_eq!(r["good_valid"], true, "the shipped case must be valid");
+    assert_eq!(r["good_blockers"], 0);
+    assert_eq!(
+        r["bad_valid"], false,
+        "a zero Reynolds number is a blocker the CLI refuses, so validate must not say valid"
+    );
+    assert!(
+        r["bad_blockers"].as_u64().unwrap_or(0) >= 1,
+        "the blocker list must carry the reason: {r:?}"
+    );
+    assert_eq!(r["first_code"], "bad_reynolds");
+    let msg = r["first_message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("reynolds_number"),
+        "the blocker must name the field to fix: {msg}"
+    );
+}
+
+#[test]
 fn budget_infinite_loop_fails_and_host_stays_responsive() {
     let inf = r#"
         pub fn main() {
