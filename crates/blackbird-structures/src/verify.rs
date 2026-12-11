@@ -56,37 +56,86 @@ pub struct StructVerificationReport {
     pub cases: Vec<StructGateResult>,
 }
 
+/// Runs one gate, turning a panic into a reported failure.
+///
+/// The `verify_*` gates use `.unwrap()` on the shipped canonical inputs (a
+/// materials file, a linear solve) because those are known-good. If one of
+/// them is not — a damaged `materials/*.json`, a changed default — the harness
+/// must report *which* gate could not be measured, not abort the whole
+/// `blackbird verify` run with a panic. `measured_value` is `NaN` here and
+/// serializes as `null`: no number was taken, and inventing `0.0` would read
+/// like a measurement.
+fn gate_or_failure(label: &'static str, run: impl FnOnce() -> StructGateResult) -> StructGateResult {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(gate) => gate,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_string());
+            StructGateResult {
+                name: label.to_string(),
+                passed: false,
+                metric_name: "unavailable".to_string(),
+                measured_value: f64::NAN,
+                tolerance: f64::NAN,
+                details: format!(
+                    "the gate panicked instead of reporting a verdict: {msg}. No measurement was \
+                     taken. This is a harness fault, not a physics result: check the materials \
+                     directory, the canonical case inputs and the solver's input validation"
+                ),
+            }
+        }
+    }
+}
+
 /// Runs all enabled `blackbird-structures` verification gates.
 pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerificationReport {
+    let m = materials_dir;
     let cases = vec![
-        verify_ten_bar_truss(materials_dir),
-        verify_cantilever_beam(materials_dir),
-        verify_simply_supported_beam(materials_dir),
-        verify_plate_with_hole(materials_dir),
-        verify_lame_cylinder(materials_dir),
-        verify_solid_patch_test(materials_dir),
-        verify_cantilever_modal_modes(materials_dir),
-        verify_free_bar_thermal_expansion(materials_dir),
-        verify_constrained_bar_thermal_stress(materials_dir),
-        verify_steady_1d_conduction(materials_dir),
-        verify_euler_column_buckling(materials_dir),
-        verify_plate_buckling(materials_dir),
-        verify_fatigue_sn_life(materials_dir),
-        verify_fracture_center_crack_ki(materials_dir),
-        verify_large_deflection_cantilever(),
-        verify_elastic_perfectly_plastic_bar(),
-        verify_neo_hookean_uniaxial(),
-        verify_composite_0_90s_clt(materials_dir),
-        verify_sdof_harmonic_and_transmissibility(),
-        verify_cantilever_base_excitation(),
-        verify_sdof_random_psd_miles(),
-        verify_transient_free_decay(),
-        verify_sphere_drop_hertz(),
-        verify_taylor_impact_rod(),
-        verify_dem_wall_contact(),
-        verify_dpm_stokes_trajectory(),
-        verify_simp_mbb_topology(),
-        verify_cantilever_sizing_and_vtk(materials_dir),
+        gate_or_failure("ten_bar_truss", || verify_ten_bar_truss(m)),
+        gate_or_failure("cantilever_beam", || verify_cantilever_beam(m)),
+        gate_or_failure("simply_supported_beam", || verify_simply_supported_beam(m)),
+        gate_or_failure("plate_with_hole", || verify_plate_with_hole(m)),
+        gate_or_failure("lame_cylinder", || verify_lame_cylinder(m)),
+        gate_or_failure("solid_patch_test", || verify_solid_patch_test(m)),
+        gate_or_failure("cantilever_modal_modes", || verify_cantilever_modal_modes(m)),
+        gate_or_failure("free_bar_thermal_expansion", || {
+            verify_free_bar_thermal_expansion(m)
+        }),
+        gate_or_failure("constrained_bar_thermal_stress", || {
+            verify_constrained_bar_thermal_stress(m)
+        }),
+        gate_or_failure("steady_1d_conduction", || verify_steady_1d_conduction(m)),
+        gate_or_failure("euler_column_buckling", || verify_euler_column_buckling(m)),
+        gate_or_failure("plate_buckling", || verify_plate_buckling(m)),
+        gate_or_failure("fatigue_sn_life", || verify_fatigue_sn_life(m)),
+        gate_or_failure("fracture_center_crack_ki", || {
+            verify_fracture_center_crack_ki(m)
+        }),
+        gate_or_failure("large_deflection_cantilever", verify_large_deflection_cantilever),
+        gate_or_failure(
+            "elastic_perfectly_plastic_bar",
+            verify_elastic_perfectly_plastic_bar,
+        ),
+        gate_or_failure("neo_hookean_uniaxial", verify_neo_hookean_uniaxial),
+        gate_or_failure("composite_0_90s_clt", || verify_composite_0_90s_clt(m)),
+        gate_or_failure(
+            "sdof_harmonic_and_transmissibility",
+            verify_sdof_harmonic_and_transmissibility,
+        ),
+        gate_or_failure("cantilever_base_excitation", verify_cantilever_base_excitation),
+        gate_or_failure("sdof_random_psd_miles", verify_sdof_random_psd_miles),
+        gate_or_failure("transient_free_decay", verify_transient_free_decay),
+        gate_or_failure("sphere_drop_hertz", verify_sphere_drop_hertz),
+        gate_or_failure("taylor_impact_rod", verify_taylor_impact_rod),
+        gate_or_failure("dem_wall_contact", verify_dem_wall_contact),
+        gate_or_failure("dpm_stokes_trajectory", verify_dpm_stokes_trajectory),
+        gate_or_failure("simp_mbb_topology", verify_simp_mbb_topology),
+        gate_or_failure("cantilever_sizing_and_vtk", || {
+            verify_cantilever_sizing_and_vtk(m)
+        }),
     ];
     let all_passed = cases.iter().all(|c| c.passed);
     StructVerificationReport { all_passed, cases }
