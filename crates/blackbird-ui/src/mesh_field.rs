@@ -691,13 +691,18 @@ fn push_ground_receiver(
             h
         };
         let hy0 = if iy > 0 { nodes[idx - nx][2] } else { h };
+        // `dx` spans **two** cells: `hx` and `hx0` are the neighbours either
+        // side, so the gradient divides by `2*step` and not by `step`. Writing
+        // it as `2 * extent/(n-1)` in the denominator is the same arithmetic
+        // and says which one it is.
         let dx = (hx - hx0).max(-1.0e6) as f32;
         let dy = (hy - hy0).max(-1.0e6) as f32;
-        let step_x = (2.0 * terrain.extent_m / (nx.max(2) - 1) as f64) as f32;
-        let step_y = (2.0 * terrain.extent_m / (terrain.ny.max(2) - 1) as f64) as f32;
+        let step_x = (terrain.extent_m / (nx.max(2) - 1) as f64) as f32;
+        let step_y = (terrain.extent_m / (terrain.ny.max(2) - 1) as f64) as f32;
         // dP/dx = (step_x, dhx, 0), dP/dy = (0, dhy, step_y); cross gives the
         // upward normal.
-        let n = Vec3::new(-dx / step_x, 1.0, -dy / step_y).normalize_or(Vec3::Y);
+        let n = Vec3::new(-dx / (2.0 * step_x), 1.0, -dy / (2.0 * step_y))
+            .normalize_or(Vec3::Y);
         mesh_vertices.push(MeshVertex {
             pos: [x as f32, h as f32, z as f32],
             normal: [n.x, n.y, n.z],
@@ -2630,6 +2635,50 @@ mod tests {
     /// ground. The shader needs it because a body and its ground cannot share a
     /// texel density — a 6 m wing over a 240 m terrain differ by 40x — and a
     /// single scene-wide frequency makes one of them wrong.
+    /// A terrain normal must be the height field's own gradient.
+    ///
+    /// The normal is built from a *central* difference over two cells, so the
+    /// divide is by `2*step`. Dividing by one step would shade every hillside at
+    /// twice its true slope; multiplying instead (as an earlier "fix" here did)
+    /// at half. Pinning the arithmetic to a measured ramp is the only way either
+    /// mistake stays out.
+    #[test]
+    fn terrain_normals_are_the_height_gradient() {
+        // A one-sided ramp: 20 m of rise over a 100 m field, so `dh/dx = 0.2`
+        // along x and zero along z, exactly.
+        let nx = 11usize;
+        let mut heights = Vec::with_capacity(nx * 3);
+        for _iy in 0..3 {
+            for ix in 0..nx {
+                heights.push(20.0 * ix as f64 / (nx - 1) as f64);
+            }
+        }
+        let terrain = blackbird_core::ground::Terrain::from_grid(100.0, heights, nx, 3)
+            .expect("a ramp is a valid grid");
+        let (verts, _) = terrain_surface(&terrain);
+        assert_eq!(verts.len(), nx * 3);
+        // Interior nodes carry the true normal; the two edge nodes clamp one
+        // neighbour and are excluded from the comparison.
+        let want = glam::Vec3::new(-0.2, 1.0, 0.0).normalize();
+        for ix in 1..nx - 1 {
+            for iy in 0..3 {
+                let n = glam::Vec3::from_array(verts[iy * nx + ix].normal);
+                let err = (n - want).length();
+                assert!(
+                    err < 1e-5,
+                    "node ({ix},{iy}) normal {n:?} is not the gradient normal {want:?}"
+                );
+            }
+        }
+        // And the tangent of the slope must read 0.2, not 0.1.
+        let n = glam::Vec3::from_array(verts[nx / 2].normal);
+        let tangent = (n.x / n.y).abs();
+        assert!(
+            (tangent - 0.2).abs() < 1e-5,
+            "the shaded slope is {tangent}, half of it is 0.1"
+        );
+    }
+
     #[test]
     fn the_ground_is_classed_as_environment_and_reports_its_own_span() {
         use blackbird_core::scene::CaseScene;
