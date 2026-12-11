@@ -65,6 +65,16 @@ pub struct TwoWayFsiStepper {
     pub alpha_dot: f64,
     pub sim_time_s: f64,
     pub step_index: usize,
+    /// Optional 3-component wind field (Job C). When set, each step samples
+    /// its fluctuation at `wind_height_m`: the along-wind part modulates the
+    /// effective inflow speed, the vertical part adds a gust angle to the
+    /// effective AoA. The lateral part does not enter this 2-DOF model.
+    /// `None` reproduces the exact pre-wind behaviour.
+    wind: Option<blackbird_core::WindField>,
+    /// Height at which the wind field is sampled [m].
+    pub wind_height_m: f64,
+    /// Wind fluctuation applied on the last step, [u, v, w] in m/s.
+    pub last_wind_fluctuation_mps: [f64; 3],
 }
 
 impl TwoWayFsiStepper {
@@ -77,7 +87,45 @@ impl TwoWayFsiStepper {
             alpha_dot: 0.0,
             sim_time_s: 0.0,
             step_index: 0,
+            wind: None,
+            wind_height_m: 10.0,
+            last_wind_fluctuation_mps: [0.0; 3],
         }
+    }
+
+    /// Attach a 3-component wind field. The deterministic seed in `cfg`
+    /// reproduces the same gust sequence for the same step size.
+    pub fn set_wind_field(&mut self, cfg: blackbird_core::WindConfig) {
+        self.wind = Some(blackbird_core::WindField::new(cfg));
+        self.last_wind_fluctuation_mps = [0.0; 3];
+    }
+
+    /// Detach the wind field; the section then flies in still air at `u_inf`.
+    pub fn clear_wind_field(&mut self) {
+        self.wind = None;
+        self.last_wind_fluctuation_mps = [0.0; 3];
+    }
+
+    /// Sample height for the wind field [m] (clamped above the roughness).
+    pub fn set_wind_height_m(&mut self, z_m: f64) {
+        if z_m.is_finite() {
+            self.wind_height_m = z_m.max(0.1);
+        }
+    }
+
+    /// Advance the wind field one step and return its fluctuation [u, v, w]
+    /// in m/s (mean profile removed). Zero when no field is attached.
+    fn advance_wind(&mut self, dt: f64) -> [f64; 3] {
+        let fluct = match self.wind.as_mut() {
+            Some(wf) => {
+                let s = wf.sample(self.wind_height_m, dt);
+                let mean = wf.config().mean_speed_at(self.wind_height_m);
+                [s[0] - mean, s[1], s[2]]
+            }
+            None => [0.0; 3],
+        };
+        self.last_wind_fluctuation_mps = fluct;
+        fluct
     }
 
     /// Computes aerodynamic divergence dynamic pressure `q_div = K_alpha / (e * S * 2*pi)`
@@ -109,7 +157,10 @@ impl LiveStepper for TwoWayFsiStepper {
     fn step(&mut self) -> Result<StepOutput, LiveError> {
         let t0 = Instant::now();
         let dt = self.cfg.dt_s;
-        let u = self.cfg.u_inf_m_s.max(0.1);
+        // Wind fluctuation (Job C): along-wind part modulates the inflow
+        // speed, vertical part adds a gust angle w/U to the effective AoA.
+        let wind_fluct = self.advance_wind(dt);
+        let u = (self.cfg.u_inf_m_s + wind_fluct[0]).max(0.1);
         let q_dyn = 0.5 * self.cfg.rho_kg_m3 * u * u;
         let s_ref = self.cfg.chord_m * self.cfg.span_m;
 
@@ -119,8 +170,9 @@ impl LiveStepper for TwoWayFsiStepper {
         let m22 = self.cfg.inertia_kg_m2;
         let det_m = (m11 * m22 - m12 * m12).max(1e-6);
 
-        // Aero forces with plunge-induced effective AoA + pitch-rate aerodynamic damping
-        let alpha_eff = self.alpha_rad + (self.h_dot / u) + 0.25 * self.cfg.chord_m * self.alpha_dot / u;
+        // Aero forces with plunge-induced effective AoA + pitch-rate aerodynamic damping.
+        // The wind vertical gust adds w/U to the effective angle (Job C).
+        let alpha_eff = self.alpha_rad + (self.h_dot / u) + wind_fluct[2] / u + 0.25 * self.cfg.chord_m * self.alpha_dot / u;
         let cl = 2.0 * std::f64::consts::PI * alpha_eff;
         let lift = q_dyn * s_ref * cl;
         // The 0.1 coefficient is the quasi-steady thin-airfoil pitch-damping moment:
@@ -303,5 +355,30 @@ mod tests {
             max_disp > cfg.chord_m * (alpha0 * 0.99).sin(),
             "max_disp={max_disp} must include the pitch contribution"
         );
+    }
+
+    #[test]
+    fn wind_field_drives_fsi_and_is_deterministic() {
+        let cfg = AeroelasticConfig::default();
+        let trace = |with_wind: bool| -> Vec<f64> {
+            let mut st = TwoWayFsiStepper::new(cfg.clone(), 0.01);
+            if with_wind {
+                st.set_wind_field(blackbird_core::WindConfig {
+                    mean_speed_m_s: 25.0,
+                    turbulence_intensity: 0.2,
+                    seed: 9,
+                    ..Default::default()
+                });
+            }
+            (0..300).map(|_| st.step().unwrap().monitors.primary_metric).collect()
+        };
+        let windy = trace(true);
+        let windy_again = trace(true);
+        let still = trace(false);
+        assert_eq!(windy, windy_again, "same seed must reproduce the FSI trace");
+        assert_ne!(windy, still, "wind must change the FSI trace");
+        let spread = windy.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+            - windy.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(spread > 1e-6, "windy alpha spread {spread}");
     }
 }
