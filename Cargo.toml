@@ -32,6 +32,10 @@ faer = "0.24.4"
 glam = "0.34.3"
 nalgebra = "0.35.0"
 ndarray = "0.17.2"
+# WGSL front end, pinned to the same version `wgpu` links so the shader a
+# test validates is the shader the renderer parses. Dev-only (`blackbird-ui`
+# dev-dependencies); the renderer itself never calls it.
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 rune = { version = "=0.14.2", features = ["fmt"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
