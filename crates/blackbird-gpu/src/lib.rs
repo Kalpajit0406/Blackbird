@@ -47,8 +47,17 @@ pub enum GpuError {
     NoAdapter,
     #[error("wgpu device request failed: {0}")]
     DeviceRequest(String),
+    #[error("invalid `{field}`: {message}")]
+    BadInput {
+        /// Name of the offending field, so the caller knows what to change.
+        field: &'static str,
+        /// What is wrong and how to fix it.
+        message: String,
+    },
     #[error(transparent)]
     Governor(#[from] GovernorError),
+    #[error(transparent)]
+    Mesh(#[from] crate::job4_mesh::MeshError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
