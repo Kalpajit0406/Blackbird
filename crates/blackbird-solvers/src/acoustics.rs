@@ -20,13 +20,30 @@ pub enum AcousticsError {
     BadSoundSpeed(f64),
     #[error("Helmholtz eigensolve failed: {0}")]
     EigenFailed(String),
+    #[error(
+        "observer distance must be positive and finite: the compact dipole divides by it, \
+         and an observer at the source has no far field"
+    )]
+    BadObserverDistance(f64),
+    #[error("the force history must be non-empty and dt must be positive and finite, got {0} s")]
+    BadHistory(f64),
+    #[error("the force history carries a non-finite sample at index {0}")]
+    NonFiniteForce(usize),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FwhResult {
     pub observer_distance_m: f64,
     pub p_rms_pa: f64,
+    /// Overall sound pressure level, `20 log10(p_rms / 20 uPa)`.
+    ///
+    /// This used to be `0.0` whenever `p_rms <= 1e-12`, i.e. a history with no
+    /// loading noise was reported as *0 dB SPL* — the threshold of hearing,
+    /// 20 uPa. A history with no loading noise now reports the double-precision
+    /// floor of the formula (about -6.6e3 dB) and `has_loading_noise = false`.
     pub oaspl_db: f64,
+    /// False when the history produced no pressure fluctuation at all.
+    pub has_loading_noise: bool,
     pub pressure_history_pa: Vec<f64>,
 }
 
@@ -38,10 +55,25 @@ pub fn solve_fwh_compact_dipole(
     dt_s: f64,
     observer_pos_m: [f64; 3],
     c_sound_m_s: f64,
-) -> FwhResult {
+) -> Result<FwhResult, AcousticsError> {
+    // Every one of these was taken on trust. A zero observer distance was
+    // floored to 1 mm (so "at the source" returned a finite level), a zero
+    // `dt` divided the force difference by zero, and an empty history returned
+    // a clean-looking 0 dB.
+    if !dt_s.is_finite() || dt_s <= 0.0 || force_history_n.is_empty() {
+        return Err(AcousticsError::BadHistory(dt_s));
+    }
+    if !c_sound_m_s.is_finite() || c_sound_m_s <= 0.0 {
+        return Err(AcousticsError::BadSoundSpeed(c_sound_m_s));
+    }
+    if let Some(i) = force_history_n.iter().position(|v| !v.is_finite()) {
+        return Err(AcousticsError::NonFiniteForce(i));
+    }
     let r = (observer_pos_m[0].powi(2) + observer_pos_m[1].powi(2) + observer_pos_m[2].powi(2))
-        .sqrt()
-        .max(1e-3);
+        .sqrt();
+    if !r.is_finite() || r <= 0.0 {
+        return Err(AcousticsError::BadObserverDistance(r));
+    }
     let cos_theta = observer_pos_m[2] / r;
     let coeff = cos_theta / (4.0 * std::f64::consts::PI * c_sound_m_s * r);
 
@@ -62,18 +94,19 @@ pub fn solve_fwh_compact_dipole(
     let mean_sq = p_hist.iter().map(|p| p * p).sum::<f64>() / (p_hist.len().max(1) as f64);
     let p_rms_pa = mean_sq.sqrt();
     let p_ref = 20.0e-6_f64;
-    let oaspl_db = if p_rms_pa > 1e-12 {
-        20.0 * (p_rms_pa / p_ref).log10()
-    } else {
-        0.0
-    };
+    let has_loading_noise = p_rms_pa > 0.0 && p_rms_pa.is_finite();
+    // No special case for a quiet history: log10 reports the real (very
+    // negative) level, and `has_loading_noise` says there was no signal. The
+    // old `0.0` branch claimed the threshold of hearing for silence.
+    let oaspl_db = 20.0 * (p_rms_pa.max(f64::MIN_POSITIVE) / p_ref).log10();
 
-    FwhResult {
+    Ok(FwhResult {
         observer_distance_m: r,
         p_rms_pa,
         oaspl_db,
+        has_loading_noise,
         pressure_history_pa: p_hist,
-    }
+    })
 }
 
 /// Computes natural acoustic frequencies `f_n` (Hz) of a 1D closed-closed duct of length `L`
@@ -168,8 +201,58 @@ mod tests {
         let f_hist: Vec<f64> = (0..200)
             .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * dt).sin())
             .collect();
-        let fwh = solve_fwh_compact_dipole(&f_hist, dt, [0.0, 0.0, 10.0], 343.0);
+    let fwh = solve_fwh_compact_dipole(&f_hist, dt, [0.0, 0.0, 10.0], 343.0)
+            .expect("valid history");
         assert!(fwh.oaspl_db > 50.0 && fwh.oaspl_db < 130.0);
+    }
+
+    #[test]
+    fn an_observer_at_the_source_is_refused_not_floored() {
+        // The old code used `r.max(1e-3)`: asking for the pressure *at* the
+        // source returned the level of an observer 1 mm away.
+        let hist: Vec<f64> = (0..16).map(|i| i as f64).collect();
+        let err = solve_fwh_compact_dipole(&hist, 1e-3, [0.0, 0.0, 0.0], 343.0)
+            .expect_err("an observer at the source has no far field");
+        assert!(err.to_string().contains("observer distance"), "{err}");
+
+        // A zero step divides the force difference by zero; an empty history
+        // has no level at all.
+        let err = solve_fwh_compact_dipole(&hist, 0.0, [0.0, 0.0, 10.0], 343.0)
+            .expect_err("a zero step must be refused");
+        assert!(err.to_string().contains("dt"), "{err}");
+        let err = solve_fwh_compact_dipole(&[], 1e-3, [0.0, 0.0, 10.0], 343.0)
+            .expect_err("an empty history must be refused");
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        let mut bad = hist.clone();
+        bad[3] = f64::NAN;
+        let err = solve_fwh_compact_dipole(&bad, 1e-3, [0.0, 0.0, 10.0], 343.0)
+            .expect_err("a NaN sample must be refused");
+        assert!(err.to_string().contains("index 3"), "{err}");
+    }
+
+    #[test]
+    fn a_silent_history_is_not_reported_as_zero_db() {
+        // A constant force has dF/dt = 0 everywhere: no loading noise. The old
+        // code returned `oaspl_db = 0.0`, i.e. the threshold of hearing.
+        let steady = vec![5.0_f64; 32];
+        let fwh = solve_fwh_compact_dipole(&steady, 1e-3, [0.0, 0.0, 10.0], 343.0)
+            .expect("a constant history is legal");
+        assert!(!fwh.has_loading_noise);
+        assert_eq!(fwh.p_rms_pa, 0.0);
+        assert!(
+            fwh.oaspl_db < -1000.0,
+            "silence must not read as 0 dB, got {} dB",
+            fwh.oaspl_db
+        );
+
+        // An oscillating history is flagged and lands in a physical band.
+        let hist: Vec<f64> = (0..200)
+            .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
+            .collect();
+        let loud = solve_fwh_compact_dipole(&hist, 1e-3, [0.0, 0.0, 10.0], 343.0)
+            .expect("valid history");
+        assert!(loud.has_loading_noise);
+        assert!(loud.oaspl_db > 50.0 && loud.oaspl_db < 130.0, "{}", loud.oaspl_db);
     }
 
     #[test]
@@ -181,13 +264,13 @@ mod tests {
                 .map(|i| amp * (2.0 * std::f64::consts::PI * 100.0 * (i as f64) * dt).sin())
                 .collect()
         };
-        let a = solve_fwh_compact_dipole(&make(1.0), dt, [0.0, 0.0, 5.0], 343.0);
-        let b = solve_fwh_compact_dipole(&make(2.0), dt, [0.0, 0.0, 5.0], 343.0);
+        let a = solve_fwh_compact_dipole(&make(1.0), dt, [0.0, 0.0, 5.0], 343.0).expect("a");
+        let b = solve_fwh_compact_dipole(&make(2.0), dt, [0.0, 0.0, 5.0], 343.0).expect("b");
         let delta_db = b.oaspl_db - a.oaspl_db;
         assert!((delta_db - 6.0206).abs() < 0.01, "delta={delta_db} dB");
 
         // ... and with the inverse distance: doubling the range drops it by the same amount.
-        let far = solve_fwh_compact_dipole(&make(1.0), dt, [0.0, 0.0, 10.0], 343.0);
+        let far = solve_fwh_compact_dipole(&make(1.0), dt, [0.0, 0.0, 10.0], 343.0).expect("far");
         let d2 = a.oaspl_db - far.oaspl_db;
         assert!((d2 - 6.0206).abs() < 0.01, "range delta={d2} dB");
     }
