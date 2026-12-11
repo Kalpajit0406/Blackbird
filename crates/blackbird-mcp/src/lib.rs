@@ -613,7 +613,8 @@ impl McpServer {
                         )
                     }
                 };
-                let fwh = solve_fwh_compact_dipole(&f_hist, dt_s, [0.0, 0.0, 10.0], c_s);
+                let fwh = solve_fwh_compact_dipole(&f_hist, dt_s, [0.0, 0.0, 10.0], c_s)
+                    .map_err(|e| e.to_string())?;
                 let modes = solve_helmholtz_duct_modes_hz(duct_l, c_s, 40)
                     .map_err(|e| e.to_string())?;
                 Ok(json!({ "content": [{ "type": "text", "text": json!({
@@ -737,7 +738,10 @@ impl McpServer {
                     &mut parts,
                     &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: gap }],
                 );
-                let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, angle.clamp(1.0, 179.0), 0.4);
+                // MCP argument contract: a value of the wrong size is an
+                // error naming the key, never a quiet clamp to 179 deg.
+                let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, angle, 0.4)
+                    .map_err(|e| e.to_string())?;
                 let svg = project_orthographic_svg(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.5, 0.2]], &[[0, 1, 2]], "AssemblyDrawing");
                 Ok(json!({ "content": [{ "type": "text", "text": json!({
                     "interference_pairs": overlaps,
