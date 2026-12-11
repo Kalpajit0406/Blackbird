@@ -87,6 +87,16 @@ pub struct RansResult {
     /// Wall station where the near-wall velocity recovers to positive behind
     /// the body (mean reattachment point).
     pub reattachment_x: Option<f64>,
+    /// Cell-visits whose `k`, `omega` or `nu_t` had to be bounded by the
+    /// turbulence model's numerical guards, summed over every outer iteration.
+    ///
+    /// Zero means the closure was never the thing that produced the answer; a
+    /// large count means the reported coefficients rest on a bound, and the
+    /// bounds are named constants in this module. It is a diagnostic, not a
+    /// failure: a `k-omega` transport sweep legitimately overshoots
+    /// transiently.
+    #[serde(default)]
+    pub turbulence_bound_cells: usize,
     pub iterations_used: usize,
     pub residual_history: Vec<f64>,
 }
@@ -628,6 +638,78 @@ const ALPHA_P: f64 = 0.3;
 const ALPHA_T: f64 = 0.6;
 const RESIDUAL_TARGET: f64 = 1e-5;
 
+// ---- Menter SST closure coefficients (Menter 1994, Part 1, Table 1) ---------
+//
+// Written as names so the blending lines read as the published model instead of
+// as bare numbers. Each pair is blended by `F1`: the `_1` set is the near-wall
+// (k-omega) branch, the `_2` set the outer (k-epsilon) branch.
+const SST_BETA_1: f64 = 0.075;
+const SST_BETA_2: f64 = 0.0828;
+const SST_SIGMA_K_1: f64 = 0.85;
+const SST_SIGMA_K_2: f64 = 1.0;
+const SST_SIGMA_W_1: f64 = 0.5;
+const SST_SIGMA_W_2: f64 = 0.856;
+
+/// Closure coefficient of the omega production term,
+/// `gamma = beta1/beta* - sigma_w1 kappa^2 / sqrt(beta*)` = 0.5532.
+///
+/// The source used the literal `0.55`, a truncation of this expression that
+/// under-weighted omega production by 0.6%. Small, but it is a *different
+/// model* from the one the file documents, and a reader checking the paper
+/// would not find 0.55 in it. Evaluated from the coefficients above so the two
+/// can never drift.
+fn sst_gamma() -> f64 {
+    SST_BETA_1 / BETA_STAR - SST_SIGMA_W_1 * KAPPA * KAPPA / BETA_STAR.sqrt()
+}
+
+// ---- Turbulence-model bounds ------------------------------------------------
+//
+// These are *numerical guards*, not physics: `k`, `omega` and the wall distance
+// divide one another, so a transport sweep that produced an exact zero would
+// produce a NaN on the next line. Each bounds a denominator, not the answer.
+// The two bands that can move a reported coefficient are `TKE_BAND_U_REF_SQ`
+// and `OMEGA_BAND_OUT_1_S`; `advance_turbulence` counts how many cells needed
+// them and `RansResult::turbulence_bound_cells` reports the count, so a run
+// whose answer is clamp-driven is visible instead of silent.
+const TKE_GUARD_M2_S2: f64 = 1e-12;
+const OMEGA_GUARD_1_S: f64 = 1e-6;
+/// Guard on the `k / omega` quotient in the omega production term.
+const OMEGA_KD_GUARD: f64 = 1e-8;
+/// Guard on the cross-diffusion denominator (Menter's `CD_kw`).
+const CD_KW_GUARD: f64 = 1e-10;
+
+/// Freestream turbulence intensity. `k_in = (I * u_ref)^2`, so `I = 1%` is
+/// exactly the `1e-4 * u_ref^2` that was written inline.
+const FREESTREAM_TURBULENCE_INTENSITY: f64 = 0.01;
+/// Freestream eddy-viscosity ratio `mu_t/mu` used to turn `k` into `omega`:
+/// `omega = k / (ratio * nu)`.
+const FREESTREAM_EDDY_VISCOSITY_RATIO: f64 = 10.0;
+/// Spalart-Allmaras freestream `nu_tilde / nu`.
+const SA_FREESTREAM_NU_TILDE_RATIO: f64 = 3.0;
+
+/// Wall `omega` from `6 nu / (beta* (dy/2)^2)`. The band only keeps the value
+/// finite on a mesh so fine or so coarse that the formula leaves double range
+/// on one side; it is not a wall-function calibration.
+const OMEGA_WALL_BAND_1_S: (f64, f64) = (1e-3, 1e6);
+
+/// SST production limiter, `P_k <= 10 beta* k omega` (Menter 2003, eq. 18).
+const SST_PRODUCTION_LIMITER: f64 = 10.0;
+/// `tanh` argument at which the blend is exactly one to double precision, so
+/// the cap only saves work and cannot change a coefficient.
+const SST_F2_SATURATION: f64 = 100.0;
+const SST_F1_SATURATION: f64 = 50.0;
+
+/// Post-sweep band on `k`, in units of `u_ref^2`: `(0, 1e3]`. The upper end is
+/// a real ceiling (a hundred times the freestream dynamic head) and a cell that
+/// needs it is counted, not silenced.
+const TKE_BAND_U_REF_SQ: (f64, f64) = (1e-12, 1e3);
+/// Post-sweep band on `omega` in 1/s, `[1e-3, 1e7]`.
+const OMEGA_BAND_OUT_1_S: (f64, f64) = (1e-3, 1e7);
+
+/// Eddy-viscosity cap `nu_t <= K nu + u_ref * h`, the "what the grid can
+/// resolve" bound documented in AGENTS.md section 6. The molecular factor is 1e3.
+const NU_T_CAP_MOLECULAR_FACTOR: f64 = 1e3;
+
 /// Solves the blunt-body channel ([`RansMesh::backward_facing_step`]) on an
 /// `nx x ny x nz` grid.
 ///
@@ -723,6 +805,7 @@ fn solve_rans_core(
     let mut momentum_res = f64::INFINITY;
     let mut continuity_res = f64::INFINITY;
     let mut used = 0usize;
+    let mut turbulence_bound_cells = 0usize;
 
     let mut ap = vec![0.0f64; n];
     let mut bu = vec![0.0f64; n];
@@ -978,7 +1061,7 @@ fn solve_rans_core(
         continuity_res = imbalance / ref_flux;
 
         // ---- 7. Turbulence transport ----
-        advance_turbulence(
+        turbulence_bound_cells += advance_turbulence(
             cfg,
             mesh,
             &faces,
@@ -1078,6 +1161,7 @@ fn solve_rans_core(
         final_residual: momentum_res.max(continuity_res),
         continuity_residual: continuity_res,
         reattachment_x,
+        turbulence_bound_cells,
         iterations_used: used,
         residual_history: history,
     };
@@ -1223,17 +1307,22 @@ fn advance_turbulence(
     nu_tilde: &mut [f64],
     tke: &mut [f64],
     omega: &mut [f64],
-) {
+) -> usize {
     let n = mesh.n();
     let mut diff = vec![0.0f64; n];
     let mut sp = vec![0.0f64; n];
     let mut sc = vec![0.0f64; n];
-    let omega_wall = (6.0 * nu / (BETA_STAR * (0.5 * mesh.dy).powi(2))).clamp(1e-3, 1e6);
-    // Freestream turbulence: 1% intensity and an eddy viscosity of order the
-    // molecular value. `nu_tilde` carries viscosity units, never velocity.
-    let k_in = 1e-4 * u_ref * u_ref;
-    let omega_in = (k_in / (10.0 * nu).max(1e-12)).clamp(1e-3, 1e6);
-    let nu_tilde_in = 3.0 * nu;
+    // Cells that needed a bound this call. Reported, never silently applied.
+    let mut bounded = 0usize;
+    let (om_wall_lo, om_wall_hi) = OMEGA_WALL_BAND_1_S;
+    let omega_wall = (6.0 * nu / (BETA_STAR * (0.5 * mesh.dy).powi(2)))
+        .clamp(om_wall_lo, om_wall_hi);
+    // Freestream turbulence: the stated intensity and an eddy-viscosity ratio
+    // of order one. `nu_tilde` carries viscosity units, never velocity.
+    let k_in = FREESTREAM_TURBULENCE_INTENSITY * FREESTREAM_TURBULENCE_INTENSITY * u_ref * u_ref;
+    let omega_in = (k_in / (FREESTREAM_EDDY_VISCOSITY_RATIO * nu))
+        .clamp(om_wall_lo, om_wall_hi);
+    let nu_tilde_in = SA_FREESTREAM_NU_TILDE_RATIO * nu;
 
     match cfg.model {
         RansModel::SpalartAllmaras => {
@@ -1297,11 +1386,11 @@ fn advance_turbulence(
                 let (i, j, k) = cell_of(mesh, idx);
                 let (strain, _) = strain_vorticity(u, v, w, mesh, i, j, k);
                 let d = mesh.cells[idx].wall_dist;
-                let kk = tke[idx].max(1e-12);
-                let om = omega[idx].max(1e-6);
+                let kk = tke[idx].max(TKE_GUARD_M2_S2);
+                let om = omega[idx].max(OMEGA_GUARD_1_S);
                 let arg2 = (2.0 * kk.sqrt() / (BETA_STAR * om * d))
                     .max(500.0 * nu / (d * d * om));
-                let f2 = (arg2 * arg2).min(100.0).tanh();
+                let f2 = (arg2 * arg2).min(SST_F2_SATURATION).tanh();
                 nu_t[idx] = (A1 * kk / (A1 * om).max(strain * f2)).max(0.0);
             }
 
@@ -1312,11 +1401,12 @@ fn advance_turbulence(
                 }
                 let (i, j, k) = cell_of(mesh, idx);
                 let (strain, _) = strain_vorticity(u, v, w, mesh, i, j, k);
-                let om = omega[idx].max(1e-6);
-                let kk = tke[idx].max(1e-12);
+                let om = omega[idx].max(OMEGA_GUARD_1_S);
+                let kk = tke[idx].max(TKE_GUARD_M2_S2);
                 let f1 = blend_f1(mesh, tke, omega, nu, i, j, k);
-                let sigma_k = f1 * 0.85 + (1.0 - f1) * 1.0;
-                let pk = (nu_t[idx] * strain * strain).min(10.0 * BETA_STAR * kk * om);
+                let sigma_k = f1 * SST_SIGMA_K_1 + (1.0 - f1) * SST_SIGMA_K_2;
+                let pk = (nu_t[idx] * strain * strain)
+                    .min(SST_PRODUCTION_LIMITER * BETA_STAR * kk * om);
                 sc[idx] = pk;
                 sp[idx] = BETA_STAR * om;
                 diff[idx] = nu + sigma_k * nu_t[idx];
@@ -1342,20 +1432,26 @@ fn advance_turbulence(
                 }
                 let (i, j, k) = cell_of(mesh, idx);
                 let (strain, _) = strain_vorticity(u, v, w, mesh, i, j, k);
-                let kk = tke[idx].max(1e-12);
-                let om = omega[idx].max(1e-6);
+                let kk = tke[idx].max(TKE_GUARD_M2_S2);
+                let om = omega[idx].max(OMEGA_GUARD_1_S);
                 let f1 = blend_f1(mesh, tke, omega, nu, i, j, k);
-                let beta = f1 * 0.075 + (1.0 - f1) * 0.0828;
-                let sigma_w = f1 * 0.5 + (1.0 - f1) * 0.856;
-                let pk = (nu_t[idx] * strain * strain).min(10.0 * BETA_STAR * kk * om);
+                let beta = f1 * SST_BETA_1 + (1.0 - f1) * SST_BETA_2;
+                let sigma_w = f1 * SST_SIGMA_W_1 + (1.0 - f1) * SST_SIGMA_W_2;
+                let pk = (nu_t[idx] * strain * strain)
+                    .min(SST_PRODUCTION_LIMITER * BETA_STAR * kk * om);
 
                 let gk = grad(tke, mesh, i, j, k);
                 let go = grad(omega, mesh, i, j, k);
                 let dot = gk[0] * go[0] + gk[1] * go[1] + gk[2] * go[2];
-                let cross = 2.0 * (1.0 - f1) * 0.856 / om * dot;
+                let cross = 2.0 * (1.0 - f1) * SST_SIGMA_W_2 / om * dot;
 
-                sc[idx] = 0.55 * pk / kk.max(1e-8) + cross.max(0.0);
-                sp[idx] = beta * om + (0.856 * 0.0);
+                sc[idx] = sst_gamma() * pk / kk.max(OMEGA_KD_GUARD) + cross.max(0.0);
+                // `beta * omega` is the linearised destruction coefficient. The
+                // line used to read `beta * om + (0.856 * 0.0)`: a second
+                // `sigma_w2` written into a term that does not use it, where the
+                // multiply-by-zero fed it nothing. A reader could not tell
+                // whether a term had been dropped.
+                sp[idx] = beta * om;
                 diff[idx] = nu + sigma_w * nu_t[idx];
             }
             solve_transport(
@@ -1372,24 +1468,38 @@ fn advance_turbulence(
                 sweeps,
             );
 
+            let (k_lo, k_hi) = TKE_BAND_U_REF_SQ;
+            let k_hi = k_hi * u_ref * u_ref;
+            let (om_lo, om_hi) = OMEGA_BAND_OUT_1_S;
             for idx in 0..n {
-                if !mesh.solid[idx] {
-                    tke[idx] = tke[idx].clamp(1e-12, 1e3 * u_ref * u_ref);
-                    omega[idx] = omega[idx].clamp(1e-3, 1e7);
+                if mesh.solid[idx] {
+                    continue;
+                }
+                if !(k_lo..=k_hi).contains(&tke[idx]) {
+                    bounded += 1;
+                    tke[idx] = tke[idx].clamp(k_lo, k_hi);
+                }
+                if !(om_lo..=om_hi).contains(&omega[idx]) {
+                    bounded += 1;
+                    omega[idx] = omega[idx].clamp(om_lo, om_hi);
                 }
             }
         }
     }
 
     // Bound the eddy viscosity by what the grid can resolve.
-    let cap = 1e3 * nu + u_ref * mesh.height;
+    let cap = NU_T_CAP_MOLECULAR_FACTOR * nu + u_ref * mesh.height;
     for (idx, nt) in nu_t.iter_mut().enumerate() {
-        *nt = if mesh.solid[idx] {
-            0.0
+        if mesh.solid[idx] {
+            *nt = 0.0;
         } else {
-            nt.clamp(0.0, cap)
-        };
+            if *nt > cap {
+                bounded += 1;
+            }
+            *nt = nt.clamp(0.0, cap);
+        }
     }
+    bounded
 }
 
 fn blend_f1(
@@ -1403,16 +1513,16 @@ fn blend_f1(
 ) -> f64 {
     let idx = mesh.idx(i, j, k);
     let d = mesh.cells[idx].wall_dist;
-    let kk = tke[idx].max(1e-12);
-    let om = omega[idx].max(1e-6);
+    let kk = tke[idx].max(TKE_GUARD_M2_S2);
+    let om = omega[idx].max(OMEGA_GUARD_1_S);
     let gk = grad(tke, mesh, i, j, k);
     let go = grad(omega, mesh, i, j, k);
     let dot = gk[0] * go[0] + gk[1] * go[1] + gk[2] * go[2];
-    let cd_kw = (2.0 * 0.856 / om * dot).max(1e-10);
+    let cd_kw = (2.0 * SST_SIGMA_W_2 / om * dot).max(CD_KW_GUARD);
     let arg1 = (2.0 * kk.sqrt() / (BETA_STAR * om * d))
         .max(500.0 * nu / (d * d * om))
-        .min(4.0 * 0.856 * kk / (cd_kw * d * d));
-    (arg1 * arg1 * arg1 * arg1).min(50.0).tanh()
+        .min(4.0 * SST_SIGMA_W_2 * kk / (cd_kw * d * d));
+    (arg1 * arg1 * arg1 * arg1).min(SST_F1_SATURATION).tanh()
 }
 
 
@@ -1454,6 +1564,74 @@ mod tests {
             rel < 0.02,
             "channel L2 relative error {rel:.4} vs Poiseuille parabola (residual {:.2e})",
             report.final_residual
+        );
+    }
+
+    /// The omega production coefficient was the literal `0.55`, a truncation
+    /// of `beta1/beta* - sigma_w1 kappa^2 / sqrt(beta*)`. The difference is
+    /// small but it is a different model from the one the module documents, and
+    /// a reader checking Menter (1994) would not find 0.55 in it.
+    #[test]
+    fn the_sst_closure_coefficients_are_the_published_ones() {
+        let gamma = sst_gamma();
+        let closed_form =
+            SST_BETA_1 / BETA_STAR - SST_SIGMA_W_1 * KAPPA * KAPPA / BETA_STAR.sqrt();
+        assert!(
+            (gamma - closed_form).abs() < 1e-15,
+            "gamma must be the closed form, got {gamma}"
+        );
+        assert!(
+            (gamma - 0.553_167).abs() < 1e-5,
+            "gamma should be 0.553167 for the Menter coefficients, got {gamma}"
+        );
+        // The old literal was 0.55: this test states that the change is real.
+        assert!(
+            (gamma - 0.55).abs() > 1e-3,
+            "the published gamma must differ from the truncated literal"
+        );
+        // Both blend sets are the published pairs, and `F1` interpolates them.
+        assert!(SST_SIGMA_K_1 < SST_SIGMA_K_2 && SST_SIGMA_W_1 < SST_SIGMA_W_2);
+        assert!(SST_BETA_1 < SST_BETA_2);
+    }
+
+    /// The turbulence guards bound a denominator, and the shipped gates must not
+    /// need them: if a gate's answer rests on a clamp, the gate is measuring the
+    /// clamp. `turbulence_bound_cells` is the count, so it can be asserted.
+    #[test]
+    fn the_turbulence_guards_are_idle_on_a_converged_channel() {
+        let re = 50.0;
+        let u_max_target = 0.05;
+        let nu = u_max_target / re;
+        let force = 8.0 * nu * u_max_target;
+        let mesh = RansMesh::periodic_channel(4, 24, force);
+        let cfg = RansConfig {
+            model: RansModel::KOmegaSst,
+            reynolds: re,
+            freestream_u: u_max_target,
+            iterations: 400,
+        };
+        let (report, u, _p) = solve_rans_field(&mesh, &cfg).expect("SST channel solve");
+        assert!(
+            report.final_residual.is_finite(),
+            "residual must be finite: {}",
+            report.final_residual
+        );
+        // A laminar Re=50 channel carries no production, so the eddy viscosity
+        // must stay at the freestream level and no cell may need a bound.
+        assert!(
+            report.turbulence_bound_cells == 0,
+            "the guards must be idle on the shipped Re=50 channel, but {} cell-visits \
+             needed one",
+            report.turbulence_bound_cells
+        );
+        assert!(
+            u.iter().all(|x| x.is_finite()),
+            "the SST channel velocity must stay finite"
+        );
+        assert!(
+            report.max_eddy_viscosity_ratio < 100.0,
+            "a laminar channel must not grow eddy viscosity, got {}",
+            report.max_eddy_viscosity_ratio
         );
     }
 
