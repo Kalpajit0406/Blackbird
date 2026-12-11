@@ -19,7 +19,27 @@ pub struct NeuralFoilPrediction {
     /// this section* and the note says which number moved.
     #[serde(default)]
     pub geometry_clamp_note: Option<String>,
+    /// Set when the operating point (Reynolds number or Mach) fell outside the
+    /// band the coefficients were fitted over. The prediction uses the value it
+    /// was given -- it is not silently evaluated at a band edge -- but the note
+    /// says the second opinion is an extrapolation.
+    #[serde(default)]
+    pub validity_note: Option<String>,
 }
+
+/// Reynolds band the surrogate's empirical coefficients were fitted over.
+///
+/// Outside this band the analytic terms still evaluate, but the comparison is
+/// an extrapolation and [`NeuralFoilPrediction::validity_note`] says so. This
+/// replaces two silent floors -- `reynolds.max(5e4)` in the lift-slope term and
+/// `reynolds.max(1e4)` in the flat-plate friction -- which answered a low-Re
+/// question with a high-Re number instead of naming the extrapolation.
+pub const SURROGATE_REYNOLDS_BAND: (f64, f64) = (5.0e4, 1.0e7);
+
+/// Mach band the surrogate's Prandtl-Glauert factor was fitted over. Above this
+/// the compressibility correction is not the surrogate's; `panel_2d` carries the
+/// real compressible handling.
+pub const SURROGATE_MACH_MAX: f64 = 0.7;
 
 /// Calibrated analytic surrogate (thin-airfoil lift slope + Hoerner/Squire-Young
 /// drag bucket). Not trained MLP weights.
@@ -51,11 +71,13 @@ impl NeuralFoilSurrogate {
     ) -> NeuralFoilPrediction {
         let (max_t, max_camber, geometry_clamp_note) = estimate_thickness_and_camber(airfoil);
         let alpha_rad = alpha_deg.to_radians();
-        let beta = (1.0 - mach.clamp(0.0, 0.7).powi(2)).sqrt();
+        let beta = (1.0 - mach.clamp(0.0, SURROGATE_MACH_MAX).powi(2)).sqrt();
 
-        // Thin-airfoil + viscous slope calibrated surrogate layer
+        // Thin-airfoil + viscous slope calibrated surrogate layer. The Reynolds
+        // number is used as given: a low-Re case used to be evaluated at the
+        // 5e4 band edge and reported as if it were a 5e4 prediction.
         let a0 = -2.0 * max_camber; // approximate zero-lift AoA [rad]
-        let cl_slope = 2.0 * std::f64::consts::PI * (1.0 - 0.12 * (1e6 / reynolds.max(5e4)).powf(0.15));
+        let cl_slope = 2.0 * std::f64::consts::PI * (1.0 - 0.12 * (1e6 / reynolds).powf(0.15));
         let cl_raw = cl_slope * (alpha_rad - a0) / beta;
         let cl = if alpha_deg.abs() <= 12.0 {
             cl_raw
@@ -63,8 +85,9 @@ impl NeuralFoilSurrogate {
             cl_raw * (1.0 - 0.04 * (alpha_deg.abs() - 12.0))
         };
 
-        // Hoerner/Squire-Young calibrated drag bucket
-        let cf_plate = 0.074 / reynolds.max(1e4).powf(0.2);
+        // Hoerner/Squire-Young calibrated drag bucket, also at the real Reynolds
+        // number (the flat-plate friction used to be floored at 1e4).
+        let cf_plate = 0.074 / reynolds.powf(0.2);
         let form_factor = 1.0 + 2.0 * max_t + 60.0 * max_t.powi(4);
         let cl_opt = 10.0 * max_camber;
         let cd = 2.0 * cf_plate * form_factor + 0.0045 * (cl - cl_opt).powi(2);
@@ -79,6 +102,37 @@ impl NeuralFoilSurrogate {
 
         let d_cl = (panel_cl - cl).abs();
         let d_cd_rel = (panel_cd - cd).abs() / cd.max(1e-4);
+
+        // The operating point is a second band the coefficients were fitted
+        // over. Outside it the prediction is an extrapolation, which is a fact
+        // about the comparison the caller has to see.
+        let mut notes: Vec<String> = Vec::new();
+        if !reynolds.is_finite() || reynolds <= 0.0 {
+            notes.push(format!(
+                "Reynolds number {reynolds} is not a positive number; the surrogate's viscous \
+                 terms were evaluated at it and are not a prediction"
+            ));
+        } else if !(SURROGATE_REYNOLDS_BAND.0..=SURROGATE_REYNOLDS_BAND.1).contains(&reynolds) {
+            notes.push(format!(
+                "Reynolds {reynolds:.3e} is outside the surrogate's fitted band \
+                 {:.1e}..{:.1e}; this second opinion is an extrapolation",
+                SURROGATE_REYNOLDS_BAND.0, SURROGATE_REYNOLDS_BAND.1
+            ));
+        }
+        if !mach.is_finite() || mach < 0.0 {
+            notes.push(format!("Mach {mach} is not a physical subsonic value"));
+        } else if mach > SURROGATE_MACH_MAX {
+            notes.push(format!(
+                "Mach {mach:.3} is above the surrogate's {SURROGATE_MACH_MAX:.2} band; the \
+                 Prandtl-Glauert factor is held at the band edge and panel_2d carries the \
+                 real compressible correction"
+            ));
+        }
+        let validity_note = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        };
         let disagreement_warning = if d_cl > self.cl_tolerance || d_cd_rel > self.cd_rel_tolerance {
             Some(format!(
                 "Panel2D vs surrogate disagreement: |dCl|={d_cl:.4} (tol {:.2}), rel_dCd={:.1}% (tol {:.0}%)",
@@ -97,6 +151,7 @@ impl NeuralFoilSurrogate {
             confidence,
             disagreement_warning,
             geometry_clamp_note,
+            validity_note,
         }
     }
 }
@@ -135,4 +190,69 @@ fn estimate_thickness_and_camber(airfoil: &Airfoil) -> (f64, f64, Option<String>
         None
     };
     (t, camber, note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn foil() -> Airfoil {
+        Airfoil::naca4("2412", 65).expect("NACA 2412")
+    }
+
+    /// The surrogate used to floor the Reynolds number at 5e4 in its lift-slope
+    /// term and 1e4 in its flat-plate friction, so a low-Re case was answered
+    /// with a high-Re number and nothing said the input had been moved.
+    #[test]
+    fn the_reynolds_number_reaches_the_coefficients_and_out_of_band_says_so() {
+        let f = foil();
+        let s = NeuralFoilSurrogate::default();
+
+        let in_band = s.predict_and_cross_check(&f, 4.0, 1.0e6, 0.0, 0.5, 0.008);
+        assert!(
+            in_band.validity_note.is_none(),
+            "Re = 1e6 is inside the fitted band: {:?}",
+            in_band.validity_note
+        );
+
+        // Two Reynolds numbers inside the band must give two different drag
+        // numbers: a floor would pin them to the same value.
+        let low = s.predict_and_cross_check(&f, 4.0, 6.0e4, 0.0, 0.5, 0.008);
+        let high = s.predict_and_cross_check(&f, 4.0, 1.0e7, 0.0, 0.5, 0.008);
+        assert!(
+            low.cd > high.cd * 1.2,
+            "skin friction must fall with Reynolds: cd(6e4)={} cd(1e7)={}",
+            low.cd,
+            high.cd
+        );
+
+        // Below the band the number is still computed, but the note calls it an
+        // extrapolation instead of silently evaluating at 5e4.
+        let below = s.predict_and_cross_check(&f, 4.0, 1.0e4, 0.0, 0.5, 0.008);
+        let note = below.validity_note.as_deref().unwrap_or("");
+        assert!(note.contains("outside"), "note: {note}");
+        assert!(note.contains("1.000e4"), "note: {note}");
+        assert!(
+            below.cd > low.cd,
+            "a smaller Reynolds must give more friction, not the band-edge value"
+        );
+
+        // Above the Mach band the Prandtl-Glauert factor is held, and the note
+        // names panel_2d as the real compressible answer.
+        let fast = s.predict_and_cross_check(&f, 2.0, 1.0e6, 0.85, 0.5, 0.008);
+        let note = fast.validity_note.as_deref().unwrap_or("");
+        assert!(note.contains("Mach"), "note: {note}");
+        assert!(note.contains("panel_2d"), "note: {note}");
+
+        // A non-physical Reynolds number is reported, not divided through.
+        let bad = s.predict_and_cross_check(&f, 4.0, 0.0, 0.0, 0.5, 0.008);
+        assert!(
+            bad.validity_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("not a positive number"),
+            "note: {:?}",
+            bad.validity_note
+        );
+    }
 }
