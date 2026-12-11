@@ -225,6 +225,20 @@ enum Commands {
         #[arg(long)]
         params: Option<PathBuf>,
     },
+    /// Run one starter scenario end to end (Job H): vehicle + terrain +
+    /// wind + ground contact + suspension/gear + the relevant solver.
+    /// Writes model.glb, per-part STLs, mass_report.json, a time-series
+    /// CSV/JSON, and a text summary into the output directory.
+    /// Names: drone-gust, airplane-taxi, quarter-car-bump, motor-esc
+    Scenario {
+        /// Scenario name (see above)
+        name: String,
+        /// Output directory
+        out_dir: PathBuf,
+        /// Deterministic seed (default 0)
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
     /// Run unsteady pitch + Dryden gust + Leishman-Beddoes dynamic-stall simulation
     Unsteady {
         #[arg(long, default_value_t = 0.10)]
@@ -292,16 +306,17 @@ enum CfdCommands {
         #[arg(long)]
         vtk_out: Option<PathBuf>,
     },
-    /// Run 3D GPU external-flow D3Q19 LBM with Bouzidi walls and Smagorinsky LES
+    /// Run 3D external-flow D3Q19 LBM with Bouzidi walls and Smagorinsky LES
     LbmExternal {
+        /// Closed mesh file (STL/PLY/OBJ/3MF). Units are never guessed.
         #[arg(long)]
         stl: Option<PathBuf>,
-        #[arg(long, default_value_t = 32)]
-        nx: usize,
+        #[arg(long, default_value = "m")]
+        units: String,
+        /// Cells across the body's longest extent; the lattice spacing and the
+        /// domain size follow from it, so cells stay cubic.
         #[arg(long, default_value_t = 20)]
-        ny: usize,
-        #[arg(long, default_value_t = 20)]
-        nz: usize,
+        res: usize,
         #[arg(long, default_value_t = 1000.0)]
         re: f64,
         #[arg(long, default_value_t = 30)]
@@ -793,7 +808,7 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
         let vy = run.final_vel[1];
         let units = blackbird_gpu::job4_units::LbmUnits::from_physical_case(
             0.001, 4.0, ut.abs(), 0.01, 1000.0,
-        );
+        )?;
         report["settling_sphere"] = serde_json::json!({
             "ut_stokes_lbm": ut,
             "vy_measured_lbm": vy,
@@ -825,7 +840,7 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
         let response = coup.ux_at_cell_end - ctrl.ux_at_cell_end;
         let units = blackbird_gpu::job4_units::LbmUnits::from_physical_case(
             0.002, 3.0, 1.0, 0.05, 1000.0,
-        );
+        )?;
         report["gpu_two_way_coupling"] = serde_json::json!({
             "adapter": coup.adapter_name,
             "coupled": true,
@@ -836,7 +851,9 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
             "particle_vel_final": coup.particle_vel_final,
             "particle_impulse_final": coup.particle_impulse_final,
             "fluid_impulse_injected": coup.fluid_impulse_injected,
-            "momentum_residual": coup.momentum_residual,
+            "fluid_momentum_change_lbm": coup.fluid_momentum_change_lbm,
+            "block_impulse_accounting_residual": coup.block_impulse_accounting_residual,
+            "momentum_note": "block_impulse_accounting_residual compares two host-side bookkeeping sums (it can only catch a slip); the fluid momentum change is measured from the field and also reflects the driving body force and the inlet/outlet fluxes",
             "max_speed_coupled": coup.max_speed,
             "max_speed_control": ctrl.max_speed,
             "finite_coupled": coup.finite,
@@ -993,9 +1010,20 @@ fn lbm_job8_report() -> Result<serde_json::Value> {
         let mid_hash = mid.state_hash();
         // Simulate a file round trip through JSON-free bytes: copy state.
         let mut restored = mid.clone();
-        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(24, false, blackbird_gpu::LbmCollision::Srt), &restored)?;
+        let (r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(24, false, blackbird_gpu::LbmCollision::Srt), &restored)?;
         restored = after.clone();
-        report["split37_odd"] = serde_json::json!({ "mid_hash": format!("{:016x}", mid_hash) });
+        report["split37_odd"] = serde_json::json!({
+            "mid_hash": format!("{:016x}", mid_hash),
+            "restore_elapsed_ms": r2.elapsed_ms,
+            "restore_mlups": r2.mlups,
+        });
+        if !(r2.elapsed_ms > 0.0 && r2.mlups > 0.0) {
+            anyhow::bail!(
+                "restored run reported elapsed_ms={} mlups={}; a continued run must be timed",
+                r2.elapsed_ms,
+                r2.mlups
+            );
+        }
         cmp("split37_odd_total", &cont, &restored, &mut report);
         report["split37_odd_scheme"] = serde_json::json!({ "use_f16": cont.use_f16 });
     }
@@ -1030,12 +1058,12 @@ fn lbm_job7_report() -> Result<serde_json::Value> {
 
     // Case G1: sphere mesh voxelized on GPU and CPU; flags must match.
     {
-        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28);
+        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28)?;
         let (nx, ny, nz) = (80usize, 64usize, 64usize);
         let dmin = [0.0, 0.0, 0.0];
         let dmax = [1.2, 1.0, 1.0];
         let t_cpu = std::time::Instant::now();
-        let cpu = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz);
+        let cpu = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz)?;
         let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
         let gpu = voxelize_mesh_gpu(&pos, &tris, dmin, dmax, nx, ny, nz)?;
         let flag_mismatch = cpu
@@ -1067,11 +1095,11 @@ fn lbm_job7_report() -> Result<serde_json::Value> {
     // occupancy (field 1 inside solid, 0 outside; iso 0.5). Volume and
     // area vs the analytic sphere. Positions use cell centres.
     {
-        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28);
+        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28)?;
         let (nx, ny, nz) = (80usize, 64usize, 64usize);
         let dmin = [0.0, 0.0, 0.0];
         let dmax = [1.2, 1.0, 1.0];
-        let grid = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz);
+        let grid = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz)?;
         let spacing = [grid.dx, grid.dx, grid.dx];
         // Occupancy field on cell centres, extended one cell each side
         // so the surface loop closes inside the node grid.
@@ -1132,8 +1160,8 @@ fn lbm_job7_report() -> Result<serde_json::Value> {
 fn lbm_job4_report() -> Result<serde_json::Value> {
     use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
     use blackbird_gpu::job4_moving::{
-        CYLINDER_CD_RE25000, run_rotating_sphere_case, run_translated_block_core_case,
-        sphere_drag_reference, sphere_units,
+        CYLINDER_CD_RE25000, RotatingSphereSpec, run_rotating_sphere_case,
+        run_translated_block_core_case, sphere_drag_reference, sphere_units,
     };
     let mut report = serde_json::json!({});
 
@@ -1143,12 +1171,19 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
         let (nx, ny, nz) = (80usize, 64usize, 64usize);
         let center = [0.35, 0.5, 0.5];
         let r = 0.08;
-        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 20, 28);
-        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz);
-        let d_cells = 2.0 * r / (1.2 / (nx as f64));
-        let area = std::f64::consts::PI * d_cells * d_cells / 4.0;
+        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 20, 28)?;
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz)?;
+        // Reference length and area measured from the voxelised body. Deriving
+        // them from `2r / (1.2 / nx)` would use `nx` spacings where the
+        // voxelizer places `nx - 1` and would overstate the area.
+        let d_cells = grid.projected_height_cells();
+        let area = grid.frontal_area_cells();
+        anyhow::ensure!(
+            d_cells > 0.0 && area > 0.0,
+            "the {nx}x{ny}x{nz} grid did not resolve the sphere (d={d_cells}, area={area})"
+        );
         let res = solve_external_lbm_3d(&grid, 0.05, 100.0, d_cells, area, 2500)?;
-        let units = sphere_units(0.1, d_cells, 0.05, 5.0, 1.225);
+        let units = sphere_units(0.1, d_cells, 0.05, 5.0, 1.225)?;
         report["sphere_re100"] = serde_json::json!({
             "cd_measured": res.cd,
             "cd_reference_re100": sphere_drag_reference(100.0),
@@ -1169,10 +1204,14 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
         let (nx, ny, nz) = (64usize, 48usize, 48usize);
         let center = [0.3, 0.5, 0.5];
         let r = 0.08;
-        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 18, 26);
-        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz);
-        let d_cells = 2.0 * r / (1.2 / (nx as f64));
-        let area = std::f64::consts::PI * d_cells * d_cells / 4.0;
+        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 18, 26)?;
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz)?;
+        let d_cells = grid.projected_height_cells();
+        let area = grid.frontal_area_cells();
+        anyhow::ensure!(
+            d_cells > 0.0 && area > 0.0,
+            "the {nx}x{ny}x{nz} grid did not resolve the sphere (d={d_cells}, area={area})"
+        );
         let res = solve_external_lbm_3d(&grid, 0.03, 1.0, d_cells, area, 3000)?;
         report["stokes_sphere_re1"] = serde_json::json!({
             "cd_measured": res.cd,
@@ -1188,16 +1227,31 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
     {
         let (nx, ny, nz) = (80usize, 64usize, 48usize);
         let center = [0.35, 0.5, 0.5];
-        let (pos, tris) = blackbird_gpu::job4_mesh::cylinder_mesh_z(center, 0.08, 0.24, 28);
-        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz);
-        let d_cells = 0.16 / (1.2 / (nx as f64));
-        let span_cells = 0.48 / (1.0 / (nz as f64));
-        let area = d_cells * span_cells;
-        let res = solve_external_lbm_3d(&grid, 0.05, 25_000.0, d_cells, area, 2000)?;
+        let (pos, tris) = blackbird_gpu::job4_mesh::cylinder_mesh_z(center, 0.08, 0.24, 28)?;
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz)?;
+        // Measured from the voxelised body: the drag is divided by the area the
+        // solver actually integrated over.
+        let d_cells = grid.projected_height_cells();
+        let area = grid.frontal_area_cells();
+        anyhow::ensure!(
+            d_cells > 0.0 && area > 0.0,
+            "the {nx}x{ny}x{nz} grid did not resolve the cylinder (d={d_cells}, area={area})"
+        );
+        let res = solve_external_lbm_3d(&grid, 0.05, 25_000.0, d_cells, area, 8000)?;
+        let drift_pct = 100.0 * res.cd_window_drift;
         report["cylinder_re25000"] = serde_json::json!({
             "cd_measured": res.cd,
             "cl_measured": res.cl,
             "cd_reference": CYLINDER_CD_RE25000,
+            "cd_window_first": res.cd_window_first,
+            "cd_window_second": res.cd_window_second,
+            "cd_window_drift": res.cd_window_drift,
+            "settled": res.cd_window_drift < 0.02,
+            "note": format!(
+                "single grid; the averaging window drifts {drift_pct:.1}% (settled needs < 2%), \
+                 so this is not a passing S4 gate. The gate record is the h-refined study in \
+                 blackbird-gpu/tests/cylinder_drag_grid_study.rs"
+            ),
             "backend": res.backend,
             "solid_cells": res.solid_cells,
             "torque_lbm": res.torque_lbm,
@@ -1206,16 +1260,24 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
 
     // Case M1: rotating sphere, re-voxelised per block (external path).
     {
-        let blocks = run_rotating_sphere_case(
-            48, 36, 36, [0.5, 0.5, 0.5], 0.08, 0.04, 1000.0, 300, 3,
-            std::f64::consts::PI / 6.0,
-        )?;
+        let blocks = run_rotating_sphere_case(&RotatingSphereSpec {
+            cells_across: 20,
+            center: [0.5, 0.5, 0.5],
+            radius: 0.08,
+            u_inlet: 0.04,
+            reynolds: 1000.0,
+            block_steps: 300,
+            n_blocks: 3,
+            angle_per_block: std::f64::consts::PI / 6.0,
+        })?;
         let cds: Vec<f64> = blocks.iter().map(|b| b.cd).collect();
         let fins: Vec<bool> = blocks.iter().map(|b| b.cd.is_finite()).collect();
         report["rotating_sphere"] = serde_json::json!({
             "blocks": blocks.len(),
             "cd_per_block": cds,
             "all_finite": fins.iter().all(|v| *v),
+            "reference_length_cells": blocks.first().map(|b| b.reference_length_cells),
+            "reference_area_cells": blocks.first().map(|b| b.reference_area_cells),
             "backend": blocks.first().map(|b| b.backend.clone()),
         });
     }
@@ -1685,17 +1747,15 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::LbmJob9 {} => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&blackbird_cluster::run_job9_report())?
-            );
+            let report = blackbird_cluster::run_job9_report()
+                .map_err(|e| anyhow::anyhow!("job9 report: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Commands::Truth {} => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&blackbird_cluster::run_truth_sweep())?
-            );
+            let report = blackbird_cluster::run_truth_sweep()
+                .map_err(|e| anyhow::anyhow!("truth sweep: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Commands::Vehicle { kind, out_dir, materials_dir, params } => {
@@ -1760,6 +1820,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&lbm_cases_report()?)?);
             Ok(())
         }
+        Commands::Scenario { name, out_dir, seed } => cmd_scenario(&name, &out_dir, seed),
         Commands::Unsteady { k } => {
             let cfg = blackbird_solvers::unsteady::UnsteadyPitchConfig {
                 reduced_freq_k: k,
@@ -1823,6 +1884,7 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     ref_area: 1.0,
                     ref_chord: 1.0,
                     iterations: iters,
+                    moment_ref_m: [0.0; 3],
                 },
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1832,13 +1894,16 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        CfdCommands::LbmExternal { stl, nx, ny, nz, re, steps } => {
-            use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
+        CfdCommands::LbmExternal { stl, units, res, re, steps } => {
+            use blackbird_gpu::external_lbm::{
+                DEFAULT_INLET_VELOCITY, external_lattice_for_bounds, mesh_bounds,
+                solve_external_lbm_3d, voxelize_mesh_to_grid,
+            };
             let (pos, tris) = match stl {
                 Some(p) => {
                     let mesh = blackbird_cad::load_and_validate_mesh(
                         &p,
-                        CadUnits::from_flag("m")?,
+                        CadUnits::from_flag(&units)?,
                     )
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                     (mesh.vertices_m, mesh.triangles)
@@ -1855,8 +1920,37 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     ],
                 ),
             };
-            let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0; 3], [1.0; 3], nx, ny, nz);
-            let res = solve_external_lbm_3d(&grid, 0.05, re, (ny as f64) * 0.25, (ny * nz) as f64 * 0.06, steps)?;
+            let bounds = mesh_bounds(&pos)
+                .ok_or_else(|| anyhow::anyhow!("mesh has no finite vertices to voxelise"))?;
+            let frame = external_lattice_for_bounds(bounds, res)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let grid = voxelize_mesh_to_grid(
+                &pos,
+                &tris,
+                frame.domain_min,
+                frame.domain_max,
+                frame.nx,
+                frame.ny,
+                frame.nz,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Reference length and area are measured from the voxelised body,
+            // not taken from the box size: cd is then a real coefficient.
+            let ref_len_cells = grid.projected_height_cells();
+            let ref_area_cells = grid.frontal_area_cells();
+            if ref_len_cells <= 0.0 || ref_area_cells <= 0.0 {
+                return Err(anyhow::anyhow!(
+                    "voxelisation produced no solid cells; refine --res or check that the mesh encloses a volume"
+                ));
+            }
+            let res = solve_external_lbm_3d(
+                &grid,
+                DEFAULT_INLET_VELOCITY,
+                re,
+                ref_len_cells,
+                ref_area_cells,
+                steps,
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -1893,7 +1987,8 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
                 t_base_k: t_base,
                 t_fluid_inf_k: t_inf,
                 n_solid_cells: 24,
-            });
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -1903,7 +1998,8 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
                 .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
                 .collect();
             let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], c_sound);
-            let modes = solve_helmholtz_duct_modes_hz(duct_length, c_sound, 40);
+            let modes = solve_helmholtz_duct_modes_hz(duct_length, c_sound, 40)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "fwh": fwh,
                 "helmholtz_modes_hz": modes,
@@ -1912,7 +2008,9 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
         }
         MultiphysicsCommands::Emag { freq_hz, jz } => {
             use blackbird_emag::{eddy_current_skin_depth_and_loss, solve_magnetostatics_2d};
-            let (delta_m, p_eddy) = eddy_current_skin_depth_and_loss(freq_hz, 1000.0, 2.0e6, 1.2, 0.00035);
+            let (delta_m, p_eddy) =
+                eddy_current_skin_depth_and_loss(freq_hz, 1000.0, 2.0e6, 1.2, 0.00035)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
             let emag = solve_magnetostatics_2d(
                 &[[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1], [0.05, 0.05]],
                 &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
@@ -1941,16 +2039,19 @@ fn cmd_opt(action: OptCommands) -> Result<()> {
         OptCommands::DoeNsga2 { samples, generations } => {
             use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
             let bounds = [(0.0, 1.0), (0.0, 1.0)];
-            let x = latin_hypercube_sample(&bounds, samples, 42);
+            let x = latin_hypercube_sample(&bounds, samples, 42)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let y: Vec<f64> = x.iter().map(|v| (v[0] - 0.3).powi(2) + (v[1] - 0.7).powi(2)).collect();
-            let rbf = RbfSurrogate::fit(&x, &y, 0.5);
+            let rbf = RbfSurrogate::fit(&x, &y, 0.5).map_err(|e| anyhow::anyhow!("{e}"))?;
             let pareto = nsga2_minimize(&bounds, 24, generations, 7, |v| {
                 vec![v[0].powi(2) + v[1].powi(2), (v[0] - 1.0).powi(2) + v[1].powi(2)]
-            });
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             let front0: Vec<_> = pareto.into_iter().filter(|i| i.rank == 0).collect();
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "objective": "built-in demo objective (distance to (0.3,0.7) for the RBF; two shifted circles for NSGA-II), not a solver case",
                 "lhs_samples": x.len(),
-                "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]),
+                "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]).map_err(|e| anyhow::anyhow!("{e}"))?,
                 "pareto_front_0": front0,
             }))?);
             Ok(())
@@ -2059,13 +2160,18 @@ fn cmd_run(target_file: &Path, scene_override: Option<&Path>, seed: u64, progres
             format!("run-{}", &scene_hash[..12]),
             bench.adapter_name.clone(),
             &results_json,
+            // MLUPS is a throughput measurement, not a lift coefficient. This
+            // branch used to report `cl: bench.mlups`, so a 900 MLUPS bench run
+            // claimed CL = 900. A benchmark has no body force, so every
+            // headline coefficient is zero and `attached_flow = false`.
             blackbird_core::HeadlineCoefficients {
-                cl: bench.mlups,
+                cl: 0.0,
                 cd: 0.0,
                 cm: 0.0,
                 attached_flow: false,
             },
-        );
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let output = serde_json::json!({ "receipt": receipt, "results": results_json });
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
@@ -2593,6 +2699,29 @@ fn load_scene_selections(path: &Path) -> Result<(Vec<NamedSelection>, Vec<Materi
     }
 }
 
+/// Solid volume of one built component, read out of the `aircraft.build.json`
+/// report. A missing or non-finite `volume_m3` is an error: returning `0.0`
+/// there used to report `mass_kg = 0` for a component that has volume, which
+/// looks like a real mass.
+fn volume_of_component(component: &serde_json::Value, name: &str) -> Result<f64> {
+    let v = component
+        .get("volume_m3")
+        .and_then(|v| v.as_f64())
+        .with_context(|| {
+            format!(
+                "component '{name}': the build report has no numeric volume_m3, so its \
+                 mass cannot be computed (mass = density x solid volume)"
+            )
+        })?;
+    if !(v.is_finite() && v > 0.0) {
+        anyhow::bail!(
+            "component '{name}': build report volume_m3 = {v} m^3 is not a positive volume, \
+             so a mass cannot be computed"
+        );
+    }
+    Ok(v)
+}
+
 fn cmd_aircraft_build(
     input: &Path,
     out_dir: &Path,
@@ -2626,8 +2755,8 @@ fn cmd_aircraft_build(
                         component.name, name
                     )
                 })?;
-                let mass_kg =
-                    record.rho_kg_m3 * component_report["volume_m3"].as_f64().unwrap_or(0.0);
+                let volume_m3 = volume_of_component(component_report, &component.name)?;
+                let mass_kg = record.rho_kg_m3 * volume_m3;
                 total_mass_kg += mass_kg;
                 resolved.push(Some((mass_kg, record.rho_kg_m3, "component".to_string())));
             }
@@ -2693,7 +2822,7 @@ fn cmd_aircraft_build(
                 assignment.selection, target, assignment.material
             )
         })?;
-        let volume_m3 = out["components"][idx]["volume_m3"].as_f64().unwrap_or(0.0);
+        let volume_m3 = volume_of_component(&out["components"][idx], target)?;
         let mass_kg = record.rho_kg_m3 * volume_m3;
         if let Some((old_mass_kg, _, _)) = resolved[idx] {
             total_mass_kg -= old_mass_kg;
@@ -2868,9 +2997,27 @@ fn cmd_tier() -> Result<()> {
 }
 
 fn tier_verification() -> serde_json::Value {
-    match probe_gpu() {
-        Ok(report) => blackbird_gpu::verify_tier(&report),
-        Err(e) => {
+    // A genuine determinism check needs two independent probes. Comparing a
+    // banner to itself inside `verify_tier` would always pass; here we probe
+    // twice and compare the two banners.
+    match (probe_gpu(), probe_gpu()) {
+        (Ok(a), Ok(b)) => {
+            let mut value = blackbird_gpu::verify_tier(&a);
+            let same = tier_banner(&a) == tier_banner(&b);
+            value["checks"]["banner_deterministic_across_probes"] = serde_json::json!(same);
+            if !same {
+                value["all_passed"] = serde_json::json!(false);
+            }
+            value
+        }
+        (Ok(a), Err(e)) => {
+            let mut value = blackbird_gpu::verify_tier(&a);
+            value["checks"]["banner_deterministic_across_probes"] = serde_json::json!(false);
+            value["all_passed"] = serde_json::json!(false);
+            value["second_probe_error"] = serde_json::json!(e.to_string());
+            value
+        }
+        (Err(e), _) => {
             serde_json::json!({
                 "checked": false,
                 "all_passed": false,
@@ -3257,6 +3404,7 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         ref_area: 1.0,
         ref_chord: 1.0,
         iterations: 20,
+        moment_ref_m: [0.0; 3],
     })
     .map(|r| r.passed)
     .unwrap_or(false);
@@ -3277,9 +3425,34 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
         [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
     ];
-    let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0; 3], [1.0; 3], 24, 16, 16);
-    let ext_lbm_ok = solve_external_lbm_3d(&grid, 0.05, 1000.0, 5.0, 25.0, 15)
-        .map(|r| r.solid_cells > 0 && r.cd.is_finite())
+    let bounds = blackbird_gpu::external_lbm::mesh_bounds(&pos)
+        .unwrap_or(([0.0; 3], [1.0; 3]));
+    let frame = match blackbird_gpu::external_lbm::external_lattice_for_bounds(bounds, 16) {
+        Ok(f) => f,
+        Err(_) => blackbird_gpu::external_lbm::external_lattice_for_bounds(([0.0; 3], [1.0; 3]), 16)
+            .expect("unit bounds are valid"),
+    };
+    let grid = voxelize_mesh_to_grid(
+        &pos,
+        &tris,
+        frame.domain_min,
+        frame.domain_max,
+        frame.nx,
+        frame.ny,
+        frame.nz,
+    );
+    let ext_lbm_ok = grid
+        .ok()
+        .and_then(|grid| {
+            let d = grid.projected_height_cells();
+            let a = grid.frontal_area_cells();
+            if d <= 0.0 || a <= 0.0 {
+                return None;
+            }
+            solve_external_lbm_3d(&grid, 0.05, 1000.0, d, a, 15)
+                .ok()
+                .map(|r| r.solid_cells > 0 && r.cd.is_finite())
+        })
         .unwrap_or(false);
 
     // P4: S5 Viscous + Compressible VLM
@@ -3312,17 +3485,19 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         t_base_k: 450.0,
         t_fluid_inf_k: 300.0,
         n_solid_cells: 20,
-    });
+    })
+    .expect("CHT inputs are in range");
     let cht_ok = (cht.t_interface_k - cht.analytic_t_interface_k).abs() < 1e-2;
 
     let f_hist: Vec<f64> = (0..64)
         .map(|i| 10.0 * (2.0 * std::f64::consts::PI * 50.0 * (i as f64) * 1e-3).sin())
         .collect();
     let fwh = solve_fwh_compact_dipole(&f_hist, 1e-3, [0.0, 0.0, 10.0], 343.0);
-    let modes = solve_helmholtz_duct_modes_hz(1.0, 343.0, 40);
+    let modes = solve_helmholtz_duct_modes_hz(1.0, 343.0, 40).expect("duct modes");
     let acoustics_ok = fwh.oaspl_db > 0.0 && (modes[0] - 171.5).abs() < 2.0;
 
-    let (delta, _) = eddy_current_skin_depth_and_loss(400.0, 1000.0, 2.0e6, 1.2, 0.00035);
+    let (delta, _) = eddy_current_skin_depth_and_loss(400.0, 1000.0, 2.0e6, 1.2, 0.00035)
+        .expect("eddy inputs are in range");
     let emag_ok = solve_magnetostatics_2d(
         &[[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1], [0.05, 0.05]],
         &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
@@ -3334,13 +3509,18 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
     .unwrap_or(false);
 
     let bounds = [(0.0, 1.0), (0.0, 1.0)];
-    let samples = latin_hypercube_sample(&bounds, 12, 42);
+    let samples = latin_hypercube_sample(&bounds, 12, 42).expect("bounds are valid");
     let vals: Vec<f64> = samples.iter().map(|x| x[0] * x[0] + x[1] * x[1]).collect();
-    let rbf = RbfSurrogate::fit(&samples, &vals, 0.5);
+    let rbf = RbfSurrogate::fit(&samples, &vals, 0.5).expect("fit inputs are valid");
     let pareto = nsga2_minimize(&bounds, 16, 10, 7, |x| {
         vec![x[0].powi(2) + x[1].powi(2), (x[0] - 1.0).powi(2) + x[1].powi(2)]
-    });
-    let opt_ok = rbf.predict(&[0.0, 0.0]).is_finite() && pareto.iter().any(|p| p.rank == 0);
+    })
+    .expect("bounds are valid");
+    let opt_ok = rbf
+        .predict(&[0.0, 0.0])
+        .map(|v| v.is_finite())
+        .unwrap_or(false)
+        && pareto.iter().any(|p| p.rank == 0);
 
     // P7: CAD Sketcher, FeatureTree, Mates, Sheet Metal, 2D SVG
     let mut sk = Sketch2d {
@@ -3474,6 +3654,1030 @@ fn cmd_struct_optimize(nx: usize, ny: usize, vol_frac: f64) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Job H scenario runner.
+// ---------------------------------------------------------------------------
+
+struct ScenarioOutcome {
+    name: String,
+    columns: Vec<&'static str>,
+    rows: Vec<Vec<f64>>,
+    summary_lines: Vec<String>,
+    gates: serde_json::Value,
+}
+
+fn scenario_gates_ok(gates: &serde_json::Value) -> bool {
+    // Every gate value must be true, except rows marked with `_report_only`.
+    fn check(v: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Bool(b) => {
+                if !b && !path.contains("_report_only") {
+                    out.push(path.to_string());
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k2, v2) in map {
+                    check(v2, &format!("{path}.{k2}"), out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for (i, v2) in arr.iter().enumerate() {
+                    check(v2, &format!("{path}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    check(gates, "gates", &mut bad);
+    bad.is_empty()
+}
+
+fn write_scenario_outputs(out_dir: &Path, outcome: &ScenarioOutcome) -> Result<serde_json::Value> {
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("creating scenario output {}", out_dir.display()))?;
+    let mut csv = String::from("t_s");
+    for c in &outcome.columns {
+        csv.push(',');
+        csv.push_str(c);
+    }
+    csv.push('\n');
+    for row in &outcome.rows {
+        for (i, v) in row.iter().enumerate() {
+            if i > 0 { csv.push(','); }
+            csv.push_str(&format!("{v:.8}"));
+        }
+        csv.push('\n');
+    }
+    std::fs::write(out_dir.join("timeseries.csv"), csv)?;
+    let series: Vec<serde_json::Value> = outcome.rows.iter().map(|row| {
+        let mut m = serde_json::Map::new();
+        m.insert("t_s".to_string(), serde_json::json!(row[0]));
+        for (i, c) in outcome.columns.iter().enumerate() {
+            if i + 1 < row.len() {
+                m.insert(c.to_string(), serde_json::json!(row[i + 1]));
+            }
+        }
+        serde_json::Value::Object(m)
+    }).collect();
+    std::fs::write(out_dir.join("timeseries.json"), serde_json::to_string_pretty(&series)?)?;
+    let mut summary = String::new();
+    summary.push_str(&format!("Scenario: {}\n", outcome.name));
+    for line in &outcome.summary_lines {
+        summary.push_str(line);
+        summary.push('\n');
+    }
+    summary.push_str(&format!("gates: {}\n", serde_json::to_string_pretty(&outcome.gates)?));
+    summary.push_str(&format!("gates_all_ok: {}\n", scenario_gates_ok(&outcome.gates)));
+    std::fs::write(out_dir.join("summary.txt"), summary)?;
+    Ok(serde_json::json!({
+        "scenario": outcome.name,
+        "rows": outcome.rows.len(),
+        "columns": outcome.columns,
+        "gates_all_ok": scenario_gates_ok(&outcome.gates),
+    }))
+}
+
+type ScenarioDensityLookup = Box<dyn Fn(&str) -> Option<f64>>;
+type ScenarioAppearanceLookup = Box<dyn Fn(&str) -> Option<([f32; 3], f64)>>;
+
+fn scenario_density_appearance(
+    materials_dir: &Path,
+) -> Result<(
+    Vec<blackbird_structures::MaterialRecord>,
+    ScenarioDensityLookup,
+    ScenarioAppearanceLookup,
+)> {
+    let materials = blackbird_structures::list_materials(Some(materials_dir))
+        .map_err(|e| anyhow::anyhow!("materials in {}: {e}", materials_dir.display()))?;
+    let density: ScenarioDensityLookup = {
+        let ms = materials.clone();
+        Box::new(move |name: &str| ms.iter().find(|m| m.name == name).map(|m| m.rho_kg_m3))
+    };
+    let appearance: ScenarioAppearanceLookup = {
+        let ms = materials.clone();
+        Box::new(move |name: &str| {
+            ms.iter().find(|m| m.name == name).and_then(|m| m.appearance).map(|a| (a.base_color_rgb, a.roughness))
+        })
+    };
+    Ok((materials, density, appearance))
+}
+
+// --- drone-gust load model -----------------------------------------
+//
+// Every constant below is an assumption of the load model, not a fitted
+// result. `load_model` in the scenario JSON repeats them, so a reader can
+// see exactly what the gust force rests on.
+
+/// Drag coefficient of the airframe seen side-on (blunt frame, Re > 1e4).
+const DRONE_SIDE_DRAG_CD: f64 = 1.20;
+/// Drag coefficient of the airframe seen from above.
+const DRONE_PLAN_DRAG_CD: f64 = 0.80;
+/// Skid pad footprint: width across the skid and length along it [m].
+const DRONE_PAD_W_M: f64 = 0.04;
+const DRONE_PAD_L_M: f64 = 0.30;
+/// Scenario time step [s] and step count (20 s of gust).
+const DRONE_GUST_DT_S: f64 = 0.05;
+const DRONE_GUST_STEPS: usize = 400;
+/// Largest roll angle the pad equilibrium considers [rad].
+const PAD_HEEL_LIMIT_RAD: f64 = 0.5;
+/// Datum search either side of the terrain surface [m].
+const PAD_HEIGHT_SEARCH_M: f64 = 1.0;
+/// Bisection iterations for each equilibrium unknown.
+const PAD_SOLVE_ITERATIONS: usize = 40;
+
+/// Signed drag load `0.5 * rho * v * |v| * cd * area` [N].
+///
+/// The sign follows the flow, so a gust from either side pushes the body the
+/// right way. A `v * v` form reports the same positive push from both sides,
+/// which is wrong for a load whose direction drives a roll.
+fn signed_drag_n(rho_kg_m3: f64, v_m_s: f64, cd: f64, area_m2: f64) -> f64 {
+    0.5 * rho_kg_m3 * v_m_s * v_m_s.abs() * cd * area_m2
+}
+
+/// Union bounding-box extent `[dx, dy, dz]` of every built part [m].
+fn vehicle_bbox_extent(report: &blackbird_cad::VehicleReport) -> Result<[f64; 3]> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for row in &report.bbox {
+        for i in 0..3 {
+            lo[i] = lo[i].min(row.min_m[i]);
+            hi[i] = hi[i].max(row.max_m[i]);
+        }
+    }
+    let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    if ext.iter().all(|e| e.is_finite() && *e > 0.0) {
+        Ok(ext)
+    } else {
+        anyhow::bail!(
+            "vehicle build has no finite bounding box to take reference areas from: {ext:?}"
+        )
+    }
+}
+
+/// Quasi-static resting equilibrium of a rigid body on two lateral skid pads.
+///
+/// Unknowns are the body datum `z0_m` (mean pad-underside height) and the roll
+/// angle `heel_rad`. The two equations are: the pad normal forces sum to the
+/// applied vertical load, and their couple about the body axis equals the
+/// applied roll moment. Each pad normal force is monotone in its own unknown, so
+/// the roll balance is bisected inside an outer bisection on the datum.
+///
+/// A pad that rises clear of the ground carries nothing (the contact model is
+/// one-sided), which is how `liftoff` appears rather than as a clamp.
+#[derive(Debug, Clone, Copy)]
+struct PadEquilibrium {
+    z0_m: f64,
+    heel_rad: f64,
+    pad_plus_y_normal_n: f64,
+    pad_minus_y_normal_n: f64,
+    /// The pads cannot supply the demanded roll couple, so the angle sits on
+    /// the search limit.
+    heel_saturated: bool,
+    /// The pads clear the ground before they can carry the demanded load.
+    liftoff: bool,
+}
+
+fn pad_equilibrium(
+    terrain: &blackbird_core::Terrain,
+    ground: &blackbird_core::GroundMaterial,
+    x_m: f64,
+    track_m: f64,
+    target_normal_n: f64,
+    applied_roll_moment_nm: f64,
+) -> PadEquilibrium {
+    use blackbird_core::evaluate_contact;
+    let half_track = 0.5 * track_m.max(1e-6);
+    let pad_normals = |z0: f64, heel: f64| -> (f64, f64) {
+        let lift = half_track * heel.sin();
+        let plus = evaluate_contact(
+            terrain,
+            ground,
+            x_m,
+            half_track,
+            z0 + lift,
+            DRONE_PAD_W_M,
+            DRONE_PAD_L_M,
+            0.0,
+            0.0,
+        );
+        let minus = evaluate_contact(
+            terrain,
+            ground,
+            x_m,
+            -half_track,
+            z0 - lift,
+            DRONE_PAD_W_M,
+            DRONE_PAD_L_M,
+            0.0,
+            0.0,
+        );
+        (plus.normal_n, minus.normal_n)
+    };
+    // Couple the pads apply about the body axis: (track / 2) * (N_plus - N_minus).
+    let couple = |z0: f64, heel: f64| -> f64 {
+        let (plus, minus) = pad_normals(z0, heel);
+        half_track * (plus - minus)
+    };
+    let heel_for = |z0: f64| -> (f64, bool) {
+        let at_lo = couple(z0, -PAD_HEEL_LIMIT_RAD);
+        let at_hi = couple(z0, PAD_HEEL_LIMIT_RAD);
+        if applied_roll_moment_nm >= at_lo {
+            return (-PAD_HEEL_LIMIT_RAD, true);
+        }
+        if applied_roll_moment_nm <= at_hi {
+            return (PAD_HEEL_LIMIT_RAD, true);
+        }
+        let (mut lo, mut hi) = (-PAD_HEEL_LIMIT_RAD, PAD_HEEL_LIMIT_RAD);
+        for _ in 0..PAD_SOLVE_ITERATIONS {
+            let mid = 0.5 * (lo + hi);
+            // The couple falls as the +y pad rises, so a couple above the
+            // target needs a smaller heel angle.
+            if couple(z0, mid) > applied_roll_moment_nm {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (0.5 * (lo + hi), false)
+    };
+    let datum = terrain
+        .height_at(x_m, half_track)
+        .max(terrain.height_at(x_m, -half_track));
+    let total_at = |z0: f64| -> f64 {
+        let (heel, _) = heel_for(z0);
+        let (plus, minus) = pad_normals(z0, heel);
+        plus + minus
+    };
+    let (z_lo, z_hi) = (datum - PAD_HEIGHT_SEARCH_M, datum + PAD_HEIGHT_SEARCH_M);
+    // `total_at` decreases with datum height: the pads carry nothing when they
+    // are clear of the ground and more the deeper they sink.
+    let (z0_m, liftoff) = if target_normal_n <= 0.0 {
+        // Net upward load: there is nothing for the pads to carry.
+        (z_hi, true)
+    } else if total_at(z_lo) < target_normal_n {
+        // Even fully sunk the pads cannot carry this much.
+        (z_lo, true)
+    } else {
+        let (mut lo, mut hi) = (z_lo, z_hi);
+        for _ in 0..PAD_SOLVE_ITERATIONS {
+            let mid = 0.5 * (lo + hi);
+            if total_at(mid) > target_normal_n {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (0.5 * (lo + hi), false)
+    };
+    if liftoff {
+        return PadEquilibrium {
+            z0_m,
+            heel_rad: 0.0,
+            pad_plus_y_normal_n: 0.0,
+            pad_minus_y_normal_n: 0.0,
+            heel_saturated: false,
+            liftoff: true,
+        };
+    }
+    let (heel_rad, heel_saturated) = heel_for(z0_m);
+    let (pad_plus_y_normal_n, pad_minus_y_normal_n) = pad_normals(z0_m, heel_rad);
+    PadEquilibrium {
+        z0_m,
+        heel_rad,
+        pad_plus_y_normal_n,
+        pad_minus_y_normal_n,
+        heel_saturated,
+        liftoff,
+    }
+}
+
+/// Write the terrain triangulation as ASCII STL, so the scenario carries its
+/// ground geometry next to the timeseries instead of only a height function.
+fn write_terrain_stl(
+    out_dir: &Path,
+    terrain: &blackbird_core::Terrain,
+    name: &str,
+) -> Result<()> {
+    let (vertices, tris) = terrain.mesh();
+    let mut stl = format!("solid {name}\n");
+    for t in &tris {
+        let (p1, p2, p3) = (vertices[t[0]], vertices[t[1]], vertices[t[2]]);
+        let (e1, e2) = (
+            [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]],
+            [p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2]],
+        );
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-30);
+        stl.push_str(&format!(
+            " facet normal {} {} {}\n  outer loop\n",
+            n[0] / nl,
+            n[1] / nl,
+            n[2] / nl
+        ));
+        for p in [p1, p2, p3] {
+            stl.push_str(&format!("   vertex {} {} {}\n", p[0], p[1], p[2]));
+        }
+        stl.push_str("  endloop\n endfacet\n");
+    }
+    stl.push_str(&format!("endsolid {name}\n"));
+    std::fs::write(out_dir.join(format!("{name}.stl")), stl)?;
+    Ok(())
+}
+
+fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
+    use blackbird_core::atmosphere::ISA_G0_M_S2;
+    use blackbird_core::{
+        AtmosphereCondition, GroundMaterial, Terrain, WindConfig, WindField,
+    };
+    let mat_dir = PathBuf::from("materials");
+    let (_mats, density, appearance) = scenario_density_appearance(&mat_dir)?;
+    let parts = blackbird_cad::build_drone(&blackbird_cad::DroneParams::default())
+        .map_err(|e| anyhow::anyhow!("drone build: {e}"))?;
+    let report = blackbird_cad::write_vehicle_output(
+        "drone",
+        &serde_json::json!({}),
+        &parts,
+        out_dir,
+        &*density,
+        &*appearance,
+    )
+    .map_err(|e| anyhow::anyhow!("drone output: {e}"))?;
+    let mass_kg = report.total_mass_kg;
+    if !(mass_kg.is_finite() && mass_kg > 0.0) {
+        anyhow::bail!(
+            "drone build reported {mass_kg} kg; every part needs a density in the materials \
+             database (missing: {:?})",
+            report.missing_density
+        );
+    }
+    // Reference areas come from the built geometry, not from a guess: the
+    // silhouette seen from the side (y-normal) and from above (z-normal). A
+    // frame-and-rotor airframe is mostly void, so these silhouettes are upper
+    // bounds and the gust load below is an upper-bound estimate.
+    let ext = vehicle_bbox_extent(&report)?;
+    let side_area_m2 = ext[0] * ext[2];
+    let plan_area_m2 = ext[0] * ext[1];
+    // The arms reach the rotor tips, so the lateral extent is the skid track
+    // and half the box height is where the side-area centroid loads the frame.
+    let track_m = ext[1];
+    let moment_arm_m = 0.5 * ext[2];
+    let atmosphere = AtmosphereCondition::default()
+        .evaluate()
+        .map_err(|e| anyhow::anyhow!("standard atmosphere: {e}"))?;
+    let rho_kg_m3 = atmosphere.density_kg_m3;
+    let weight_n = mass_kg * ISA_G0_M_S2;
+    // The drone in this scenario rests on its skids, so the wind is sampled at
+    // the airframe's own height above the pad, not at an arbitrary rotor floor.
+    let wind_height_m = ext[2];
+
+    let terrain = Terrain::analytic(40.0, 41, 41, 0.15, 12.0, seed);
+    write_terrain_stl(out_dir, &terrain, "terrain")?;
+    let ground = GroundMaterial::loam_default();
+    let wind_cfg = WindConfig {
+        mean_speed_m_s: 12.0,
+        reference_height_m: 10.0,
+        turbulence_intensity: 0.18,
+        length_scale_m: 60.0,
+        advection_m_s: 12.0,
+        spectrum: blackbird_core::Spectrum::Dryden,
+        seed,
+        ..Default::default()
+    };
+    let mut wind = WindField::new(wind_cfg.clone());
+
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    let mut normal_residual_n: f64 = 0.0;
+    let mut roll_residual_nm: f64 = 0.0;
+    let mut unbalanced_steps = 0usize;
+    let mut heel_saturated_steps = 0usize;
+    let mut liftoff_steps = 0usize;
+    let mut peak_heel_rad: f64 = 0.0;
+    let mut peak_gust_n: f64 = 0.0;
+    let mut datum_min_m = f64::INFINITY;
+    let mut datum_max_m = f64::NEG_INFINITY;
+    for k in 0..=DRONE_GUST_STEPS {
+        let t = k as f64 * DRONE_GUST_DT_S;
+        let w = wind.sample(wind_height_m, DRONE_GUST_DT_S);
+        let (v_y, v_z) = (w[1], w[2]);
+        let f_y = signed_drag_n(rho_kg_m3, v_y, DRONE_SIDE_DRAG_CD, side_area_m2);
+        let f_z = signed_drag_n(rho_kg_m3, v_z, DRONE_PLAN_DRAG_CD, plan_area_m2);
+        let f_mag = (f_y * f_y + f_z * f_z).sqrt();
+        let applied_roll_nm = f_y * moment_arm_m;
+        // The pads carry the weight minus the vertical gust load: an upward
+        // gust (positive `f_z`, up positive) unloads them.
+        let target_normal_n = weight_n - f_z;
+        let eq = pad_equilibrium(
+            &terrain,
+            &ground,
+            0.0,
+            track_m,
+            target_normal_n,
+            applied_roll_nm,
+        );
+        let pad_couple_nm = 0.5 * track_m * (eq.pad_plus_y_normal_n - eq.pad_minus_y_normal_n);
+        normal_residual_n = normal_residual_n.max(
+            (eq.pad_plus_y_normal_n + eq.pad_minus_y_normal_n - target_normal_n).abs(),
+        );
+        roll_residual_nm = roll_residual_nm.max((pad_couple_nm - applied_roll_nm).abs());
+        if !eq.liftoff
+            && !eq.heel_saturated
+            && (pad_couple_nm - applied_roll_nm).abs() > 1e-6 * weight_n.max(1.0)
+        {
+            unbalanced_steps += 1;
+        }
+        if eq.heel_saturated {
+            heel_saturated_steps += 1;
+        }
+        if eq.liftoff {
+            liftoff_steps += 1;
+        }
+        peak_heel_rad = peak_heel_rad.max(eq.heel_rad.abs());
+        peak_gust_n = peak_gust_n.max(f_mag);
+        datum_min_m = datum_min_m.min(eq.z0_m);
+        datum_max_m = datum_max_m.max(eq.z0_m);
+        rows.push(vec![
+            t,
+            v_y,
+            v_z,
+            f_y,
+            f_z,
+            f_mag,
+            eq.pad_plus_y_normal_n,
+            eq.pad_minus_y_normal_n,
+            eq.heel_rad,
+        ]);
+    }
+    let equilibrium_ok = normal_residual_n <= 1e-6 * weight_n.max(1.0);
+    let roll_ok = unbalanced_steps == 0;
+    let gates = serde_json::json!({
+        "stl_reload_watertight_all": report.stl_reload_watertight.iter().all(|r| r.1),
+        "missing_density_empty": report.missing_density.is_empty(),
+        "mass_positive": mass_kg > 0.0,
+        "reference_areas_positive": side_area_m2 > 0.0 && plan_area_m2 > 0.0,
+        "pad_normal_equilibrium_ok": equilibrium_ok,
+        "roll_moment_balance_ok": roll_ok,
+        "mass_kg": mass_kg,
+        "weight_n": weight_n,
+        "air_density_kg_m3": rho_kg_m3,
+        "reference_side_area_m2": side_area_m2,
+        "reference_plan_area_m2": plan_area_m2,
+        "skid_track_m": track_m,
+        "moment_arm_m": moment_arm_m,
+        "pad_normal_residual_n": normal_residual_n,
+        "roll_moment_residual_nm": roll_residual_nm,
+        "heel_saturated_steps": heel_saturated_steps,
+        "liftoff_steps": liftoff_steps,
+        "pad_datum_span_m": datum_max_m - datum_min_m,
+        "peak_heel_rad": peak_heel_rad,
+        "peak_gust_force_n": peak_gust_n,
+        "load_model": {
+            "note": "bbox silhouette areas with assumed bluff-body drag coefficients; \
+                     an upper-bound gust load estimate, not a validated aerodynamic load",
+            "side_drag_cd": DRONE_SIDE_DRAG_CD,
+            "plan_drag_cd": DRONE_PLAN_DRAG_CD,
+            "pad_width_m": DRONE_PAD_W_M,
+            "pad_length_m": DRONE_PAD_L_M,
+            "pad_model": "Bekker sinkage, one-sided contact, two lateral pads",
+        },
+    });
+    let mut summary_lines = vec![
+        format!(
+            "vehicle: drone, total mass {mass_kg:.3} kg, {} parts",
+            report.parts.len()
+        ),
+        format!(
+            "ground: soft loam (Bekker), two lateral pads {:.2} m apart, pad footprint \
+             {DRONE_PAD_W_M} x {DRONE_PAD_L_M} m",
+            track_m
+        ),
+        format!(
+            "wind: Dryden {:.1} m/s at {:.1} m, TI {:.2}, sampled at {wind_height_m:.3} m \
+             (airframe height above the pad)",
+            wind_cfg.mean_speed_m_s, wind_cfg.reference_height_m, wind_cfg.turbulence_intensity
+        ),
+        format!(
+            "load model: side area {side_area_m2:.4} m^2 at Cd {DRONE_SIDE_DRAG_CD}, plan area \
+             {plan_area_m2:.4} m^2 at Cd {DRONE_PLAN_DRAG_CD}, rho {rho_kg_m3:.4} kg/m^3 (ISA sea level)"
+        ),
+        format!(
+            "peak gust force {peak_gust_n:.3} N, peak heel {peak_heel_rad:.4} rad \
+             ({heel_saturated_steps} saturated steps, {liftoff_steps} lift-off steps)"
+        ),
+    ];
+    for (part, item) in &report.not_modelled {
+        summary_lines.push(format!("not modelled: {part}: {item}"));
+    }
+    let outcome = ScenarioOutcome {
+        name: "drone-gust".into(),
+        columns: vec![
+            "wind_v_m_s",
+            "wind_w_m_s",
+            "gust_force_y_n",
+            "gust_force_z_n",
+            "gust_force_magnitude_n",
+            "pad_plus_y_normal_n",
+            "pad_minus_y_normal_n",
+            "heel_rad",
+        ],
+        rows,
+        summary_lines,
+        gates,
+    };
+    let info = write_scenario_outputs(out_dir, &outcome)?;
+    println!("{}", serde_json::to_string_pretty(&info)?);
+    Ok(())
+}
+
+/// Centre of a named part's bounding box along x [m], from the build report.
+fn part_bbox_centre_x(report: &blackbird_cad::VehicleReport, name: &str) -> Result<f64> {
+    report
+        .bbox
+        .iter()
+        .find(|r| r.name == name)
+        .map(|r| 0.5 * (r.min_m[0] + r.max_m[0]))
+        .ok_or_else(|| {
+            anyhow::anyhow!("vehicle build has no part '{name}' to take a gear position from")
+        })
+}
+
+// --- airplane-taxi gear model --------------------------------------
+//
+// The gear arms come from the built geometry; the stiffnesses and masses are
+// stated assumptions of the half-car model and are echoed in the JSON.
+
+/// Unsprung mass at each axle [kg] (wheel, tyre, hub and the lower strut).
+const GEAR_UNSPRUNG_MASS_KG: f64 = 40.0;
+/// Tyre vertical stiffness [N/m].
+const GEAR_TYRE_STIFFNESS_N_M: f64 = 800_000.0;
+/// Fraction of critical damping selected for the ride mode [-].
+const GEAR_DAMPING_RATIO: f64 = 0.30;
+/// Ride frequency the corner springs are sized for [Hz].
+const GEAR_RIDE_FREQUENCY_HZ: f64 = 1.2;
+/// Pitch radius of gyration as a fraction of the fuselage length [-].
+const PITCH_GYRATION_FRACTION: f64 = 0.30;
+/// Balance point as a fraction of the wheelbase aft of the nose gear, used only
+/// when the solid-volume centre of mass cannot carry the nose gear [-].
+const BALANCE_CG_FRACTION_OF_WHEELBASE: f64 = 0.25;
+/// Taxi speed [m/s], sample step [s] and step count (12 s of taxi).
+const TAXI_SPEED_M_S: f64 = 8.0;
+const TAXI_DT_S: f64 = 0.002;
+const TAXI_STEPS: usize = 6000;
+
+fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
+    use blackbird_core::{
+        half_car_step, HalfCarParams, HalfCarState, QuarterCarParams, Terrain, WindConfig,
+        WindField,
+    };
+    let mat_dir = PathBuf::from("materials");
+    let (_mats, density, appearance) = scenario_density_appearance(&mat_dir)?;
+    let parts = blackbird_cad::build_airplane(&blackbird_cad::AirplaneParams::default())
+        .map_err(|e| anyhow::anyhow!("airplane build: {e}"))?;
+    let report = blackbird_cad::write_vehicle_output(
+        "airplane",
+        &serde_json::json!({}),
+        &parts,
+        out_dir,
+        &*density,
+        &*appearance,
+    )
+    .map_err(|e| anyhow::anyhow!("airplane output: {e}"))?;
+    let mass_kg = report.total_mass_kg;
+    if !(mass_kg.is_finite() && mass_kg > 0.0) {
+        anyhow::bail!(
+            "airplane build reported {mass_kg} kg; every part needs a density in the materials \
+             database (missing: {:?})",
+            report.missing_density
+        );
+    }
+    let ext = vehicle_bbox_extent(&report)?;
+    // The airplane is built nose-first: the fuselage apex is at x = 0 and the
+    // tail at x = length, so the nose gear sits at a smaller x than the mains
+    // and forward travel is toward -x.
+    let x_nose_gear = part_bbox_centre_x(&report, "gear_nose_wheel")?;
+    let x_main_gear = part_bbox_centre_x(&report, "gear_main_wheel_left")?;
+    let x_cg = report.centre_of_mass_m[0];
+    let wheelbase_m = x_main_gear - x_nose_gear;
+    if wheelbase_m <= 0.0 {
+        anyhow::bail!(
+            "gear layout is not nose-then-main: nose gear at x={x_nose_gear:.3} m, main gear at \
+             x={x_main_gear:.3} m"
+        );
+    }
+    // Distance from the main gear to the CG; positive means the build rests on
+    // its tail, which no tricycle can do.
+    let solid_cg_aft_of_mains_m = x_cg - x_main_gear;
+    let solid_cg_is_balanced = solid_cg_aft_of_mains_m < 0.0;
+    // A solid-volume build puts all the mass in closed shells, so its centre of
+    // mass is not a weight-and-balance CG. The default build lands behind the
+    // main gear; the half-car model needs a balance point that can carry the
+    // nose gear, so it uses a stated fraction of the wheelbase and the report
+    // carries both the assumption and the measured offset.
+    let solid_cg_offset_from_mains_m = solid_cg_aft_of_mains_m;
+    let cg_aft_of_nose_gear_m = if solid_cg_is_balanced {
+        x_cg - x_nose_gear
+    } else {
+        BALANCE_CG_FRACTION_OF_WHEELBASE * wheelbase_m
+    };
+    let cg_to_front_m = cg_aft_of_nose_gear_m;
+    let cg_to_rear_m = wheelbase_m - cg_aft_of_nose_gear_m;
+    let cg_source = if solid_cg_is_balanced {
+        "solid-volume centre of mass"
+    } else {
+        "stated balance fraction of the wheelbase (the solid-volume CG is not a \
+         weight-and-balance CG)"
+    };
+    let cg_balance_note = format!(
+        "CG source: {cg_source}; solid-volume CG at x={x_cg:.3} m is \
+         {solid_cg_offset_from_mains_m:+.3} m from the main gear (positive = aft, which no \
+         tricycle can rest on)"
+    );
+    let gyration_m = PITCH_GYRATION_FRACTION * ext[0];
+    let wind_cfg = WindConfig {
+        mean_speed_m_s: 8.0,
+        reference_height_m: 10.0,
+        turbulence_intensity: 0.15,
+        length_scale_m: 100.0,
+        advection_m_s: 8.0,
+        spectrum: blackbird_core::Spectrum::VonKarman,
+        seed: seed.wrapping_add(1),
+        ..Default::default()
+    };
+    let mut wind = WindField::new(wind_cfg.clone());
+    // Half-car gear model: the body mass is split by the CG arms, and each
+    // corner spring is sized for the same ride frequency.
+    let corner = |sprung_share_kg: f64| -> QuarterCarParams {
+        let k = sprung_share_kg * (2.0 * std::f64::consts::PI * GEAR_RIDE_FREQUENCY_HZ).powi(2);
+        QuarterCarParams {
+            sprung_mass_kg: sprung_share_kg,
+            unsprung_mass_kg: GEAR_UNSPRUNG_MASS_KG,
+            suspension_stiffness_n_m: k,
+            suspension_damping_n_s_m: 2.0 * GEAR_DAMPING_RATIO * (k * sprung_share_kg).sqrt(),
+            tyre_stiffness_n_m: GEAR_TYRE_STIFFNESS_N_M,
+        }
+    };
+    let params = HalfCarParams {
+        sprung_mass_kg: mass_kg,
+        pitch_inertia_kg_m2: mass_kg * gyration_m * gyration_m,
+        wheelbase_m,
+        cg_to_front_m,
+        cg_to_rear_m,
+        front: corner(mass_kg * cg_to_rear_m / wheelbase_m),
+        rear: corner(mass_kg * cg_to_front_m / wheelbase_m),
+    };
+    let mut state = HalfCarState::at_rest(&params)?;
+
+    let terrain = Terrain::analytic(300.0, 61, 61, 0.4, 60.0, seed);
+    write_terrain_stl(out_dir, &terrain, "runway")?;
+    // The half-car model is linearised about a zero road datum, so the road
+    // profile is taken relative to each axle's own starting contact height.
+    // Without this the wheels step up or down by up to the terrain amplitude on
+    // the first sample, which is a startup shock and not a taxi bump.
+    // The aircraft is built nose-first, so taxiing forward moves the nose
+    // toward -x and the main axle trails it by the wheelbase.
+    let x_nose_start = 0.0;
+    let road0_front = terrain.height_at(x_nose_start, 0.0);
+    let road0_rear = terrain.height_at(x_nose_start + params.wheelbase_m, 0.0);
+    let wind_height_m = 0.5 * ext[2];
+
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    let mut lift_off_steps = 0usize;
+    for k in 0..=TAXI_STEPS {
+        let t = k as f64 * TAXI_DT_S;
+        let distance_m = TAXI_SPEED_M_S * t;
+        let x_nose = x_nose_start - distance_m;
+        let w = wind.sample(wind_height_m, TAXI_DT_S);
+        let road_front = terrain.height_at(x_nose, 0.0) - road0_front;
+        let road_rear = terrain.height_at(x_nose + params.wheelbase_m, 0.0) - road0_rear;
+        let tyres = half_car_step(&params, &mut state, road_front, road_rear, TAXI_DT_S)
+            .map_err(|e| anyhow::anyhow!("half-car step: {e}"))?;
+        if tyres.front_n <= 0.0 || tyres.rear_n <= 0.0 {
+            lift_off_steps += 1;
+        }
+        rows.push(vec![
+            t,
+            distance_m,
+            w[0],
+            w[1],
+            w[2],
+            tyres.front_n + tyres.rear_n,
+            state.bounce_m,
+            state.pitch_rad,
+            road_front,
+            road_rear,
+        ]);
+    }
+    let bounce0 = rows.first().map(|r| r[6]).unwrap_or(0.0);
+    let max_bounce_dev = rows
+        .iter()
+        .map(|r| (r[6] - bounce0).abs())
+        .fold(0.0_f64, f64::max);
+    let max_load = rows.iter().map(|r| r[5]).fold(0.0_f64, f64::max);
+    let weight_n = mass_kg * blackbird_core::atmosphere::ISA_G0_M_S2;
+    let gears_consistent =
+        (params.wheelbase_m - (params.cg_to_front_m + params.cg_to_rear_m)).abs() < 1e-9;
+    let gates = serde_json::json!({
+        "stl_reload_watertight_all": report.stl_reload_watertight.iter().all(|r| r.1),
+        "missing_density_empty": report.missing_density.is_empty(),
+        "mass_positive": mass_kg > 0.0,
+        "gear_arms_match_wheelbase": gears_consistent,
+        "solid_volume_cg_can_carry_the_nose_gear": solid_cg_is_balanced,
+        "bounce_finite": rows.iter().all(|r| r[6].is_finite() && r[7].is_finite()),
+        "mass_kg": mass_kg,
+        "weight_n": weight_n,
+        "wheelbase_m": wheelbase_m,
+        "cg_to_front_m": cg_to_front_m,
+        "cg_to_rear_m": cg_to_rear_m,
+        "cg_source": cg_source,
+        "solid_volume_cg_x_m": x_cg,
+        "solid_volume_cg_aft_of_mains_m": solid_cg_offset_from_mains_m,
+        "pitch_radius_of_gyration_m": gyration_m,
+        "bounce_deviation_m": max_bounce_dev,
+        "gear_load_peak_n": max_load,
+        "gear_load_peak_to_weight_report_only": {
+            "ratio": max_load / weight_n,
+        },
+        "lift_off_steps": lift_off_steps,
+        "gear_model": {
+            "note": "2-DOF pitch half-car; the lateral gust is recorded beside the road \
+                     profile, not fed into the longitudinal model",
+            "unsprung_mass_kg": GEAR_UNSPRUNG_MASS_KG,
+            "tyre_stiffness_n_m": GEAR_TYRE_STIFFNESS_N_M,
+            "damping_ratio": GEAR_DAMPING_RATIO,
+            "ride_frequency_hz": GEAR_RIDE_FREQUENCY_HZ,
+            "pitch_gyration_fraction_of_length": PITCH_GYRATION_FRACTION,
+            "taxi_speed_m_s": TAXI_SPEED_M_S,
+            "cg_note": cg_balance_note,
+        },
+    });
+    let mut summary_lines = vec![
+        format!(
+            "vehicle: airplane, total mass {mass_kg:.1} kg, {} parts",
+            report.parts.len()
+        ),
+        format!(
+            "gear: tricycle half-car, wheelbase {wheelbase_m:.3} m, CG {cg_to_front_m:.3} m aft \
+             of the nose gear, {GEAR_RIDE_FREQUENCY_HZ} Hz ride mode, taxi {TAXI_SPEED_M_S} m/s"
+        ),
+        format!(
+            "ground: runway terrain {:.0} m long, road profile relative to each axle's start; \
+             horizontal gust recorded but not applied by this longitudinal model",
+            300.0
+        ),
+        format!(
+            "peak gear load {max_load:.0} N ({:.2} x weight), max bounce deviation \
+             {max_bounce_dev:.3} m, {lift_off_steps} lift-off steps",
+            max_load / weight_n
+        ),
+        cg_balance_note,
+    ];
+    for (part, item) in &report.not_modelled {
+        summary_lines.push(format!("not modelled: {part}: {item}"));
+    }
+    let outcome = ScenarioOutcome {
+        name: "airplane-taxi".into(),
+        columns: vec![
+            "x_m",
+            "wind_u_m_s",
+            "wind_v_m_s",
+            "wind_w_m_s",
+            "gear_load_n",
+            "bounce_m",
+            "pitch_rad",
+            "road_front_rel_m",
+            "road_rear_rel_m",
+        ],
+        rows,
+        summary_lines,
+        gates,
+    };
+    let info = write_scenario_outputs(out_dir, &outcome)?;
+    println!("{}", serde_json::to_string_pretty(&info)?);
+    Ok(())
+}
+
+// --- quarter-car-bump scenario -------------------------------------
+//
+// Road bump and vehicle are stated assumptions of the demo, not a measured
+// vehicle. The gates check the integration and the settling, not the numbers.
+
+/// Bump half-width [m] and height [m].
+const BUMP_HALF_WIDTH_M: f64 = 0.45;
+const BUMP_HEIGHT_M: f64 = 0.08;
+/// Distance from the start to the bump centre [m].
+const BUMP_START_X_M: f64 = 15.0;
+/// Approach speed [m/s] (30 km/h).
+const BUMP_SPEED_M_S: f64 = 30.0 / 3.6;
+/// Simulated time [s] and the step used for the reported run [s].
+const BUMP_TOTAL_S: f64 = 12.0;
+const BUMP_DT_S: f64 = 0.001;
+/// Largest accepted relative change in the peak response when the step halves.
+const BUMP_REFINEMENT_TOL: f64 = 0.02;
+
+fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64) -> Result<()> {
+    use blackbird_core::{quarter_car_step, QuarterCarParams, QuarterCarState, Terrain};
+    let params = QuarterCarParams {
+        sprung_mass_kg: 320.0,
+        unsprung_mass_kg: 40.0,
+        suspension_stiffness_n_m: 20_000.0,
+        suspension_damping_n_s_m: 1500.0,
+        tyre_stiffness_n_m: 180_000.0,
+    };
+    let rest = QuarterCarState::at_rest_on_flat(&params)?;
+    let rest_disp = rest.sprung_disp_m;
+    // Run the same road at one step and at half that step. A peak body response
+    // that moves with the step is not converged; comparing the closed forms
+    // above against themselves cannot show that.
+    let simulate = |dt: f64| -> Result<(Vec<Vec<f64>>, f64, f64)> {
+        let steps = (BUMP_TOTAL_S / dt).round() as usize;
+        let mut state = QuarterCarState::at_rest_on_flat(&params)?;
+        let mut peak = 0.0_f64;
+        let mut rows = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let t = k as f64 * dt;
+            let x = BUMP_SPEED_M_S * t;
+            let road = Terrain::bump_height(x - BUMP_START_X_M, BUMP_HEIGHT_M, BUMP_HALF_WIDTH_M);
+            quarter_car_step(&params, &mut state, road, dt)
+                .map_err(|e| anyhow::anyhow!("quarter-car step: {e}"))?;
+            peak = peak.max((state.sprung_disp_m - rest_disp).abs());
+            rows.push(vec![t, x, road, state.sprung_disp_m, state.unsprung_disp_m]);
+        }
+        Ok((rows, peak, state.sprung_disp_m))
+    };
+    let (rows, peak_dev_m, settle) = simulate(BUMP_DT_S)?;
+    let (_, peak_dev_fine_m, _) = simulate(0.5 * BUMP_DT_S)?;
+    let refinement_rel = (peak_dev_m - peak_dev_fine_m).abs() / peak_dev_fine_m.max(1e-12);
+    let sag_m = params.static_sag_m();
+    let fn_hz = params.natural_frequency_hz();
+    let gates = serde_json::json!({
+        "settles_back_to_rest": (settle - rest_disp).abs() < 0.005 * (1.0 + rest_disp.abs()),
+        "peak_response_converged": refinement_rel < BUMP_REFINEMENT_TOL,
+        "finite": rows.iter().all(|r| r.iter().all(|v| v.is_finite())),
+        "static_sag_m": sag_m,
+        "natural_frequency_hz": fn_hz,
+        "damping_ratio": params.damping_ratio(),
+        "peak_body_deviation_m": peak_dev_m,
+        "peak_body_deviation_fine_step_m": peak_dev_fine_m,
+        "refinement_relative_change": refinement_rel,
+        "step_s": BUMP_DT_S,
+        "half_step_s": 0.5 * BUMP_DT_S,
+        "method": {
+            "note": "peak body deviation over the bump, compared between two step sizes; \
+                     the rest-position and natural-frequency closed forms are unit-tested \
+                     in core::suspension, not re-checked here",
+            "bump_height_m": BUMP_HEIGHT_M,
+            "bump_half_width_m": BUMP_HALF_WIDTH_M,
+            "speed_m_s": BUMP_SPEED_M_S,
+        },
+    });
+    let summary_lines = vec![
+        format!(
+            "quarter-car: m_s=320 kg, k=20000 N/m, c=1500 N s/m, speed {:.1} km/h",
+            BUMP_SPEED_M_S * 3.6
+        ),
+        format!(
+            "static sag {sag_m:.4} m, natural frequency {fn_hz:.2} Hz, damping ratio {:.3}",
+            params.damping_ratio()
+        ),
+        format!(
+            "peak body deviation over a {:.0} cm bump: {peak_dev_m:.4} m (half-step \
+             {peak_dev_fine_m:.4} m, {:.2}% change)",
+            BUMP_HEIGHT_M * 100.0,
+            refinement_rel * 100.0
+        ),
+        "comfort note: body deviation is the comfort proxy; seat acceleration needs a seat \
+         model (not modelled)."
+            .to_string(),
+    ];
+    let outcome = ScenarioOutcome {
+        name: "quarter-car-bump".into(),
+        columns: vec!["x_m", "road_height_m", "sprung_disp_m", "unsprung_disp_m"],
+        rows,
+        summary_lines,
+        gates,
+    };
+    let info = write_scenario_outputs(out_dir, &outcome)?;
+    println!("{}", serde_json::to_string_pretty(&info)?);
+    Ok(())
+}
+
+// --- motor-esc scenario constants ---------------------------------
+//
+// ESC demo numbers: a 3S LiPo bus, a 20 kHz PWM carrier with a 2 us gate
+// delay, and a throttle swept at 0.5 Hz between 30% and 100%. The speed gate
+// compares the measured final speed against the steady speed at the mean drive
+// voltage, so the sweep has to be slow compared with the motor's electrical
+// time constant.
+
+/// ESC bus voltage [V] (3S LiPo nominal).
+const ESC_BUS_V: f64 = 11.1;
+/// PWM carrier [Hz].
+const ESC_PWM_HZ: f64 = 20_000.0;
+/// Gate propagation delay [s].
+const ESC_GATE_DELAY_S: f64 = 2e-6;
+/// Throttle centre and swing [-].
+const ESC_THROTTLE_MEAN: f64 = 0.65;
+const ESC_THROTTLE_SWING: f64 = 0.35;
+/// Throttle sweep frequency [Hz].
+const ESC_THROTTLE_SWEEP_HZ: f64 = 0.5;
+/// Integration step [s] (10 steps per PWM period) and step count (1.2 s).
+const ESC_STEP_S: f64 = 5e-6;
+const ESC_STEPS: usize = 240_000;
+/// Accepted relative gap between the measured final speed and the steady speed
+/// at the mean drive voltage.
+const ESC_SPEED_TOL: f64 = 0.15;
+
+fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
+    use blackbird_circuit::{DigitalCircuit, Gate, GateKind, MotorModel, MotorState};
+    let mat_dir = PathBuf::from("materials");
+    let (_mats, density, appearance) = scenario_density_appearance(&mat_dir)?;
+    let parts = blackbird_cad::build_drone(&blackbird_cad::DroneParams::default())
+        .map_err(|e| anyhow::anyhow!("drone build: {e}"))?;
+    let report = blackbird_cad::write_vehicle_output("drone", &serde_json::json!({}), &parts, out_dir, &*density, &*appearance)
+        .map_err(|e| anyhow::anyhow!("drone output: {e}"))?;
+    let _ = seed;
+    // ESC drive: PWM logic (digital) -> average voltage -> motor (R,L,back-EMF).
+    let mut digital = DigitalCircuit::new(ESC_BUS_V, 0.0);
+    digital.add_gate(Gate { name: "pwm_buf".into(), kind: GateKind::Buffer, inputs: vec!["pwm_in".into()], output: "pwm_out".into(), delay_s: ESC_GATE_DELAY_S });
+    digital.set_input("pwm_in", true, 0.0);
+    let motor = MotorModel::new();
+    let mut ms = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
+    let dt = ESC_STEP_S;
+    let steps = ESC_STEPS;
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for k in 0..=steps {
+        let t = k as f64 * dt;
+        let duty = ESC_THROTTLE_MEAN
+            + ESC_THROTTLE_SWING
+                * (2.0 * std::f64::consts::PI * ESC_THROTTLE_SWEEP_HZ * t).sin();
+        let pwm_high = ((t * ESC_PWM_HZ).fract()) < duty;
+        digital.set_input("pwm_in", pwm_high, t);
+        digital.update_to(t);
+        let on = digital.voltage_of("pwm_out") > 5.0;
+        let voltage = if on { ESC_BUS_V } else { 0.0 };
+        motor.step(&mut ms, voltage, 0.0, dt);
+        rows.push(vec![t, voltage, ms.current_a, ms.omega_rad_s, motor.thrust_n(&ms)]);
+    }
+    let w_final = rows.last().map(|r| r[3]).unwrap_or(0.0);
+    let v_final_avg = {
+        let n = rows.len().min(5000);
+        rows[rows.len() - n..].iter().map(|r| r[1]).sum::<f64>() / n as f64
+    };
+    let w_analytic = motor.steady_speed(v_final_avg);
+    let speed_rel = (w_final - w_analytic).abs() / w_analytic.max(1e-12);
+    let ok_speed = speed_rel < ESC_SPEED_TOL;
+    let gates = serde_json::json!({
+        "stl_reload_watertight_all": report.stl_reload_watertight.iter().all(|r| r.1),
+        "missing_density_empty": report.missing_density.is_empty(),
+        "omega_final_rad_s": w_final,
+        "omega_analytic_rad_s": w_analytic,
+        "speed_matches_analytic": ok_speed,
+        "speed_relative_gap": speed_rel,
+        "speed_tolerance": ESC_SPEED_TOL,
+        "thrust_final_n": motor.thrust_n(&ms),
+        "finite": rows.iter().all(|r| r.iter().all(|v| v.is_finite())),
+    });
+    let mut summary_lines = vec![
+        format!(
+            "ESC: {:.0} kHz PWM (digital, {:.0} us delay) -> {ESC_BUS_V:.1} V drive -> motor R/L/back-EMF",
+            ESC_PWM_HZ / 1000.0,
+            ESC_GATE_DELAY_S * 1e6
+        ),
+        format!("final speed {w_final:.1} rad/s, analytic at mean voltage {v_final_avg:.2} V: {w_analytic:.1} rad/s"),
+        format!("final thrust (one motor, Ct*w^2): {:.3} N", motor.thrust_n(&ms)),
+    ];
+    for (part, item) in &report.not_modelled {
+        summary_lines.push(format!("not modelled: {part}: {item}"));
+    }
+    let outcome = ScenarioOutcome {
+        name: "motor-esc".into(),
+        columns: vec!["voltage_v", "current_a", "omega_rad_s", "thrust_n"],
+        rows,
+        summary_lines,
+        gates,
+    };
+    let info = write_scenario_outputs(out_dir, &outcome)?;
+    println!("{}", serde_json::to_string_pretty(&info)?);
+    Ok(())
+}
+
+fn cmd_scenario(name: &str, out_dir: &Path, seed: u64) -> Result<()> {
+    match name {
+        "drone-gust" => scenario_drone_gust(out_dir, seed),
+        "airplane-taxi" => scenario_airplane_taxi(out_dir, seed),
+        "quarter-car-bump" => scenario_quarter_car_bump(out_dir, seed),
+        "motor-esc" => scenario_motor_esc(out_dir, seed),
+        other => Err(anyhow::anyhow!(
+            "scenario must be drone-gust, airplane-taxi, quarter-car-bump, or motor-esc (got '{other}')"
+        )),
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
