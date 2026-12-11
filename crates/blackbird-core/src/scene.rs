@@ -191,6 +191,13 @@ pub struct RansParams {
     pub reynolds: f64,
     pub freestream_u: f64,
     pub iterations: usize,
+    /// Stop once the velocity-change residual is at or below this value.
+    /// `0.0` (default) keeps the fixed `iterations` count.
+    #[serde(default)]
+    pub momentum_residual_tol: f64,
+    /// Hard sweep cap used only when `momentum_residual_tol` > 0. `0` = no cap.
+    #[serde(default)]
+    pub max_iterations: usize,
     pub nx: usize,
     pub ny: usize,
     pub nz: usize,
@@ -205,6 +212,8 @@ impl Default for RansParams {
             reynolds: 3_000_000.0,
             freestream_u: 1.0,
             iterations: 60,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
             nx: 24,
             ny: 12,
             nz: 6,
@@ -460,6 +469,176 @@ impl TerrainSpec {
     }
 }
 
+/// The wind a case is solved in, as a scene states it.
+///
+/// Everything here maps one-to-one onto [`crate::wind::WindConfig`], which is
+/// the single authority for what a wind may be: this spec adds no limits of its
+/// own and its `to_wind_config` delegates to that validator. What it does add is
+/// `flight_height_m`, the height the model is flown at, because the shear law
+/// and the gust scale are both functions of height and a scene that states a
+/// 10 m wind without saying how high the wing is has not said enough to answer
+/// with.
+///
+/// A wing fixed in space does not feel a steady uniform wind, which is why this
+/// is not a cosmetic block: the wind vector changes the *relative* air velocity
+/// the lattice sees, so it changes the incidence and the effective airspeed.
+/// The gust profile changes it per span station. Both are reported with the
+/// answer, and the part the model cannot express (sideslip) is named rather
+/// than folded in.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindSpec {
+    /// Mean wind speed at `reference_height_m` [m/s]. Zero is a stated calm,
+    /// which still carries turbulence if `turbulence_intensity` is positive.
+    pub mean_speed_m_s: f64,
+    /// Direction the wind blows **from**, degrees clockwise from `+x` in the
+    /// horizontal plane (meteorological convention). `0` is a headwind for a
+    /// model flying toward `+x`; `180` is a tailwind; `90` is a crosswind from
+    /// `+z`.
+    #[serde(default)]
+    pub direction_deg: f64,
+    /// Height the mean speed refers to [m].
+    #[serde(default = "default_wind_reference_height_m")]
+    pub reference_height_m: f64,
+    #[serde(default)]
+    pub shear: crate::wind::ShearLaw,
+    /// Power-law exponent: open country ~0.14, urban ~0.33.
+    #[serde(default = "default_wind_power_exponent")]
+    pub power_exponent: f64,
+    /// Surface roughness length for the log law [m]. Unused by the power law.
+    #[serde(default = "default_wind_roughness_m")]
+    pub roughness_m: f64,
+    /// Turbulence intensity at the reference height, `sigma_u / U_ref`.
+    #[serde(default)]
+    pub turbulence_intensity: f64,
+    /// Integral length scale of the turbulence [m].
+    #[serde(default = "default_wind_length_scale_m")]
+    pub length_scale_m: f64,
+    #[serde(default)]
+    pub spectrum: crate::wind::Spectrum,
+    /// Height above the ground the model flies at [m]. This is where the shear
+    /// law and the gust scale are evaluated.
+    pub flight_height_m: f64,
+    /// How fast the frozen turbulence is carried past the model [m/s].
+    ///
+    /// Defaults to the model's own airspeed, which is Taylor's frozen-field
+    /// hypothesis and is what turns a temporal gust filter into a spanwise
+    /// profile. Stated explicitly only when a caller wants a different transport
+    /// speed (a numerically generated field, say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advection_m_s: Option<f64>,
+    /// Seed for the deterministic gust stream. Same seed, same profile.
+    #[serde(default)]
+    pub seed: u64,
+}
+
+fn default_wind_reference_height_m() -> f64 {
+    10.0
+}
+fn default_wind_power_exponent() -> f64 {
+    0.14
+}
+fn default_wind_roughness_m() -> f64 {
+    0.03
+}
+fn default_wind_length_scale_m() -> f64 {
+    100.0
+}
+
+/// Largest turbulence intensity a boundary layer supports.
+///
+/// `sigma_u / U` reaches about 0.2 in an urban canyon and is over 1 only in a
+/// separation bubble, where "mean flow plus a Gaussian gust" is not a
+/// description of the flow any more. Past this the spec is refused instead of
+/// generating gusts larger than the airspeed.
+pub const WIND_MAX_TURBULENCE_INTENSITY: f64 = 1.0;
+
+/// `sigma_w / sigma_u`, the vertical fraction of the along-wind fluctuation.
+///
+/// IEC 61400-1 gives `1 : 0.8 : 0.5` for `sigma_u : sigma_v : sigma_w` in a
+/// neutral surface layer, and that is what this project's `WindConfig` default
+/// uses. It is named here because preflight needs to know how big a *vertical*
+/// gust the stated intensity implies before any field is sampled, and the
+/// answer is not `turbulence_intensity` itself - the vertical component is half
+/// of it. Using the along-wind number there would overstate the upwash.
+pub const WIND_SIGMA_W_FRAC: f64 = 0.5;
+
+impl WindSpec {
+    /// Checks the numbers this spec adds and then the whole wind through the one
+    /// validator that owns it.
+    ///
+    /// The wind itself is not validated here twice: `to_wind_config` builds the
+    /// config and `WindConfig::validate` refuses a bad field by name. What is
+    /// checked here is what only a scene knows - that the direction and the
+    /// flight height are numbers, and that the turbulence can describe a
+    /// boundary layer at all.
+    pub fn validate(&self) -> Result<(), SceneError> {
+        if !self.direction_deg.is_finite() {
+            return Err(SceneError::Validation(format!(
+                "wind.direction_deg {} is not a number",
+                self.direction_deg
+            )));
+        }
+        if !self.flight_height_m.is_finite() || self.flight_height_m < 0.0 {
+            return Err(SceneError::Validation(format!(
+                "wind.flight_height_m {} is not a non-negative number (it is where the                  shear law and the gust scale are evaluated)",
+                self.flight_height_m
+            )));
+        }
+        if !self.turbulence_intensity.is_finite() || self.turbulence_intensity < 0.0 {
+            return Err(SceneError::Validation(format!(
+                "wind.turbulence_intensity {} is not a non-negative number",
+                self.turbulence_intensity
+            )));
+        }
+        if self.turbulence_intensity > WIND_MAX_TURBULENCE_INTENSITY {
+            return Err(SceneError::Validation(format!(
+                "wind.turbulence_intensity {} is above {WIND_MAX_TURBULENCE_INTENSITY};                  past that the gusts are larger than the mean flow and 'mean plus a                  Gaussian gust' no longer describes the air",
+                self.turbulence_intensity
+            )));
+        }
+        if let Some(v) = self.advection_m_s {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(SceneError::Validation(format!(
+                    "wind.advection_m_s {v} is not a positive number (the frozen gust                      field is carried past the model at this speed)"
+                )));
+            }
+        }
+        // Build the config once so a field the wind itself refuses is refused
+        // here too, with the same message. The transport speed is this spec's
+        // own when stated and a positive probe otherwise: what is being checked
+        // is the shear law, the roughness and the length scale, none of which
+        // depend on it.
+        let probe = self.advection_m_s.unwrap_or(1.0);
+        self.to_wind_config(probe)
+            .map(|_| ())
+            .map_err(|e| SceneError::Validation(format!("wind: {e}")))
+    }
+
+    /// Build the [`crate::wind::WindConfig`] this spec describes, with the frozen
+    /// turbulence carried past the model at `airspeed_m_s`.
+    pub fn to_wind_config(
+        &self,
+        airspeed_m_s: f64,
+    ) -> Result<crate::wind::WindConfig, crate::wind::WindError> {
+        let cfg = crate::wind::WindConfig {
+            mean_speed_m_s: self.mean_speed_m_s,
+            reference_height_m: self.reference_height_m,
+            power_exponent: self.power_exponent,
+            roughness_m: self.roughness_m,
+            shear: self.shear,
+            turbulence_intensity: self.turbulence_intensity,
+            sigma_v_frac: 0.8,
+            sigma_w_frac: WIND_SIGMA_W_FRAC,
+            length_scale_m: self.length_scale_m,
+            advection_m_s: self.advection_m_s.unwrap_or(airspeed_m_s),
+            spectrum: self.spectrum,
+            seed: self.seed,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
 /// Sun and sky for the viewport, as the scene states it.
 ///
 /// Optional and not written when absent, so an old scene keeps its hash and the
@@ -481,11 +660,23 @@ pub struct LightingSpec {
     #[serde(default)]
     pub cloud_cover: f64,
     /// Advection speed of the cloud pattern, m/s.
-    #[serde(default)]
-    pub cloud_advection_m_s: f64,
+    ///
+    /// `Option`, because zero is a real speed: a scene that says the air is
+    /// still means the shadow does not move, and that is different from a scene
+    /// that says nothing. As a plain `f64` the reader could not tell the two
+    /// apart and used `> 0.0` as "was it set?", so a stated 0 was quietly
+    /// replaced with the built-in 10 m/s - a cloud racing across a scene whose
+    /// own weather was calm. Absent keeps the viewport default; absent is also
+    /// not written back, so a scene that never mentioned it keeps its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_advection_m_s: Option<f64>,
     /// Full wavelength of the cloud pattern, metres.
-    #[serde(default)]
-    pub cloud_wavelength_m: f64,
+    ///
+    /// `Option` for the same reason as the advection speed. A stated zero is
+    /// refused when there is cloud to draw (see [`Self::validate`]) rather than
+    /// silently becoming 400 m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_wavelength_m: Option<f64>,
     /// Scene time, seconds.
     #[serde(default)]
     pub time_s: f64,
@@ -493,8 +684,22 @@ pub struct LightingSpec {
 
 impl LightingSpec {
     /// Rejects numbers the viewport cannot draw instead of clamping them.
+    ///
+    /// A non-finite cover used to pass. The test was
+    /// `cover.is_finite() && !(0.0..=1.0).contains(&cover)`, so `NaN` made the
+    /// first conjunct false and the whole condition false: the scene validated,
+    /// the uniform carried `NaN`, the shader's `clamp` propagated it (NaN is
+    /// neither `<= 0.0` nor `> 0.0`, so the early return never fired either) and
+    /// every lit pixel in the picture became `NaN`. Fail loudly means a cover
+    /// that is not a number is refused here, by name.
     pub fn validate(&self) -> Result<(), SceneError> {
-        if self.cloud_cover.is_finite() && !(0.0..=1.0).contains(&self.cloud_cover) {
+        if !self.cloud_cover.is_finite() {
+            return Err(SceneError::Validation(format!(
+                "lighting.cloud_cover {} is not a number",
+                self.cloud_cover
+            )));
+        }
+        if !(0.0..=1.0).contains(&self.cloud_cover) {
             return Err(SceneError::Validation(format!(
                 "lighting.cloud_cover {} is outside 0..=1",
                 self.cloud_cover
@@ -503,15 +708,25 @@ impl LightingSpec {
         for (name, v) in [
             ("cloud_advection_m_s", self.cloud_advection_m_s),
             ("cloud_wavelength_m", self.cloud_wavelength_m),
-            ("time_s", self.time_s),
         ] {
-            if !v.is_finite() || v < 0.0 {
-                return Err(SceneError::Validation(format!(
-                    "lighting.{name} {v} is not a non-negative number"
-                )));
+            if let Some(v) = v {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(SceneError::Validation(format!(
+                        "lighting.{name} {v} is not a non-negative number"
+                    )));
+                }
             }
         }
-        if self.cloud_cover > 0.0 && self.cloud_wavelength_m <= 0.0 {
+        if !self.time_s.is_finite() || self.time_s < 0.0 {
+            return Err(SceneError::Validation(format!(
+                "lighting.time_s {} is not a non-negative number",
+                self.time_s
+            )));
+        }
+        // A wavelength of zero is a pattern with no wavelength. Absent is fine -
+        // the viewport supplies its own - but a stated zero with cloud in the
+        // sky cannot be drawn, so it is refused rather than replaced.
+        if self.cloud_cover > 0.0 && self.cloud_wavelength_m == Some(0.0) {
             return Err(SceneError::Validation(
                 "lighting.cloud_wavelength_m must be > 0 when cloud_cover > 0".to_string(),
             ));
@@ -556,6 +771,27 @@ pub struct CaseScene {
     /// shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terrain: Option<TerrainSpec>,
+    /// Height above the ground surface the model flies at [m].
+    ///
+    /// Optional and not written when absent, so an old scene parses unchanged
+    /// and keeps its hash. It exists because the air a terrain bends is bent
+    /// less the higher you fly: an orographic upwash decays as `exp(-2*pi*z/L)`
+    /// with the hill wavelength `L`, so the surface slope is the `z = 0` limit
+    /// and not what a wing at altitude sees. It is a scene field rather than a
+    /// wing field because a case whose geometry comes from an `aircraft`
+    /// assembly has no inline wing to put it on.
+    ///
+    /// `0` is a stated height (the wing is on the ground, the contact limit);
+    /// absent is "the case did not say".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flight_height_m: Option<f64>,
+    /// The air the case is solved in. Optional and not written when absent, so
+    /// an old scene parses unchanged, keeps its hash and is solved in still air
+    /// exactly as before. When present, a solver that consumes wind sees the
+    /// mean shear at the flight height and a frozen turbulent gust profile
+    /// across the span - see `blackbird-solvers::scene_run::wind_effects`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<WindSpec>,
     /// Sun, sky and cloud for the viewport. Optional and not written when
     /// absent, so an old scene parses unchanged and keeps its hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -606,6 +842,45 @@ impl CaseScene {
         CaseScene::from_json_str(Self::first_flight_naca0012_json())
     }
 
+    /// Height above ground the case says the model flies at [m], or `None`.
+    ///
+    /// Three places can state it, and they are the same physical quantity, so
+    /// the first one a case states wins:
+    ///
+    /// 1. [`CaseScene::flight_height_m`] - the one field that works whether the
+    ///    geometry comes from an inline `solver` block or an `aircraft`
+    ///    assembly;
+    /// 2. the inline wing's `ground_height_m`, which is the height the lattice
+    ///    already places its ground-effect mirror at;
+    /// 3. `wind.flight_height_m`, because a case that states a wind has stated
+    ///    where it flies.
+    ///
+    /// A case that states none of them has not said how high it flies, and a
+    /// caller that needs the number (orographic upwash, for one) must refuse
+    /// rather than fly the wing at ground level. `0` counts as stated: it is the
+    /// contact limit. A mirror plane at `0` is a separate matter, and the VLM
+    /// refuses that itself.
+    pub fn flight_height_agl_m(&self) -> Option<f64> {
+        let stated = |h: &f64| h.is_finite() && *h >= 0.0;
+        self.flight_height_m
+            .filter(stated)
+            .or_else(|| match &self.solver {
+                SolverChoice::Vlm { wing } | SolverChoice::Propwash { wing, .. } => {
+                    // Below the mirror, `ground_height_m` is a different matter:
+                    // zero puts the image plane on the lattice, which is
+                    // singular, so only a positive height is a height here.
+                    wing.ground_height_m.filter(|h| h.is_finite() && *h > 0.0)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.wind
+                    .as_ref()
+                    .map(|w| w.flight_height_m)
+                    .filter(stated)
+            })
+    }
+
     /// Canonical SHA-256 hex digest of the serialized scene.
     pub fn canonical_hash(&self) -> Result<String, SceneError> {
         let bytes = serde_json::to_vec(self)?;
@@ -625,6 +900,20 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     }
     out
 }
+/// Incidence past which an attached-flow method has no basis, degrees.
+///
+/// Both the 2-D panel method and the 3-D vortex lattice solve a linear
+/// attached-flow problem whose answer is proportional to `sin(alpha)`. Past
+/// static stall that is not an approximation of the flow, it is a different and
+/// much too large number. `panel_2d` draws this line from its own
+/// boundary-layer solution; the lattice has no separation model at all, so it
+/// cannot draw a better line and must not draw a later one.
+///
+/// It lives in `core` because two places must agree on it and neither owns the
+/// other: the solver decides the `attached_flow` flag, and preflight warns a
+/// scene whose terrain upwash or gust already puts a station past the band
+/// before any solve runs. Two constants would eventually drift.
+pub const ATTACHED_FLOW_BAND_DEG: f64 = 12.5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeadlineCoefficients {
@@ -657,6 +946,34 @@ pub struct RunReceipt {
     pub status: String,
     pub results_hash: String,
     pub headline_coefficients: HeadlineCoefficients,
+    /// What the run's numbers are worth: the mesh they came from, the gates
+    /// that ran, and the ones that were skipped.
+    ///
+    /// Without it a stored receipt cannot be told apart from a validated one:
+    /// `status: "completed"` says the solver finished, not that its answer was
+    /// checked against anything. Additive and optional, so a receipt written
+    /// before this field parses unchanged and reads as "no note recorded".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_note: Option<GateNote>,
+}
+
+/// The gate bookkeeping a receipt carries (S7).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GateNote {
+    /// Cells in the mesh the coefficients were measured on, when the run has a
+    /// mesh. `None` for a closed-form or lattice-only answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_cells: Option<usize>,
+    /// Gates that ran and are reported by this run.
+    #[serde(default)]
+    pub gates_run: Vec<String>,
+    /// Gates that did not run or did not pass, with the measured reason. A
+    /// non-empty list here is the difference between "measured" and "valid".
+    #[serde(default)]
+    pub gates_skipped: Vec<String>,
+    /// The published number the run is measured against, or `"none"`.
+    #[serde(default)]
+    pub reference: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -707,6 +1024,165 @@ mod tests {
             let err = spec.validate().expect_err("must refuse").to_string();
             println!("lighting refused {bad} -> {err}");
         }
+    }
+
+    /// A stated zero cloud speed is a fact, not a missing value.
+    ///
+    /// The two fields used to be plain `f64` with `#[serde(default)]`, so
+    /// "absent" and "zero" were the same bits and the viewport used `> 0.0` as
+    /// its "was it set?" test. A scene whose own weather was calm therefore drew
+    /// a cloud shadow racing at the built-in 10 m/s, with nothing on screen or in
+    /// the report saying the number had been replaced. As `Option` the three
+    /// states are distinct, and an absent field is no longer written back, so a
+    /// scene that never mentioned it keeps its hash.
+    ///
+    /// The cover itself used to accept `NaN`: the guard was
+    /// `cover.is_finite() && !(0.0..=1.0).contains(cover)`, so a non-finite cover
+    /// made the whole condition false and validated through to a `NaN` light in
+    /// every lit pixel. It is refused here by name.
+    /// A scene can state the air it is solved in, and the block is optional.
+    ///
+    /// `wind` used to be unreachable from a scene: `core::wind` was real code
+    /// with two CLI demos as its only callers, so a case could not say the model
+    /// was flying through 8 m/s of sheared, turbulent air even though the
+    /// machinery to sample exactly that existed. This gate is about the
+    /// contract, not the solve (the solve is gated in
+    /// `blackbird-solvers::scene_run`):
+    ///
+    /// - absent means absent: not written back, so an old scene keeps its hash;
+    /// - present means the wind's own validator decides, with its field names;
+    /// - a turbulence intensity above the pointed band is refused rather than
+    ///   generating gusts larger than the mean flow;
+    /// - a flight height that is not a number is refused, because it is where
+    ///   the shear law and the gust scale are evaluated.
+    #[test]
+    fn a_scene_can_state_the_air_it_is_solved_in() {
+        let base = r#""schema_version":"0.1.0","case_name":"airfoil-wind",
+            "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},"#;
+
+        let silent: CaseScene =
+            serde_json::from_str(&format!(r#"{{{base}"airfoil":{{"kind":"naca4","code":"0012"}}}}"#))
+                .unwrap();
+        assert!(silent.wind.is_none());
+        let back = serde_json::to_string(&silent).unwrap();
+        assert!(
+            !back.contains("\"wind\""),
+            "an absent wind block must not be written back: {back}"
+        );
+
+        let windy: CaseScene = serde_json::from_str(&format!(
+            r#"{{{base}"wind":{{"mean_speed_m_s":8.0,"direction_deg":20.0,
+               "flight_height_m":30.0,"turbulence_intensity":0.12,
+               "length_scale_m":120.0,"seed":11}}}}"#
+        ))
+        .unwrap();
+        let spec = windy.wind.expect("wind parsed");
+        spec.validate().expect("a real boundary layer");
+        assert_eq!(spec.shear, crate::wind::ShearLaw::Power, "power is the default");
+        assert_eq!(spec.spectrum, crate::wind::Spectrum::Dryden);
+        assert_eq!(spec.advection_m_s, None, "unstated means Taylor, i.e. the airspeed");
+
+        // The config the solver will actually build, at a stated 30 m/s.
+        let cfg = spec.to_wind_config(30.0).unwrap();
+        assert_eq!(cfg.advection_m_s, 30.0, "unstated advection is the model airspeed");
+        let at_30 = cfg.mean_speed_at(30.0);
+        let at_10 = cfg.mean_speed_at(10.0);
+        println!("wind: 8 m/s at 10 m gives {at_30:.3} m/s at 30 m (power 0.14)");
+        assert!(
+            at_30 > at_10,
+            "a power-law shear must speed up with height: {at_10} -> {at_30}"
+        );
+
+        // An explicit advection wins over the airspeed.
+        let mut stated = spec;
+        stated.advection_m_s = Some(5.0);
+        assert_eq!(stated.to_wind_config(30.0).unwrap().advection_m_s, 5.0);
+
+        // Refusals, each naming its field.
+        for (label, bad) in [
+            (
+                "turbulence",
+                WindSpec {
+                    turbulence_intensity: 1.5,
+                    ..spec
+                },
+            ),
+            (
+                "height",
+                WindSpec {
+                    flight_height_m: f64::NAN,
+                    ..spec
+                },
+            ),
+            (
+                "direction",
+                WindSpec {
+                    direction_deg: f64::INFINITY,
+                    ..spec
+                },
+            ),
+            (
+                "advection",
+                WindSpec {
+                    advection_m_s: Some(0.0),
+                    ..spec
+                },
+            ),
+            (
+                "roughness",
+                WindSpec {
+                    roughness_m: 0.0,
+                    ..spec
+                },
+            ),
+        ] {
+            let err = bad.validate().expect_err(&format!("{label} must be refused"));
+            println!("wind refused {label}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_stated_zero_cloud_speed_is_not_the_same_as_unset() {
+        let stated: LightingSpec =
+            serde_json::from_str(r#"{"cloud_cover":0.5,"cloud_advection_m_s":0.0}"#).unwrap();
+        stated.validate().expect("still air is an allowed sky");
+        assert_eq!(stated.cloud_advection_m_s, Some(0.0));
+        assert_eq!(stated.cloud_wavelength_m, None);
+
+        let silent: LightingSpec = serde_json::from_str(r#"{"cloud_cover":0.5}"#).unwrap();
+        assert_eq!(silent.cloud_advection_m_s, None);
+        assert_ne!(
+            stated.cloud_advection_m_s, silent.cloud_advection_m_s,
+            "a calm sky and an unstated sky must not be the same value"
+        );
+
+        // Round trip: what was absent stays absent, what was stated stays stated.
+        let back = serde_json::to_string(&silent).unwrap();
+        assert!(
+            !back.contains("cloud_advection_m_s"),
+            "an absent speed must not be written back as 0: {back}"
+        );
+        let back = serde_json::to_string(&stated).unwrap();
+        assert!(
+            back.contains(r#""cloud_advection_m_s":0.0"#),
+            "a stated zero must survive: {back}"
+        );
+
+        // A non-finite cover is refused rather than poisoning the render.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let spec = LightingSpec {
+                cloud_cover: bad,
+                ..serde_json::from_str::<LightingSpec>("{}").unwrap()
+            };
+            let err = spec.validate().expect_err("a non-finite cover must be refused");
+            println!("lighting refused cloud_cover {bad} -> {err}");
+        }
+        // And a non-finite or negative advection, now that it is optional.
+        let spec = LightingSpec {
+            cloud_advection_m_s: Some(f64::NAN),
+            ..serde_json::from_str::<LightingSpec>("{}").unwrap()
+        };
+        assert!(spec.validate().is_err());
     }
 
     #[test]
