@@ -54,6 +54,21 @@ pub enum GpuError {
         /// What is wrong and how to fix it.
         message: String,
     },
+    #[error(
+        "lattice diverged at step {step}: a fluid cell fell to density {min_rho:.3e} \
+         (floor {floor:.0e}) with peak speed {max_speed:.3e}; density is no longer \
+         conserved there, so this is not a flow solution - lower the inlet speed, raise \
+         the resolution, or restart the run",
+        floor = blackbird_core::lattice::MIN_LATTICE_RHO
+    )]
+    Diverged {
+        /// Step index the state was measured at.
+        step: usize,
+        /// Lowest fluid-cell density found in that step.
+        min_rho: f64,
+        /// Peak fluid-cell speed found in that step.
+        max_speed: f64,
+    },
     #[error(transparent)]
     Governor(#[from] GovernorError),
     #[error(transparent)]
@@ -87,7 +102,33 @@ pub struct GpuAdapterReport {
     pub recommended_chunk_mib: u64,
     pub os_pool_mb: u64,
     pub governor_limit_mb: u64,
+    /// Where `os_pool_mb` came from, so a planning figure is never mistaken for
+    /// a measurement of this card.
+    pub vram_source: VramSource,
     pub candidates: Vec<AdapterCandidate>,
+}
+
+/// Where the governor's VRAM figure came from.
+///
+/// `wgpu` does not report total VRAM for any backend, so the only measured
+/// route is the vendor tool (`nvidia-smi`). This used to be silent:
+/// `query_nvidia_vram_mb().unwrap_or(5_233)` handed *every* discrete card the
+/// RTX 3050's 5,233 MB, so on an AMD or Intel Arc card `gpu-info` and `tier`
+/// printed a VRAM number that was not the card's, and the hard ceiling was
+/// wrong in whichever direction the real card differed from 6 GB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VramSource {
+    /// Read from `nvidia-smi`.
+    MeasuredNvidiaSmi,
+    /// Stated by the person running it in `BLACKBIRD_VRAM_MB`.
+    DeclaredByUser,
+    /// Not measured. wgpu exposes no VRAM total and no vendor tool answered, so
+    /// the governor is planning against the reference card's figure. Set
+    /// `BLACKBIRD_VRAM_MB` to the real number to change it.
+    AssumedReferenceCard,
+    /// Not a discrete card: the pool is system RAM, which *is* measured.
+    SystemRam,
 }
 
 pub fn block_on_ready<F: Future>(mut fut: F) -> F::Output {
@@ -142,9 +183,22 @@ pub fn tier_banner(report: &GpuAdapterReport) -> String {
         }
     };
     let fp16 = if report.supports_f16 { "yes" } else { "no" };
+    let vram = match report.vram_source {
+        VramSource::AssumedReferenceCard => format!(
+            "{} MB budget assumed, not measured; set {VRAM_ENV_VAR} to your card's VRAM",
+            report.governor_limit_mb
+        ),
+        VramSource::DeclaredByUser => format!(
+            "{} MB budget from {VRAM_ENV_VAR}",
+            report.governor_limit_mb
+        ),
+        VramSource::MeasuredNvidiaSmi | VramSource::SystemRam => {
+            format!("{} MB budget", report.governor_limit_mb)
+        }
+    };
     format!(
-        "Tier: {} - {} ({} MB budget, FP16 {}) - {}",
-        tier, adapter_name, report.governor_limit_mb, fp16, note
+        "Tier: {} - {} ({vram}, FP16 {}) - {}",
+        tier, adapter_name, fp16, note
     )
 }
 
@@ -186,6 +240,41 @@ pub fn query_system_ram_mb() -> u64 {
         }
     }
     16_384
+}
+
+/// The environment variable a person sets to state their card's VRAM.
+pub const VRAM_ENV_VAR: &str = "BLACKBIRD_VRAM_MB";
+
+/// Resolve the VRAM figure for a discrete card, naming where it came from.
+///
+/// Order: an explicit `BLACKBIRD_VRAM_MB`, then `nvidia-smi`, then the
+/// reference-card planning figure marked as assumed.
+pub fn resolve_discrete_vram_mb() -> (u64, VramSource) {
+    resolve_vram_from(
+        std::env::var(VRAM_ENV_VAR).ok().as_deref(),
+        query_nvidia_vram_mb(),
+    )
+}
+
+/// The pure part of [`resolve_discrete_vram_mb`], so the precedence is testable
+/// without mutating the process environment.
+pub fn resolve_vram_from(env: Option<&str>, smi: Option<u64>) -> (u64, VramSource) {
+    if let Some(raw) = env {
+        if let Ok(mb) = raw.trim().parse::<u64>() {
+            if mb > 0 {
+                return (mb, VramSource::DeclaredByUser);
+            }
+        }
+    }
+    if let Some(mb) = smi {
+        if mb > 0 {
+            return (mb, VramSource::MeasuredNvidiaSmi);
+        }
+    }
+    (
+        blackbird_core::governor::DEFAULT_USABLE_VRAM_MB,
+        VramSource::AssumedReferenceCard,
+    )
 }
 
 /// Queries discrete NVIDIA VRAM [MB] via `nvidia-smi` when available.
@@ -270,6 +359,7 @@ pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport
             recommended_chunk_mib: 256,
             os_pool_mb: sys_ram_mb,
             governor_limit_mb: budget.hard_limit_mb,
+            vram_source: VramSource::SystemRam,
             candidates,
         });
     };
@@ -279,20 +369,26 @@ pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport
     let supports_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
     let tier = tier_for_device_type(info.device_type);
 
-    let (os_pool_mb, budget) = match tier {
+    let (os_pool_mb, budget, vram_source) = match tier {
         HardwareTier::DiscreteGpu => {
-            let vram = query_nvidia_vram_mb().unwrap_or(5_233);
-            (vram, VramBudget::default())
+            let (vram, source) = resolve_discrete_vram_mb();
+            (vram, VramBudget::for_discrete_gpu(vram), source)
         }
         HardwareTier::IntegratedGpu => (
             sys_ram_mb,
             VramBudget::for_integrated_gpu(sys_ram_mb, limits.max_storage_buffer_binding_size),
+            VramSource::SystemRam,
         ),
         HardwareTier::SoftwareFallback => (
             sys_ram_mb,
             VramBudget::for_software_fallback(limits.max_storage_buffer_binding_size),
+            VramSource::SystemRam,
         ),
-        HardwareTier::CpuFallback => (sys_ram_mb, VramBudget::for_cpu_fallback(sys_ram_mb)),
+        HardwareTier::CpuFallback => (
+            sys_ram_mb,
+            VramBudget::for_cpu_fallback(sys_ram_mb),
+            VramSource::SystemRam,
+        ),
     };
 
     let reason = if let Some(target) = env_override {
@@ -328,6 +424,7 @@ pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport
         recommended_chunk_mib,
         os_pool_mb,
         governor_limit_mb: budget.hard_limit_mb,
+        vram_source,
         candidates,
     })
 }
@@ -569,6 +666,7 @@ mod tests {
             recommended_chunk_mib: 256,
             os_pool_mb: 5233,
             governor_limit_mb: 5000,
+            vram_source: VramSource::MeasuredNvidiaSmi,
             candidates: vec![],
         };
         let banner = tier_banner(&report);
@@ -580,6 +678,131 @@ mod tests {
         assert!(!banner.contains('\n'));
         assert!(!banner.contains('\r'));
         assert!(!banner.is_empty());
+    }
+
+    #[test]
+    fn an_unmeasured_card_is_named_in_the_banner_instead_of_borrowing_the_reference() {
+        // Every discrete card used to get `query_nvidia_vram_mb().unwrap_or(5_233)`,
+        // so an AMD or Intel Arc card was planned against an RTX 3050's 5,233 MB
+        // with nothing in the report saying so. The banner now says which figure
+        // it is holding.
+        let mut report = GpuAdapterReport {
+            chosen_tier: HardwareTier::DiscreteGpu,
+            selection_reason: "test".to_string(),
+            name: "AMD Radeon RX 7900".to_string(),
+            backend: "Vulkan".to_string(),
+            device_type: "DiscreteGpu".to_string(),
+            driver: "test".to_string(),
+            driver_info: "".to_string(),
+            supports_f16: true,
+            storage_bytes_per_cell: 96,
+            max_buffer_size_bytes: 0,
+            max_storage_buffer_binding_size_bytes: 0,
+            max_compute_invocations_per_workgroup: 0,
+            recommended_chunk_mib: 256,
+            os_pool_mb: 5233,
+            governor_limit_mb: 5000,
+            vram_source: VramSource::AssumedReferenceCard,
+            candidates: vec![],
+        };
+        let banner = tier_banner(&report);
+        assert!(
+            banner.contains("assumed, not measured"),
+            "an unmeasured budget must say so: {banner}"
+        );
+        assert!(
+            banner.contains(VRAM_ENV_VAR),
+            "the banner must name the variable that fixes it: {banner}"
+        );
+        assert!(!banner.contains('\n'));
+
+        // A measured card does not carry the warning.
+        report.vram_source = VramSource::MeasuredNvidiaSmi;
+        let banner = tier_banner(&report);
+        assert!(!banner.contains("assumed"), "{banner}");
+        assert!(banner.contains("5000 MB budget"), "{banner}");
+
+        // A user-declared figure says where it came from.
+        report.vram_source = VramSource::DeclaredByUser;
+        let banner = tier_banner(&report);
+        assert!(banner.contains(VRAM_ENV_VAR), "{banner}");
+    }
+
+    #[test]
+    fn vram_precedence_prefers_the_declared_and_never_invents_a_measurement() {
+        // Explicit beats the vendor tool.
+        assert_eq!(
+            resolve_vram_from(Some("24576"), Some(5233)),
+            (24576, VramSource::DeclaredByUser)
+        );
+        // A measured card is used when nothing is declared.
+        assert_eq!(
+            resolve_vram_from(None, Some(8_192)),
+            (8_192, VramSource::MeasuredNvidiaSmi)
+        );
+        // Junk in the variable falls through rather than becoming a budget.
+        assert_eq!(
+            resolve_vram_from(Some("lots"), Some(8_192)),
+            (8_192, VramSource::MeasuredNvidiaSmi)
+        );
+        assert_eq!(
+            resolve_vram_from(Some("0"), None),
+            (
+                blackbird_core::governor::DEFAULT_USABLE_VRAM_MB,
+                VramSource::AssumedReferenceCard
+            )
+        );
+        // Nothing measured is labelled assumed, not measured.
+        assert_eq!(
+            resolve_vram_from(None, None).1,
+            VramSource::AssumedReferenceCard
+        );
+        // The vendor tool reporting zero (a broken driver) is not a measurement.
+        assert_eq!(
+            resolve_vram_from(None, Some(0)).1,
+            VramSource::AssumedReferenceCard
+        );
+    }
+
+    #[test]
+    fn a_measured_card_gets_its_own_ceiling_not_the_reference_cards() {
+        // The function takes the card's ADVERTISED total (what `nvidia-smi`
+        // reports), and applies the reference card's two reservations to it, so
+        // the documented pair comes out exactly: 6,144 MiB advertised ->
+        // 5,233 MB usable -> 5,000 MB hard ceiling. Passing the total straight
+        // through would give this 6 GB card 5,870 MB, i.e. 430 MB into the
+        // compositor's memory.
+        let reference = VramBudget::for_discrete_gpu(
+            blackbird_core::governor::DEFAULT_TOTAL_VRAM_MB,
+        );
+        assert_eq!(reference.usable_vram_mb, 5_233);
+        assert_eq!(
+            reference.hard_limit_mb, 5_000,
+            "the published ceiling must not move for the documented card"
+        );
+        assert!(reference.hard_limit_mb < reference.usable_vram_mb);
+
+        // A larger card scales instead of inheriting 5,000 MB.
+        let big = VramBudget::for_discrete_gpu(24_576);
+        assert_eq!(big.usable_vram_mb, 20_932);
+        assert!(
+            big.hard_limit_mb > 19_000,
+            "a 24 GB card must not be capped at the 6 GB card's ceiling: {}",
+            big.hard_limit_mb
+        );
+        assert!(big.hard_limit_mb <= big.usable_vram_mb);
+
+        // A smaller card scales down, and still has room to run something.
+        let small = VramBudget::for_discrete_gpu(4_096);
+        assert!(small.usable_vram_mb < 4_096);
+        assert!(small.hard_limit_mb > 0);
+        assert!(small.hard_limit_mb < 4_096);
+
+        // Zero is not a card: fall back to the reference rather than a 0 MB budget.
+        assert_eq!(
+            VramBudget::for_discrete_gpu(0).hard_limit_mb,
+            VramBudget::default().hard_limit_mb
+        );
     }
 
     #[test]
@@ -600,6 +823,7 @@ mod tests {
             recommended_chunk_mib: 256,
             os_pool_mb: 16384,
             governor_limit_mb: 1024,
+            vram_source: VramSource::SystemRam,
             candidates: vec![],
         };
         let banner = tier_banner(&report);
