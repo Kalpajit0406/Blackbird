@@ -270,12 +270,43 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
     math_mod.function("min", |a: f64, b: f64| a.min(b)).build()?;
     math_mod.function("max", |a: f64, b: f64| a.max(b)).build()?;
     math_mod
-        .function("clamp", |x: f64, lo: f64, hi: f64| x.clamp(lo, hi))
+        .function("clamp", |x: f64, lo: f64, hi: f64| -> VmResult<f64> {
+            // `f64::clamp` panics when `lo > hi` or either bound is NaN, and a
+            // panic inside a host function is a process abort, not a script
+            // error: `math::clamp(x, 2.0, 1.0)` used to take the whole host
+            // down. A bad bound is an error naming the call.
+            if !(lo.is_finite() && hi.is_finite()) {
+                return VmResult::panic(format!(
+                    "math::clamp needs finite bounds; got lo={lo}, hi={hi}"
+                ));
+            }
+            if lo > hi {
+                return VmResult::panic(format!(
+                    "math::clamp needs lo <= hi; got lo={lo}, hi={hi}"
+                ));
+            }
+            if !x.is_finite() {
+                return VmResult::panic(format!("math::clamp needs a finite value; got {x}"));
+            }
+            VmResult::Ok(x.clamp(lo, hi))
+        })
         .build()?;
     math_mod
         .function("lerp", |a: f64, b: f64, t: f64| a + (b - a) * t)
         .build()?;
-    math_mod.function("ln", |x: f64| x.ln()).build()?;
+    // `ln` of a non-positive number is `-inf` or `NaN` in IEEE. Inside a script
+    // that value then flows into a scene field and the run reports a
+    // coefficient computed from a non-number, so the domain is checked here.
+    math_mod
+        .function("ln", |x: f64| -> VmResult<f64> {
+            if !(x.is_finite() && x > 0.0) {
+                return VmResult::panic(format!(
+                    "math::ln needs a positive, finite argument; got {x}"
+                ));
+            }
+            VmResult::Ok(x.ln())
+        })
+        .build()?;
 
     Ok(vec![scene_mod, run_mod, sweep_mod, data_mod, log_mod, math_mod])
 }
