@@ -116,6 +116,16 @@ pub struct DisplaySnapshot {
     /// short. `None` means every triangle was drawn; a view that silently drops
     /// edges makes a coarse mesh look clean.
     pub wire_truncated: Option<(usize, usize)>,
+    /// `(drawn, total)` triangles when the *surface* budget
+    /// ([`MAX_DISPLAY_TRIS`]) cut the mesh short. `None` means the surface is
+    /// the whole mesh.
+    ///
+    /// This is separate from [`Self::wire_truncated`] because the wireframe
+    /// budget is far smaller, so the wireframe note always fired first and
+    /// reported the *already truncated* surface count as if it were the mesh's
+    /// total: a 300,000-triangle mesh read "of 200,000". The surface can be cut
+    /// on its own if the wireframe is switched off, and then nothing said so.
+    pub surface_truncated: Option<(usize, usize)>,
 }
 
 impl DisplaySnapshot {
@@ -126,6 +136,26 @@ impl DisplaySnapshot {
                 "Wireframe shows {drawn} of {total} triangles (vertex budget; raise it in Options)"
             )
         })
+    }
+
+    /// The sentence the view shows when the *surface itself* is incomplete.
+    pub fn surface_note(&self) -> Option<String> {
+        self.surface_truncated.map(|(drawn, total)| {
+            let missing = total.saturating_sub(drawn);
+            format!(
+                "Surface shows {drawn} of {total} triangles ({missing} omitted by the display \
+                 budget, {:.1}% of the mesh); the solve used the whole mesh",
+                100.0 * missing as f64 / total.max(1) as f64
+            )
+        })
+    }
+
+    /// Every truncation sentence, in the order the view should show them.
+    pub fn truncation_notes(&self) -> Vec<String> {
+        [self.surface_note(), self.wireframe_note()]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -481,6 +511,16 @@ pub fn build_display_snapshot(
         "Cp (no saved data)"
     };
 
+    // A saved Cp field is a data surface and is drawn unlit so the hue is
+    // exactly the colour the bar maps to. A section with no saved data is
+    // *geometry*, and geometry takes the lit material path -- the same rule the
+    // triangle-mesh builder follows. This path used to set the unlit flag
+    // unconditionally, so a wing with no run data was shaded flat and read as a
+    // decal rather than a body.
+    let has_cp = cp.iter().any(|p| p.1.is_finite());
+    let material_w = if has_cp { 1.0_f32 } else { 0.0 };
+    let material = [0.0_f32, 0.6, 0.0, material_w];
+
     let cp_at = cp_values_at_points(pts, n_sec, cp);
     for j in 0..=n_span {
         let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
@@ -498,27 +538,116 @@ pub fn build_display_snapshot(
                 normal: n.to_array(),
                 color: shade(cp),
                 uv: [x, y],
-                pbr: [0.0, 0.6, 0.0, 1.0],
+                pbr: material,
             });
             pick_positions.push([x, y, z]);
             pick_cp.push(cp);
         }
     }
 
+    // The section is a closed loop in Selig order: the first and last points are
+    // both the trailing edge. The old loop ran `0..(n_sec - 1)`, which stopped one
+    // panel short and left an open slit along the trailing edge on every span
+    // station. The strip is a ring now, and the duplicate trailing-edge point (when
+    // the airfoil carries one) is what closes it.
+    let loop_closed = {
+        let (a, b) = (pts[0], pts[n_sec - 1]);
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt() < 1.0e-9
+    };
+    let n_ring = if loop_closed { n_sec - 1 } else { n_sec };
+    // Wrap over the ring, not over the point list. A Selig section carries the
+    // trailing edge twice (`[1.0, -1.7e-17]` and `[1.0, +1.7e-17]`), and those two
+    // points are not bit-identical, so wrapping to `n_sec - 1` closed the strip onto
+    // a vertex no other panel used and left a 36-edge slit down both trailing edges.
+    let next_i = |i: usize| -> usize {
+        if loop_closed {
+            (i + 1) % n_ring
+        } else {
+            (i + 1) % n_sec
+        }
+    };
+
     let mut mesh_indices = Vec::new();
     let mut pick_tris = Vec::new();
+    let mut surface_full = false;
     for j in 0..n_span {
-        for i in 0..(n_sec - 1) {
-            if pick_tris.len() >= MAX_DISPLAY_TRIS {
+        if surface_full {
+            break;
+        }
+        for i in 0..n_ring {
+            if pick_tris.len() + 2 > MAX_DISPLAY_TRIS {
+                surface_full = true;
                 break;
             }
+            let i2 = next_i(i);
             let a = (j * n_sec + i) as u32;
-            let b = (j * n_sec + i + 1) as u32;
-            let c = ((j + 1) * n_sec + i + 1) as u32;
+            let b = (j * n_sec + i2) as u32;
+            let c = ((j + 1) * n_sec + i2) as u32;
             let d = ((j + 1) * n_sec + i) as u32;
             mesh_indices.extend_from_slice(&[a, b, c, a, c, d]);
             pick_tris.push([a, b, c]);
             pick_tris.push([a, c, d]);
+        }
+    }
+
+    // Tip caps. Without them the extruded section is an open shell: looking down
+    // the span showed the back face of the far surface and the wing read as a bent
+    // sheet, not a body. Each cap is its own fan of vertices because a cap is a
+    // flat face -- sharing the strip's contour normals would smooth-shade it into
+    // the surface and hide the edge.
+    let mut capped_tips = 0usize;
+    if pick_tris.len() + 4 * n_sec <= MAX_DISPLAY_TRIS {
+        // Signed area of the section in x-y decides which way the loop runs, so
+        // the fan winding can be chosen to face outward instead of guessing.
+        let mut area2 = 0.0_f32;
+        for i in 0..n_ring {
+            let i2 = next_i(i);
+            area2 += pts[i][0] as f32 * pts[i2][1] as f32 - pts[i2][0] as f32 * pts[i][1] as f32;
+        }
+        let loop_is_ccw = area2 > 0.0;
+        for (j, outward) in [(0usize, -1.0_f32), (n_span, 1.0_f32)] {
+            let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
+            let first = mesh_vertices.len() as u32;
+            let (mut sx, mut sy, mut scp) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for i in 0..n_sec {
+                let x = pts[i][0] as f32;
+                let y = pts[i][1] as f32;
+                let c = cp_at[i];
+                sx += x;
+                sy += y;
+                scp += c;
+                mesh_vertices.push(MeshVertex {
+                    pos: [x, y, z],
+                    normal: [0.0, 0.0, outward],
+                    color: shade(c),
+                    uv: [x, y],
+                    pbr: material,
+                });
+                pick_positions.push([x, y, z]);
+                pick_cp.push(c);
+            }
+            let n = n_sec as f32;
+            let centroid = mesh_vertices.len() as u32;
+            mesh_vertices.push(MeshVertex {
+                pos: [sx / n, sy / n, z],
+                normal: [0.0, 0.0, outward],
+                color: shade(scp / n),
+                uv: [sx / n, sy / n],
+                pbr: material,
+            });
+            pick_positions.push([sx / n, sy / n, z]);
+            pick_cp.push(scp / n);
+            // Outward at +z needs the loop one way, outward at -z the other.
+            let keep_order = (outward > 0.0) == loop_is_ccw;
+            for i in 0..n_ring {
+                let i2 = next_i(i);
+                let (p, q) = (first + i as u32, first + i2 as u32);
+                let tri = [centroid, p, q];
+                let tri = if keep_order { tri } else { [centroid, q, p] };
+                mesh_indices.extend_from_slice(&tri);
+                pick_tris.push(tri);
+            }
+            capped_tips += 1;
         }
     }
 
@@ -606,6 +735,13 @@ pub fn build_display_snapshot(
     let wire_truncated =
         (wire_drawn < pick_tris.len()).then_some((wire_drawn, pick_tris.len()));
 
+    // If the triangle budget (or a truncated surface) kept a tip cap off, the body
+    // is still an open shell and the view must say so rather than show a hole that
+    // reads as geometry.
+    let expected_tris = n_span * n_ring * 2 + 2 * n_ring;
+    let surface_truncated = (capped_tips < 2 || pick_tris.len() < expected_tris)
+        .then_some((pick_tris.len(), expected_tris.max(pick_tris.len())));
+
     // A cast shadow needs a surface to land on. The quad is appended after the
     // bounds above, so it neither grows the model box nor enters picking.
     push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bbox_min, bbox_max);
@@ -627,6 +763,9 @@ pub fn build_display_snapshot(
             pick_tris,
             pick_quantity: PickQuantity::PressureCoefficient,
             wire_truncated,
+            // The panel path draws one airfoil section; it only reports a shortfall
+            // if the triangle budget kept a cap off, which would leave a hole.
+            surface_truncated,
         },
         ScalarRange {
             label: range_label.to_string(),
@@ -835,6 +974,7 @@ pub fn build_live_snapshot(
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
+            surface_truncated: None,
             };
             (
                 snap,
@@ -869,6 +1009,7 @@ pub fn build_live_snapshot(
                 pick_tris: Vec::new(),
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
+            surface_truncated: None,
             };
             (
                 snap,
@@ -996,6 +1137,7 @@ pub fn build_live_snapshot(
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
+            surface_truncated: None,
             };
             (
                 snap,
@@ -1080,6 +1222,7 @@ pub fn build_live_snapshot(
                 pick_tris,
                 pick_quantity: PickQuantity::PressureCoefficient,
                 wire_truncated: None,
+            surface_truncated: None,
             };
             (
                 snap,
@@ -1204,6 +1347,7 @@ pub fn build_live_snapshot(
                 pick_tris,
                 pick_quantity: PickQuantity::Scalar,
                 wire_truncated: None,
+            surface_truncated: None,
             };
             (
                 snap,
@@ -1339,6 +1483,10 @@ pub fn build_triangle_mesh_snapshot(
 
     let extent = (bmax - bmin).length().max(1.0);
     let wire_truncated = (wire_drawn < pick_tris.len()).then_some((wire_drawn, pick_tris.len()));
+    // The mesh's own triangle count, before either display budget: the
+    // wireframe note must not report a truncated surface as the total.
+    let surface_truncated =
+        (max_tris < triangles.len()).then_some((max_tris, triangles.len()));
     push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bmin, bmax);
     let snap = DisplaySnapshot {
         version,
@@ -1356,6 +1504,7 @@ pub fn build_triangle_mesh_snapshot(
         pick_tris,
         pick_quantity,
         wire_truncated,
+        surface_truncated,
     };
     (
         snap,
@@ -1877,5 +2026,194 @@ mod tests {
         assert_eq!(all_pos.len(), 5);
         assert!((all_pos[0] - 0.0).abs() < 1.0e-6);
         assert!((all_pos[4] - 1.0).abs() < 1.0e-6);
+    }
+
+    /// A truncated surface must say so with the mesh's real triangle count.
+    ///
+    /// The wireframe budget (`MAX_WIRE_TRIS`) is far smaller than the surface
+    /// budget (`MAX_DISPLAY_TRIS`), so the wireframe note always fired first and
+    /// reported the *already truncated* surface count as the total: a
+    /// 300,000-triangle mesh read "of 200,000". With the wireframe switched off,
+    /// a cut surface said nothing at all.
+    /// Weld by position, then count unshared edges. The display mesh stores its
+    /// tip caps with separate vertices so a flat face is not smooth-shaded into the
+    /// surface, so the check has to be geometric, not by index.
+    fn open_edges(snap: &DisplaySnapshot, skip_vertices_at_or_above: Option<u32>) -> usize {
+        use std::collections::HashMap;
+        let mut weld: HashMap<[u32; 3], u32> = HashMap::new();
+        let mut ids = Vec::with_capacity(snap.mesh_vertices.len());
+        for v in &snap.mesh_vertices {
+            let key = [
+                v.pos[0].to_bits(),
+                v.pos[1].to_bits(),
+                v.pos[2].to_bits(),
+            ];
+            let next = weld.len() as u32;
+            ids.push(*weld.entry(key).or_insert(next));
+        }
+        let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
+        for tri in snap.mesh_indices.as_chunks::<3>().0 {
+            if let Some(cut) = skip_vertices_at_or_above {
+                if tri.iter().any(|&i| i >= cut) {
+                    continue;
+                }
+            }
+            for k in 0..3 {
+                let (a, b) = (ids[tri[k] as usize], ids[tri[(k + 1) % 3] as usize]);
+                if a == b {
+                    continue;
+                }
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        edges.values().filter(|&&count| count == 1).count()
+    }
+
+    /// The extruded section used to be an open shell: the spanwise strip stopped
+    /// one panel short of the trailing edge and neither tip was capped, so looking
+    /// down the span showed the back face of the far surface. A model that is not a
+    /// closed body cannot be lit, shadowed or picked as one.
+    #[test]
+    fn the_display_wing_is_a_closed_body_not_an_open_shell() {
+        let foil = Airfoil::naca4("0012", 65).unwrap();
+        let (snap, _range) = build_display_snapshot(
+            0,
+            &foil,
+            &[],
+            4.0,
+            0.5,
+            WingDisplay::new(2.0, 16, ColorMap::Viridis),
+        );
+        // The ground receiver is appended last as four vertices; it is a quad, not
+        // part of the wing, so it is excluded from the closed-body test.
+        let ground_base = snap.mesh_vertices.len() as u32 - 4;
+        assert_eq!(
+            open_edges(&snap, Some(ground_base)),
+            0,
+            "the wing hull has open edges: it is a shell, not a body"
+        );
+        // Both tips must carry a cap: two centroid vertices with a +/-z normal.
+        let caps: Vec<f32> = snap
+            .mesh_vertices
+            .iter()
+            .filter(|v| v.normal == [0.0, 0.0, 1.0] || v.normal == [0.0, 0.0, -1.0])
+            .map(|v| v.normal[2])
+            .collect();
+        assert!(caps.contains(&1.0), "the +z tip has no cap");
+        assert!(caps.contains(&-1.0), "the -z tip has no cap");
+        assert!(snap.surface_truncated.is_none(), "a 16-panel wing must fit the budget");
+    }
+
+    /// A cap wound the wrong way is invisible from outside and shades black inside
+    /// the shadow pass, so the fan's winding is checked against the geometric
+    /// normal of each triangle rather than trusted.
+    #[test]
+    fn the_tip_caps_face_outward() {
+        let foil = Airfoil::naca4("2412", 41).unwrap();
+        let (snap, _range) = build_display_snapshot(
+            0,
+            &foil,
+            &[],
+            2.0,
+            0.3,
+            WingDisplay::new(1.0, 8, ColorMap::Viridis),
+        );
+        // The ground receiver is appended last and reaches further in z than
+        // either wing tip, so the tip z values come from the wing vertices only.
+        let wing_top = snap.mesh_vertices.len() - 4;
+        let z_tip = snap.mesh_vertices[..wing_top]
+            .iter()
+            .map(|v| v.pos[2])
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), z| {
+                (lo.min(z), hi.max(z))
+            });
+        let (mut neg_z, mut pos_z) = (0usize, 0usize);
+        for tri in snap.mesh_indices.as_chunks::<3>().0 {
+            let p = |i: u32| Vec3::from_array(snap.mesh_vertices[i as usize].pos);
+            let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            let n = (b - a).cross(c - a);
+            if n.length() < 1.0e-12 {
+                continue;
+            }
+            // Only the cap triangles are flat in z, i.e. every vertex at one tip.
+            let zs = [a.z, b.z, c.z];
+            if zs.iter().all(|z| z == &z_tip.0) {
+                assert!(n.z < 0.0, "a -z tip cap triangle faces inward");
+                neg_z += 1;
+            } else if zs.iter().all(|z| z == &z_tip.1) {
+                assert!(n.z > 0.0, "a +z tip cap triangle faces inward");
+                pos_z += 1;
+            }
+        }
+        assert!(neg_z > 0 && pos_z > 0, "no cap triangles were found");
+    }
+
+    /// A section with no saved Cp is geometry, so it takes the lit material path;
+    /// a section with saved Cp is a data surface and stays unlit so the contour
+    /// keeps exactly the colour the bar maps to.
+    #[test]
+    fn a_wing_with_no_field_is_lit_and_a_contour_is_not() {
+        let foil = Airfoil::naca4("0012", 21).unwrap();
+        let (plain, _) = build_display_snapshot(
+            0,
+            &foil,
+            &[],
+            2.0,
+            0.2,
+            WingDisplay::new(1.0, 8, ColorMap::Viridis),
+        );
+        for v in &plain.mesh_vertices {
+            assert_eq!(v.pbr[3], 0.0, "a wing with no field must be lit");
+        }
+        let cp = saved_cp(foil.points.len());
+        let (contour, _) = build_display_snapshot(
+            0,
+            &foil,
+            &cp,
+            2.0,
+            0.2,
+            WingDisplay::new(1.0, 8, ColorMap::Viridis),
+        );
+        // The trailing four vertices are the ground receiver, which is always lit.
+        let wing_top = contour.mesh_vertices.len() - 4;
+        for v in &contour.mesh_vertices[..wing_top] {
+            assert_eq!(v.pbr[3], 1.0, "a Cp contour must not be lit or weathered");
+        }
+    }
+
+    #[test]
+    fn a_truncated_surface_reports_the_mesh_total_not_the_truncated_total() {
+        let mut tri = Vec::new();
+        let mut pos = Vec::new();
+        let n = MAX_DISPLAY_TRIS + 5_000;
+        for i in 0..n {
+            let base = pos.len() as u32;
+            let x = (i % 100) as f64 * 0.01;
+            let y = (i / 100) as f64 * 0.01;
+            pos.push([x, y, 0.0]);
+            pos.push([x + 0.005, y, 0.0]);
+            pos.push([x, y + 0.005, 0.0]);
+            tri.push([base as usize, base as usize + 1, base as usize + 2]);
+        }
+        let (snap, _range) =
+            build_triangle_mesh_snapshot(0, &pos, &tri, None, "test", ColorMap::Viridis);
+        let (drawn, total) = snap
+            .surface_truncated
+            .expect("a cut surface must report itself");
+        assert_eq!(drawn, MAX_DISPLAY_TRIS, "the drawn count is the budget");
+        assert_eq!(total, n, "the total must be the mesh's triangle count, not the cut one");
+        let note = snap.surface_note().expect("a cut surface must produce a sentence");
+        assert!(note.contains(&n.to_string()), "the note must name the real total: {note}");
+        // And the wireframe note still reports its own budget separately.
+        assert!(snap.wire_truncated.is_some());
+        assert_eq!(snap.truncation_notes().len(), 2);
+
+        // A mesh inside both budgets reports nothing.
+        let small_pos = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let small_tri = vec![[0usize, 1, 2]];
+        let (small, _) =
+            build_triangle_mesh_snapshot(0, &small_pos, &small_tri, None, "small", ColorMap::Viridis);
+        assert!(small.surface_truncated.is_none());
+        assert!(small.truncation_notes().is_empty());
     }
 }
