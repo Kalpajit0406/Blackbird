@@ -214,6 +214,16 @@ pub struct LbmFieldResult {
     /// L2 norm of the readback f array (field-level comparison).
     pub f_l2: f64,
 
+    /// Cells whose density came back below `blackbird_core::lattice::MIN_LATTICE_RHO`.
+    ///
+    /// Such a cell is collapsed: its populations no longer describe a gas. It is
+    /// left at rest and counted here. The readback used to divide by
+    /// `rho.max(1e-6)`, so a `1e-20` cell was amplified into a velocity of order
+    /// `1e14` and `max_speed` reported that number as if it were a measurement —
+    /// the same fabricated magnitude the CPU solver already refuses.
+    #[serde(default)]
+    pub collapsed_cells: usize,
+
 }
 
 
@@ -1564,6 +1574,7 @@ fn finish_case(
         fl += (*v as f64) * (*v as f64);
     }
     let mut ux_cell = vec![0.0_f64; nc];
+    let mut collapsed = 0_usize;
     for idx in 0..nc {
         let flag = case.flags[idx];
         if flag == 1 || flag == 2 {
@@ -1581,7 +1592,16 @@ fn finish_case(
             jy += v * CY19[q] as f64;
             jz += v * CZ19[q] as f64;
         }
-        let ir = 1.0 / rho.max(1e-6);
+        // A collapsed cell (non-finite or below `MIN_LATTICE_RHO`) is left at
+        // rest and counted. Dividing by a floor would turn `rho = 1e-20` into a
+        // velocity of order `1e14` and report it in `max_speed` as though it had
+        // been measured.
+        if !rho.is_finite() || rho < blackbird_core::lattice::MIN_LATTICE_RHO {
+            collapsed += 1;
+            ux_cell[idx] = 0.0;
+            continue;
+        }
+        let ir = 1.0 / rho;
         let ux = jx * ir;
         let uy = jy * ir;
         let uz = jz * ir;
@@ -1629,6 +1649,7 @@ fn finish_case(
         max_speed,
         rms_fluct,
         f_l2: fl.sqrt(),
+        collapsed_cells: collapsed,
     };
     (result, f)
 }
