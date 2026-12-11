@@ -129,6 +129,11 @@ pub enum VramSource {
     AssumedReferenceCard,
     /// Not a discrete card: the pool is system RAM, which *is* measured.
     SystemRam,
+    /// Not a discrete card, and the system RAM could not be measured either, so
+    /// the pool is [`ASSUMED_SYSTEM_RAM_MB`] -- a planning figure, not this
+    /// machine's memory. Reported as such so a budget is never mistaken for a
+    /// measurement.
+    AssumedSystemRam,
 }
 
 pub fn block_on_ready<F: Future>(mut fut: F) -> F::Output {
@@ -192,6 +197,11 @@ pub fn tier_banner(report: &GpuAdapterReport) -> String {
             "{} MB budget from {VRAM_ENV_VAR}",
             report.governor_limit_mb
         ),
+        VramSource::AssumedSystemRam => format!(
+            "{} MB budget from an assumed {ASSUMED_SYSTEM_RAM_MB} MB of system RAM that \
+             could not be measured",
+            report.governor_limit_mb
+        ),
         VramSource::MeasuredNvidiaSmi | VramSource::SystemRam => {
             format!("{} MB budget", report.governor_limit_mb)
         }
@@ -202,8 +212,20 @@ pub fn tier_banner(report: &GpuAdapterReport) -> String {
     )
 }
 
+/// System RAM used for planning when this machine's memory cannot be read, MB.
+///
+/// A planning figure, not a measurement. It is what `query_system_ram_mb`
+/// returns `None` for; the report then carries `VramSource::AssumedSystemRam`
+/// so a budget derived from it is labelled as assumed.
+pub const ASSUMED_SYSTEM_RAM_MB: u64 = 16_384;
+
 /// Queries OS system RAM [MB] without external crates.
-pub fn query_system_ram_mb() -> u64 {
+///
+/// `None` when the OS would not answer. It used to return 16,384 in that case,
+/// which is indistinguishable from a machine that really has 16 GiB: the report
+/// said `VramSource::SystemRam` ("which *is* measured") and budgeted a quarter of
+/// a number nobody measured.
+pub fn query_system_ram_mb() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
@@ -231,15 +253,17 @@ pub fn query_system_ram_mb() -> u64 {
             if out.status.success() {
                 if let Ok(s) = String::from_utf8(out.stdout) {
                     if let Ok(mb) = s.trim().parse::<f64>() {
+                        // Below 512 MB is a failed query, not a machine: the
+                        // command line can report a truncated number.
                         if mb > 512.0 {
-                            return mb as u64;
+                            return Some(mb as u64);
                         }
                     }
                 }
             }
         }
     }
-    16_384
+    None
 }
 
 /// The environment variable a person sets to state their card's VRAM.
@@ -339,7 +363,10 @@ pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport
         .ok(),
     };
 
-    let sys_ram_mb = query_system_ram_mb();
+    let (sys_ram_mb, sys_ram_source) = match query_system_ram_mb() {
+        Some(mb) => (mb, VramSource::SystemRam),
+        None => (ASSUMED_SYSTEM_RAM_MB, VramSource::AssumedSystemRam),
+    };
 
     let Some(adapter) = chosen_adapter else {
         let budget = VramBudget::for_cpu_fallback(sys_ram_mb);
@@ -359,7 +386,7 @@ pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport
             recommended_chunk_mib: 256,
             os_pool_mb: sys_ram_mb,
             governor_limit_mb: budget.hard_limit_mb,
-            vram_source: VramSource::SystemRam,
+            vram_source: sys_ram_source,
             candidates,
         });
     };
@@ -377,17 +404,17 @@ pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport
         HardwareTier::IntegratedGpu => (
             sys_ram_mb,
             VramBudget::for_integrated_gpu(sys_ram_mb, limits.max_storage_buffer_binding_size),
-            VramSource::SystemRam,
+            sys_ram_source,
         ),
         HardwareTier::SoftwareFallback => (
             sys_ram_mb,
             VramBudget::for_software_fallback(limits.max_storage_buffer_binding_size),
-            VramSource::SystemRam,
+            sys_ram_source,
         ),
         HardwareTier::CpuFallback => (
             sys_ram_mb,
             VramBudget::for_cpu_fallback(sys_ram_mb),
-            VramSource::SystemRam,
+            sys_ram_source,
         ),
     };
 
