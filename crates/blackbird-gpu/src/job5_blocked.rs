@@ -144,8 +144,12 @@ pub fn run_blocked_coupled_case(
         cache: None,
     });
 
+    // Resolved once, before any buffer is created: a TRT case whose
+    // antisymmetric rate cannot be derived is an error, not an SRT run with a
+    // TRT label.
+    let omega_minus = crate::lbm::trt_omega_minus_for_case(&case)?;
     let make_uni = |parity: u32, force: [f32; 3], on: u32| {
-        crate::lbm::make_params_for_coupled(&case, parity, cell_idx, force, on)
+        crate::lbm::make_params_for_coupled(&case, omega_minus, parity, cell_idx, force, on)
     };
     let mk_bg = |u: &wgpu::Buffer| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -222,6 +226,12 @@ pub fn run_blocked_coupled_case(
         f
     };
 
+    // A collapsed cell (rho below the shared lattice bound) is not a fast cell.
+    // `1.0 / rho.max(1e-6)` used to turn a rho = 1e-20 cell into a 1e14 velocity
+    // that was still finite, so the run reported a huge `max_speed` as a
+    // measurement instead of a divergence. The collapsed cells are counted here
+    // and the run is refused at the end.
+    let collapsed = std::cell::Cell::new(0usize);
     let moments_at = |f: &[f32], idx: usize, parity_odd: bool| -> (f64, [f64; 3]) {
         const CX: [i32; 19] = [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0];
         const CY: [i32; 19] = [0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1];
@@ -241,7 +251,13 @@ pub fn run_blocked_coupled_case(
             j[1] += v * CY[q] as f64;
             j[2] += v * CZ[q] as f64;
         }
-        let ir = 1.0 / rho.max(1e-6);
+        if !(rho.is_finite() && rho >= blackbird_core::lattice::MIN_LATTICE_RHO) {
+            collapsed.set(collapsed.get() + 1);
+            // Left at rest, exactly as the CPU and GPU channel solvers do: a
+            // collapsed cell has no velocity, it is not divided through.
+            return (rho, [0.0; 3]);
+        }
+        let ir = 1.0 / rho;
         (rho, [j[0] * ir, j[1] * ir, j[2] * ir])
     };
 
@@ -361,6 +377,17 @@ pub fn run_blocked_coupled_case(
         ],
         None => [0.0; 3],
     };
+
+    let collapsed_total = collapsed.get();
+    if collapsed_total > 0 {
+        // A collapsed cell is a divergence, not a fast cell: report it rather
+        // than hand back a run whose `max_speed` is a division by nothing.
+        return Err(GpuError::Diverged {
+            step: step_global as usize,
+            min_rho: blackbird_core::lattice::MIN_LATTICE_RHO,
+            max_speed,
+        });
+    }
 
     Ok(CoupledRunResult {
         adapter_name,
