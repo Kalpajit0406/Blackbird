@@ -23,6 +23,33 @@ pub enum DaemonError {
     Scene(String),
     #[error("job '{0}' not found")]
     NotFound(String),
+    #[error(
+        "the {lock} lock was poisoned by a previous panic while the queue held it; a job handler \
+         panicked and left the in-memory state unsound. The persisted state file ({state}) is the \
+         authority: reload the queue from it. This is an error rather than a panic so the daemon \
+         keeps answering instead of turning one failure into a permanent one"
+    )]
+    LockPoisoned {
+        lock: &'static str,
+        state: String,
+    },
+}
+
+/// Locks a queue mutex, reporting a poisoned lock as an error naming it.
+///
+/// `Mutex::lock().unwrap()` turns a panic in any previous holder into a panic
+/// in every later caller, which takes the whole daemon down and hides the
+/// original panic. A poisoned job map is a real problem, so it is reported by
+/// name instead of being silently recovered.
+fn lock_named<'a, T>(
+    m: &'a std::sync::Mutex<T>,
+    lock: &'static str,
+    state: &std::path::Path,
+) -> Result<std::sync::MutexGuard<'a, T>, DaemonError> {
+    m.lock().map_err(|_| DaemonError::LockPoisoned {
+        lock,
+        state: state.display().to_string(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -131,7 +158,7 @@ impl PersistentJobQueue {
     }
 
     fn persist(&self) -> Result<(), DaemonError> {
-        let guard = self.jobs.lock().unwrap();
+        let guard = lock_named(&self.jobs, "jobs", &self.state_file)?;
         Ok(write_snapshot(&self.state_file, &guard)?)
     }
 
@@ -141,7 +168,7 @@ impl PersistentJobQueue {
         let job_id = format!("job-{}", &scene_hash[..12]);
 
         {
-            let mut guard = self.jobs.lock().unwrap();
+            let mut guard = lock_named(&self.jobs, "jobs", &self.state_file)?;
             if !force {
                 if let Some(existing) = guard.get(&job_id) {
                     if matches!(
@@ -172,9 +199,7 @@ impl PersistentJobQueue {
         self.persist()?;
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.cancel_flags
-            .lock()
-            .unwrap()
+        lock_named(&self.cancel_flags, "cancel_flags", &self.state_file)?
             .insert(job_id.clone(), cancel_flag.clone());
 
         let jobs = self.jobs.clone();
@@ -184,10 +209,27 @@ impl PersistentJobQueue {
         let jid = job_id.clone();
 
         std::thread::spawn(move || {
-            let _gpu_guard = gpu_lock.lock().unwrap();
+            let _gpu_guard = match lock_named(&gpu_lock, "gpu_lock", &state_file) {
+                Ok(g) => g,
+                Err(e) => {
+                    // The job never started; record the reason instead of
+                    // panicking this worker and poisoning the queue for good.
+                    if let Ok(mut g) = lock_named(&jobs, "jobs", &state_file) {
+                        if let Some(rec) = g.get_mut(&jid) {
+                            rec.status = JobStatus::Failed;
+                            rec.error = Some(e.to_string());
+                        }
+                        let _ = write_snapshot(&state_file, &g);
+                    }
+                    return;
+                }
+            };
 
             {
-                let mut g = jobs.lock().unwrap();
+                let mut g = match lock_named(&jobs, "jobs", &state_file) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
                 if let Some(rec) = g.get_mut(&jid) {
                     if cancel_flag.load(Ordering::Relaxed) {
                         rec.status = JobStatus::Cancelled;
@@ -202,7 +244,10 @@ impl PersistentJobQueue {
             }
 
             let res = execute_scene(&scene, &scene_hash, &jid, &root);
-            let mut g = jobs.lock().unwrap();
+            let mut g = match lock_named(&jobs, "jobs", &state_file) {
+                Ok(g) => g,
+                Err(_) => return,
+            };
             if let Some(rec) = g.get_mut(&jid) {
                 if cancel_flag.load(Ordering::Relaxed) {
                     rec.status = JobStatus::Cancelled;
@@ -245,10 +290,10 @@ impl PersistentJobQueue {
     /// completion and its result is discarded. The queue has no mid-solver
     /// interrupt hook.
     pub fn cancel(&self, job_id: &str) -> Result<bool, DaemonError> {
-        if let Some(flag) = self.cancel_flags.lock().unwrap().get(job_id) {
+        if let Some(flag) = lock_named(&self.cancel_flags, "cancel_flags", &self.state_file)?.get(job_id) {
             flag.store(true, Ordering::Relaxed);
         }
-        let mut g = self.jobs.lock().unwrap();
+        let mut g = lock_named(&self.jobs, "jobs", &self.state_file)?;
         if let Some(rec) = g.get_mut(job_id) {
             if matches!(rec.status, JobStatus::Queued | JobStatus::Running) {
                 rec.status = JobStatus::Cancelled;
@@ -260,6 +305,214 @@ impl PersistentJobQueue {
         }
         Err(DaemonError::NotFound(job_id.to_string()))
     }
+}
+
+// ---------------------------------------------------------------------------
+// REST web surface (HTTP/1.1 over std::net; no extra dependency)
+// ---------------------------------------------------------------------------
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+/// Blocking REST server for a [`PersistentJobQueue`]. One thread accepts
+/// connections; each request runs on its own thread.
+///
+/// Routes:
+/// - `GET /health` -> `{"status":"ok"}`
+/// - `POST /jobs` with a CaseScene JSON body (`?force=true` forces a rerun)
+///   -> `201 {"job_id": ...}`
+/// - `GET /jobs/{id}` -> the job record, or 404
+/// - `POST /jobs/{id}/cancel` -> `{"cancelled": bool}`
+pub struct DaemonRestServer {
+    queue: Arc<PersistentJobQueue>,
+    listener: TcpListener,
+    local_addr: std::net::SocketAddr,
+}
+
+impl DaemonRestServer {
+    pub fn bind(queue: Arc<PersistentJobQueue>, addr: &str) -> Result<Self, DaemonError> {
+        let listener = TcpListener::bind(addr)?;
+        let local_addr = listener.local_addr()?;
+        Ok(Self { queue, listener, local_addr })
+    }
+
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+
+    /// Serve forever (blocking). Run it on its own thread.
+    pub fn serve_forever(&self) {
+        for stream in self.listener.incoming() {
+            match stream {
+                Ok(s) => {
+                    let q = self.queue.clone();
+                    std::thread::spawn(move || handle_connection(s, &q));
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+/// Convenience: bind the default daemon address and serve blocking.
+pub fn serve_rest(queue: Arc<PersistentJobQueue>) -> Result<std::net::SocketAddr, DaemonError> {
+    let server = DaemonRestServer::bind(queue, DaemonConfig::default().bind_addr)?;
+    let addr = server.local_addr();
+    server.serve_forever();
+    Ok(addr)
+}
+
+fn http_response(status: u16, reason: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        reason,
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+fn handle_connection(mut stream: TcpStream, queue: &PersistentJobQueue) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    // Read headers first, then exactly Content-Length body bytes.
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 1_048_576 {
+            return;
+        }
+    };
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_text.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let mut content_length: usize = 0;
+    // A `Content-Length` that does not parse is a malformed request, not a
+    // request with an empty body. `.parse().unwrap_or(0)` used to swallow a typo
+    // and hand the scene parser an empty body, so the client was told "invalid
+    // scene JSON" for a header bug it could actually fix.
+    let mut bad_content_length: Option<String> = None;
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            match v.trim().parse::<usize>() {
+                Ok(n) => content_length = n,
+                Err(_) => bad_content_length = Some(v.trim().to_string()),
+            }
+        }
+    }
+    let mut body: Vec<u8> = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    body.truncate(content_length);
+    let body_text = String::from_utf8_lossy(&body).into_owned();
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let force = query.split('&').any(|kv| kv == "force=true");
+
+    let (status, reason, resp_body): (u16, &str, String) = if let Some(raw) = bad_content_length {
+        (
+            400,
+            "Bad Request",
+            serde_json::json!({
+                "error": format!("Content-Length '{raw}' is not a non-negative integer")
+            })
+            .to_string(),
+        )
+    } else if body.len() < content_length {
+        // The peer closed the connection before the declared body arrived. The
+        // bytes that did arrive are not the request.
+        (
+            400,
+            "Bad Request",
+            serde_json::json!({
+                "error": format!(
+                    "incomplete body: Content-Length {} but only {} bytes arrived",
+                    content_length,
+                    body.len()
+                )
+            })
+            .to_string(),
+        )
+    } else {
+        match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => (200, "OK", r#"{"status":"ok"}"#.to_string()),
+        ("POST", "/jobs") => match CaseScene::from_json_str(&body_text) {
+            Ok(scene) => match queue.submit(scene, force) {
+                Ok(job_id) => (
+                    201,
+                    "Created",
+                    serde_json::json!({ "job_id": job_id }).to_string(),
+                ),
+                Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() }).to_string()),
+            },
+            Err(e) => (
+                400,
+                "Bad Request",
+                serde_json::json!({ "error": format!("invalid scene JSON: {e}") }).to_string(),
+            ),
+        },
+        _ if method == "GET" && path.starts_with("/jobs/") => {
+            let job_id = &path["/jobs/".len()..];
+            match queue.get(job_id) {
+                Ok(rec) => (
+                    200,
+                    "OK",
+                    serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string()),
+                ),
+                Err(_) => (
+                    404,
+                    "Not Found",
+                    serde_json::json!({ "error": format!("job '{job_id}' not found") }).to_string(),
+                ),
+            }
+        }
+        _ if method == "POST" && path.starts_with("/jobs/") && path.ends_with("/cancel") => {
+            let job_id = &path["/jobs/".len()..path.len() - "/cancel".len()];
+            match queue.cancel(job_id) {
+                Ok(cancelled) => (
+                    200,
+                    "OK",
+                    serde_json::json!({ "cancelled": cancelled }).to_string(),
+                ),
+                Err(_) => (
+                    404,
+                    "Not Found",
+                    serde_json::json!({ "error": format!("job '{job_id}' not found") }).to_string(),
+                ),
+            }
+        }
+        _ => (
+            404,
+            "Not Found",
+            serde_json::json!({ "error": format!("no route for {method} {path}") }).to_string(),
+        ),
+        }
+    };
+    let _ = stream.write_all(&http_response(status, reason, &resp_body));
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Writes the whole queue atomically: a crash mid-write leaves the previous
@@ -312,13 +565,112 @@ fn execute_scene(
     }
     let mut out = run_scene(scene, project_root).map_err(|e| e.to_string())?;
     out.receipt.run_id = job_id.to_string();
-    out.receipt.host_gpu = "daemon-cpu-queue".to_string();
+    // `run_scene` reports `"cpu"` because a solver cannot probe `wgpu`. This
+    // used to overwrite it with `"daemon-cpu-queue"`, which reads like an
+    // adapter name for a solve that ran on the CPU. Probing the adapter here
+    // would be both slow (a wgpu instance per job) and misleading: every solver
+    // this queue runs is a CPU solver, so the adapter did not run it. The one
+    // GPU job -- the bench branch above -- reports its own `adapter_name`.
+    out.receipt.host_gpu = "cpu: daemon queue".to_string();
     Ok((out.receipt, out.results, out.residual))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_server_submits_gets_and_cancels_over_http() {
+        use std::io::{Read as _, Write as _};
+        let dir = std::env::temp_dir().join("blackbird_daemon_rest_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue = Arc::new(
+            PersistentJobQueue::open(dir.join("jobs.json"), dir.clone()).unwrap(),
+        );
+        let server = DaemonRestServer::bind(queue.clone(), "127.0.0.1:0").unwrap();
+        let addr = server.local_addr();
+        std::thread::spawn(move || server.serve_forever());
+        let call = |req: &str| -> String {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        let health = call("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200"), "health:\n{health}");
+        assert!(health.contains(r#""status":"ok""#), "health:\n{health}");
+        let scene_json = r#"{"schema_version":"0.1.0","case_name":"rest","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":500000.0}}"#;
+        let req = format!("POST /jobs HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", scene_json.len(), scene_json);
+        let created = call(&req);
+        assert!(created.starts_with("HTTP/1.1 201"), "created:\n{created}");
+        let body = created.split("\r\n\r\n").nth(1).unwrap_or("{}");
+        let job_id: String = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("job_id").and_then(|x| x.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        assert!(job_id.starts_with("job-"), "created:\n{created}");
+        let got = call(&format!("GET /jobs/{job_id} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(got.starts_with("HTTP/1.1 200"), "got:\n{got}");
+        assert!(got.contains(&job_id), "got:\n{got}");
+        let missing = call("GET /jobs/job-nope HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(missing.starts_with("HTTP/1.1 404"), "missing:\n{missing}");
+        let mut status = queue.get(&job_id).unwrap().status;
+        for _ in 0..200 {
+            status = queue.get(&job_id).unwrap().status;
+            if matches!(status, JobStatus::Completed | JobStatus::Failed) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(matches!(status, JobStatus::Completed | JobStatus::Failed));
+        let cancel = call(&format!("POST /jobs/{job_id}/cancel HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"));
+        assert!(cancel.contains(r#""cancelled":false"#), "cancel:\n{cancel}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `Content-Length` that does not parse, and a body shorter than the header
+    /// declares, are malformed *requests*. They used to be answered as
+    /// `invalid scene JSON` (the `unwrap_or(0)` truncation) or as a short-body
+    /// parse, so the client was told its scene was wrong when its framing was.
+    #[test]
+    fn a_malformed_content_length_or_a_short_body_is_a_400_that_names_the_framing() {
+        use std::io::{Read as _, Write as _};
+        let dir = std::env::temp_dir().join("blackbird_daemon_framing_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue = Arc::new(
+            PersistentJobQueue::open(dir.join("jobs.json"), dir.clone()).unwrap(),
+        );
+        let server = DaemonRestServer::bind(queue.clone(), "127.0.0.1:0").unwrap();
+        let addr = server.local_addr();
+        std::thread::spawn(move || server.serve_forever());
+
+        let bad = "POST /jobs HTTP/1.1\r\nHost: x\r\nContent-Length: lots\r\n\r\n{}";
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(bad.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"), "bad header:\n{resp}");
+        assert!(
+            resp.contains("Content-Length") && resp.contains("lots"),
+            "the error must name the header and the value: {resp}"
+        );
+
+        // Declares 500 bytes, sends 2, then closes.
+        let short = "POST /jobs HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n{}";
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(short.as_bytes()).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"), "short body:\n{resp}");
+        assert!(
+            resp.contains("incomplete body"),
+            "the error must say the body was short: {resp}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn queue_executes_and_survives_restart() {
