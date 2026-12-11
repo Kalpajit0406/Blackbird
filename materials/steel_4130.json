@@ -10,23 +10,44 @@
   },
   "strength": {
     "yield_pa": 435000000.0,
-    "ultimate_pa": 670000000.0
+    "ultimate_pa": 670000000.0,
+    "elongation": 0.2,
+    "elongation_source": "AMS 6370 / ASM: elongation 20% in 50 mm, normalised condition"
   },
   "thermal": {
-    "alpha_per_k": 1.20e-5,
+    "alpha_per_k": 1.2e-05,
     "k_w_mk": 42.7,
     "cp_j_kgk": 477.0
   },
   "sn_curve": [
-    { "cycles": 1e3, "stress_amplitude_pa": 520000000.0 },
-    { "cycles": 1e4, "stress_amplitude_pa": 420000000.0 },
-    { "cycles": 1e5, "stress_amplitude_pa": 340000000.0 },
-    { "cycles": 1e6, "stress_amplitude_pa": 290000000.0 },
-    { "cycles": 1e7, "stress_amplitude_pa": 275000000.0 }
+    {
+      "cycles": 1000.0,
+      "stress_amplitude_pa": 520000000.0
+    },
+    {
+      "cycles": 10000.0,
+      "stress_amplitude_pa": 420000000.0
+    },
+    {
+      "cycles": 100000.0,
+      "stress_amplitude_pa": 340000000.0
+    },
+    {
+      "cycles": 1000000.0,
+      "stress_amplitude_pa": 290000000.0
+    },
+    {
+      "cycles": 10000000.0,
+      "stress_amplitude_pa": 275000000.0
+    }
   ],
   "weakness": "Lower strength and hardenability than 4340; full through-hardening only in thin sections; corrodes without a protective coating.",
   "appearance": {
-    "base_color_rgb": [0.45, 0.46, 0.48],
+    "base_color_rgb": [
+      0.45,
+      0.46,
+      0.48
+    ],
     "roughness": 0.55
   }
 }
