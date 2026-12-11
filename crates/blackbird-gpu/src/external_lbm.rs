@@ -996,8 +996,17 @@ fn window_halves_cd(fx_half: [f64; 2], first_len: f64, second_len: f64, q_dyn: f
 }
 
 /// Relative drift between the two window halves: the settling diagnostic.
+///
+/// A second half whose mean is exactly zero has no scale to be relative to, so
+/// the drift is **infinite**, not a large finite number produced by dividing by
+/// a floor. That is the honest reading -- the window changed by a finite amount
+/// compared with nothing -- and it makes the settling check fail rather than
+/// quoting a drift whose size was chosen by a constant.
 fn relative_drift(first: f64, second: f64) -> f64 {
-    (second - first).abs() / second.abs().max(1e-12)
+    if second == 0.0 {
+        return if first == 0.0 { 0.0 } else { f64::INFINITY };
+    }
+    (second - first).abs() / second.abs()
 }
 
 fn try_solve_gpu(
