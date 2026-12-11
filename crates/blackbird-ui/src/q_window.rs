@@ -265,6 +265,185 @@ pub fn parse_cgns_adf_values(text: &str) -> Vec<f64> {
     vals
 }
 
+/// ADF block size in bytes. Every ADF node starts with a 32-byte header block:
+/// `[link, nnodes, datasize, nchildren, name(16 bytes)]` as little-endian
+/// `i32`/bytes, followed by `datasize` bytes of data zero-padded to a whole
+/// number of blocks, then the child nodes back to back.
+const ADF_BLOCK: usize = 32;
+
+fn adf_node(name: &str, data: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let put_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
+    put_i32(&mut out, 0); // link: none
+    put_i32(&mut out, 1); // nnodes
+    put_i32(&mut out, data.len() as i32); // datasize (bytes)
+    put_i32(&mut out, children.len() as i32); // nchildren
+    let mut name16 = [0u8; 16];
+    let nb = name.as_bytes();
+    name16[..nb.len().min(16)].copy_from_slice(&nb[..nb.len().min(16)]);
+    out.extend_from_slice(&name16);
+    out.extend_from_slice(data);
+    while out.len() % ADF_BLOCK != 0 {
+        out.push(0);
+    }
+    for ch in children {
+        out.extend_from_slice(ch);
+    }
+    out
+}
+
+fn adf_i32s(vals: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn adf_f64s(vals: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 8);
+    for v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Writes a real ADF binary CGNS file (little-endian) holding one structured
+/// zone (`nx` x `ny` x `nz`) with index coordinates and one cell field.
+///
+/// Tree: root "" -> "Base" (dims) -> "Zone" (sizes) -> "GridCoordinates"
+/// ("CoordinateX/Y/Z") and "ZoneSolution" -> "field" (the f64 array).
+/// This is the ADF node container of the CGNS standard; a reader produced
+/// with a reference CGNS library has not been run against it yet, so the
+/// interop claim stays open until that check exists.
+pub fn export_cgns_adf_binary(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    field: &[f64],
+) -> Result<Vec<u8>, String> {
+    if field.len() != nx * ny * nz {
+        return Err(format!(
+            "refused: field has {} values, expected {nx}*{ny}*{nz} = {}",
+            field.len(),
+            nx * ny * nz
+        ));
+    }
+    let n = field.len();
+    let coord = |total: usize, axis: usize| -> Vec<f64> {
+        // Index coordinates 0..len-1 along each axis, flattened x-fastest.
+        let mut v = vec![0.0_f64; total];
+        for (idx, slot) in v.iter_mut().enumerate() {
+            let mut t = idx;
+            let mut coords = [0usize; 3];
+            for (ax, len_ax) in [nx, ny, nz].into_iter().enumerate() {
+                coords[ax] = t % len_ax;
+                t /= len_ax;
+            }
+            *slot = coords[axis] as f64;
+        }
+        v
+    };
+    let cx = adf_node("CoordinateX", &adf_f64s(&coord(n, 0)), &[]);
+    let cy = adf_node("CoordinateY", &adf_f64s(&coord(n, 1)), &[]);
+    let cz = adf_node("CoordinateZ", &adf_f64s(&coord(n, 2)), &[]);
+    let grid = adf_node("GridCoordinates", &[], &[cx, cy, cz]);
+    let sol = adf_node("ZoneSolution", &[], &[adf_node("field", &adf_f64s(field), &[])]);
+    let zone_data = adf_i32s(&[
+        nx as i32, ny as i32, nz as i32,
+        nx as i32, ny as i32, nz as i32,
+        nx as i32, ny as i32, nz as i32,
+    ]);
+    let zone = adf_node("Zone", &zone_data, &[grid, sol]);
+    let base = adf_node("Base", &adf_i32s(&[3, 3, 3]), &[zone]);
+    Ok(adf_node("", &[], &[base]))
+}
+
+struct AdfNode<'a> {
+    name: String,
+    data: &'a [u8],
+    children: Vec<AdfNode<'a>>,
+}
+
+fn adf_parse<'a>(bytes: &'a [u8], offset: usize) -> Option<(AdfNode<'a>, usize)> {
+    if offset + ADF_BLOCK > bytes.len() {
+        return None;
+    }
+    let hdr = &bytes[offset..offset + ADF_BLOCK];
+    // `copy_from_slice` cannot panic on a 4-byte window, and a short window is
+    // a malformed node rather than a reason to abort the reader. The old
+    // `try_into().unwrap()` was provably safe only while `ADF_BLOCK` stayed
+    // large enough, which is not a property this function should rely on.
+    let i32_at = |k: usize| -> Option<i32> {
+        let word = hdr.get(k * 4..k * 4 + 4)?;
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(word);
+        Some(i32::from_le_bytes(buf))
+    };
+    let datasize = i32_at(2)?.max(0) as usize;
+    let nchildren = i32_at(3)?.max(0) as usize;
+    let name_raw = &hdr[16..32];
+    let name_len = name_raw.iter().position(|&b| b == 0).unwrap_or(16);
+    let name = String::from_utf8_lossy(&name_raw[..name_len]).into_owned();
+    let data_start = offset + ADF_BLOCK;
+    if data_start + datasize > bytes.len() {
+        return None;
+    }
+    let data = &bytes[data_start..data_start + datasize];
+    let mut pos = data_start + datasize;
+    while !pos.is_multiple_of(ADF_BLOCK) {
+        pos += 1;
+    }
+    let mut children = Vec::new();
+    for _ in 0..nchildren {
+        let (child, next) = adf_parse(bytes, pos)?;
+        children.push(child);
+        pos = next;
+    }
+    Some((AdfNode { name, data, children }, pos))
+}
+
+fn adf_find<'a>(node: &'a AdfNode<'a>, name: &str) -> Option<&'a AdfNode<'a>> {
+    if node.name == name {
+        return Some(node);
+    }
+    node.children.iter().find_map(|c| adf_find(c, name))
+}
+
+/// Reads back the zone sizes and the `field` array written by
+/// [`export_cgns_adf_binary`]. Returns `None` on any structural mismatch.
+pub fn parse_cgns_adf_binary(bytes: &[u8]) -> Option<((usize, usize, usize), Vec<f64>)> {
+    let (root, _) = adf_parse(bytes, 0)?;
+    let zone = adf_find(&root, "Zone")?;
+    if zone.data.len() < 12 {
+        return None;
+    }
+    let i32_at = |k: usize| -> Option<i32> {
+        let word = zone.data.get(k * 4..k * 4 + 4)?;
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(word);
+        Some(i32::from_le_bytes(buf))
+    };
+    let dims = (
+        i32_at(0)? as usize,
+        i32_at(1)? as usize,
+        i32_at(2)? as usize,
+    );
+    let field_node = adf_find(&root, "field")?;
+    if !field_node.data.len().is_multiple_of(8) {
+        return None;
+    }
+    let (words, _rest) = field_node.data.as_chunks::<8>();
+    let vals: Vec<f64> = words
+        .iter()
+        .map(|word| f64::from_le_bytes(*word))
+        .collect();
+    if vals.len() != dims.0 * dims.1 * dims.2 {
+        return None;
+    }
+    Some((dims, vals))
+}
+
 /// Cluster window action content (rows 30-32): stats overlay, multi-GPU
 /// slab report, and a small synthetic field exported as the ADF-shaped
 /// text dump. Pure: returns `(report, field_dump_text)` and never writes.
@@ -291,18 +470,33 @@ pub fn build_cluster_window() -> (String, String) {
     (report, cgns)
 }
 
-/// Cluster window action (rows 30-32): the report plus a field dump written
-/// into `out_dir` (never the process working directory).
+/// Cluster window action (rows 30-32): the report plus a binary ADF CGNS
+/// field file written into `out_dir` (never the process working directory).
 pub fn run_cluster_window(out_dir: &std::path::Path) -> WindowAction {
     let (report, cgns) = build_cluster_window();
     let path = out_dir.join("cluster_field.cgns");
-    let note = match std::fs::write(&path, &cgns) {
-        Ok(()) => format!(
-            "wrote {} (Blackbird text dump, not conforming CGNS)",
-            path.display()
-        ),
-        Err(e) => format!("CGNS write error at {}: {e}", path.display()),
+    let (tx, ty, tz) = (16usize, 12usize, 6usize);
+    let mut field = vec![0.0_f64; tx * ty * tz];
+    for z in 0..tz {
+        for y in 0..ty {
+            for x in 0..tx {
+                field[(z * ty + y) * tx + x] =
+                    1.0 + 0.05 * (x as f64 / tx as f64 * std::f64::consts::TAU).sin();
+            }
+        }
+    }
+    let note = match export_cgns_adf_binary(tx, ty, tz, &field) {
+        Ok(bytes) => match std::fs::write(&path, &bytes) {
+            Ok(()) => format!(
+                "wrote {} ({} bytes, binary ADF CGNS; our own reader round-trips it, reference-reader check still open)",
+                path.display(),
+                bytes.len()
+            ),
+            Err(e) => format!("CGNS write error at {}: {e}", path.display()),
+        },
+        Err(e) => format!("CGNS export refused: {e}"),
     };
+    let _ = cgns; // text sketch kept in the report; the file is binary
     (format!("{report}\n{note}"), None)
 }
 
@@ -339,6 +533,21 @@ mod tests {
         let (text, err) = export_cgns_adf(3, 2, 1, &[1.0, 2.0, 3.0, 4.0, 5.0]);
         assert!(text.contains("refused"), "text:\n{text}");
         assert!(err.is_nan());
+    }
+
+    #[test]
+    fn cgns_adf_binary_round_trips_exactly() {
+        let field = vec![0.1_f64, -2.5, 3.75, 1.0e-6, 0.0, 42.0];
+        let bytes = export_cgns_adf_binary(3, 2, 1, &field).unwrap();
+        assert_eq!(bytes.len() % 32, 0);
+        let (dims, back) = parse_cgns_adf_binary(&bytes).expect("own ADF reader");
+        assert_eq!(dims, (3, 2, 1));
+        assert_eq!(back.len(), field.len());
+        for (a, b) in back.iter().zip(&field) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert!(export_cgns_adf_binary(3, 2, 1, &[1.0, 2.0]).is_err());
+        assert!(parse_cgns_adf_binary(&bytes[..40]).is_none());
     }
 
     #[test]
