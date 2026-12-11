@@ -101,6 +101,27 @@ fn count_arg(args: &Value, key: &str, default: u64) -> Result<u64, String> {
     }
 }
 
+/// Reads an optional strictly positive number argument (a length, a pitch, a
+/// distance).
+///
+/// A length is not a hint: `leg_a.max(0.1)` used to turn a requested 0.05 m leg
+/// into a 0.1 m one, so the answer described a shape the caller did not ask for.
+/// Same contract as [`num_arg`] -- absent means the default, present-and-bad is
+/// an error naming the key.
+fn pos_arg(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(_) => {
+            let v = num_arg(args, key, default)?;
+            if v > 0.0 {
+                Ok(v)
+            } else {
+                Err(format!("'{key}' must be > 0, got {v}"))
+            }
+        }
+    }
+}
+
 fn value_kind(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -253,6 +274,18 @@ pub struct McpServer {
     pub script_tasks: Arc<Mutex<HashMap<String, Result<ScriptOutcome, String>>>>,
 }
 
+/// Wraps a tool result as MCP `content` text.
+///
+/// Every dispatch arm used `serde_json::to_string(&x).unwrap()`, so a
+/// serialisation failure (a struct field that refuses to become JSON) panicked
+/// the request handler and took the whole stdio loop with it. A serialisation
+/// failure is now a normal tool error that names itself.
+fn text_content<T: serde::Serialize>(value: &T) -> Result<Value, String> {
+    let text = serde_json::to_string(value)
+        .map_err(|e| format!("serializing the tool result failed: {e}"))?;
+    Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+}
+
 impl McpServer {
     pub fn new(project_root: PathBuf) -> Result<Self, String> {
         let state_file = project_root.join(".blackbird").join("jobs.json");
@@ -343,7 +376,7 @@ impl McpServer {
             "script.check" => {
                 let input: ScriptSourceInput = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let rep = mcp_script_check(&self.project_root, &input)?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rep).unwrap() }] }))
+                text_content(&rep)
             }
             "script.run" => {
                 let seed = count_arg(&args, "seed", 0)?;
@@ -353,33 +386,44 @@ impl McpServer {
                 let tasks = self.script_tasks.clone();
                 std::thread::spawn(move || {
                     if let Ok(res) = handle.join() {
-                        tasks.lock().unwrap().insert(tid, res);
+                        // A poisoned map is reported on stderr rather than
+                        // panicking this worker, so the server loop survives and
+                        // the missing task id is visible from `run.status`.
+                        match tasks.lock() {
+                            Ok(mut map) => {
+                                map.insert(tid, res);
+                            }
+                            Err(_) => eprintln!(
+                                "blackbird-mcp: script task store lock was poisoned; \
+                                 the result for a finished script is not recorded"
+                            ),
+                        }
                     }
                 });
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&sub).unwrap() }] }))
+                text_content(&sub)
             }
             "aircraft.build" => {
                 let assembly_path = args.get("assembly_path").and_then(|s| s.as_str()).ok_or("missing 'assembly_path'")?;
                 let out_dir = args.get("out_dir").and_then(|s| s.as_str()).ok_or("missing 'out_dir'")?;
                 let rep = mcp_aircraft_build(&self.project_root, assembly_path, out_dir)?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rep).unwrap() }] }))
+                text_content(&rep)
             }
             "aircraft.list" => {
                 let assembly_path = args.get("assembly_path").and_then(|s| s.as_str()).ok_or("missing 'assembly_path'")?;
                 let list = mcp_aircraft_list(&self.project_root, assembly_path)?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&list).unwrap() }] }))
+                text_content(&list)
             }
             "selection.list" => {
                 let scene_path = args.get("scene").and_then(|s| s.as_str()).ok_or("missing 'scene'")?;
                 let list = mcp_selection_list(&self.project_root, scene_path)?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&list).unwrap() }] }))
+                text_content(&list)
             }
             "vlm.avl" => {
                 let avl_path = args.get("avl_path").and_then(|s| s.as_str()).ok_or("missing 'avl_path'")?;
                 let alpha = num_arg(&args, "alpha_deg", 5.0)?;
                 let mach = num_arg(&args, "mach", 0.0)?;
                 let out = mcp_vlm_avl(&self.project_root, avl_path, alpha, mach)?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
+                text_content(&out)
             }
             "cfd.rans_unstructured" => {
                 use blackbird_solvers::rans::RansModel;
@@ -406,10 +450,14 @@ impl McpServer {
                         ref_chord: 1.0,
                         iterations: iters,
                         moment_ref_m: [0.0; 3],
+                        inlet_pressure_pa: None,
+                        target_mass_flow: None,
+                        use_wall_function: false,
+            use_second_order_convection: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+                text_content(&res)
             }
             "cfd.lbm_external" => {
                 use blackbird_gpu::external_lbm::{
@@ -544,7 +592,7 @@ impl McpServer {
                         }),
                     );
                 }
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
+                text_content(&out)
             }
             "multiphysics.cht" => {
                 use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
@@ -574,7 +622,7 @@ impl McpServer {
                         }),
                     );
                 }
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }] }))
+                text_content(&out)
             }
             "multiphysics.acoustics" => {
                 use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
@@ -649,8 +697,9 @@ impl McpServer {
                 use blackbird_live::fsi::{AeroelasticConfig, solve_typical_section_flutter};
                 let u_max = num_arg(&args, "velocity_m_s", 25.0)?;
                 let n_speeds = count_arg(&args, "n_speeds", 10)? as usize;
-                let res = solve_typical_section_flutter(&AeroelasticConfig::default(), u_max, n_speeds);
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap() }] }))
+                let res = solve_typical_section_flutter(&AeroelasticConfig::default(), u_max, n_speeds)
+                .map_err(|e| format!("{e}"))?;
+                text_content(&res)
             }
             "opt.doe_nsga2" => {
                 use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
@@ -674,12 +723,14 @@ impl McpServer {
             }
             "cluster.inventory" => {
                 let inv = blackbird_cluster::probe_multi_gpu_inventory();
-                Ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string(&inv).unwrap() }] }))
+                text_content(&inv)
             }
             "cad.sketch" => {
                 use blackbird_cad::sketch::{Sketch2d, SketchConstraint, SketchPoint};
-                let leg_a = num_arg(&args, "leg_a", 3.0)?;
-                let leg_b = num_arg(&args, "leg_b", 4.0)?;
+                // A leg length is a dimension. `leg_a.max(0.1)` used to solve
+                // a 0.1 m triangle when 0.05 m was asked for.
+                let leg_a = pos_arg(&args, "leg_a", 3.0)?;
+                let leg_b = pos_arg(&args, "leg_b", 4.0)?;
                 let mut sk = Sketch2d {
                     points: vec![
                         SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
@@ -689,8 +740,8 @@ impl McpServer {
                     constraints: vec![
                         SketchConstraint::Horizontal { a: 0, b: 1 },
                         SketchConstraint::Vertical { a: 0, b: 2 },
-                        SketchConstraint::Distance { a: 0, b: 1, dist: leg_a.max(0.1) },
-                        SketchConstraint::Distance { a: 0, b: 2, dist: leg_b.max(0.1) },
+                        SketchConstraint::Distance { a: 0, b: 1, dist: leg_a },
+                        SketchConstraint::Distance { a: 0, b: 2, dist: leg_b },
                     ],
                 };
                 let rep = sk.solve(40, 1e-9).map_err(|e| e.to_string())?;
@@ -702,8 +753,14 @@ impl McpServer {
             }
             "cad.feature_tree" => {
                 use blackbird_cad::feature_tree::{FeatureNode, FeatureOp, FeatureTree};
+                // A pitch is a length and a count is at least one. The old
+                // `count.max(1)` / `pitch.max(0.01)` answered a different
+                // question than the one asked.
                 let count = count_arg(&args, "pattern_count", 4)? as usize;
-                let pitch = num_arg(&args, "pitch_m", 0.25)?;
+                if count == 0 {
+                    return Err("'pattern_count' must be at least 1, got 0".to_string());
+                }
+                let pitch = pos_arg(&args, "pitch_m", 0.25)?;
                 let mut tree = FeatureTree::default();
                 tree.features.push(FeatureNode {
                     id: "BaseExtrude".into(),
@@ -713,7 +770,7 @@ impl McpServer {
                 tree.features.push(FeatureNode {
                     id: "RibPattern".into(),
                     suppressed: false,
-                    op: FeatureOp::LinearPattern { count: count.max(1), spacing_x_m: pitch.max(0.01) },
+                    op: FeatureOp::LinearPattern { count, spacing_x_m: pitch },
                 });
                 let body = tree.evaluate().map_err(|e| e.to_string())?;
                 Ok(json!({ "content": [{ "type": "text", "text": json!({
@@ -984,6 +1041,36 @@ mod tests {
             let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
             srv.handle_jsonrpc_line(&req).unwrap()
         };
+
+        // A length that is present but not a length is refused, not raised to a
+        // minimum: `leg_a.max(0.1)` solved a 0.1 m triangle for a requested
+        // 0.05 m one, and `pitch.max(0.01)` spaced a pattern differently from
+        // the request.
+        for (id, tool, args, key) in [
+            (12, "cad.sketch", json!({"leg_a": 0.0}), "leg_a"),
+            (13, "cad.sketch", json!({"leg_b": -4.0}), "leg_b"),
+            (14, "cad.feature_tree", json!({"pitch_m": 0.0}), "pitch_m"),
+            (15, "cad.feature_tree", json!({"pitch_m": -0.25}), "pitch_m"),
+            (16, "cad.feature_tree", json!({"pattern_count": 0}), "pattern_count"),
+        ] {
+            let resp = call(id, tool, args);
+            let err = resp["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} accepted a bad {key}: {resp}"));
+            assert!(err.contains(key), "{tool} error must name {key}: {err}");
+        }
+
+        // A legitimate fine value is honoured rather than raised to a minimum.
+        let ok = call(17, "cad.sketch", json!({"leg_a": 0.05, "leg_b": 0.07}));
+        assert!(
+            ok.get("error").is_none(),
+            "a 0.05 m leg is a valid dimension: {ok}"
+        );
+        let text = ok["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("0.05") && text.contains("0.07"),
+            "the report must describe the requested legs: {text}"
+        );
 
         for (id, tool, args, key) in [
             (1, "cfd.vlm_viscous", json!({"alpha_deg": "4"}), "alpha_deg"),
