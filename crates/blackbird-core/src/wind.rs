@@ -73,29 +73,129 @@ impl Default for WindConfig {
     }
 }
 
+/// Smallest mean wind the turbulence scale is derived from [m/s].
+///
+/// `sigma_u = TI * U(z)`, so a zero mean would give a zero gust. Below this mean
+/// the local turbulence stays at `TI * 0.5` rather than vanishing, because a
+/// real surface layer is *more* turbulent near the ground, not less. The
+/// substitution is explicit here and named, rather than hidden in a bare
+/// `.max(0.5)`.
+pub const SIGMA_SCALE_MIN_MEAN_M_S: f64 = 0.5;
+
+/// Log-law heights are evaluated at `z >= z0 * this`, because `ln(z / z0)` is
+/// negative below the roughness length and undefined at it.
+const LOG_LAW_Z_OVER_Z0: f64 = 1.01;
+
 impl WindConfig {
-    /// Mean wind speed at height z [m/s] (z clamped above the roughness).
+    /// Mean wind speed at height `z_m` [m/s].
+    ///
+    /// Non-finite heights and heights below ground are not answered with a
+    /// plausible number: a `NaN` previously became the floor, because
+    /// `f64::max` returns the *other* operand when one side is `NaN`, so a
+    /// mistyped height reported a normal wind speed. `NaN` in returns `NaN`
+    /// out, which is visible in the result instead of hidden.
     pub fn mean_speed_at(&self, z_m: f64) -> f64 {
+        if !z_m.is_finite() {
+            return f64::NAN;
+        }
         match self.shear {
             ShearLaw::None => self.mean_speed_m_s,
             ShearLaw::Power => {
-                let z = z_m.max(0.1);
-                let zh = self.reference_height_m.max(0.1);
-                self.mean_speed_m_s * (z / zh).powf(self.power_exponent)
+                // `(z / zh)^alpha` is exactly 0 at the ground and finite there,
+                // so this branch needs no floor. The old `z.max(0.1)` reported
+                // 52% of the reference speed at `z = 0` (5.2 m/s for a 10 m/s
+                // reference at 10 m), which a landing vehicle would have taken
+                // as real wind. At or below the datum the power law's own value
+                // is 0, so that is returned as the ground-level answer rather
+                // than a negative height raised to a fractional power (which is
+                // `NaN`).
+                if z_m <= 0.0 {
+                    return 0.0;
+                }
+                let zh = self.reference_height_m;
+                self.mean_speed_m_s * (z_m / zh).powf(self.power_exponent)
             }
             ShearLaw::Log => {
-                let z0 = self.roughness_m.clamp(1e-4, 10.0);
-                let z = z_m.max(z0 * 1.01);
-                let href = self.reference_height_m.max(z0 * 1.01);
+                // `roughness_m` is validated positive in `WindField::new`, so no
+                // clamp here: the old `.clamp(1e-4, 10.0)` silently changed a
+                // declared surface roughness.
+                let z0 = self.roughness_m;
+                let z = z_m.max(z0 * LOG_LAW_Z_OVER_Z0);
+                let href = self.reference_height_m.max(z0 * LOG_LAW_Z_OVER_Z0);
                 self.mean_speed_m_s * (z / z0).ln() / (href / z0).ln()
             }
         }
     }
 
+    /// Standard deviation of the three fluctuating components at height `z_m`.
+    /// Checks the fields the shear laws divide by or take a logarithm of.
+    ///
+    /// `WindField::new` runs this before it builds the gust filters, so a bad
+    /// config is refused once with a named field instead of being clamped inside
+    /// every sample. `roughness_m` used to be `.clamp(1e-4, 10.0)` and
+    /// `reference_height_m` was used unvalidated (`(z / zh).powf(alpha)` with
+    /// `zh = 0` is `inf`).
+    pub fn validate(&self) -> Result<(), WindError> {
+        if !self.mean_speed_m_s.is_finite() || self.mean_speed_m_s < 0.0 {
+            return Err(WindError::BadConfig {
+                field: "mean_speed_m_s",
+                value: self.mean_speed_m_s,
+                reason: "finite and non-negative (a negative mean wind is not a wind)",
+            });
+        }
+        if !self.reference_height_m.is_finite() || self.reference_height_m <= 0.0 {
+            return Err(WindError::BadConfig {
+                field: "reference_height_m",
+                value: self.reference_height_m,
+                reason: "finite and positive (the power and log laws divide by the reference height)",
+            });
+        }
+        if !self.power_exponent.is_finite() || self.power_exponent <= 0.0 {
+            return Err(WindError::BadConfig {
+                field: "power_exponent",
+                value: self.power_exponent,
+                reason: "finite and positive (a zero exponent has no shear)",
+            });
+        }
+        if !self.roughness_m.is_finite() || self.roughness_m <= 0.0 {
+            return Err(WindError::BadConfig {
+                field: "roughness_m",
+                value: self.roughness_m,
+                reason: "finite and positive (the log law takes ln(z / z0))",
+            });
+        }
+        if !self.advection_m_s.is_finite() || self.advection_m_s <= 0.0 {
+            return Err(WindError::BadAdvection {
+                advection_m_s: self.advection_m_s,
+            });
+        }
+        if !self.turbulence_intensity.is_finite() || self.turbulence_intensity < 0.0 {
+            return Err(WindError::BadConfig {
+                field: "turbulence_intensity",
+                value: self.turbulence_intensity,
+                reason: "finite and non-negative",
+            });
+        }
+        if !self.length_scale_m.is_finite() || self.length_scale_m <= 0.0 {
+            return Err(WindError::BadConfig {
+                field: "length_scale_m",
+                value: self.length_scale_m,
+                reason: "finite and positive (the Dryden filter needs a length scale)",
+            });
+        }
+        Ok(())
+    }
+
     pub fn sigma_at(&self, z_m: f64) -> [f64; 3] {
-        // Local turbulence scales with the local mean (shear production),
-        // floored so the field never vanishes at the surface.
-        let mean = self.mean_speed_at(z_m).max(0.5);
+        // Local turbulence scales with the local mean (shear production), held
+        // at a named floor so the field does not vanish at the surface.
+        let mean = if z_m.is_finite() {
+            self.mean_speed_at(z_m).max(SIGMA_SCALE_MIN_MEAN_M_S)
+        } else {
+            // No height, no standard deviation. Returning the floor here would
+            // report calm-air turbulence for a mistyped query.
+            return [f64::NAN; 3];
+        };
         let su = self.turbulence_intensity * mean;
         [su, su * self.sigma_v_frac, su * self.sigma_w_frac]
     }
@@ -140,6 +240,27 @@ struct Component {
     sigma: f64,
 }
 
+#[derive(Debug, thiserror::Error, Clone, PartialEq)]
+pub enum WindError {
+    #[error(
+        "a wind sample step must be finite and non-negative, got dt_s = {dt_s} s; \
+         a negative step would run the gust backwards in time"
+    )]
+    BadTimeStep { dt_s: f64 },
+    #[error(
+        "WindConfig.advection_m_s must be finite and positive, got {advection_m_s} m/s; \
+         it is the Taylor-hypothesis speed that turns the gust length scale into a \
+         time scale, so it cannot be zero"
+    )]
+    BadAdvection { advection_m_s: f64 },
+    #[error("WindConfig field `{field}` must be {reason}, got {value}")]
+    BadConfig {
+        field: &'static str,
+        value: f64,
+        reason: &'static str,
+    },
+}
+
 pub struct WindField {
     cfg: WindConfig,
     rng: GaussStream,
@@ -152,11 +273,18 @@ pub struct WindField {
 }
 
 impl WindField {
-    pub fn new(cfg: WindConfig) -> Self {
+    /// Builds the field, refusing an unusable config.
+    ///
+    /// `WindConfig` is a public struct with no constructor, so this is where the
+    /// shear-law denominators are checked once. Building a field from a zero
+    /// roughness or a zero reference height used to succeed and then produce
+    /// `inf`/`NaN` from the first sample.
+    pub fn new(cfg: WindConfig) -> Result<Self, WindError> {
+        cfg.validate()?;
         let sig = cfg.sigma_at(cfg.reference_height_m);
         let last_z = cfg.reference_height_m;
         let seed = cfg.seed;
-        Self {
+        Ok(Self {
             cfg,
             rng: GaussStream::new(seed),
             comps: [
@@ -167,7 +295,7 @@ impl WindField {
             last_out: [0.0; 3],
             last_z,
             t: 0.0,
-        }
+        })
     }
 
     pub fn config(&self) -> &WindConfig {
@@ -203,12 +331,33 @@ impl WindField {
         }
     }
 
-    /// Advance the field by dt_s and sample at height z_m.
+    /// Advance the field by `dt_s` and sample at height `z_m`.
     /// Returns [u (mean+fluctuation along wind), v, w] in m/s (wind blows
     /// toward +x at the reference direction).
-    pub fn sample(&mut self, z_m: f64, dt_s: f64) -> [f64; 3] {
-        let dt = dt_s.max(1e-6);
-        let tau = (self.cfg.length_scale_m / self.cfg.advection_m_s.max(0.1)).max(dt);
+    ///
+    /// `dt_s` is used as given. It used to be floored at `1e-6 s`, with two
+    /// consequences: a `1e-7 s` structural step advanced the gust **ten times too
+    /// fast** (the filter saw `1e-6`), and a repeated sample of the *same* instant
+    /// (`dt = 0`, two systems sharing one gust) drew a fresh random number and
+    /// moved the state on, so the "same" gust differed between callers. A zero
+    /// step now means "this instant" and is deterministic; a negative or non-finite
+    /// step is refused.
+    ///
+    /// The Taylor time scale `length_scale / advection` is used as given too. The
+    /// old `advection_m_s.max(0.1)` silently shortened the gust correlation time for
+    /// any advection below 0.1 m/s instead of saying the config was unusable.
+    pub fn sample(&mut self, z_m: f64, dt_s: f64) -> Result<[f64; 3], WindError> {
+        if !(dt_s.is_finite() && dt_s >= 0.0) {
+            return Err(WindError::BadTimeStep { dt_s });
+        }
+        let advection = self.cfg.advection_m_s;
+        if !(advection.is_finite() && advection > 0.0) {
+            return Err(WindError::BadAdvection {
+                advection_m_s: advection,
+            });
+        }
+        let dt = dt_s;
+        let tau = (self.cfg.length_scale_m / advection).max(dt);
         let target_sigma = self.cfg.sigma_at(z_m);
         let mut out = [0.0; 3];
         for i in 0..3 {
@@ -222,7 +371,15 @@ impl WindField {
         self.last_z = z_m;
         self.t += dt;
         let mean = self.cfg.mean_speed_at(z_m);
-        [mean + out[0], out[1], out[2]]
+        Ok([mean + out[0], out[1], out[2]])
+    }
+
+    /// Simulated time the field has been advanced through [s].
+    ///
+    /// A `dt = 0` sample does not move it, which is what makes a repeated sample of
+    /// one instant reproducible.
+    pub fn elapsed_s(&self) -> f64 {
+        self.t
     }
 
     /// Sample without advancing time (for spatial queries of the mean profile
@@ -264,13 +421,13 @@ mod tests {
             seed: 7,
             ..Default::default()
         };
-        let mut wf = WindField::new(cfg.clone());
+        let mut wf = WindField::new(cfg.clone()).expect("valid wind config");
         let n = 120_000;
         let mut us = Vec::with_capacity(n);
         let mut vs = Vec::with_capacity(n);
         let mut ws = Vec::with_capacity(n);
         for _ in 0..n {
-            let s = wf.sample(10.0, 0.02);
+            let s = wf.sample(10.0, 0.02).unwrap();
             us.push(s[0]);
             vs.push(s[1]);
             ws.push(s[2]);
@@ -282,13 +439,135 @@ mod tests {
         }
     }
 
+    /// The ground is a real height, and a mistyped height is not a normal wind.
+    ///
+    /// `mean_speed_at` used `z.max(0.1)`, so a query at the ground reported 52%
+    /// of the reference speed (5.2 m/s for a 10 m/s reference at 10 m, power
+    /// exponent 0.14) and a landing vehicle would have solved against wind that
+    /// is not there. The power law is 0 at `z = 0` and finite, so it needs no
+    /// floor. A `NaN` height was worse: `f64::max` returns the other operand when
+    /// one is `NaN`, so `NaN` silently became the floor.
+    /// The sampler floored its own step at `1e-6 s`. A `1e-7 s` structural step was
+    /// therefore integrated ten times too fast, and a repeated sample of one instant
+    /// drew a new random number and moved the filter on, so two callers reading the
+    /// "same" gust disagreed.
+    #[test]
+    fn a_wind_step_is_honoured_exactly_and_a_repeated_instant_is_the_same_gust() {
+        let cfg = WindConfig::default();
+        let mut wf = WindField::new(cfg.clone()).expect("valid wind config");
+        let again = wf.sample(10.0, 0.0).unwrap();
+        let once_more = wf.sample(10.0, 0.0).unwrap();
+        assert_eq!(again, once_more, "dt = 0 must be this instant, not a new step");
+        assert_eq!(wf.elapsed_s(), 0.0, "dt = 0 must not advance the clock");
+
+        // A nanosecond-scale step advances the clock by exactly that, not by 1e-6.
+        let mut wf = WindField::new(cfg).expect("valid wind config");
+        for _ in 0..10 {
+            wf.sample(10.0, 1.0e-7).unwrap();
+        }
+        assert!(
+            (wf.elapsed_s() - 1.0e-6).abs() < 1.0e-15,
+            "ten 100 ns steps must be 1 us, got {}",
+            wf.elapsed_s()
+        );
+    }
+
+    /// A negative or non-finite step used to be raised to `1e-6 s`, which ran the
+    /// gust forward for a caller asking for the past. The Taylor speed had the same
+    /// treatment at `0.1 m/s`.
+    #[test]
+    fn a_wind_step_or_advection_that_is_not_physical_is_refused() {
+        let mut wf = WindField::new(WindConfig::default()).expect("valid wind config");
+        for bad in [-1.0e-3, f64::NAN, f64::INFINITY] {
+            let err = wf.sample(10.0, bad).expect_err("a bad step must be refused");
+            assert!(err.to_string().contains("dt_s"), "{err}");
+        }
+        assert_eq!(wf.elapsed_s(), 0.0, "a refused sample must not advance the clock");
+
+        // Zero advection is now refused where the field is built, not on the
+        // first sample: the config cannot produce a gust time scale at all.
+        let err = WindField::new(WindConfig {
+            advection_m_s: 0.0,
+            ..WindConfig::default()
+        })
+        .err()
+        .expect("zero advection must be refused at construction");
+        assert!(err.to_string().contains("advection_m_s"), "{err}");
+
+        // A slow but real advection is used as given: no silent 0.1 m/s floor.
+        let mut wf = WindField::new(WindConfig {
+            advection_m_s: 0.05,
+            ..WindConfig::default()
+        }).expect("valid wind config");
+        let mut wf_fast = WindField::new(WindConfig {
+            advection_m_s: 0.1,
+            ..WindConfig::default()
+        }).expect("valid wind config");
+        // The gust correlation time differs by 2x, so the same seed gives a different
+        // trace; the point of the gate is that the 0.05 m/s config is not silently
+        // replaced by the 0.1 m/s one.
+        let a: Vec<f64> = (0..20).map(|_| wf.sample(10.0, 0.02).unwrap()[0]).collect();
+        let b: Vec<f64> = (0..20).map(|_| wf_fast.sample(10.0, 0.02).unwrap()[0]).collect();
+        assert_ne!(a, b, "advection must reach the time scale");
+        assert!(a.iter().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn the_ground_has_no_wind_and_a_nan_height_is_not_a_wind_speed() {
+        let p = WindConfig {
+            mean_speed_m_s: 10.0,
+            reference_height_m: 10.0,
+            power_exponent: 0.14,
+            shear: ShearLaw::Power,
+            ..Default::default()
+        };
+        assert_eq!(p.mean_speed_at(0.0), 0.0, "the power law is 0 at the ground");
+        assert!(p.mean_speed_at(1.0) > 0.0 && p.mean_speed_at(1.0) < 10.0);
+        // Monotone in height, which the floor broke below 0.1 m.
+        let mut last = 0.0;
+        for z in [0.0, 0.01, 0.05, 0.1, 0.5, 1.0, 10.0, 100.0] {
+            let v = p.mean_speed_at(z);
+            assert!(v >= last, "speed at {z} m ({v}) is below the speed at the height below");
+            last = v;
+        }
+        // Below ground there is no wind to report, and no NaN either.
+        assert_eq!(p.mean_speed_at(-5.0), 0.0);
+
+        // A non-finite height propagates instead of answering with the floor.
+        assert!(p.mean_speed_at(f64::NAN).is_nan(), "NaN height must not be a wind speed");
+        assert!(p.mean_speed_at(f64::INFINITY).is_nan());
+        assert!(p.sigma_at(f64::NAN).iter().all(|v| v.is_nan()));
+
+        // The log law still needs `z > z0`: it is evaluated just above the
+        // roughness and stays positive and finite.
+        let l = WindConfig {
+            mean_speed_m_s: 8.0,
+            reference_height_m: 10.0,
+            roughness_m: 0.1,
+            shear: ShearLaw::Log,
+            ..Default::default()
+        };
+        let near = l.mean_speed_at(0.0);
+        assert!(near.is_finite() && near > 0.0, "log law at the surface: {near}");
+        assert!(near < l.mean_speed_at(1.0));
+
+        // The turbulence floor is named, not bare, and is the documented value.
+        let sig = p.sigma_at(0.0);
+        assert!(
+            (sig[0] - p.turbulence_intensity * SIGMA_SCALE_MIN_MEAN_M_S).abs() < 1e-12,
+            "surface sigma {} is not TI * {}",
+            sig[0],
+            SIGMA_SCALE_MIN_MEAN_M_S
+        );
+    }
+
     #[test]
     fn same_seed_same_field() {
         let cfg = WindConfig { seed: 99, ..Default::default() };
-        let mut a = WindField::new(cfg.clone());
-        let mut b = WindField::new(cfg);
+        let mut a = WindField::new(cfg.clone()).expect("valid wind config");
+        let mut b = WindField::new(cfg).expect("valid wind config");
         for _ in 0..1000 {
-            assert_eq!(a.sample(15.0, 0.03), b.sample(15.0, 0.03));
+            assert_eq!(a.sample(15.0, 0.03).unwrap(), b.sample(15.0, 0.03).unwrap());
         }
     }
 
@@ -316,13 +595,13 @@ mod tests {
             seed: 3,
             ..Default::default()
         };
-        let mut wf = WindField::new(cfg.clone());
+        let mut wf = WindField::new(cfg.clone()).expect("valid wind config");
         let n = 120_000;
         let mut us = Vec::with_capacity(n);
         let mut vs = Vec::with_capacity(n);
         let mut ws = Vec::with_capacity(n);
         for _ in 0..n {
-            let s = wf.sample(10.0, 0.02);
+            let s = wf.sample(10.0, 0.02).unwrap();
             us.push(s[0]);
             vs.push(s[1]);
             ws.push(s[2]);
@@ -343,9 +622,9 @@ mod tests {
         // what `sample` just produced (no first-stage state, no 3-sigma clamp).
         for spectrum in [Spectrum::Dryden, Spectrum::VonKarman] {
             let cfg = WindConfig { seed: 11, spectrum, ..Default::default() };
-            let mut wf = WindField::new(cfg);
+            let mut wf = WindField::new(cfg).expect("valid wind config");
             for _ in 0..50 {
-                let live = wf.sample(15.0, 0.02);
+                let live = wf.sample(15.0, 0.02).unwrap();
                 let frozen = wf.sample_frozen(15.0);
                 for i in 0..3 {
                     assert!(
