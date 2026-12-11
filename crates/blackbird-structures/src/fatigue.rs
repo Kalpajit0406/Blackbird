@@ -129,6 +129,11 @@ pub fn rainflow_count(history: &[f64]) -> Vec<FatigueCycle> {
 
 /// Applies the selected mean-stress correction to obtain an equivalent fully-reversed
 /// stress amplitude `sigma_ar`.
+///
+/// A compressive mean (`s_mean <= 0`) is treated as fully reversed
+/// (`sigma_ar = s_amp`). That is the conservative convention used by most
+/// design codes: the beneficial effect of a compressive mean is ignored
+/// rather than credited.
 pub fn equivalent_reversed_stress(
     s_amp: f64,
     s_mean: f64,
@@ -157,16 +162,28 @@ pub fn equivalent_reversed_stress(
 }
 
 /// Log-log S-N life `N(sigma_ar)` from tabulated points.
+///
+/// Outside the tabulated stress range the curve is clamped to the end points,
+/// which is the usual "runout" treatment: below the lowest tabulated stress the
+/// life is the tabulated runout cycle count (e.g. 1e7), NOT infinite. That is
+/// conservative for a steel with a genuine endurance limit (it still accumulates
+/// a little damage below the knee) and is the only defensible choice for a
+/// material such as aluminium, whose S-N curve keeps falling. `sigma_ar == 0`
+/// gives a non-finite life because there is no cycle to count.
 pub fn sn_cycles_for_stress(sn: &[SnPoint], sigma_ar: f64) -> f64 {
     if sigma_ar <= 0.0 {
         return f64::INFINITY;
     }
     let mut pts = sn.to_vec();
     pts.sort_by(|a, b| a.cycles.total_cmp(&b.cycles));
-    // Below lowest stress (endurance limit): treat as infinite or clamp at max cycles
+    if pts.is_empty() {
+        return f64::INFINITY;
+    }
+    // Below the lowest tabulated stress: clamp at the runout cycle count.
     if sigma_ar <= pts.last().unwrap().stress_amplitude_pa {
         return pts.last().unwrap().cycles;
     }
+    // Above the highest tabulated stress: clamp at the shortest tabulated life.
     if sigma_ar >= pts[0].stress_amplitude_pa {
         return pts[0].cycles;
     }
