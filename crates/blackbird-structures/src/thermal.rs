@@ -1053,7 +1053,11 @@ mod tests {
         let t_tip = res.nodal_temperatures_k[n];
         let q_in = k * scene.area_m2 * (600.0 - t_tip) / 1.0;
         let q_out = 0.8 * STEFAN_BOLTZMANN * rad_area * (t_tip.powi(4) - 300.0_f64.powi(4));
-        let rel = (q_in - q_out).abs() / q_out.abs().max(1e-12);
+        assert!(
+            q_out.abs() > 0.0,
+            "the radiation sink must be non-zero at T_tip = {t_tip} K"
+        );
+        let rel = (q_in - q_out).abs() / q_out.abs();
         assert!(
             rel < 1e-5,
             "radiation balance off by {rel:.3e} (q_in={q_in:.4e} W, q_out={q_out:.4e} W, T_tip={t_tip:.3} K)"
