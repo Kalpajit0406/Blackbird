@@ -1712,6 +1712,7 @@ pub fn build_and_write_body(
 
 /// Signed volume of a validated mesh (test helper for transform
 /// checks). Positive means outward winding is preserved.
+#[cfg(test)]
 pub(crate) fn signed_volume_for_test(mesh: &ValidatedMesh) -> f64 {
     compute_signed_volume_and_com(&mesh.vertices_m, &mesh.triangles).0
 }
