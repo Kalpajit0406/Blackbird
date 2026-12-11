@@ -27,23 +27,14 @@ const W: [f64; 19] = [
     1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
 ];
 
-/// Lowest lattice density the collide+stream update will divide by.
+/// Lowest lattice density the collide+stream update will divide by, and the
+/// highest lattice speed it is used at.
 ///
-/// Lattice density is 1 by construction: `f` starts as the weights and the
-/// update conserves mass, so a fluid cell sits at `rho = 1` and the whole
-/// scheme assumes that. A cell that has fallen this far has diverged. The old
-/// guard was `rho.max(1e-6)`, which *amplified* the collapse: a cell at
-/// `1e-20` was divided by `1e-6` and produced a `1e14`-times velocity, turning
-/// a local collapse into an immediate `NaN`. Below this floor the velocity is
-/// left at rest and [`LbmPoiseuilleStepper::check_physical`] reports it.
-pub const MIN_LATTICE_RHO: f64 = 1.0e-2;
-
-/// Highest lattice speed the incompressible BGK collision is used at.
-///
-/// The equilibrium is a second-order expansion in `u/c_s`; at `u = 0.3` the
-/// neglected terms are already a few percent, so a run that reaches this speed
-/// is reported rather than trusted.
-pub const MAX_LATTICE_SPEED: f64 = 0.3;
+/// The numbers live in [`blackbird_core::lattice`] so the GPU steppers use the
+/// same bounds: a CPU step that refused at `1e-2` while its GPU twin divided by
+/// `1e-4` would give two verdicts for one lattice. See that module for why the
+/// old `rho.max(rho_floor)` guard was worse than no guard at all.
+pub use blackbird_core::lattice::{MAX_LATTICE_SPEED, MIN_LATTICE_RHO};
 
 /// A lattice step that cannot be read as a solve.
 #[derive(Debug, thiserror::Error)]
