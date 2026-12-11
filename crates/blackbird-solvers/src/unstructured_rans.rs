@@ -784,7 +784,7 @@ fn airfoil_msh2_text(
             nx = -nx;
             ny = -ny;
         }
-        let m = (nx * nx + ny * ny).sqrt().max(1e-12);
+        let m = (nx * nx + ny * ny).sqrt().max(1e-12); // floor: a degenerate face has radius 0; the importer refuses a zero-area face
         normals.push((nx / m, ny / m));
     }
     for _ in 0..3 {
@@ -1116,6 +1116,18 @@ const SA_CV1: f64 = 7.1;
 const SA_KAPPA: f64 = 0.41;
 const SA_CW1: f64 = SA_CB1 / (SA_KAPPA * SA_KAPPA) + (1.0 + SA_CB2) / SA_SIGMA;
 
+/// Floor on the Spalart-Allmaras strain-rate magnitude `Sbar`, in 1/s.
+///
+/// `Sbar` is a rate and it divides `r = nu_tilde / (Sbar kappa^2 d^2)`. In a
+/// cell that is both irrotational and laminar the true value is exactly zero and
+/// the model's answer is its `r -> inf` limit, which the `r` clamp expresses —
+/// but computed directly that limit is a `0/0`. This is the smallest rate at
+/// which `r` is evaluated instead of taken as its limit: a division guard on a
+/// genuinely unbounded quotient, not a bound on any physical velocity. It is the
+/// same number as `rans.rs`'s `SA_SBAR_FLOOR_1_S`, kept separate because the two
+/// modules are independent transports of the same closure.
+const SA_SBAR_FLOOR_1_S: f64 = 1.0e-10;
+
 /// Menter k-omega SST constants. `sqrt(beta*)` is 0.3 exactly, precomputed
 /// because `f64::sqrt` is not usable in a constant expression.
 const SST_BETA_STAR: f64 = 0.09;
@@ -1146,11 +1158,81 @@ const MAX_EDDY_VISCOSITY_RATIO: f64 = 1e5;
 pub const OUTLET_PRESSURE_PA: f64 = 0.0;
 
 /// Log-law constants of the wall function: `u+ = (1/kappa) ln(E y+)`.
+#[derive(Debug, Clone, Default)]
+struct WallDiag {
+    active: usize,
+    max_y_plus: f64,
+    bins: [usize; 5],
+    outside_band: usize,
+    measured: usize,
+}
+
+impl WallDiag {
+    /// Bin one wall face by first-cell `y+`. Called for every wall face, so the
+    /// histogram describes the mesh and not only the faces the function used.
+    fn bin(&mut self, y_plus: f64) {
+        self.measured += 1;
+        if y_plus > self.max_y_plus {
+            self.max_y_plus = y_plus;
+        }
+        let idx = if y_plus < 1.0 {
+            0
+        } else if y_plus < 5.0 {
+            1
+        } else if y_plus < 30.0 {
+            2
+        } else if y_plus < 300.0 {
+            3
+        } else {
+            4
+        };
+        self.bins[idx] += 1;
+        if idx == 2 {
+            self.outside_band += 1;
+        }
+    }
+
+    /// The one word a caller can put in a report. `buffer_layer` wins over the
+    /// others because it is the state where neither closure is right.
+    fn verdict(&self) -> String {
+        if self.measured == 0 {
+            return "no_wall".to_string();
+        }
+        if self.outside_band > 0 {
+            return "buffer_layer".to_string();
+        }
+        let resolved = self.bins[0] + self.bins[1];
+        let log_layer = self.bins[3] + self.bins[4];
+        if resolved == self.measured {
+            "resolved".to_string()
+        } else if log_layer == self.measured {
+            "log_layer".to_string()
+        } else {
+            "mixed".to_string()
+        }
+    }
+}
+
 const WALL_KAPPA: f64 = 0.41;
 const WALL_E: f64 = 9.0;
 /// The wall function applies only where the first cell centre is outside the
 /// viscous sublayer, `y+ > 30`.
 const WALL_FUNCTION_MIN_Y_PLUS: f64 = 30.0;
+
+/// Menter's lower bound on the SST cross-diffusion term `CD_kw`, in
+/// `k omega / m^2`-consistent units. See `sst_f1`.
+const CD_KW_FLOOR: f64 = 1.0e-10;
+
+/// Smallest friction velocity the log-law Newton iteration will step to, in m/s.
+///
+/// The log law is `u_tau/kappa * ln(E u_tau d / nu) = u_t`, so `u_tau` must stay
+/// strictly positive for the logarithm to be defined. A Newton step can in
+/// principle undershoot; this keeps the iterate in the domain of the equation
+/// rather than letting `ln(0)` produce `-inf` and the next step produce a NaN that
+/// is then reported as a friction velocity. It is a domain guard on the
+/// iteration, not a floor on a computed wall shear: `wall_friction_velocity`
+/// still returns `(0, 0)` for input that has no log-law solution.
+const WALL_FRICTION_UTAU_MIN_M_S: f64 = 1.0e-12;
 
 /// Solve the log law for the friction velocity from the cell-centre tangential
 /// speed `u_t` at wall distance `d` with effective viscosity `nu_eff`.
@@ -1162,14 +1244,19 @@ fn wall_friction_velocity(u_t: f64, d: f64, nu_eff: f64) -> (f64, f64) {
     }
     let mut u_tau = 0.05 * u_t;
     for _ in 0..30 {
-        let y = (WALL_E * u_tau * d / nu_eff).max(1e-12);
+        // No floor on `y`: `u_tau` is kept positive by the step floor below, and
+        // `d`, `nu_eff` are checked positive above, so `E u_tau d / nu` is
+        // strictly positive and `ln` is defined. A floor here could only have
+        // hidden a `u_tau` of zero, which is the one value the log law cannot
+        // evaluate.
+        let y = WALL_E * u_tau * d / nu_eff;
         let f = u_tau / WALL_KAPPA * y.ln() - u_t;
         let fp = (y.ln() + 1.0) / WALL_KAPPA;
         if fp <= 0.0 {
             break;
         }
-        let next = (u_tau - f / fp).max(1e-12);
-        if (next - u_tau).abs() <= 1e-10 * u_tau.max(1e-12) {
+        let next = (u_tau - f / fp).max(WALL_FRICTION_UTAU_MIN_M_S);
+        if (next - u_tau).abs() <= 1e-10 * u_tau.max(WALL_FRICTION_UTAU_MIN_M_S) {
             u_tau = next;
             break;
         }
@@ -1244,7 +1331,13 @@ impl TurbulenceState {
 
 /// Menter's first blending function `F1` (0 near the wall, 1 in the freestream).
 fn sst_f1(nu: f64, k: f64, omega: f64, d: f64, grad_k_dot_grad_w: f64) -> f64 {
-    let cd = (2.0 * SST_SIGMA_W2 * grad_k_dot_grad_w / omega).max(1e-10);
+        // Menter's own lower bound on the cross-diffusion term, quoted with the
+        // term itself (Menter, "Two-equation eddy-viscosity turbulence models for
+        // engineering applications", AIAA J. 32(8), 1994): `CD_kw = max(2 sigma_w2
+        // rho / omega * grad k . grad omega, CD_KW_FLOOR)`. The bound exists
+        // because the term changes sign where `grad k` and `grad omega` are
+        // opposed, and `CD_kw` appears in the denominator of `arg1`.
+        let cd = (2.0 * SST_SIGMA_W2 * grad_k_dot_grad_w / omega).max(CD_KW_FLOOR);
     let arg1 = (k.sqrt() / (SST_BETA_STAR * omega * d))
         .max(500.0 * nu / (d * d * omega))
         .min(4.0 * SST_SIGMA_W2 * k / (cd * d * d));
@@ -1393,7 +1486,7 @@ fn compute_wall_distances(mesh: &UnstructuredFluidMesh) -> Result<Vec<f64>, Unst
                     off[1] - s * f.normal_area[1],
                     off[2] - s * f.normal_area[2],
                 ];
-                let face_radius = (f.area / std::f64::consts::PI).sqrt().max(1e-12);
+                let face_radius = (f.area / std::f64::consts::PI).sqrt().max(1e-12); // floor: a degenerate face has radius 0; the limit check above refuses a zero-area face on import
                 if dot(proj, proj).sqrt() <= 0.75 * face_radius + 0.25 * d_centre {
                     d = s.abs().min(d_centre);
                 }
@@ -1601,7 +1694,8 @@ fn advance_turbulence(
                 let fv1 = c3 / (c3 + SA_CV1.powi(3));
                 let fv2 = 1.0 - chi / (1.0 + chi * fv1);
                 let sbar =
-                    (vorticity[i] + turb.nu_tilde[i] * fv2 / (SA_KAPPA * SA_KAPPA * d2)).max(1e-10);
+        (vorticity[i] + turb.nu_tilde[i] * fv2 / (SA_KAPPA * SA_KAPPA * d2))
+            .max(SA_SBAR_FLOOR_1_S);
                 let r = (turb.nu_tilde[i] / (sbar * SA_KAPPA * SA_KAPPA * d2)).min(10.0);
                 let g = r + SA_CW2 * (r.powi(6) - r);
                 let fw =
@@ -1633,7 +1727,7 @@ fn advance_turbulence(
             let grad_w = scalar_gradients(mesh, cell_faces, &turb.omega);
             let d_min = wall_dist.iter().cloned().fold(f64::INFINITY, f64::min);
             let omega_wall =
-                (6.0 * nu / (SST_BETA_STAR * (0.5 * d_min).powi(2))).clamp(1e-3, OMEGA_CEILING);
+                (6.0 * nu / (SST_BETA_STAR * (0.5 * d_min).powi(2))).clamp(1e-3, OMEGA_CEILING); // floor: Menter's omega far-field lower bound, not a divisor guard; d_min > 0
             let cross = |i: usize, om: f64, f1: f64| {
                 2.0 * (1.0 - f1) * SST_SIGMA_W2 * dot(grad_k[i], grad_w[i]) / om
             };
@@ -1733,6 +1827,17 @@ pub struct UnstructuredRansConfig {
     /// the original first-order upwind scheme and its measured numbers.
     #[serde(default)]
     pub use_second_order_convection: bool,
+    /// Stop the outer loop once the velocity-change residual falls below
+    /// this value, instead of always running `iterations` sweeps. `0.0`
+    /// (the default) disables early stop: the fixed count runs, and the
+    /// measured histories say what was reached.
+    #[serde(default)]
+    pub momentum_residual_tol: f64,
+    /// Hard cap on sweeps when `momentum_residual_tol` > 0. When set it must
+    /// be at least `iterations`; the loop stops at the tolerance or this cap,
+    /// whichever comes first. `0` means no cap beyond `iterations`.
+    #[serde(default)]
+    pub max_iterations: usize,
 }
 
 impl UnstructuredRansConfig {
@@ -1761,6 +1866,18 @@ impl UnstructuredRansConfig {
         }
         if let Some(q) = self.target_mass_flow {
             positive("target_mass_flow", q)?;
+        }
+        if !(self.momentum_residual_tol.is_finite() && self.momentum_residual_tol >= 0.0) {
+            return Err(UnstructuredRansError::BadConfigField {
+                field: "momentum_residual_tol",
+                value: self.momentum_residual_tol,
+            });
+        }
+        if self.max_iterations > 0 && self.max_iterations < self.iterations {
+            return Err(UnstructuredRansError::BadConfigField {
+                field: "max_iterations",
+                value: self.max_iterations as f64,
+            });
         }
         Ok(())
     }
@@ -1810,6 +1927,17 @@ pub struct UnstructuredRansResult {
     pub continuity_history: Vec<f64>,
     /// Final continuity defect, the residual `blackbird verify` reports.
     pub final_residual: f64,
+    /// Final velocity-change residual (momentum proxy). Small means the
+    /// cell momentum equations were close to steady when the loop stopped.
+    #[serde(default)]
+    pub momentum_residual: f64,
+    /// Sweeps actually run. Equal to `iterations` unless a tolerance stop fired.
+    #[serde(default)]
+    pub iterations_run: usize,
+    /// True when the loop stopped on `momentum_residual_tol`, false when it
+    /// stopped on the count/cap with the residual still above tolerance.
+    #[serde(default)]
+    pub converged_to_tolerance: bool,
     /// Inlet boundary flux the run was driven by, `∮ u·n dA` over inlet faces.
     pub inlet_mass_flux: f64,
     /// Outlet boundary flux after the last pressure correction. Equal to
@@ -1823,6 +1951,24 @@ pub struct UnstructuredRansResult {
     /// Largest first-cell `y+` estimate over wall faces on the last iteration.
     #[serde(default)]
     pub max_wall_y_plus: f64,
+    /// First-cell `y+` over every wall face, binned: `<1`, `1..5`, `5..30`,
+    /// `30..300`, `>=300`. A maximum alone hides the shape: fifty faces in the
+    /// log layer and one at 400 read the same as fifty at 400.
+    #[serde(default)]
+    pub wall_y_plus_bins: [usize; 5],
+    /// Wall faces whose first cell sits in the buffer layer (`5 <= y+ < 30`),
+    /// where the log law is not valid and the viscous sublayer is not resolved.
+    /// These are the faces whose closure is wrong whichever way it is applied.
+    #[serde(default)]
+    pub wall_cells_outside_band: usize,
+    /// Wall faces measured for `wall_y_plus_bins` on the last iteration.
+    #[serde(default)]
+    pub wall_cells_measured: usize,
+    /// What the first cells are: `"resolved"` (every face `y+ < 5`),
+    /// `"log_layer"` (every face `y+ >= 30`), `"mixed"`, or `"buffer_layer"`
+    /// when any face sits in `5 <= y+ < 30`. Measured, not asserted.
+    #[serde(default)]
+    pub wall_y_plus_verdict: String,
     pub vtk_legacy: String,
     pub receipt_note: String,
 }
@@ -1927,8 +2073,8 @@ pub fn solve_unstructured_rans(
     let alpha_p = 0.3_f64;
     let alpha_t = 0.6_f64;
     const TURBULENCE_SWEEPS: usize = 20;
-    // (active wall cells, max y+) of the current iteration, for the result.
-    let mut wall_diag_stats: (usize, f64) = (0, 0.0);
+    // Wall-face diagnostics of the current iteration, for the result.
+    let mut wall_diag_stats = WallDiag::default();
 
     // Face volumetric flux, carried as state across iterations. The pressure
     // correction makes this field divergence-free, so it must be the flux the next
@@ -1942,8 +2088,14 @@ pub fn solve_unstructured_rans(
     // Warm-start vector for the pressure correction, carried across iterations
     // so PCG starts near the previous correction instead of from zero.
     let mut p_corr_warm = vec![0.0_f64; n];
-    for _iter in 0..cfg.iterations {
-        wall_diag_stats = (0, 0.0);
+    let sweep_cap = if cfg.momentum_residual_tol > 0.0 && cfg.max_iterations > 0 {
+        cfg.max_iterations
+    } else {
+        cfg.iterations
+    };
+    let mut converged_to_tolerance = false;
+    for _iter in 0..sweep_cap {
+        wall_diag_stats = WallDiag::default();
         // Face velocities (for upwinding) and the corrected face flux.
         let face_vel: Vec<[f64; 3]> = mesh
             .faces
@@ -2068,41 +2220,46 @@ pub fn solve_unstructured_rans(
                         // No-slip: the wall velocity is zero, so only the diagonal gains.
                         // With the wall function on and the first cell outside the
                         // viscous sublayer, the diagonal carries the log-law shear
-                        // `A * u_tau / u_t` instead of the sublayer diffusion.
+                        // instead of the sublayer diffusion.
                         let mut diag = diff_c;
-                        if cfg.use_wall_function {
-                            let u_own = [u[own], v[own], w[own]];
-                            let n_area = face.normal_area;
-                            let n2 = dot(n_area, n_area);
-                            let un = if n2 > 0.0 { dot(u_own, n_area) / n2 } else { 0.0 };
-                            let u_tang = [
-                                u_own[0] - un * n_area[0],
-                                u_own[1] - un * n_area[1],
-                                u_own[2] - un * n_area[2],
-                            ];
-                            let u_t_mag = dot(u_tang, u_tang).sqrt();
-                            // y+ in a wall function is defined with the *molecular*
-                            // viscosity: the whole point is to bridge over the
-                            // near-wall layer the mesh does not resolve, and using
-                            // nu + nu_t would collapse y+ wherever the closure
-                            // carries eddy viscosity up to the first cell.
-                            // Distance is the centroid-to-face-centre distance. The
-                            // wall-normal plane distance (`wall_dist`) was tried here
-                            // and measured worse: on the 288x120 Ladson mesh Cd rose
-                            // from 0.01544 to 0.02063 and the residual grew 10x, so
-                            // the face-centre distance stays.
-                            let (u_tau, y_plus) =
-                                wall_friction_velocity(u_t_mag, dist, nu);
-                            if y_plus > WALL_FUNCTION_MIN_Y_PLUS && u_t_mag > 1e-12 {
-                                // Wall shear tau_w = u_tau^2 must appear as a
-                                // diagonal A*u_tau^2/u_t (so that diag*u_t = tau_w*A
-                                // balances the cell momentum). The previous form
-                                // A*u_tau/u_t was too large by 1/u_tau (~x25) and
-                                // over-damped the first cell.
-                                diag = face.area * u_tau * u_tau / u_t_mag;
-                                wall_diag_stats.0 += 1;
-                                wall_diag_stats.1 = wall_diag_stats.1.max(y_plus);
-                            }
+                        let u_own = [u[own], v[own], w[own]];
+                        let n_area = face.normal_area;
+                        let n2 = dot(n_area, n_area);
+                        let un = if n2 > 0.0 { dot(u_own, n_area) / n2 } else { 0.0 };
+                        let u_tang = [
+                            u_own[0] - un * n_area[0],
+                            u_own[1] - un * n_area[1],
+                            u_own[2] - un * n_area[2],
+                        ];
+                        let u_t_mag = dot(u_tang, u_tang).sqrt();
+                        // y+ in a wall function is defined with the *molecular*
+                        // viscosity: the whole point is to bridge over the
+                        // near-wall layer the mesh does not resolve, and using
+                        // nu + nu_t would collapse y+ wherever the closure
+                        // carries eddy viscosity up to the first cell.
+                        // Distance is the centroid-to-face-centre distance. The
+                        // wall-normal plane distance (`wall_dist`) was tried here
+                        // and measured worse: on the 288x120 Ladson mesh Cd rose
+                        // from 0.01544 to 0.02063 and the residual grew 10x, so
+                        // the face-centre distance stays.
+                        let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu);
+                        // Every wall face is binned whether the function fired or
+                        // not: a caller needs to know where the first cells are,
+                        // which a wall-function-on flag does not answer.
+                        if y_plus.is_finite() {
+                            wall_diag_stats.bin(y_plus);
+                        }
+                        if cfg.use_wall_function
+                            && y_plus > WALL_FUNCTION_MIN_Y_PLUS
+                            && u_t_mag > 1e-12
+                        {
+                            // Wall shear tau_w = u_tau^2 must appear as a
+                            // diagonal A*u_tau^2/u_t (so that diag*u_t = tau_w*A
+                            // balances the cell momentum). The previous form
+                            // A*u_tau/u_t was too large by 1/u_tau (~x25) and
+                            // over-damped the first cell.
+                            diag = face.area * u_tau * u_tau / u_t_mag;
+                            wall_diag_stats.active += 1;
                         }
                         ap_diag[own] += diag;
                         rhs_u[own] += p_term[0];
@@ -2407,6 +2564,13 @@ pub fn solve_unstructured_rans(
 
         residual_history.push(velocity_change / freestream);
         continuity_history.push(continuity / mass_scale);
+        if cfg.momentum_residual_tol > 0.0
+            && velocity_change / freestream <= cfg.momentum_residual_tol
+            && _iter + 1 >= cfg.iterations
+        {
+            converged_to_tolerance = true;
+            break;
+        }
     }
 
     // S2: surface force and moment on the body. `normal_area` points out of the
@@ -2475,6 +2639,8 @@ pub fn solve_unstructured_rans(
     let cl = (f_pressure[1] + f_viscous[1]) / q_dyn;
     let cm_z = m_z / (q_dyn * cfg.ref_chord);
     let final_residual = continuity_history.last().copied().unwrap_or(f64::NAN);
+    let momentum_residual = residual_history.last().copied().unwrap_or(f64::NAN);
+    let iterations_run = residual_history.len();
     // Boundary mass balance of the conservative flux the loop carries. The inlet
     // is fixed by its velocity BC, so the outlet flux is the one that must match.
     let mut inlet_mass_flux = 0.0_f64;
@@ -2527,6 +2693,8 @@ pub fn solve_unstructured_rans(
     let mut flux_sum = 0.0_f64;
     let mut geometric_flux_sum = 0.0_f64;
     let mut surface_x = 0.0_f64;
+    let mut diffusive_x = 0.0_f64;
+    let mut diff_by_bc: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
     for (fid, f) in mesh.faces.iter().enumerate() {
         if f.neighbor.is_some() {
             continue;
@@ -2537,9 +2705,60 @@ pub fn solve_unstructured_rans(
         // (mass flux 25.97 with owner-cell u 1.059), which alone swamped the
         // drag in the balance.
         let uv = face_vel[fid];
+        // Velocity the corrected flux actually advects at this face. Where the
+        // boundary prescribes the velocity (inlet / farfield) the face velocity
+        // is that prescribed vector and phi is its normal component, so the
+        // advected x-momentum is phi * u_face_x. Where the boundary is
+        // zero-gradient (outlet), phi is the only corrected quantity: the
+        // Rhie-Chow correction changed the normal component of the face
+        // velocity, so the advected velocity is the interpolated velocity
+        // with its normal component replaced by phi/A. Using the uncorrected
+        // interpolated velocity here carries a momentum the pressure step
+        // never produced.
+        let advected_x = match f.bc {
+            Some(FluidBcKind::Wall) => phi[fid] * uv[0],
+            _ => {
+                let a2 = dot(f.normal_area, f.normal_area);
+                if a2 > 0.0 {
+                    let du = phi[fid] - dot(uv, f.normal_area);
+                    phi[fid] * (uv[0] + du * f.normal_area[0] / a2)
+                } else {
+                    phi[fid] * uv[0]
+                }
+            }
+        };
         flux_sum += phi[fid];
         geometric_flux_sum += dot(face_velocity(f, &u, &v, &w, freestream), f.normal_area);
-        surface_x += phi[fid] * uv[0] + (p[f.owner] - p_ref) * f.normal_area[0];
+        let p_face = match f.bc {
+            Some(FluidBcKind::Outlet) => OUTLET_PRESSURE_PA,
+            Some(FluidBcKind::PressureInlet) => cfg.inlet_pressure_pa.unwrap_or(OUTLET_PRESSURE_PA),
+            _ => p[f.owner],
+        };
+        surface_x += advected_x + (p_face - p_ref) * f.normal_area[0];
+        // The momentum equation also carries diffusion through every boundary
+        // face: nu_eff*A*(u_face-u_owner)/dist for a prescribed-velocity face
+        // (inlet / farfield: u_face is the freestream), and the wall shear
+        // below for a wall. A closed balance must include that diffusive flux
+        // or it reports the boundary's viscosity, not the body's drag. Measured
+        // on the 80x40 airfoil mesh this term is -1.0e-9 in x-momentum (debug
+        // budget below), negligible against the 0.0130 drag signal; it is kept
+        // so the balance mirrors the equation term for term.
+        {
+            let mu_eff = nu + turb.nu_t[f.owner];
+            let d_impl = mu_eff * f.area / face_dist[fid];
+            // Net diffusive flux out of the owner cell, matching the assembly:
+            // the boundary contributes diff_c*(u_owner - u_face) to the
+            // left-hand side, so the flux out carries that sign.
+            let diff = match f.bc {
+                Some(FluidBcKind::Inlet | FluidBcKind::Farfield) => {
+                    d_impl * (u[f.owner] - freestream)
+                }
+                _ => 0.0,
+            };
+            surface_x += diff;
+            diffusive_x += diff;
+            *diff_by_bc.entry(format!("{:?}", f.bc)).or_insert(0.0) += diff;
+        }
         // The boundary also exchanges momentum by wall shear. Without this term
         // a channel's drag goes into its own walls and the balance reports a
         // number the body never sees (the block channel read cd 0.85 against
@@ -2559,85 +2778,77 @@ pub fn solve_unstructured_rans(
             surface_x -= tau[0];
         }
     }
+    if std::env::var("BLACKBIRD_RANS_DEBUG").is_ok() {
+        for (k, v) in &diff_by_bc {
+            eprintln!("  diffusive_x {k:16} {v:+.6e}");
+        }
+        eprintln!("  diffusive_x sum {diffusive_x:+.6e} (q_dyn {q_dyn:.3e})");
+    }
+    let _ = diffusive_x;
     let momentum_x = surface_x;
     if std::env::var("BLACKBIRD_RANS_DEBUG").is_ok() {
-        let mut kinds: std::collections::BTreeMap<String, (f64, f64, f64, f64)> =
-            std::collections::BTreeMap::new();
+        // Per-face budget by boundary kind, using the same advected velocity
+        // and face pressure as the balance above. The outlet summary shows
+        // where the x-momentum per unit mass comes from.
+        use std::collections::BTreeMap;
+        let mut kinds: BTreeMap<String, (f64, f64, f64, f64)> = BTreeMap::new();
+        let mut outlet_q = 0.0_f64;
+        let mut outlet_m = 0.0_f64;
+        let mut outlet_neg = 0usize;
+        let mut outlet_ux_min = f64::INFINITY;
+        let mut outlet_ux_max = f64::NEG_INFINITY;
         for (fid, f) in mesh.faces.iter().enumerate() {
             if f.neighbor.is_some() {
                 continue;
             }
-            let kind = format!("{:?}", f.bc);
             let uv = face_vel[fid];
-            let e = kinds.entry(kind).or_insert((0.0, 0.0, 0.0, 0.0));
+            let adv = match f.bc {
+                Some(FluidBcKind::Wall) => phi[fid] * uv[0],
+                _ => {
+                    let a2 = dot(f.normal_area, f.normal_area);
+                    if a2 > 0.0 {
+                        let du = phi[fid] - dot(uv, f.normal_area);
+                        phi[fid] * (uv[0] + du * f.normal_area[0] / a2)
+                    } else { phi[fid] * uv[0] }
+                }
+            };
+            let pf = match f.bc {
+                Some(FluidBcKind::Outlet) => OUTLET_PRESSURE_PA,
+                Some(FluidBcKind::PressureInlet) => cfg.inlet_pressure_pa.unwrap_or(OUTLET_PRESSURE_PA),
+                _ => p[f.owner],
+            };
+            let e = kinds.entry(format!("{:?}", f.bc)).or_insert((0.0, 0.0, 0.0, 0.0));
             e.0 += phi[fid];
-            e.1 += phi[fid] * uv[0];
-            e.2 += (p[f.owner] - p_ref) * f.normal_area[0];
+            e.1 += adv;
+            e.2 += (pf - p_ref) * f.normal_area[0];
             e.3 += f.area;
-        }
-        {
-            // Per-face budget on the outlet arc: where does the x-momentum per
-            // unit mass come from?
-            let mut rows: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-            for (fid, f) in mesh.faces.iter().enumerate() {
-                if f.neighbor.is_some() || !matches!(f.bc, Some(FluidBcKind::Outlet)) {
-                    continue;
-                }
-                let a = f.area;
-                let un = dot(face_vel[fid], f.normal_area) / a;
-                rows.push((f.center[1], phi[fid], face_vel[fid][0], un, a));
+            if matches!(f.bc, Some(FluidBcKind::Outlet)) {
+                outlet_q += phi[fid];
+                outlet_m += adv;
+                if phi[fid] < 0.0 { outlet_neg += 1; }
+                outlet_ux_min = outlet_ux_min.min(uv[0]);
+                outlet_ux_max = outlet_ux_max.max(uv[0]);
             }
-            rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let mut acc_q = 0.0;
-            let mut acc_m = 0.0;
-            for (y, q, ux, un, a) in &rows {
-                acc_q += q;
-                acc_m += q * ux;
-                eprintln!(
-                    "  outlet y {y:+.3} area {a:.4} phi {q:+.4} u_x {ux:+.4} u.n {un:+.4}                      running ratio {:.4}",
-                    acc_m / acc_q
-                );
-            }
-        }
-        {
-            let mut neg = 0;
-            let mut minq = 0.0f64;
-            let mut minux = 1.0f64;
-            let mut maxux = 0.0f64;
-            for (fid, f) in mesh.faces.iter().enumerate() {
-                if f.neighbor.is_some() || !matches!(f.bc, Some(FluidBcKind::Outlet)) {
-                    continue;
-                }
-                if phi[fid] < 0.0 {
-                    neg += 1;
-                }
-                minq = minq.min(phi[fid]);
-                minux = minux.min(face_vel[fid][0]);
-                maxux = maxux.max(face_vel[fid][0]);
-            }
-            eprintln!(
-                "  outlet faces with inflow flux: {neg}; min phi {minq:.3e}; u_x range {minux:.4} .. {maxux:.4}"
-            );
         }
         for (k, (q, mx, px, a)) in &kinds {
-            eprintln!(
-                "  {k:16} mass {q:+.3e} adv_x {mx:+.3e} p_x {px:+.3e} area {a:.3e}"
-            );
+            eprintln!("  {k:16} mass {q:+.6e} adv_x {mx:+.6e} p_x {px:+.6e} area {a:.6e}");
         }
-    }
-    if std::env::var("BLACKBIRD_RANS_DEBUG").is_ok() {
+        eprintln!(
+            "  outlet: faces_with_inflow {outlet_neg}; u_x range {outlet_ux_min:.4} .. {outlet_ux_max:.4}; adv/mass {:.6}",
+            outlet_m / outlet_q
+        );
         eprintln!(
             "residuals: velocity change {:.3e} (last), continuity {:.3e}",
             residual_history.last().copied().unwrap_or(f64::NAN),
             continuity_history.last().copied().unwrap_or(f64::NAN)
         );
         eprintln!(
-            "momentum balance: cd {cd:.6} world, cd {:.6} balance; boundary mass flux              {flux_sum:.3e} (flux) vs {geometric_flux_sum:.3e} (u.nA), p_ref {p_ref:.3e},              net {momentum_x:.3e}",
+            "momentum balance: cd {cd:.6} world, cd {:.6} balance; boundary mass flux {flux_sum:.3e} (flux) vs {geometric_flux_sum:.3e} (u.nA), p_ref {p_ref:.3e}, net {momentum_x:.3e}",
             -momentum_x / q_dyn
         );
     }
     let cd_momentum = -momentum_x / q_dyn;
-    let momentum_balance_error = (cd - cd_momentum).abs() / cd.abs().max(1.0e-12);
+    let momentum_balance_error = (cd - cd_momentum).abs() / cd.abs().max(1.0e-12); // floor: the relative gap is undefined at cd == 0; reported as a huge finite number, never 0
 
     let max_eddy_viscosity_ratio = turb.nu_t.iter().cloned().fold(0.0_f64, f64::max) / nu;
     let turbulence_closure = turbulence_closure_name(cfg.model).to_string();
@@ -2667,10 +2878,17 @@ pub fn solve_unstructured_rans(
         residual_history,
         continuity_history,
         final_residual,
+        momentum_residual,
+        iterations_run,
+        converged_to_tolerance,
         inlet_mass_flux,
         outlet_mass_flux,
-        wall_function_active_cells: wall_diag_stats.0,
-        max_wall_y_plus: wall_diag_stats.1,
+        wall_function_active_cells: wall_diag_stats.active,
+        max_wall_y_plus: wall_diag_stats.max_y_plus,
+        wall_y_plus_bins: wall_diag_stats.bins,
+        wall_cells_outside_band: wall_diag_stats.outside_band,
+        wall_cells_measured: wall_diag_stats.measured,
+        wall_y_plus_verdict: wall_diag_stats.verdict(),
         vtk_legacy,
         receipt_note,
     })
@@ -2744,8 +2962,8 @@ pub fn run_rans_grid_study(
         counts[idx] = res.cell_count;
         cds[idx] = res.cd;
     }
-    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6);
-    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6);
+    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6); // floor: grid-study relative change; a zero cd is refused before this line
+    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6); // floor: grid-study normaliser as c1
     // Refinement ratio in each direction between the mid and fine grids.
     let r: f64 = 16.0 / 12.0;
     let observed_order = if c1 > 0.0 && c2 > 0.0 {
@@ -2805,8 +3023,8 @@ pub fn run_block_grid_study(
         cdps[idx] = res.cd_pressure;
         cls[idx] = res.cl;
     }
-    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6);
-    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6);
+    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6); // floor: grid-study relative change; a zero cd is refused before this line
+    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6); // floor: grid-study normaliser as c1
     let counts_grow = counts[0] < counts[1] && counts[1] < counts[2];
     let symmetric = cls
         .iter()
@@ -2898,8 +3116,8 @@ pub fn run_ladson_grid_study(
         yps[idx] = res.max_wall_y_plus;
         wact[idx] = res.wall_function_active_cells;
     }
-    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6);
-    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6);
+    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6); // floor: grid-study relative change; a zero cd is refused before this line
+    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6); // floor: grid-study normaliser as c1
     let delta_counts = (cds[2] - LADSON_CD_ALPHA0) * 1.0e4;
     Ok(LadsonStudyResult {
         cell_counts: counts,
@@ -2934,6 +3152,8 @@ mod tests {
             target_mass_flow: None,
             use_wall_function: false,
             use_second_order_convection: false,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
         }
     }
 
@@ -2993,6 +3213,67 @@ mod tests {
             res.final_residual
         );
         assert!(res.final_residual < res.continuity_history[0]);
+    }
+
+    /// Item 2 gate: the result must say where the first cells are, not just
+    /// how high the worst one is.
+    ///
+    /// A resolved channel (24x16, Re 1000) puts every first cell inside the
+    /// viscous sublayer and the verdict says `resolved`. The 12x6 channel the
+    /// other tests use is measured here too, because it is *not* resolved: its
+    /// first cells sit in the buffer layer, which is the state this item exists
+    /// to stop hiding behind a single `max_wall_y_plus`.
+    #[test]
+    fn wall_y_plus_is_reported_as_a_histogram_and_a_verdict() {
+        let fine = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::generate_channel_msh2(24, 16, 2.0, 0.5),
+        )
+        .unwrap();
+        let res = solve_unstructured_rans(&fine, &channel_cfg(RansModel::KOmegaSst)).unwrap();
+        let total: usize = res.wall_y_plus_bins.iter().sum();
+        println!(
+            "channel 24x16 Re 1000: y+ bins {:?}, max {:.3}, verdict {}",
+            res.wall_y_plus_bins, res.max_wall_y_plus, res.wall_y_plus_verdict
+        );
+        assert!(total > 0, "no wall face was measured");
+        assert_eq!(
+            total, res.wall_cells_measured,
+            "the histogram must count every binned face"
+        );
+        assert!(
+            res.max_wall_y_plus < 5.0,
+            "a 24x16 channel at Re 1000 is at y+ {:.3}, which is not resolved",
+            res.max_wall_y_plus
+        );
+        assert_eq!(res.wall_y_plus_verdict, "resolved");
+        assert_eq!(res.wall_cells_outside_band, 0);
+
+        // The coarse grid: the first cell leaves the sublayer. The verdict must
+        // name the buffer layer and the count must be non-zero, so a report
+        // cannot quote a drag from a closure that does not apply.
+        let coarse = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::generate_channel_msh2(12, 6, 2.0, 0.5),
+        )
+        .unwrap();
+        let res_c = solve_unstructured_rans(&coarse, &channel_cfg(RansModel::KOmegaSst)).unwrap();
+        println!(
+            "channel 12x6 Re 1000: y+ bins {:?}, max {:.3}, outside band {} of {}, verdict {}",
+            res_c.wall_y_plus_bins,
+            res_c.max_wall_y_plus,
+            res_c.wall_cells_outside_band,
+            res_c.wall_cells_measured,
+            res_c.wall_y_plus_verdict
+        );
+        assert!(
+            res_c.max_wall_y_plus > 5.0,
+            "the 12x6 channel first cell is at y+ {:.3}, which contradicts the              measured buffer-layer bin",
+            res_c.max_wall_y_plus
+        );
+        assert!(
+            res_c.wall_cells_outside_band > 0,
+            "a coarse grid whose first cells are past y+ 5 must name how many"
+        );
+        assert_eq!(res_c.wall_y_plus_verdict, "buffer_layer");
     }
 
     #[test]
@@ -3242,7 +3523,7 @@ mod tests {
         cfg.inlet_pressure_pa = Some(2.0);
         let res_p = solve_unstructured_rans(&mesh_p, &cfg).unwrap();
         let bal_p = (res_p.inlet_mass_flux - res_p.outlet_mass_flux).abs()
-            / res_p.inlet_mass_flux.abs().max(1e-12);
+            / res_p.inlet_mass_flux.abs().max(1e-12); // floor: test relative balance; the inlet flux is a measured non-zero by construction
         assert!(res_p.inlet_mass_flux > 0.0, "pressure inlet must drive inflow: {res_p:?}");
         assert!(bal_p < 0.02, "pressure-inlet mass balance rel err {bal_p}");
 
