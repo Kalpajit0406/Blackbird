@@ -21,8 +21,8 @@ Scripts use standard Rune syntax (Rust-like `fn`, `let`, `if/else`, `for`, `loop
 | `run` | `run::status(id)` | Returns `"completed"`, `"cancelled"`, or `"not_found"`. |
 | `run` | `run::results(id)` | Returns `{ receipt, results }` for a stored run; fails loudly if the run was cancelled. |
 | `run` | `run::cancel(id)` | Marks a run cancelled and **releases its results** (nothing is executing, so this is a discard, not an interrupt); returns `false` for an unknown id. |
-| `sweep` | `sweep::polar(scene, aoa_start, aoa_end, step)` | Runs a parametric α-sweep and returns `{ airfoil, results_hash, cl_max, alpha_at_cl_max, cd_min, points }`. Panel solver only, by design. |
-| `data` | `data::weather(lat, lon, time_iso)` | Returns a frozen weather record within 0.05° of the request, plus `requested_time_iso`. If none exists it tries one live Open-Meteo import and freezes it; if that fails the call errors naming the fix. No invented numbers. |
+| `sweep` | `sweep::polar(scene, aoa_start, aoa_end, step)` | Runs a parametric α-sweep and returns `{ airfoil, results_hash, alpha_step_deg, cl_max, alpha_at_cl_max, cd_min, points }`. The step is honoured exactly (a 0.05° step sweeps at 0.05°) and reported back, never rounded up; a zero or non-finite step, a non-finite bound or a reversed range is refused with the argument named. Panel solver only, by design. |
+| `data` | `data::weather(lat, lon, time_iso)` | Returns a frozen weather record within 0.05° of the request, plus `requested_time_iso`. If none exists it tries one live Open-Meteo import and freezes it, reporting where: `frozen_path` on success, or `frozen_note` saying `NOT saved (...)` with the `blackbird weather` command that fixes it. The numbers are never invented, and a failed freeze is not silent. |
 | `log` | `log::info(msg)` / `log::warn(msg)` | Bridged into `tracing` and captured in `ScriptOutcome.logs`. |
 | `math` | `min`, `max`, `clamp`, `lerp`, `ln` | Minimal scalar math helpers for driver/profile expressions. |
 
