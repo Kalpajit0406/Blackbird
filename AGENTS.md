@@ -105,8 +105,8 @@ Do not run the full suite for a docs-only change.
    `nsbu-solver`, `occt-sys`, `opencascade-rs`, `fornjot`, `voxelize-rs`,
    `hdf5`, `ocl`, `vulkano`, `rust-gpu`, `gpgpu`, `rust-cuda`/`cust`.
 5. **Naming**: crates are `blackbird-*`. Binaries are `blackbird` (CLI),
-   `blackbird-mcp` (MCP server), and `blackbird-ui` (GUI). There is no
-   `blackbird-d` binary in the workspace (see Section 10).
+   `blackbird-mcp` (MCP server), `blackbird-d` (headless job daemon,
+   Section 15) and `blackbird-ui` (GUI).
 6. **Local-first**: no GitHub repo creation, no push, no crates.io
    publish without explicit user approval.
 7. **Fail loudly**: unknown units, non-watertight meshes, an unknown
@@ -134,7 +134,7 @@ blackbird-cad      → core types only via serde/sha2 (standalone)
 blackbird-solvers  → core
 blackbird-gpu      → core
 blackbird-data     → core
-blackbird-daemon   → core, solvers, gpu       (library only, no binary)
+blackbird-daemon   → core, solvers, gpu       (library + `blackbird-d` binary)
 blackbird-structures → core, cad
 blackbird-circuit    → standalone (MNA/SPICE-style circuit solver; serde only)
 blackbird-emag       → core
@@ -211,7 +211,7 @@ only with the matching gate):
 | `blackbird-circuit` | SPICE-style modified nodal analysis: DC operating point with Newton iteration, backward-Euler and trapezoidal transient (capacitor/inductor companion states), AC sweep linearised at the DC point, and level-1 devices (diode, Ebers–Moll BJT, Shichman–Hodges MOSFET, clamped op-amp, digital logic gates with delay). Independent sources carry a `SourceWave` (DC, sine, square) on both voltage and current sources. Transient entry points refuse a non-positive `dt` and a run over `MAX_TRANSIENT_STEPS`; `DigitalCircuit::validate`/`truth_table` refuse an undriven net, a double-driven net, a negative delay and a delay-free feedback loop (`truth_table` returns `Result<Vec<TruthRow>, CircuitError>`) |
 | `blackbird-opt` | Phase P6.5 parametric exploration: `latin_hypercube_sample`, `RbfSurrogate`, `nsga2_minimize` multi-objective Pareto optimizer |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
-| `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets); `open` recovers orphaned `queued`/`running` jobs as `Failed` with a reason; the GPU-bench branch reports zero headline coefficients (never MLUPS as `cl`) |
+| `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets); `open` recovers orphaned `queued`/`running` jobs as `Failed` with a reason; the GPU-bench branch reports zero headline coefficients (never MLUPS as `cl`). Binary `blackbird-d` (`src/main.rs`): stdio JSON-RPC by default (`health`, `jobs.submit`, `jobs.get`, `jobs.results`, `jobs.cancel`) or the blocking REST server with `--listen [addr]`. `JobStatus::as_str()` is the one wire spelling, and `/jobs/{id}/results` returns the same `{status, results, error}` shape with 200 or 202 |
 | `blackbird-script` | Sandboxed Rune 0.14.2 layer: `host.rs` (state, budgets, path scoping), `module.rs` (the script API), `check_script` / `format_script` / `run_script` |
 | `blackbird-mcp` | Hand-written stdio JSON-RPC MCP server (`src/lib.rs` dispatcher + `src/main.rs` loop); tools in Section 7 |
 | `blackbird-cli` | The `blackbird` binary; all subcommands in Section 7 |
@@ -737,9 +737,11 @@ Fix the doc when you implement the item; do not assume it exists:
 - `apalis` + SQLite queue, `axum` REST, `rmcp` crate, Streamable HTTP —
   **not implemented**. Actual: in-house `PersistentJobQueue` over a JSON
   file, and a hand-written stdio JSON-RPC MCP dispatcher.
-- `blackbird-d` daemon binary and `deploy/systemd/blackbird-d.service` —
-  the service unit exists but no such binary is built; `blackbird-daemon`
-  is a library crate with no `[[bin]]`.
+- `blackbird-d` daemon binary — **built now**. `blackbird-daemon` declares
+  `[[bin]] name = "blackbird-d"` at `src/main.rs`, which is the path
+  `deploy/systemd/blackbird-d.service` runs, so that unit is no longer
+  stale. It speaks stdio JSON-RPC by default and the REST server with
+  `--listen`. (`apalis`/`axum`/`rmcp`/HTTP-MCP below are still absent.)
 - Terrain connectors in `blackbird-data` — only weather (Open-Meteo,
   METAR) exists; ERA5 is a credential check that fails clearly.
 - Phase exit criteria in `docs/VALIDATION_GATES.md` for Phases 1-3
@@ -835,7 +837,7 @@ data/                             frozen weather JSON (hash-named)
 scripts/cargo-msvc.ps1            mandatory Windows cargo wrapper
 scripts/build-linux.sh            headless|ui|all|verify
 scripts/examples/*.rn             Rune driver examples
-deploy/systemd/blackbird-d.service  stale unit; no matching binary (Section 10)
+deploy/systemd/blackbird-d.service  unit for the built `blackbird-d` binary (Section 10)
 .github/workflows/ci.yml          CI gate list (Section 3)
 ```
 
