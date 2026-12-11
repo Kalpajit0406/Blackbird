@@ -115,7 +115,13 @@ impl DrydenGustFilter {
             .clamp(MIN_DRYDEN_ALTITUDE_M, MAX_DRYDEN_ALTITUDE_M);
         let lw = h;
         let sigma_w = 0.1 * cfg.wind_20ft_m_s;
-        let tau = (lw / cfg.airspeed_m_s).max(1e-3);
+        // `lw >= MIN_DRYDEN_ALTITUDE_M` and `airspeed >= MIN_DRYDEN_AIRSPEED_M_S`
+        // are both enforced above, so the Dryden time constant is a positive
+        // number and needs no floor. The old `.max(1e-3)` shortened the gust
+        // correlation time for any fast (but legal) airspeed instead of saying
+        // the input was out of range, which quietly made the turbulence more
+        // broadband than the model states.
+        let tau = lw / cfg.airspeed_m_s;
         let a_coeff = (-dt_s / tau).exp();
         // Exact discrete-time variance preservation: E[w^2] = sigma_w^2
         let b_coeff = sigma_w * (1.0 - a_coeff * a_coeff).sqrt();
