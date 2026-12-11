@@ -35,23 +35,123 @@ pub enum SourceWave {
 }
 
 impl SourceWave {
-    pub fn value_at(&self, dc: f64, t: f64) -> f64 {
-        match *self {
+    /// Instantaneous source value at time `t`.
+    ///
+    /// Returns an error for a wave that cannot describe a waveform instead of
+    /// flooring it. The old body used `freq_hz.max(1e-9)`, so a "sine" written
+    /// at 0 Hz became a 1 GHz sine aliased to a constant, which read as a solved
+    /// DC bias rather than a netlist mistake. Every analysis entry point also
+    /// validates the elements, so this is the second line of defence for a
+    /// direct caller.
+    pub fn value_at(&self, dc: f64, t: f64) -> Result<f64, CircuitError> {
+        self.check_shape()?;
+        if !t.is_finite() {
+            return Err(CircuitError::Invalid(format!(
+   "source time t = {t} is not a finite number of seconds"
+            )));
+        }
+        Ok(match *self {
             SourceWave::Dc => dc,
             SourceWave::Sine { amplitude_v, freq_hz, phase_rad } => {
                 amp_sine(amplitude_v, freq_hz, phase_rad, t)
             }
             SourceWave::Square { amplitude_v, freq_hz, duty } => {
-                let period = 1.0 / freq_hz.max(1e-9);
+                // `freq_hz` is positive and finite here (checked above), so the
+                // period is a real period and the phase is not a `/ 0` artefact.
+                let period = 1.0 / freq_hz;
                 let ph = (t / period).fract();
                 if ph < duty { amplitude_v } else { -amplitude_v }
             }
-        }
+        })
     }
 }
 
 fn amp_sine(a: f64, f: f64, ph: f64, t: f64) -> f64 {
     a * (2.0 * std::f64::consts::PI * f * t + ph).sin()
+}
+
+impl SourceWave {
+    /// A sine at 0 Hz is a constant, and a square at 0 Hz has no period; both
+    /// were silently floored to `1e-9` Hz, so a mistyped frequency produced a
+    /// flat trace that looked like a solved DC bias.
+    /// Shape checks that do not need an element index.
+    fn check_shape(&self) -> Result<(), CircuitError> {
+        match self {
+            SourceWave::Dc => Ok(()),
+            SourceWave::Sine { amplitude_v, freq_hz, phase_rad } => {
+                if !amplitude_v.is_finite() || !phase_rad.is_finite() {
+                    return Err(CircuitError::Invalid(format!(
+   "a sine wave has a non-finite amplitude ({amplitude_v}) or phase ({phase_rad})"
+                    )));
+                }
+                if !freq_hz.is_finite() || *freq_hz <= 0.0 {
+                    return Err(CircuitError::Invalid(format!(
+   "a sine wave needs a positive, finite frequency, got {freq_hz} Hz"
+                    )));
+                }
+                Ok(())
+            }
+            SourceWave::Square { amplitude_v, freq_hz, duty } => {
+                if !amplitude_v.is_finite() {
+                    return Err(CircuitError::Invalid(format!(
+   "a square wave has a non-finite amplitude ({amplitude_v})"
+                    )));
+                }
+                if !duty.is_finite() || *duty <= 0.0 || *duty >= 1.0 {
+                    return Err(CircuitError::Invalid(format!(
+   "a square wave duty must be strictly inside (0, 1), got {duty}"
+                    )));
+                }
+                if !freq_hz.is_finite() || *freq_hz <= 0.0 {
+                    return Err(CircuitError::Invalid(format!(
+   "a square wave needs a positive, finite frequency, got {freq_hz} Hz"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate(&self, i: usize) -> Result<(), CircuitError> {
+        let freq_ok = |freq_hz: f64, kind: &str| -> Result<(), CircuitError> {
+            if !freq_hz.is_finite() || freq_hz <= 0.0 {
+                return Err(CircuitError::Invalid(format!(
+   "element {i} ({kind}) has freq_hz = {freq_hz}; a waveform needs a positive \
+  finite frequency"
+                )));
+            }
+            Ok(())
+        };
+        match self {
+            SourceWave::Dc => Ok(()),
+            SourceWave::Sine { amplitude_v, freq_hz, phase_rad } => {
+                if !amplitude_v.is_finite() {
+                    return Err(CircuitError::Invalid(format!(
+   "element {i} (sine amplitude_v) is {amplitude_v}, not a finite number"
+                    )));
+                }
+                if !phase_rad.is_finite() {
+                    return Err(CircuitError::Invalid(format!(
+   "element {i} (sine phase_rad) is {phase_rad}, not a finite number"
+                    )));
+                }
+  freq_ok(*freq_hz, "sine frequency")
+            }
+            SourceWave::Square { amplitude_v, freq_hz, duty } => {
+                if !amplitude_v.is_finite() {
+                    return Err(CircuitError::Invalid(format!(
+   "element {i} (square amplitude_v) is {amplitude_v}, not a finite number"
+                    )));
+                }
+                if !duty.is_finite() || *duty <= 0.0 || *duty >= 1.0 {
+                    return Err(CircuitError::Invalid(format!(
+   "element {i} (square duty) must be strictly inside (0, 1), got {duty}"
+                    )));
+                }
+  freq_ok(*freq_hz, "square frequency")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +199,8 @@ pub enum CircuitError {
     NoConverge(String),
     #[error("invalid element: {0}")]
     Invalid(String),
+    #[error("invalid model: {0}")]
+    InvalidModel(String),
     #[error(
         "unknown net '{name}'; the netlist carries {known}. A misspelled net used to read as a \\
          silent logic low, which is indistinguishable from a net that is genuinely low"
@@ -152,6 +254,149 @@ impl Circuit {
         self.elements.push(e);
     }
 
+    /// Refuse an element whose value cannot describe a real device.
+    ///
+    /// Every element used to be built with a silent floor instead of a check -
+    /// `ohms.max(1e-12)`, `henrys.max(1e-15)`, `kt.max(1e-15)`, `freq.max(1e-9)` -
+    /// so a negative resistance ran as a near-short, a negative inductance as a
+    /// near-short, and a 0 Hz "sine" as a constant zero. An op-amp with
+    /// `vss > vdd` was worse than wrong: `f64::clamp` **panics** on an inverted
+    /// range, so a mistyped supply killed the solve instead of being reported.
+    ///
+    /// A zero value is legal where it means an ideal element (0 ohm is a short,
+    /// 0 farad is an open); a negative one is not physical in this device set and
+    /// is named with its index so the netlist can be fixed.
+    pub fn validate_elements(&self) -> Result<(), CircuitError> {
+        let finite = |i: usize, field: &str, value: f64| -> Result<(), CircuitError> {
+            if value.is_finite() {
+                Ok(())
+            } else {
+                Err(CircuitError::Invalid(format!(
+   "element {i} ({field}) is {value}, which is not a finite number"
+                )))
+            }
+        };
+        let non_negative = |i: usize, field: &str, value: f64| -> Result<(), CircuitError> {
+            finite(i, field, value)?;
+            if value < 0.0 {
+                return Err(CircuitError::Invalid(format!(
+   "element {i} ({field}) is {value}, but this device set has no negative {field}; a negative value used to be floored to a tiny positive one and solved as a near-short"
+                )));
+            }
+            Ok(())
+        };
+        let positive = |i: usize, field: &str, value: f64| -> Result<(), CircuitError> {
+            finite(i, field, value)?;
+            if value <= 0.0 {
+                return Err(CircuitError::Invalid(format!(
+   "element {i} ({field}) must be positive, got {value}"
+                )));
+            }
+            Ok(())
+        };
+        // A node past `n_nodes` used to alias a branch current or run off the
+        // unknown vector: `v_of` returned amperes as volts, or panicked.
+        let node_ok = |i: usize, field: &str, node: NodeId| -> Result<(), CircuitError> {
+            if node >= self.n_nodes {
+                return Err(CircuitError::Invalid(format!(
+   "element {i} ({field}) references node {node}, but the circuit declares {} node(s) (0..{}); raise `Circuit::new(n_nodes)` or fix the netlist",
+                    self.n_nodes,
+                    self.n_nodes.saturating_sub(1)
+                )));
+            }
+            Ok(())
+        };
+        for (i, e) in self.elements.iter().enumerate() {
+            match e {
+                Element::Resistor { a, b, .. }
+                | Element::Capacitor { a, b, .. }
+                | Element::Inductor { a, b, .. }
+                | Element::VoltageSource { a, b, .. }
+                | Element::Diode { a, b, .. } => {
+  node_ok(i, "a", *a)?;
+  node_ok(i, "b", *b)?;
+                }
+                Element::CurrentSource { from, to, .. } => {
+  node_ok(i, "from", *from)?;
+  node_ok(i, "to", *to)?;
+                }
+                Element::BjtNpn { c, b, e: em, .. } | Element::BjtPnp { c, b, e: em, .. } => {
+  node_ok(i, "c", *c)?;
+  node_ok(i, "b", *b)?;
+  node_ok(i, "e", *em)?;
+                }
+                Element::MosfetN { d, g, s: src, .. } | Element::MosfetP { d, g, s: src, .. } => {
+  node_ok(i, "d", *d)?;
+  node_ok(i, "g", *g)?;
+  node_ok(i, "s", *src)?;
+                }
+                Element::OpAmp { out, p, n, .. } => {
+  node_ok(i, "out", *out)?;
+  node_ok(i, "p", *p)?;
+  node_ok(i, "n", *n)?;
+                }
+            }
+            match e {
+                Element::Resistor { ohms, .. } => {
+                    // `1.0 / ohms` is stamped straight into the matrix, and the
+                    // old `ohms.max(1e-12)` turned a 0 ohm resistor into a 1e12 S
+                    // conductor - a "short" that was really a 1 pS resistor.
+                    // SPICE refuses a zero resistor for the same reason: the
+                    // ideal short is a 0 V voltage source.
+  positive(i, "ohms", *ohms)?;
+                }
+                Element::Capacitor { farads, .. } => {
+                    // 0 F is a legal open circuit; a negative capacitance is not
+                    // a physical device in this set.
+  non_negative(i, "farads", *farads)?;
+                }
+                Element::Inductor { henrys, .. } => {
+                    // The companion model stamps `dt / henrys` and `1 / henrys`;
+                    // `henrys.max(1e-15)` made a 0 H inductor a near-short with no
+                    // warning. A 0 H inductor is a 0 V source.
+  positive(i, "henrys", *henrys)?;
+                }
+                Element::VoltageSource { dc_v, wave, ac_v, .. } => {
+  finite(i, "dc_v", *dc_v)?;
+  finite(i, "ac_v", *ac_v)?;
+                    wave.validate(i)?;
+                }
+                Element::CurrentSource { amps, ac_a, wave, .. } => {
+  finite(i, "amps", *amps)?;
+  finite(i, "ac_a", *ac_a)?;
+                    wave.validate(i)?;
+                }
+                Element::Diode { is_a, n, .. } => {
+  positive(i, "is_a", *is_a)?;
+  positive(i, "n", *n)?;
+                }
+                Element::BjtNpn { beta, is_a, .. } | Element::BjtPnp { beta, is_a, .. } => {
+  positive(i, "beta", *beta)?;
+  positive(i, "is_a", *is_a)?;
+                }
+                Element::MosfetN { k, vth_v, lambda, .. }
+                | Element::MosfetP { k, vth_v, lambda, .. } => {
+  positive(i, "k", *k)?;
+  finite(i, "vth_v", *vth_v)?;
+  non_negative(i, "lambda", *lambda)?;
+                }
+                Element::OpAmp { gain, vss, vdd, .. } => {
+  positive(i, "gain", *gain)?;
+  finite(i, "vss", *vss)?;
+  finite(i, "vdd", *vdd)?;
+                    if vdd <= vss {
+                        // The saturation clamp is `clamp(vss, vdd)`, and
+                        // `f64::clamp` panics when the range is inverted.
+                        return Err(CircuitError::Invalid(format!(
+   "element {i} (OpAmp) has vdd = {vdd} below vss = {vss}; the output clamp needs vdd > vss"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn branch_elements(&self) -> Vec<usize> {
         self.elements.iter().enumerate().filter_map(|(i, e)| match e {
             Element::VoltageSource { .. } | Element::OpAmp { .. } | Element::Inductor { .. } => Some(i),
@@ -164,7 +409,16 @@ impl Circuit {
     }
 
     fn idx(&self, node: NodeId) -> Option<usize> {
-        if node == 0 { None } else { Some(node - 1) }
+        // Bounds-checked. `Some(node - 1)` alone meant a node past the end read
+        // whatever followed the node block in the unknown vector - which is a
+        // branch current, so a mistyped node silently returned amperes as volts
+        // (and panicked once it ran off the vector). `validate_elements` names
+        // the element, so this is the second line of defence.
+        if node == 0 || node >= self.n_nodes {
+            None
+        } else {
+            Some(node - 1)
+        }
     }
 
     /// Present node voltage for unknown-vector indexing (ground = 0).
@@ -277,7 +531,7 @@ impl Circuit {
         t: f64,
         caps: &std::collections::HashMap<usize, CapState>,
         inds: &std::collections::HashMap<usize, (f64, f64)>,
-    ) -> (Vec<Vec<f64>>, Vec<f64>) {
+    ) -> Result<(Vec<Vec<f64>>, Vec<f64>), CircuitError> {
         let n = self.size();
         let mut am = vec![vec![0.0; n]; n];
         let mut z = vec![0.0; n];
@@ -294,17 +548,18 @@ impl Circuit {
         for (ei, e) in self.elements.iter().enumerate() {
             match *e {
                 Element::Resistor { a, b, ohms } => {
-                    let g = 1.0 / ohms.max(1e-12);
-                    self.stamp_conductance(&mut am, a, b, g);
+                    // Validation guarantees `ohms > 0`, so this is a real
+                    // conductance and not a floored one.
+                    self.stamp_conductance(&mut am, a, b, 1.0 / ohms);
                 }
                 Element::CurrentSource { from, to, amps, ref wave, .. } => {
                     // Current flows from -> to through the source
                     // (enters node `to`, leaves node `from`).
-                    stamp_isrc(&mut z, self, to, from, wave.value_at(amps, t));
+                    stamp_isrc(&mut z, self, to, from, wave.value_at(amps, t)?);
                 }
                 Element::VoltageSource { a, b, dc_v, ref wave, .. } => {
                     let r = branch_row(ei, self);
-                    let val = wave.value_at(dc_v, t);
+                    let val = wave.value_at(dc_v, t)?;
                     if let Some(i) = self.idx(a) { am[i][r] += 1.0; am[r][i] += 1.0; }
                     if let Some(j) = self.idx(b) { am[j][r] -= 1.0; am[r][j] -= 1.0; }
                     z[r] = val;
@@ -360,16 +615,21 @@ impl Circuit {
                         let (i_p, v_p) = inds.get(&ei).copied().unwrap_or((0.0, 0.0));
                         let _ = i_p;
                         let (geq, i_hist) = match method {
-                            Integration::BackwardEuler => (dt / henrys.max(1e-15), i_prev),
+                            Integration::BackwardEuler => (dt / henrys, i_prev),
                             Integration::Trapezoidal => {
-                                let g = dt / (2.0 * henrys.max(1e-15));
+                                let g = dt / (2.0 * henrys);
                                 (g, i_prev + g * v_p)
                             }
                         };
                         if let Some(i) = self.idx(a) { am[i][r] += 1.0; am[r][i] += 1.0; }
                         if let Some(j) = self.idx(b) { am[j][r] -= 1.0; am[r][j] -= 1.0; }
-                        am[r][r] = -1.0 / geq.max(1e-300);
-                        z[r] = -i_hist / geq.max(1e-300);
+                        // `geq = dt/L` (BE) or `dt/(2L)` (trapezoidal), and both `dt`
+                        // and `L` are validated positive by `assemble`, so `geq` is a
+                        // real number. It used to be floored at `1e-300`: an underflowed
+                        // conductance then became a finite 1e300 ohm companion instead of
+                        // a non-finite matrix the solver would have refused.
+                        am[r][r] = -1.0 / geq;
+                        z[r] = -i_hist / geq;
                     }
                 }
                 _ => {}
@@ -425,7 +685,7 @@ impl Circuit {
                 }
             }
         }
-        (am, z)
+        Ok((am, z))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -446,7 +706,7 @@ impl Circuit {
             || self.elements.iter().any(|e| matches!(e, Element::OpAmp { .. }));
         let max_iter = if has_nl { 80 } else { 1 };
         for _ in 0..max_iter {
-            let (a, z) = self.assemble(&x, mode, dt, method, t, caps, inds);
+            let (a, z) = self.assemble(&x, mode, dt, method, t, caps, inds)?;
             let xn = Self::solve_linear(&a, &z)?;
             let mut delta = 0.0_f64;
             for i in 0..n { delta = delta.max((xn[i] - x[i]).abs()); }
@@ -467,6 +727,7 @@ impl Circuit {
 
     /// DC operating point (t = 0, capacitors open, inductors short).
     pub fn dc_operating_point(&self) -> Result<Vec<f64>, CircuitError> {
+        self.validate_elements()?;
         let caps: std::collections::HashMap<usize, CapState> = Default::default();
         let inds: std::collections::HashMap<usize, (f64, f64)> = Default::default();
         self.newton_solve(0, 0.0, Integration::BackwardEuler, 0.0, &caps, &inds, &vec![0.0; self.size()])
@@ -485,6 +746,7 @@ impl Circuit {
         method: Integration,
     ) -> Result<Vec<f64>, CircuitError> {
         Self::check_step(dt)?;
+        self.validate_elements()?;
         let t_next = state.t + dt;
         let guess = if state.last_solution.len() == self.size() {
             state.last_solution.clone()
@@ -590,6 +852,14 @@ impl Circuit {
     /// the element `ac_v`/`ac_a` fields. Returns per-frequency node
     /// voltages (complex, ground excluded: index node-1).
     pub fn ac_sweep(&self, freqs_hz: &[f64]) -> Result<Vec<Vec<(f64, f64)>>, CircuitError> {
+        self.validate_elements()?;
+        for &f in freqs_hz {
+            if !f.is_finite() || f < 0.0 {
+                return Err(CircuitError::Invalid(format!(
+   "AC sweep frequency must be a finite, non-negative number of hertz, got {f}"
+                )));
+            }
+        }
         let xop = self.dc_operating_point()?;
         let mut out = Vec::with_capacity(freqs_hz.len());
         for &f in freqs_hz {
@@ -613,7 +883,7 @@ impl Circuit {
         for (ei, e) in self.elements.iter().enumerate() {
             match *e {
                 Element::Resistor { a: na, b: nb, ohms } => {
-                    let g = 1.0 / ohms.max(1e-12);
+                    let g = 1.0 / ohms;
                     stamp_g_ac(&mut am, self, na, nb, (g, 0.0));
                 }
                 Element::Capacitor { a: na, b: nb, farads } => {
@@ -1150,28 +1420,134 @@ impl MotorModel {
             thrust_ct: 2.0e-6,
         }
     }
-    pub fn step(&self, s: &mut MotorState, voltage_v: f64, load_torque_n_m: f64, dt: f64) {
+    /// Every parameter the mechanical and electrical terms divide by, checked
+    /// once.
+    ///
+    /// The update used to divide by `inductance_h.max(1e-12)` and
+    /// `inertia_kg_m2.max(1e-15)`, so a motor described with zero inductance ran
+    /// as an infinite-current machine and reported a finite number. A non-finite
+    /// or non-positive parameter is refused here instead.
+    pub fn validate(&self) -> Result<(), CircuitError> {
+        let positive = [
+  ("resistance_ohm", self.resistance_ohm),
+  ("inductance_h", self.inductance_h),
+  ("ke_v_per_rad_s", self.ke_v_per_rad_s),
+  ("kt_n_m_per_a", self.kt_n_m_per_a),
+  ("inertia_kg_m2", self.inertia_kg_m2),
+        ];
+        for (field, value) in positive {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(CircuitError::InvalidModel(format!(
+   "MotorModel.{field} must be finite and positive, got {value}; \
+  it is divided by every step, so a zero would be an infinite term"
+                )));
+            }
+        }
+        for (field, value) in [
+  ("viscous_n_m_s", self.viscous_n_m_s),
+  ("coulomb_n_m", self.coulomb_n_m),
+  ("thrust_ct", self.thrust_ct),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(CircuitError::InvalidModel(format!(
+   "MotorModel.{field} must be finite and non-negative, got {value}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance the motor one explicit step.
+    ///
+    /// `load_torque_n_m` is a **magnitude** that always opposes rotation (a
+    /// propeller or a brake). It is refused if negative: taking `abs()` of it
+    /// would silently turn a mis-signed driving torque into a load, and this
+    /// model has no signed shaft-torque input yet.
+    ///
+    /// Coulomb friction is applied as a *resistive* torque that can stop the
+    /// shaft but cannot reverse it. The old code integrated every torque term
+    /// and then ran `if omega < 0 { omega = 0 }`, which had two faults: it
+    /// truncated a genuinely back-driven motor (a negative supply voltage drove
+    /// the shaft backwards, where it was clipped and reported as stalled), and
+    /// it let friction and the load together build a negative speed that the
+    /// clip then erased, hiding an unstable step size.
+    pub fn step(
+        &self,
+        s: &mut MotorState,
+        voltage_v: f64,
+        load_torque_n_m: f64,
+        dt_s: f64,
+    ) -> Result<(), CircuitError> {
+        self.validate()?;
+        if !voltage_v.is_finite() {
+            return Err(CircuitError::InvalidModel(format!(
+   "voltage_v must be finite, got {voltage_v}"
+            )));
+        }
+        if !(load_torque_n_m.is_finite() && load_torque_n_m >= 0.0) {
+            return Err(CircuitError::InvalidModel(format!(
+   "load_torque_n_m must be finite and non-negative (it is a magnitude \
+  that opposes rotation), got {load_torque_n_m}"
+            )));
+        }
+        if !(dt_s.is_finite() && dt_s > 0.0) {
+            return Err(CircuitError::InvalidModel(format!(
+   "dt_s must be finite and positive, got {dt_s}"
+            )));
+        }
+
+        // Electrical: L di/dt = V - R i - ke omega, explicit.
         let back_emf = self.ke_v_per_rad_s * s.omega_rad_s;
-        let di = (voltage_v - self.resistance_ohm * s.current_a - back_emf) / self.inductance_h.max(1e-12);
-        s.current_a += di * dt;
-        let torque = self.kt_n_m_per_a * s.current_a
-            - self.viscous_n_m_s * s.omega_rad_s
-            - self.coulomb_n_m * s.omega_rad_s.signum()
-            - load_torque_n_m.abs();
-        s.omega_rad_s += torque / self.inertia_kg_m2.max(1e-15) * dt;
-        if s.omega_rad_s < 0.0 { s.omega_rad_s = 0.0; }
+        let di_dt = (voltage_v - self.resistance_ohm * s.current_a - back_emf) / self.inductance_h;
+        s.current_a += di_dt * dt_s;
+
+        // Mechanical: the shaft would reach this speed with the electromagnetic
+        // torque and viscous drag alone (viscous drag is proportional to speed,
+        // so it vanishes as the shaft stops and cannot reverse it).
+        let t_em = self.kt_n_m_per_a * s.current_a;
+        let w_free = s.omega_rad_s
+            + (t_em - self.viscous_n_m_s * s.omega_rad_s) * dt_s / self.inertia_kg_m2;
+
+        // Coulomb friction and the external load are bounded and purely
+        // resistive: they can remove at most `(c + load) * dt / J` of speed this
+        // step. If that is enough to carry the shaft through zero, it sticks;
+        // otherwise the speed keeps the sign the drive gave it.
+        let resistive_n_m = self.coulomb_n_m + load_torque_n_m;
+        let stick_band = resistive_n_m * dt_s / self.inertia_kg_m2;
+        s.omega_rad_s = if w_free.abs() <= stick_band {
+            0.0
+        } else {
+            w_free - stick_band * w_free.signum()
+        };
+        Ok(())
     }
+
+    /// Signed thrust [N]: a propeller turning backwards pushes backwards.
+    ///
+    /// The old form returned `ct * omega^2`, a non-negative number, so a reversing
+    /// rotor looked like it produced forward thrust.
     pub fn thrust_n(&self, s: &MotorState) -> f64 {
-        self.thrust_ct * s.omega_rad_s * s.omega_rad_s
+        self.thrust_ct * s.omega_rad_s * s.omega_rad_s.abs()
     }
+
     /// Steady-state speed (no load) from the analytic balance
     /// V = R*I + ke*w, kt*I = b*w + c*sign(w).
-    pub fn steady_speed(&self, voltage_v: f64) -> f64 {
+    ///
+    /// Signed: a reversed supply gives a reversed speed. The old form ended in
+    /// `.max(0.0)`, so `steady_speed(-12.0)` reported `0.0` and a check against it
+    /// could never see a reversing drive.
+    pub fn steady_speed(&self, voltage_v: f64) -> Result<f64, CircuitError> {
+        self.validate()?;
+        if !voltage_v.is_finite() {
+            return Err(CircuitError::InvalidModel(format!(
+   "voltage_v must be finite, got {voltage_v}"
+            )));
+        }
         // I = (b w + c)/kt ; V = R I + ke w
-        let num = voltage_v - self.resistance_ohm * self.coulomb_n_m / self.kt_n_m_per_a.max(1e-15);
+        let num = voltage_v - self.resistance_ohm * self.coulomb_n_m / self.kt_n_m_per_a;
         let den = self.ke_v_per_rad_s
-            + self.resistance_ohm * self.viscous_n_m_s / self.kt_n_m_per_a.max(1e-15);
-        (num / den.max(1e-15)).max(0.0)
+            + self.resistance_ohm * self.viscous_n_m_s / self.kt_n_m_per_a;
+        Ok(num / den)
     }
 }
 
@@ -1616,15 +1992,134 @@ mod tests {
         let mut s = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
         let v = 12.0;
         for _ in 0..200_000 {
-            m.step(&mut s, v, 0.0, 1e-4);
+            m.step(&mut s, v, 0.0, 1e-4).unwrap();
         }
-        let w_exp = m.steady_speed(v);
+        let w_exp = m.steady_speed(v).unwrap();
         assert!((s.omega_rad_s - w_exp).abs() / w_exp < 0.03,
             "omega {} vs analytic {w_exp}", s.omega_rad_s);
         let thrust = m.thrust_n(&s);
         let thrust_exp = m.thrust_ct * w_exp * w_exp;
         assert!((thrust - thrust_exp).abs() / thrust_exp < 0.06);
         assert!(s.current_a > 0.0);
+    }
+
+    /// The old `step` ended in `if omega < 0 { omega = 0 }`, so a motor driven
+    /// by a negative supply was clipped at a standstill and reported as stalled.
+    /// A real machine turns the other way, its back-EMF flips, and its thrust
+    /// reverses.
+    #[test]
+    fn a_back_driven_motor_keeps_its_negative_speed() {
+        let m = MotorModel::new();
+        let mut s = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
+        let v = -12.0;
+        for _ in 0..200_000 {
+            m.step(&mut s, v, 0.0, 1e-4).unwrap();
+        }
+        let w_exp = m.steady_speed(v).unwrap();
+  assert!(w_exp < 0.0, "a reversed supply must give a reversed analytic speed");
+        assert!(
+            s.omega_rad_s < -0.9 * w_exp.abs(),
+   "reverse drive settled at {} rad/s, analytic {w_exp}",
+            s.omega_rad_s
+        );
+        assert!(
+            m.thrust_n(&s) < 0.0,
+   "a reversing rotor pushes backwards, not forwards"
+        );
+        // Coulomb friction opposes rotation in *either* direction, so the machine
+        // is not antisymmetric about zero: a reversed supply must also overcome
+        // friction, which makes the reversed speed slightly faster. Without
+        // friction the balance is odd in the voltage and the two magnitudes match
+        // exactly, which pins the asymmetry to the friction term and not to a
+        // stray sign.
+        let no_friction = MotorModel { coulomb_n_m: 0.0, ..m };
+        assert!(
+            (no_friction.steady_speed(-12.0).unwrap() + no_friction.steady_speed(12.0).unwrap())
+                .abs()
+                < 1e-9,
+   "without Coulomb friction the steady-speed balance must be odd in V"
+        );
+        let forward = m.steady_speed(12.0).unwrap();
+        assert!(
+            w_exp.abs() > forward,
+   "reversed speed {} should exceed forward {forward} because friction acts both ways",
+            w_exp.abs()
+        );
+    }
+
+    /// Coulomb friction is bounded and resistive: it may bring the shaft to rest,
+    /// but on its own it can never spin it backwards. Integrated without that
+    /// rule, `coulomb * signum(omega)` drives a stationary shaft negative and the
+    /// old clamp hid the excursion instead of the model preventing it.
+    #[test]
+    fn coulomb_friction_stops_the_shaft_without_reversing_it() {
+        let m = MotorModel::new();
+        let mut s = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
+        for _ in 0..10_000 {
+            m.step(&mut s, 0.0, 0.0, 1e-4).unwrap();
+        }
+  assert_eq!(s.omega_rad_s, 0.0, "a shaft at rest must stay at rest");
+        assert_eq!(s.current_a, 0.0);
+
+        // Coasting down from a high speed reaches exactly zero and stays there.
+        let mut s = MotorState { current_a: 0.0, omega_rad_s: 40.0 };
+        let mut touched = false;
+        for _ in 0..200_000 {
+            m.step(&mut s, 0.0, 0.0, 1e-4).unwrap();
+  assert!(s.omega_rad_s >= 0.0, "coasted through zero: {}", s.omega_rad_s);
+            if s.omega_rad_s == 0.0 {
+                touched = true;
+            }
+        }
+  assert!(touched, "the coast never reached rest");
+        assert_eq!(s.omega_rad_s, 0.0);
+    }
+
+    /// Every parameter the step divides by used to have a `.max(1e-..)` floor, so
+    /// a motor with zero inductance or zero inertia produced a plausible number
+    /// from an impossible model. Each is refused, by name.
+    #[test]
+    fn a_bad_motor_parameter_is_refused_by_name() {
+        let base = MotorModel::new();
+        for (field, break_it) in [
+  ("resistance_ohm", (|m: &mut MotorModel| m.resistance_ohm = 0.0) as fn(&mut MotorModel)),
+  ("inductance_h", |m: &mut MotorModel| m.inductance_h = 0.0),
+  ("ke_v_per_rad_s", |m: &mut MotorModel| m.ke_v_per_rad_s = -0.02),
+  ("kt_n_m_per_a", |m: &mut MotorModel| m.kt_n_m_per_a = f64::NAN),
+  ("inertia_kg_m2", |m: &mut MotorModel| m.inertia_kg_m2 = 0.0),
+  ("viscous_n_m_s", |m: &mut MotorModel| m.viscous_n_m_s = -1e-3),
+        ] {
+            let mut m = base;
+            break_it(&mut m);
+            let mut s = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
+            let err = m
+                .step(&mut s, 12.0, 0.0, 1e-4)
+  .expect_err("an impossible motor must be refused");
+            let msg = err.to_string();
+  assert!(msg.contains(field), "{field} not named in: {msg}");
+  assert!(m.steady_speed(12.0).is_err(), "{field}: steady_speed accepted it");
+        }
+
+        // A negative load torque is a driving torque wearing a load's name.
+        let mut s = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
+        let err = base
+            .step(&mut s, 12.0, -0.01, 1e-4)
+  .expect_err("a negative load must be refused, not abs()-ed");
+  assert!(err.to_string().contains("load_torque_n_m"), "{err}");
+  assert_eq!(s.omega_rad_s, 0.0, "a refused step must not move the state");
+
+        for bad_dt in [0.0, -1e-4, f64::INFINITY] {
+            let msg = base
+                .step(&mut s, 12.0, 0.0, bad_dt)
+  .expect_err("a bad step must be refused")
+                .to_string();
+  assert!(msg.contains("dt_s"), "{msg}");
+        }
+        let msg = base
+            .step(&mut s, f64::NAN, 0.0, 1e-4)
+  .expect_err("a NaN supply must be refused")
+            .to_string();
+  assert!(msg.contains("voltage_v"), "{msg}");
     }
 
     #[test]
@@ -1644,5 +2139,138 @@ mod tests {
             i_end = x[3];
         }
         assert!((i_end - 1.0).abs() < 0.05, "inductor current {i_end}");
+    }
+
+    /// Every device value used to be floored instead of checked, and one of the
+    /// floors was a panic: `f64::clamp(vss, vdd)` aborts when `vss > vdd`, so a
+    /// mistyped supply rail killed the process. This gate drives each bad value
+    /// through the real entry point and requires a named error.
+    #[test]
+    fn an_unphysical_element_is_refused_by_name_not_floored() {
+        let gnd = GND;
+        let check = |e: Element, needle: &str| {
+            let mut c = Circuit::new(4);
+            c.add(Element::VoltageSource {
+                a: 1,
+                b: gnd,
+                dc_v: 5.0,
+                wave: SourceWave::Dc,
+                ac_v: 0.0,
+            });
+            c.add(e);
+            let err = c
+                .dc_operating_point()
+  .expect_err("an unphysical element must be refused");
+            let msg = err.to_string();
+  assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        };
+
+        // A negative value is not a near-short.
+        check(
+            Element::Resistor { a: 2, b: gnd, ohms: -100.0 },
+   "(ohms)",
+        );
+        check(
+            Element::Inductor { a: 2, b: gnd, henrys: -1e-3 },
+   "(henrys)",
+        );
+        check(
+            Element::Capacitor { a: 2, b: gnd, farads: -1e-6 },
+   "(farads)",
+        );
+        // An inverted op-amp supply is a refusal, not a clamp panic.
+        check(
+            Element::OpAmp { out: 2, p: 1, n: gnd, gain: 1e6, vss: 5.0, vdd: 0.0 },
+   "vdd",
+        );
+        // Device parameters that cannot be zero or negative.
+        check(
+            Element::Diode { a: 1, b: 2, is_a: 0.0, n: 1.0 },
+   "is_a",
+        );
+        check(
+            Element::MosfetN { d: 2, g: 1, s: gnd, k: -1e-3, vth_v: 2.0, lambda: 0.01 },
+   "k",
+        );
+        // A 0 Hz waveform is not a sine.
+        check(
+            Element::VoltageSource {
+                a: 2,
+                b: gnd,
+                dc_v: 0.0,
+                wave: SourceWave::Sine { amplitude_v: 1.0, freq_hz: 0.0, phase_rad: 0.0 },
+                ac_v: 0.0,
+            },
+   "freq_hz",
+        );
+
+        // A 0 ohm resistor is not a short: it used to be floored to 1e-12 S and
+        // "solved" as a 1 Teraohm conductor. SPICE refuses it for the same
+        // reason, and the ideal short is a 0 V source. Prove both halves.
+  check(Element::Resistor { a: 2, b: gnd, ohms: 0.0 }, "(ohms)");
+  check(Element::Inductor { a: 2, b: gnd, henrys: 0.0 }, "(henrys)");
+        let mut short = Circuit::new(3);
+        short.add(Element::VoltageSource {
+            a: 1,
+            b: gnd,
+            dc_v: 5.0,
+            wave: SourceWave::Dc,
+            ac_v: 0.0,
+        });
+        short.add(Element::VoltageSource {
+            a: 1,
+            b: 2,
+            dc_v: 0.0,
+            wave: SourceWave::Dc,
+            ac_v: 0.0,
+        });
+        short.add(Element::Resistor { a: 2, b: gnd, ohms: 1000.0 });
+  let x = short.dc_operating_point().expect("a 0 V source is a legal short");
+        assert!((short.node_voltage(&x, 2) - 5.0).abs() < 1e-6);
+
+        // A 0 F capacitor is a legal open circuit.
+        let mut open = Circuit::new(3);
+        open.add(Element::VoltageSource {
+            a: 1,
+            b: gnd,
+            dc_v: 5.0,
+            wave: SourceWave::Dc,
+            ac_v: 0.0,
+        });
+        open.add(Element::Capacitor { a: 1, b: 2, farads: 0.0 });
+        open.add(Element::Resistor { a: 2, b: gnd, ohms: 1000.0 });
+  open.dc_operating_point().expect("0 F is an open, not an error");
+
+        // And a healthy op-amp is still accepted.
+        let mut amp = Circuit::new(3);
+        amp.add(Element::VoltageSource {
+            a: 1,
+            b: gnd,
+            dc_v: 1.0,
+            wave: SourceWave::Dc,
+            ac_v: 0.0,
+        });
+        amp.add(Element::OpAmp { out: 2, p: 1, n: gnd, gain: 1e6, vss: -15.0, vdd: 15.0 });
+        amp.add(Element::Resistor { a: 2, b: 1, ohms: 1000.0 });
+  amp.validate_elements().expect("a sane op-amp is valid");
+}
+
+    /// A negative sweep frequency used to be swept as `|f|` with no warning.
+    #[test]
+    fn a_negative_sweep_frequency_is_refused() {
+        let mut c = Circuit::new(2);
+        c.add(Element::VoltageSource {
+            a: 1,
+            b: GND,
+            dc_v: 1.0,
+            wave: SourceWave::Dc,
+            ac_v: 1.0,
+        });
+        c.add(Element::Resistor { a: 1, b: GND, ohms: 1000.0 });
+  c.ac_sweep(&[10.0, 100.0]).expect("a positive sweep is legal");
+        let err = c
+            .ac_sweep(&[-10.0])
+  .expect_err("a negative frequency is not a frequency");
+  assert!(err.to_string().contains("hertz"), "{err}");
     }
 }
