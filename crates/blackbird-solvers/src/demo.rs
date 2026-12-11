@@ -101,15 +101,24 @@ where
             // A Poiseuille channel has no lift, so the smoke check reads the
             // measured peak lattice speed out of the results instead of the
             // (correctly zero) headline Cl.
-            "lbm_poiseuille_cpu" => {
-                let u_max = out.results["lbm_poiseuille_cpu"]["u_max"]
-                    .as_f64()
-                    .unwrap_or(0.0);
-                (
+            // The key is read, not defaulted: `unwrap_or(0.0)` made a missing or
+            // non-numeric `u_max` indistinguishable from a measured zero, and the
+            // gate then reported "peak lattice speed 0" about a results object that
+            // did not contain a measurement at all.
+            "lbm_poiseuille_cpu" => match out.results["lbm_poiseuille_cpu"]["u_max"].as_f64() {
+                Some(u_max) => (
                     u_max > 0.0,
-                    format!("peak lattice speed u_max > 0 (got {u_max:.4e}; no lift exists in a channel)"),
-                )
-            }
+                    format!(
+                        "peak lattice speed u_max > 0 (got {u_max:.4e}; no lift exists in a channel)"
+                    ),
+                ),
+                None => (
+                    false,
+                    "the results JSON carries no numeric lbm_poiseuille_cpu.u_max: the \
+                     channel measurement is missing, which is not the same as zero"
+                        .to_string(),
+                ),
+            },
             _ => (false, String::new()),
         };
         solvers.push(DemoSolverOutcome {
