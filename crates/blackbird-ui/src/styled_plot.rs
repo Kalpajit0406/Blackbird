@@ -83,10 +83,13 @@ pub struct StyledPlotConfig {
     pub y_unit: &'static str,
     /// Draw `egui_plot`'s own legend inside the axes box.
     ///
-    /// `Legend::default()` is anchored at `Corner::RightTop`, inside the plot,
-    /// so on a curve that rises to its peak in that corner it hides the data.
-    /// A chart with a fuller key sets this `false` and calls [`legend_key`]
-    /// above the plot instead.
+    /// **Off by default.** `Legend::default()` is anchored at `Corner::RightTop`
+    /// *inside* the plot, and the top right of the axes is where a time history
+    /// puts its newest samples and where a stress-strain curve reaches its
+    /// peak — so the legend covered the most important part of the chart. Multi
+    /// series charts call [`legend_key`] above the plot instead, where it wraps
+    /// to the panel width and covers nothing. A single-series chart needs no
+    /// key at all: its readout names the series.
     pub legend_inside: bool,
 }
 
@@ -101,7 +104,7 @@ impl Default for StyledPlotConfig {
             include_zero_y: true,
             x_unit: "",
             y_unit: "",
-            legend_inside: true,
+            legend_inside: false,
         }
     }
 }
@@ -361,6 +364,16 @@ pub fn styled_multi_line_plot(
     y_label: &str,
     cfg: &StyledPlotConfig,
 ) -> String {
+    // Key above the axes, not inside: the in-plot legend's default corner is the
+    // top right, which on a time history is the newest sample.
+    if !cfg.legend_inside {
+        let rows: Vec<StyledLegendRow> = series
+            .iter()
+            .filter(|s| !s.points.is_empty() && !s.name.is_empty())
+            .map(|s| StyledLegendRow::new(s.name.clone(), s.color, s.dashed))
+            .collect();
+        legend_key(ui, &rows);
+    }
     base_plot(id, x_label, y_label, cfg).show(ui, |plot_ui| {
         for s in series {
             if s.points.is_empty() {
@@ -420,7 +433,9 @@ pub fn slope_mpa_per_percent(e_pa: f64) -> f64 {
 /// whichever it reaches first keeps the drawn segment collinear with the true
 /// line and inside the view, so the crossing with the curve stays visible.
 pub fn clip_to_view(start: (f64, f64), slope: f64, x_hi: f64, y_hi: f64) -> [(f64, f64); 2] {
-    if !(slope > 0.0) || !(x_hi > start.0) || start.1 > y_hi {
+    // `<=` and `>=` rather than a negated `>`, so a NaN bound (an un-fittable
+    // material) returns the degenerate segment instead of a drawn line.
+    if slope <= 0.0 || x_hi <= start.0 || start.1 >= y_hi {
         return [start, start];
     }
     let y_at_x_hi = start.1 + slope * (x_hi - start.0);
@@ -745,14 +760,15 @@ pub fn stress_strain_plot(
             legend_inside: false,
             ..*cfg
         };
-        // The number the slope of this inset represents is a *chord* modulus, not
-        // `E`: it runs from the origin to the 0.2 % offset yield, and Ramberg-
-        // Osgood puts 0.002 of plastic strain inside that span. Calling it "the
-        // secant modulus" beside a readout that says `E = 71.7 GPa` read as if
-        // the plot disagreed with the material.
+        // Name what the number is and where the line stops. The branch ends at
+        // the proportional limit (the last point whose secant is still within
+        // `ELASTIC_SECANT_TOLERANCE` of `E`), which is *before* the 0.2 % offset
+        // yield: that is why the red yield dot sits a little past the end of the
+        // drawn line, and saying so keeps the plot from looking like a mistake.
         ui.label(format!(
-            "Elastic region at its own scale: chord modulus {:.1} GPa from 0 to the offset \
-             yield. E = {} is the initial tangent; the 0.2 % plastic offset is inside that strain.",
+            "Elastic region at its own scale: secant modulus {:.1} GPa over the drawn branch, \
+             which stops at the proportional limit (secant within 0.5 % of E = {}). The 0.2 % \
+             offset construction reads the offset yield, which sits past the branch.",
             inset.modulus_gpa,
             format_si(curve.e_pa, "Pa"),
         ));
@@ -1101,10 +1117,12 @@ mod tests {
         );
 
         // The offset clipping is exact: the clipped end lies on the E-slope line
-        // through the offset origin.
+        // through the offset origin, in the axis's own units (MPa per *percent*
+        // of strain — this comparison used the MPa-per-unit-strain value and so
+        // asserted the 100x-too-steep line was right).
         let origin = inset.offset[0];
         let end = inset.offset[1];
-        let want = (end.0 - origin.0) * (curve.e_pa * 1.0e-6);
+        let want = (end.0 - origin.0) * slope_mpa_per_percent(curve.e_pa);
         assert!(
             (end.1 - want).abs() < 1e-6,
             "the clipped construction end {:.6} MPa is not on the line through the origin ({:.6})",
@@ -1218,10 +1236,18 @@ mod tests {
             "the segment ends at {} % before the yield crossing at {x_yield} %",
             inset.offset[1].0
         );
+        // It stops *on* one of the two bounds: which one depends on the material,
+        // because a stiff low-yield steel leaves through the right edge while a
+        // shallow high-yield alloy leaves through the top. Either is correct; a
+        // segment that stops short of both would be cut by an arbitrary limit.
+        let at_right = (inset.offset[1].0 - inset.x_hi).abs() < 1.0e-9;
+        let at_top = (inset.offset[1].1 - inset.y_hi).abs() < 1.0e-9;
         assert!(
-            (inset.offset[1].1 - inset.y_hi).abs() < 1.0e-6,
-            "the segment should stop at the top of the view, got {} vs {}",
+            at_right || at_top,
+            "the segment ends at ({}, {}), which is neither bound ({} x {})",
+            inset.offset[1].0,
             inset.offset[1].1,
+            inset.x_hi,
             inset.y_hi
         );
     }
