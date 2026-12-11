@@ -99,6 +99,16 @@ pub enum CircuitError {
     NoConverge(String),
     #[error("invalid element: {0}")]
     Invalid(String),
+    #[error(
+        "unknown net '{name}'; the netlist carries {known}. A misspelled net used to read as a \\
+         silent logic low, which is indistinguishable from a net that is genuinely low"
+    )]
+    UnknownNet {
+        /// The name that was asked for.
+        name: String,
+        /// The nets the netlist actually carries, comma separated.
+        known: String,
+    },
 }
 
 pub struct Circuit {
@@ -474,6 +484,7 @@ impl Circuit {
         dt: f64,
         method: Integration,
     ) -> Result<Vec<f64>, CircuitError> {
+        Self::check_step(dt)?;
         let t_next = state.t + dt;
         let guess = if state.last_solution.len() == self.size() {
             state.last_solution.clone()
@@ -523,7 +534,7 @@ impl Circuit {
         method: Integration,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), CircuitError> {
         let mut state = TransientState::new();
-        let steps = (duration_s / dt_s).ceil() as usize;
+        let steps = Self::check_transient_args(duration_s, dt_s)?;
         let mut times = Vec::with_capacity(steps + 1);
         let mut sols = Vec::with_capacity(steps + 1);
         times.push(0.0);
@@ -534,6 +545,44 @@ impl Circuit {
             sols.push(x);
         }
         Ok((times, sols))
+    }
+
+    /// Largest number of transient steps a single `run_transient` will attempt.
+    ///
+    /// A zero `dt` used to make `(duration / dt).ceil() as usize` saturate at
+    /// `usize::MAX`, i.e. a loop that never ends. A grossly small step is the
+    /// same bug in a milder form, so both are refused with the step count named.
+    pub const MAX_TRANSIENT_STEPS: usize = 20_000_000;
+
+    /// Checks a transient step size and duration before any integration.
+    ///
+    /// The companion models divide by `dt` (`i = C/dt (v - v_prev)`), so a zero
+    /// or negative step does not merely lose accuracy: it produces an infinite
+    /// or time-reversed circuit. The fix is named in the message.
+    fn check_step(dt_s: f64) -> Result<(), CircuitError> {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(CircuitError::Invalid(format!(
+                "time step dt_s must be a positive number of seconds (got {dt_s}); the companion models divide by dt"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_transient_args(duration_s: f64, dt_s: f64) -> Result<usize, CircuitError> {
+        Self::check_step(dt_s)?;
+        if !duration_s.is_finite() || duration_s < 0.0 {
+            return Err(CircuitError::Invalid(format!(
+                "duration must be a finite, non-negative number of seconds (got {duration_s})"
+            )));
+        }
+        let steps = (duration_s / dt_s).ceil();
+        if !steps.is_finite() || steps > Self::MAX_TRANSIENT_STEPS as f64 {
+            return Err(CircuitError::Invalid(format!(
+                "duration {duration_s} s at dt {dt_s} s needs {steps} steps, over the {} step limit; use a larger dt or a shorter duration",
+                Self::MAX_TRANSIENT_STEPS
+            )));
+        }
+        Ok(steps as usize)
     }
 
     /// AC sweep at the given frequencies [Hz], linearising nonlinear
@@ -741,44 +790,117 @@ pub struct DigitalCircuit {
     seq: u64,
     pub v_high: f64,
     pub v_low: f64,
+    /// Set when the last schedule stopped at `MAX_PROPAGATION_PASSES` instead of
+    /// settling. A delay-free loop schedules a new event on every pass, so the
+    /// cap is needed; but a netlist that stops there is not in a solution of
+    /// anything, and saying so is better than returning whatever it reached.
+    last_schedule_truncated: bool,
+}
+
+/// One row of a truth table: `(input values, output values)`, each in the order
+/// the caller listed the nets.
+pub type TruthRow = (Vec<bool>, Vec<bool>);
+
+/// Combinational truth of one gate for an already-read input vector.
+///
+/// Shared by the event path and the truth-table path so the two can never
+/// disagree about what a gate means.
+fn eval_gate_values(kind: &GateKind, ins: &[bool]) -> bool {
+    match kind {
+        GateKind::Not => !ins.first().copied().unwrap_or(false),
+        GateKind::Buffer => ins.first().copied().unwrap_or(false),
+        GateKind::And => ins.iter().all(|&x| x),
+        GateKind::Or => ins.iter().any(|&x| x),
+        GateKind::Nand => !ins.iter().all(|&x| x),
+        GateKind::Nor => !ins.iter().any(|&x| x),
+        GateKind::Xor => ins.iter().fold(false, |a, &x| a ^ x),
+    }
 }
 
 impl DigitalCircuit {
+    /// Passes `propagate` will make before it gives up on settling.
+    pub const MAX_PROPAGATION_PASSES: usize = 1000;
+
+    /// Events one `update_to` call will apply before it gives up.
+    pub const MAX_EVENTS_PER_UPDATE: usize = 1_000_000;
+
     pub fn new(v_high: f64, v_low: f64) -> Self {
-        Self { gates: Vec::new(), values: Default::default(), pending: Default::default(), seq: 0, v_high, v_low }
+        Self {
+            gates: Vec::new(),
+            values: Default::default(),
+            pending: Default::default(),
+            seq: 0,
+            v_high,
+            v_low,
+            last_schedule_truncated: false,
+        }
     }
     pub fn add_gate(&mut self, g: Gate) {
         self.values.entry(g.output.clone()).or_insert(false);
         self.gates.push(g);
     }
+    /// Drives an external input pin, adding the net if the netlist has not
+    /// seen it yet. A gate that reads a name nobody drives is refused by
+    /// [`DigitalCircuit::validate`], so a misspelled pin is caught there.
     pub fn set_input(&mut self, name: &str, value: bool, t: f64) {
         self.values.insert(name.to_string(), value);
-        self.propagate(name, t);
+        self.last_schedule_truncated = self.propagate(name, t);
     }
-    pub fn get(&self, name: &str) -> bool {
+
+    /// Whether the last `set_input`/`update_to` hit a scheduling cap, so the
+    /// state it left is not a settled solution.
+    pub fn schedule_was_truncated(&self) -> bool {
+        self.last_schedule_truncated
+    }
+    /// Level of a net, refusing a name the netlist does not carry.
+    ///
+    /// This used to return `false` for an unknown name, so a misspelled net
+    /// read exactly like a low one — `circuit.get("outp")` reported logic 0
+    /// for a net that does not exist. `validate` cannot catch that read because
+    /// it happens outside the netlist.
+    pub fn get(&self, name: &str) -> Result<bool, CircuitError> {
+        self.values
+            .get(name)
+            .copied()
+            .ok_or_else(|| CircuitError::UnknownNet {
+                name: name.to_string(),
+                known: self.known_nets().join(", "),
+            })
+    }
+
+    /// Every net the netlist carries: gate inputs and gate outputs, sorted.
+    pub fn known_nets(&self) -> Vec<String> {
+        let mut nets: Vec<String> = self.gates.iter().flat_map(|g| g.inputs.iter().cloned()).collect();
+        nets.extend(self.values.keys().cloned());
+        nets.sort();
+        nets.dedup();
+        nets
+    }
+
+    /// Level inside the solver, where a name is known to exist.
+    fn level(&self, name: &str) -> bool {
         self.values.get(name).copied().unwrap_or(false)
     }
-    pub fn voltage_of(&self, name: &str) -> f64 {
-        if self.get(name) { self.v_high } else { self.v_low }
+
+    /// The pin voltage of a net, refusing a name the netlist does not carry.
+    pub fn voltage_of(&self, name: &str) -> Result<f64, CircuitError> {
+        Ok(if self.get(name)? { self.v_high } else { self.v_low })
     }
+
     fn eval_gate(&self, g: &Gate) -> bool {
-        let ins: Vec<bool> = g.inputs.iter().map(|n| self.get(n)).collect();
-        match g.kind {
-            GateKind::Not => !ins.first().copied().unwrap_or(false),
-            GateKind::Buffer => ins.first().copied().unwrap_or(false),
-            GateKind::And => ins.iter().all(|&x| x),
-            GateKind::Or => ins.iter().any(|&x| x),
-            GateKind::Nand => !ins.iter().all(|&x| x),
-            GateKind::Nor => !ins.iter().any(|&x| x),
-            GateKind::Xor => ins.iter().fold(false, |a, &x| a ^ x),
-        }
+        let ins: Vec<bool> = g.inputs.iter().map(|n| self.level(n)).collect();
+        eval_gate_values(&g.kind, &ins)
     }
-    fn propagate(&mut self, _changed: &str, t: f64) {
-        // Iterate gates in insertion order (acyclic assumed) and schedule
-        // output changes with delay; events apply at update_to().
+    /// Schedules the downstream events for a change, in insertion order.
+    ///
+    /// Returns `true` when it stopped at the pass cap rather than settling.
+    /// A combinational loop (`y = !y`) has no fixed point, so the previous
+    /// `guard < 1000` silently left the netlist somewhere in the middle of an
+    /// oscillation; the return value lets the caller say so.
+    fn propagate(&mut self, _changed: &str, t: f64) -> bool {
         let mut any = true;
         let mut guard = 0;
-        while any && guard < 1000 {
+        while any && guard < Self::MAX_PROPAGATION_PASSES {
             any = false;
             guard += 1;
             let gates = self.gates.clone();
@@ -789,7 +911,7 @@ impl DigitalCircuit {
                     .filter(|e| e.signal == g.output)
                     .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal))
                     .map(|e| e.value);
-                let effective = scheduled.unwrap_or_else(|| self.get(&g.output));
+                let effective = scheduled.unwrap_or_else(|| self.level(&g.output));
                 if want != effective {
                     self.seq += 1;
                     self.pending.push(Event { time: t + g.delay_s, seq: self.seq, signal: g.output.clone(), value: want });
@@ -797,58 +919,198 @@ impl DigitalCircuit {
                 }
             }
         }
+        any
     }
     /// Apply all events with time <= t_end; returns applied (time, signal, value).
     pub fn update_to(&mut self, t_end: f64) -> Vec<(f64, String, bool)> {
         let mut applied = Vec::new();
         while let Some(ev) = self.pending.peek() {
             if ev.time > t_end { break; }
+            if applied.len() >= Self::MAX_EVENTS_PER_UPDATE {
+                // A zero-delay loop re-schedules at the same instant forever;
+                // stop and report instead of spinning.
+                self.last_schedule_truncated = true;
+                break;
+            }
             let ev = self.pending.pop().unwrap();
             self.values.insert(ev.signal.clone(), ev.value);
             applied.push((ev.time, ev.signal.clone(), ev.value));
             // Re-propagate downstream at the event time.
-            self.propagate(&ev.signal, ev.time);
+            if self.propagate(&ev.signal, ev.time) {
+                self.last_schedule_truncated = true;
+            }
         }
         applied
     }
+    /// Checks the netlist before it is simulated.
+    ///
+    /// Three things used to be swallowed: a gate input that nothing drives read
+    /// as logic 0 (a typo produced a plausible, wrong circuit), two gates could
+    /// drive the same net (last write won), and a negative propagation delay was
+    /// never looked at. `primary_inputs` names the signals the caller drives
+    /// from outside, so a net must be either one of those or another gate's
+    /// output.
+    pub fn validate_with_inputs(&self, primary_inputs: &[&str]) -> Result<(), CircuitError> {
+        let mut driver: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for g in &self.gates {
+            if !g.delay_s.is_finite() || g.delay_s < 0.0 {
+                return Err(CircuitError::Invalid(format!(
+                    "gate '{}' has propagation delay {} s; it must be a finite, non-negative number",
+                    g.name, g.delay_s
+                )));
+            }
+            if let Some(prev) = driver.insert(g.output.as_str(), g.name.as_str()) {
+                return Err(CircuitError::Invalid(format!(
+                    "gates '{prev}' and '{}' both drive net '{}'; a net takes exactly one driver",
+                    g.name, g.output
+                )));
+            }
+        }
+        for g in &self.gates {
+            let arity_ok = match g.kind {
+                GateKind::Not | GateKind::Buffer => g.inputs.len() == 1,
+                _ => g.inputs.len() >= 2,
+            };
+            if !arity_ok {
+                return Err(CircuitError::Invalid(format!(
+                    "gate '{}' ({:?}) takes {} input(s); a NOT/BUFFER takes one and AND/OR/NAND/NOR/XOR take at least two",
+                    g.name,
+                    g.kind,
+                    g.inputs.len()
+                )));
+            }
+            for inp in &g.inputs {
+                let known = driver.contains_key(inp.as_str())
+                    || primary_inputs.iter().any(|p| *p == inp)
+                    || self.values.contains_key(inp.as_str());
+                if !known {
+                    return Err(CircuitError::Invalid(format!(
+                        "gate '{}' reads net '{}', which no gate drives and no input sets; check the name",
+                        g.name, inp
+                    )));
+                }
+            }
+        }
+
+        // A feedback loop with no delay anywhere inside it is an
+        // infinite-frequency oscillator. The event loop cannot resolve it, and
+        // the state it happens to land on is arbitrary and self-inconsistent
+        // (`a = !b` while `a` reads false and `b` reads true), so refuse the
+        // netlist instead of simulating it. A loop *with* delay is a real ring
+        // oscillator and passes.
+        let mut reads_net: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, g) in self.gates.iter().enumerate() {
+            for inp in &g.inputs {
+                reads_net.entry(inp.as_str()).or_default().push(i);
+            }
+        }
+        for (start, first) in self.gates.iter().enumerate() {
+            let mut stack: Vec<(usize, f64)> = reads_net
+                .get(first.output.as_str())
+                .map(|v| {
+                    v.iter()
+                        .map(|&i| (i, first.delay_s + self.gates[i].delay_s))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut seen: std::collections::HashSet<(usize, u64)> = std::collections::HashSet::new();
+            while let Some((gi, loop_delay)) = stack.pop() {
+                if gi == start {
+                    if loop_delay <= 0.0 {
+                        return Err(CircuitError::Invalid(format!(
+                            "net '{}' feeds back into gate '{}' with no delay anywhere in the loop; \
+                             a delay-free loop has no stable value, so give at least one gate in the loop a propagation delay",
+                            first.output, first.name
+                        )));
+                    }
+                    continue;
+                }
+                if !seen.insert((gi, loop_delay.to_bits())) {
+                    continue;
+                }
+                let g = &self.gates[gi];
+                if let Some(next) = reads_net.get(g.output.as_str()) {
+                    for &ni in next {
+                        stack.push((ni, loop_delay + self.gates[ni].delay_s));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `validate_with_inputs` against the nets already introduced by
+    /// `set_input`.
+    pub fn validate(&self) -> Result<(), CircuitError> {
+        self.validate_with_inputs(&[])
+    }
+
     /// Truth table over the listed primary inputs (in order), outputs evaluated
     /// after settling (delays ignored). Returns rows of (inputs, outputs).
-    pub fn truth_table(&self, inputs: &[&str], outputs: &[&str]) -> Vec<(Vec<bool>, Vec<bool>)> {
+    ///
+    /// Refuses instead of guessing: a netlist with a delay-free loop has no
+    /// settled state (an oscillator is not a truth table), and a misspelled
+    /// output name used to come back as a column of `false`.
+    pub fn truth_table(
+        &self,
+        inputs: &[&str],
+        outputs: &[&str],
+    ) -> Result<Vec<TruthRow>, CircuitError> {
+        self.validate_with_inputs(inputs)?;
+        if inputs.len() > 20 {
+            return Err(CircuitError::Invalid(format!(
+                "a truth table over {} inputs is 2^{} rows; 20 inputs is the limit",
+                inputs.len(),
+                inputs.len()
+            )));
+        }
+        let drivers: std::collections::HashSet<&str> =
+            self.gates.iter().map(|g| g.output.as_str()).collect();
+        for out in outputs {
+            if !drivers.contains(*out) && !inputs.contains(out) {
+                return Err(CircuitError::Invalid(format!(
+                    "truth table asks for net '{out}', which no gate drives and which is not one of the listed inputs"
+                )));
+            }
+        }
+
+        let max_passes = self.gates.len() * 4 + 32;
         let mut rows = Vec::new();
         let n = inputs.len();
         for combo in 0..(1usize << n) {
             let mut vals: std::collections::HashMap<String, bool> = self.values.clone();
             for (i, name) in inputs.iter().enumerate() {
-                let _ = i;
-                vals.insert(name.to_string(), (combo >> (n - 1 - i)) & 1 == 1);
+                vals.insert((*name).to_string(), (combo >> (n - 1 - i)) & 1 == 1);
             }
-            for _ in 0..100 {
+            let mut settled = false;
+            for _ in 0..max_passes {
                 let mut changed = false;
                 for g in &self.gates {
                     let get = |nm: &str| vals.get(nm).copied().unwrap_or(false);
                     let ins: Vec<bool> = g.inputs.iter().map(|x| get(x)).collect();
-                    let v = match g.kind {
-                        GateKind::Not => !ins.first().copied().unwrap_or(false),
-                        GateKind::Buffer => ins.first().copied().unwrap_or(false),
-                        GateKind::And => ins.iter().all(|&x| x),
-                        GateKind::Or => ins.iter().any(|&x| x),
-                        GateKind::Nand => !ins.iter().all(|&x| x),
-                        GateKind::Nor => !ins.iter().any(|&x| x),
-                        GateKind::Xor => ins.iter().fold(false, |a, &x| a ^ x),
-                    };
+                    let v = eval_gate_values(&g.kind, &ins);
                     if vals.get(&g.output).copied() != Some(v) {
                         vals.insert(g.output.clone(), v);
                         changed = true;
                     }
                 }
-                if !changed { break; }
+                if !changed {
+                    settled = true;
+                    break;
+                }
+            }
+            if !settled {
+                return Err(CircuitError::Invalid(format!(
+                    "the netlist did not settle after {max_passes} passes (row {combo} of {n} inputs); a delay-free loop has no truth table, so give the gates a delay and use set_input/update_to"
+                )));
             }
             rows.push((
                 inputs.iter().map(|x| vals.get(*x).copied().unwrap_or(false)).collect(),
                 outputs.iter().map(|x| vals.get(*x).copied().unwrap_or(false)).collect(),
             ));
         }
-        rows
+        Ok(rows)
     }
 }
 
@@ -928,6 +1190,46 @@ mod tests {
         c.add(Element::Resistor { a: 1, b: 2, ohms: 1000.0 });
         c.add(Element::Capacitor { a: 2, b: GND, farads: 1e-6 });
         c
+    }
+
+    #[test]
+    fn a_zero_or_negative_time_step_is_refused_by_name() {
+        let c = rc_circuit();
+        let mut state = TransientState::new();
+        // The companion models divide by dt, so a zero step used to produce an
+        // infinite companion current and a non-finite solution.
+        let err = c
+            .transient_step(&mut state, 0.0, Integration::BackwardEuler)
+            .expect_err("a zero step must be refused");
+        assert!(err.to_string().contains("dt_s"), "{err}");
+        let err = c
+            .transient_step(&mut state, -1.0e-9, Integration::BackwardEuler)
+            .expect_err("a negative step must be refused");
+        assert!(err.to_string().contains("dt_s"), "{err}");
+        // And the whole run refuses before looping: `duration / 0` used to
+        // saturate at usize::MAX and hang.
+        assert!(c.run_transient(1.0, 0.0, Integration::Trapezoidal).is_err());
+        assert!(c
+            .run_transient(f64::NAN, 1.0e-6, Integration::Trapezoidal)
+            .is_err());
+    }
+
+    #[test]
+    fn an_absurd_step_count_is_refused_with_the_numbers() {
+        let c = rc_circuit();
+        // One second of one-nanosecond steps is 1e9 steps: 50x the documented
+        // 2e7 limit. (1e-3 s at 1e-9 s would only be 1e6 and is legal.)
+        let err = c
+            .run_transient(1.0, 1.0e-9, Integration::BackwardEuler)
+            .expect_err("an absurd step count must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("1000000000"), "{msg}");
+        assert!(msg.contains("step limit"), "{msg}");
+        assert!(msg.contains(&Circuit::MAX_TRANSIENT_STEPS.to_string()), "{msg}");
+        // A sane run is unaffected.
+        assert!(c
+            .run_transient(1.0e-6, 1.0e-8, Integration::BackwardEuler)
+            .is_ok());
     }
 
     #[test]
@@ -1079,18 +1381,207 @@ mod tests {
     fn digital_inverter_truth_and_delay() {
         let mut d = DigitalCircuit::new(3.3, 0.0);
         d.add_gate(Gate { name: "inv".into(), kind: GateKind::Not, inputs: vec!["a".into()], output: "y".into(), delay_s: 10e-9 });
-        let tt = d.truth_table(&["a"], &["y"]);
+        let tt = d.truth_table(&["a"], &["y"]).expect("inverter truth table");
         assert_eq!(tt, vec![(vec![false], vec![true]), (vec![true], vec![false])]);
         d.set_input("a", false, 0.0);
         d.update_to(5e-9);
-        assert!(!d.get("y"), "output before delay");
+        assert!(!d.get("y").expect("y is a gate output"), "output before delay");
         d.update_to(15e-9);
-        assert!(d.get("y"), "output after delay");
+        assert!(d.get("y").expect("y is a gate output"), "output after delay");
         d.set_input("a", true, 20e-9);
         d.update_to(25e-9);
-        assert!(d.get("y"));
+        assert!(d.get("y").expect("y is a gate output"));
         d.update_to(35e-9);
-        assert!(!d.get("y"));
+        assert!(!d.get("y").expect("y is a gate output"));
+    }
+
+    #[test]
+    fn a_gate_reading_a_misspelled_net_is_refused_not_read_as_zero() {
+        let mut d = DigitalCircuit::new(3.3, 0.0);
+        d.add_gate(Gate {
+            name: "inv".into(),
+            kind: GateKind::Not,
+            inputs: vec!["ennable".into()],
+            output: "y".into(),
+            delay_s: 1e-9,
+        });
+        d.set_input("enable", true, 0.0);
+        let err = d.validate().expect_err("a misspelled net must be refused");
+        assert!(err.to_string().contains("ennable"), "{err}");
+        assert!(err.to_string().contains("check the name"), "{err}");
+        // A net produced by the gate itself is fine.
+        let mut ok = DigitalCircuit::new(3.3, 0.0);
+        ok.add_gate(Gate {
+            name: "inv".into(),
+            kind: GateKind::Not,
+            inputs: vec!["enable".into()],
+            output: "y".into(),
+            delay_s: 1e-9,
+        });
+        ok.set_input("enable", true, 0.0);
+        assert!(ok.validate().is_ok(), "{:?}", ok.validate().err());
+    }
+
+    #[test]
+    fn two_gates_driving_one_net_are_refused() {
+        let mut d = DigitalCircuit::new(3.3, 0.0);
+        for name in ["a", "b"] {
+            d.add_gate(Gate {
+                name: name.into(),
+                kind: GateKind::Buffer,
+                inputs: vec!["in".into()],
+                output: "out".into(),
+                delay_s: 1e-9,
+            });
+        }
+        d.set_input("in", false, 0.0);
+        let err = d.validate().expect_err("a shared driver must be refused");
+        assert!(err.to_string().contains("both drive net 'out'"), "{err}");
+
+        // A negative delay is refused too: it would schedule events in the past.
+        let mut neg = DigitalCircuit::new(3.3, 0.0);
+        neg.add_gate(Gate {
+            name: "bad".into(),
+            kind: GateKind::Buffer,
+            inputs: vec!["in".into()],
+            output: "out".into(),
+            delay_s: -1e-9,
+        });
+        neg.set_input("in", false, 0.0);
+        let err = neg.validate().expect_err("a negative delay must be refused");
+        assert!(err.to_string().contains("propagation delay"), "{err}");
+
+        // And a AND gate with one input is a typo, not a gate.
+        let mut one = DigitalCircuit::new(3.3, 0.0);
+        one.add_gate(Gate {
+            name: "and1".into(),
+            kind: GateKind::And,
+            inputs: vec!["in".into()],
+            output: "out".into(),
+            delay_s: 1e-9,
+        });
+        one.set_input("in", false, 0.0);
+        let err = one.validate().expect_err("a one-input AND must be refused");
+        assert!(err.to_string().contains("takes 1 input"), "{err}");
+    }
+
+    #[test]
+    fn a_delay_free_loop_has_no_truth_table_and_says_so() {
+        // y = !y: no fixed point, so no settled row exists.
+        let mut d = DigitalCircuit::new(3.3, 0.0);
+        d.add_gate(Gate {
+            name: "rev".into(),
+            kind: GateKind::Not,
+            inputs: vec!["a".into()],
+            output: "a".into(),
+            delay_s: 10e-9,
+        });
+        let err = d
+            .truth_table(&[], &["a"])
+            .expect_err("a self-inverting net has no truth table");
+        assert!(err.to_string().contains("did not settle"), "{err}");
+        assert!(err.to_string().contains("delay-free loop"), "{err}");
+
+        // A ring with no delay is refused outright: the event loop used to
+        // settle on a self-inconsistent state (a reads false, b reads true,
+        // while a = !b) and report it as if it were a solution.
+        let mut ring = DigitalCircuit::new(3.3, 0.0);
+        for (name, input, output) in [("i1", "b", "a"), ("i2", "a", "b")] {
+            ring.add_gate(Gate {
+                name: name.into(),
+                kind: GateKind::Not,
+                inputs: vec![input.into()],
+                output: output.into(),
+                delay_s: 0.0,
+            });
+        }
+        let err = ring
+            .validate()
+            .expect_err("a delay-free ring must be refused");
+        assert!(err.to_string().contains("no delay anywhere in the loop"), "{err}");
+
+        // The same ring with a real gate delay is a ring oscillator: legal, and
+        // the event path runs it without claiming to have settled.
+        let mut osc = DigitalCircuit::new(3.3, 0.0);
+        for (name, input, output) in [("i1", "b", "a"), ("i2", "a", "b")] {
+            osc.add_gate(Gate {
+                name: name.into(),
+                kind: GateKind::Not,
+                inputs: vec![input.into()],
+                output: output.into(),
+                delay_s: 5e-9,
+            });
+        }
+        assert!(osc.validate().is_ok(), "{:?}", osc.validate().err());
+        osc.set_input("a", false, 0.0);
+        let t0 = osc.get("b").expect("b is a gate output");
+        osc.update_to(4e-9);
+        assert_eq!(
+            osc.get("b").expect("b is a gate output"),
+            t0,
+            "nothing may change before one gate delay"
+        );
+        osc.update_to(6e-9);
+        assert_ne!(
+            osc.get("b").expect("b is a gate output"),
+            t0,
+            "after 5 ns the ring must have toggled"
+        );
+    }
+
+    #[test]
+    fn a_misspelled_net_read_is_refused_not_reported_low() {
+        // `get` used to return `false` for any name the netlist did not carry,
+        // so `get("outp")` read exactly like a net that is genuinely low.
+        let mut d = DigitalCircuit::new(3.3, 0.0);
+        d.add_gate(Gate {
+            name: "inv".into(),
+            kind: GateKind::Not,
+            inputs: vec!["a".into()],
+            output: "y".into(),
+            delay_s: 1e-9,
+        });
+        d.set_input("a", true, 0.0);
+        d.update_to(5e-9);
+
+        let err = d.get("yy").expect_err("a misspelled net must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("'yy'"), "{msg}");
+        assert!(msg.contains('a') && msg.contains('y'), "known nets must be named: {msg}");
+        assert!(d.voltage_of("yy").is_err(), "the pin read must refuse too");
+
+        // A real net that happens to be low is still `Ok(false)`, so the check
+        // is not simply always failing: an inverted false is a high.
+        d.set_input("a", false, 0.0);
+        d.update_to(15e-9);
+        assert!(d.get("y").expect("y exists"));
+        assert_eq!(d.voltage_of("y").expect("y exists"), 3.3);
+        // ... and the low case: drive the input high and the output follows low.
+        d.set_input("a", true, 20e-9);
+        d.update_to(25e-9);
+        assert!(!d.get("y").expect("y exists"));
+        assert_eq!(d.voltage_of("y").expect("y exists"), 0.0);
+    }
+
+    #[test]
+    fn a_truth_table_for_a_misspelled_output_is_refused() {
+        let mut d = DigitalCircuit::new(3.3, 0.0);
+        d.add_gate(Gate {
+            name: "inv".into(),
+            kind: GateKind::Not,
+            inputs: vec!["a".into()],
+            output: "y".into(),
+            delay_s: 1e-9,
+        });
+        let err = d
+            .truth_table(&["a"], &["yy"])
+            .expect_err("a misspelled output must be refused");
+        assert!(err.to_string().contains("'yy'"), "{err}");
+        // The real columns still work, and the input order is honoured.
+        let tt = d.truth_table(&["a"], &["a", "y"]).expect("valid table");
+        assert_eq!(tt.len(), 2);
+        assert_eq!(tt[0].1, vec![false, true]);
+        assert_eq!(tt[1].1, vec![true, false]);
     }
 
     #[test]
@@ -1110,7 +1601,7 @@ mod tests {
         for step in 0..4000 {
             let t = st.time();
             d.update_to(t);
-            let level = d.voltage_of("out");
+            let level = d.voltage_of("out").expect("out is the gate output");
             if let Element::VoltageSource { dc_v, .. } = &mut c.elements[0] { *dc_v = level; }
             let x = c.transient_step(&mut st, dt, Integration::Trapezoidal).unwrap();
             last_v = c.node_voltage(&x, 2);
