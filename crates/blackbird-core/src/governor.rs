@@ -6,6 +6,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// VRAM the reference card advertises in total (6 GB GDDR6 = 6,144 MiB).
+/// `nvidia-smi --query-gpu=memory.total` reports this, not the usable pool.
+pub const DEFAULT_TOTAL_VRAM_MB: u64 = 6_144;
 pub const DEFAULT_USABLE_VRAM_MB: u64 = 5_233;
 pub const DEFAULT_HARD_LIMIT_MB: u64 = 5_000;
 pub const DEFAULT_BUFFER_BINDING_CAP_BYTES: u64 = 128 * 1024 * 1024;
@@ -73,6 +76,45 @@ pub struct AllocationPlan {
 }
 
 impl VramBudget {
+    /// Budget for a discrete GPU from the card's **advertised total** VRAM.
+    ///
+    /// `nvidia-smi --query-gpu=memory.total` reports the card's total, not what
+    /// a compute allocation may take: the desktop compositor and the driver
+    /// hold the rest. The reference card advertises 6,144 MiB and is budgeted at
+    /// 5,233 MB usable with a 5,000 MB hard ceiling, so this applies the same
+    /// two reservations to whatever total it is given:
+    ///
+    /// ```text
+    /// usable = total * DEFAULT_USABLE_VRAM_MB / DEFAULT_TOTAL_VRAM_MB
+    /// hard   = usable * DEFAULT_HARD_LIMIT_MB  / DEFAULT_USABLE_VRAM_MB
+    /// ```
+    ///
+    /// Passing the total straight through would have handed this 6 GB card an
+    /// 5,870 MB ceiling -- 430 MB into memory the compositor is using -- while
+    /// the documented ceiling is 5,000 MB. A 24 GB card now gets ~19.5 GB
+    /// instead of inheriting a 6 GB card's ceiling.
+    ///
+    /// A caller that has *not* measured the card must not call this: use
+    /// [`VramBudget::default`] and label the number as assumed. See
+    /// `blackbird_gpu::VramSource`.
+    pub fn for_discrete_gpu(advertised_total_vram_mb: u64) -> Self {
+        if advertised_total_vram_mb == 0 {
+            return Self::default();
+        }
+        let usable = (advertised_total_vram_mb as u128 * DEFAULT_USABLE_VRAM_MB as u128
+            / DEFAULT_TOTAL_VRAM_MB as u128) as u64;
+        let usable = usable.max(1);
+        let hard = (usable as u128 * DEFAULT_HARD_LIMIT_MB as u128
+            / DEFAULT_USABLE_VRAM_MB as u128) as u64;
+        Self {
+            tier: HardwareTier::DiscreteGpu,
+            usable_vram_mb: usable,
+            hard_limit_mb: hard.max(1),
+            max_storage_binding_bytes: DEFAULT_BUFFER_BINDING_CAP_BYTES,
+            allocated_bytes: 0,
+        }
+    }
+
     /// Budget for an integrated GPU sharing system RAM (`min(25% RAM, 4096 MB)`,
     /// with a single-run cap of `min(12.5% RAM, 4096 MB)` so 16 GB machines cap at 2,048 MB).
     pub fn for_integrated_gpu(system_ram_mb: u64, max_storage_binding_bytes: u64) -> Self {
