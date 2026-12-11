@@ -4,6 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
+use crate::external_lbm::MAX_LATTICE_INLET_VELOCITY;
 use crate::{GpuError, block_on_ready, probe_gpu, request_compute_device, validate_lattice_budget};
 
 #[repr(C)]
@@ -75,6 +76,7 @@ pub enum CylinderBackend {
         bg_ba: wgpu::BindGroup,
         uni_buf: wgpu::Buffer,
         macro_buf: wgpu::Buffer,
+        mass_buf: wgpu::Buffer,
         readback_buf: wgpu::Buffer,
         adapter_name: String,
     },
@@ -118,13 +120,44 @@ impl CylinderLbmStepper {
         u_inlet: f64,
     ) -> Result<Self, GpuError> {
         if nx == 0 || ny == 0 || nz == 0 {
-            return Err(GpuError::DeviceRequest(
-                "zero-size cylinder grid: nx, ny and nz must all be > 0".to_string(),
-            ));
+            return Err(GpuError::BadInput {
+                field: "grid",
+                message: format!(
+                    "zero-size cylinder grid: nx={nx}, ny={ny}, nz={nz} must all be > 0"
+                ),
+            });
+        }
+        if !cyl_radius.is_finite() || cyl_radius <= 0.0 {
+            return Err(GpuError::BadInput {
+                field: "cyl_radius",
+                message: format!("cylinder radius must be positive and finite, got {cyl_radius}"),
+            });
+        }
+        if !u_inlet.is_finite() || u_inlet <= 0.0 || u_inlet > MAX_LATTICE_INLET_VELOCITY {
+            return Err(GpuError::BadInput {
+                field: "u_inlet",
+                message: format!(
+                    "inlet lattice velocity must be in (0, {MAX_LATTICE_INLET_VELOCITY}], got {u_inlet}"
+                ),
+            });
+        }
+        if !re.is_finite() || re <= 0.0 {
+            return Err(GpuError::BadInput {
+                field: "re",
+                message: format!("Reynolds number must be positive and finite, got {re}"),
+            });
         }
         let diam = 2.0 * cyl_radius + 1.0; // half-way bounce-back sits at r + 0.5
-        let nu = u_inlet * diam / re.max(1.0);
+        let nu = u_inlet * diam / re;
         let omega = 1.0 / (3.0 * nu + 0.5);
+        if omega > crate::external_lbm::FRAGILE_RELAXATION_RATE {
+            tracing::warn!(
+                omega,
+                re,
+                diam,
+                "cylinder lattice relaxation rate is near the BGK limit; the run relies on the Smagorinsky eddy viscosity, so refine the grid or lower Re for a quantitative drag"
+            );
+        }
         let flags = build_cylinder_flags(nx, ny, nz, cyl_cx, cyl_cy, cyl_radius);
         let n_cells = nx * ny * nz;
 
@@ -245,15 +278,22 @@ impl CylinderLbmStepper {
             usage: wgpu::BufferUsages::STORAGE,
         });
         let macro_size = (n_cells * 16) as u64;
+        let mass_size = (n_cells * 4) as u64;
         let macro_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cyl_macro"),
             size: macro_size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let mass_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cyl_mass"),
+            size: mass_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cyl_readback"),
-            size: macro_size,
+            size: macro_size + mass_size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -333,6 +373,16 @@ impl CylinderLbmStepper {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let bg_ab = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -344,6 +394,7 @@ impl CylinderLbmStepper {
                 wgpu::BindGroupEntry { binding: 2, resource: buf_b.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: flag_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: macro_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: mass_buf.as_entire_binding() },
             ],
         });
         let bg_ba = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -355,6 +406,7 @@ impl CylinderLbmStepper {
                 wgpu::BindGroupEntry { binding: 2, resource: buf_a.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: flag_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: macro_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: mass_buf.as_entire_binding() },
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -379,6 +431,7 @@ impl CylinderLbmStepper {
             bg_ba,
             uni_buf,
             macro_buf,
+            mass_buf,
             readback_buf,
             adapter_name: report.name,
         })
@@ -422,6 +475,7 @@ impl CylinderLbmStepper {
                 bg_ab,
                 bg_ba,
                 macro_buf,
+                mass_buf,
                 readback_buf,
                 ..
             } => {
@@ -434,14 +488,18 @@ impl CylinderLbmStepper {
                     pass.dispatch_workgroups(wg, 1, 1);
                     self.step_index += 1;
                 }
-                enc.copy_buffer_to_buffer(macro_buf, 0, readback_buf, 0, (n_cells * 16) as u64);
+                let macro_bytes = (n_cells * 16) as u64;
+                enc.copy_buffer_to_buffer(macro_buf, 0, readback_buf, 0, macro_bytes);
+                enc.copy_buffer_to_buffer(mass_buf, 0, readback_buf, macro_bytes, (n_cells * 4) as u64);
                 queue.submit(Some(enc.finish()));
 
                 let slice = readback_buf.slice(..);
                 slice.map_async(wgpu::MapMode::Read, |_| {});
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 let data = slice.get_mapped_range().expect("mapped range");
-                let vec4s: &[[f32; 4]] = bytemuck::cast_slice(&data);
+                let (macro_bytes_slice, rho_bytes_slice) = data.split_at(n_cells * 16);
+                let vec4s: &[[f32; 4]] = bytemuck::cast_slice(macro_bytes_slice);
+                let rhos: &[f32] = bytemuck::cast_slice(rho_bytes_slice);
 
                 let mut ux = Vec::with_capacity(nx * ny);
                 let mut uy = Vec::with_capacity(nx * ny);
@@ -455,13 +513,21 @@ impl CylinderLbmStepper {
                     fx_sum += v[2] as f64;
                     fy_sum += v[3] as f64;
                 }
+                // Mass diagnostic: sum of density over non-solid cells, the
+                // same quantity the CPU backend reports.
+                let total_mass: f64 = rhos
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.flags[*i] != 1)
+                    .map(|(_, &r)| r as f64)
+                    .sum();
                 drop(data);
                 readback_buf.unmap();
 
                 CylinderStepData {
                     cd: fx_sum / q_dyn.max(1e-12),
                     cl: fy_sum / q_dyn.max(1e-12),
-                    total_mass: n_cells as f64,
+                    total_mass,
                     ux,
                     uy,
                 }
