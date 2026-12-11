@@ -297,7 +297,7 @@ mod tests {
         let wing = aircraft_to_vlm_config(&assembly, 5.0, 0.0).unwrap();
         let prop = aircraft_to_propeller_config(&assembly, 25.0, 1.225).unwrap();
         assert!((prop.y_center_m - (-2.5)).abs() < 1e-12);
-        let res = solve_propwash_vlm(&prop, &wing);
+        let res = solve_propwash_vlm(&prop, &wing).expect("trainer propwash");
         assert!(res.bemt.thrust_n > 0.0, "thrust {}", res.bemt.thrust_n);
         assert!(res.propwash_cl > res.clean_cl);
     }
