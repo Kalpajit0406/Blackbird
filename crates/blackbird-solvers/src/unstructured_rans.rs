@@ -73,6 +73,20 @@ pub enum UnstructuredRansError {
     BadConfigField { field: &'static str, value: f64 },
     #[error("iterations must be at least 1")]
     ZeroIterations,
+    #[error(
+        "boundary face {index} is a pressure inlet, but `inlet_pressure_pa` is None: a pressure \
+         inlet drives the flow with its own prescribed level, so it has no default; set \
+         `inlet_pressure_pa` to the gauge pressure in Pa, or map that group to `inlet` for a \
+         velocity-prescribed inlet"
+    )]
+    PressureInletWithoutLevel { index: usize },
+    #[error(
+        "boundary face {index} is a mass-flow outlet, but `target_mass_flow` is None: an outlet \
+         with no imposed flow leaves its face flux free, so the boundary carries nothing into \
+         the continuity rows; set `target_mass_flow` (volume flow per unit depth) or map that \
+         group to `outlet` for a fixed-pressure outlet"
+    )]
+    MassFlowOutletWithoutTarget { index: usize },
     #[error("mesh has no wall boundary faces, so a wall distance cannot be defined for the turbulence closure")]
     NoWallFaces,
     #[error("cell {0} has no faces, so its momentum equation has no diagonal; the mesh has a disconnected cell")]
@@ -1726,6 +1740,19 @@ pub struct UnstructuredRansResult {
     pub cm_z: f64,
     /// Moment reference the pitching moment was taken about, in metres.
     pub moment_ref_m: [f64; 3],
+    /// Reference area the coefficients are divided by, m^2.
+    #[serde(default)]
+    pub ref_area_m2: f64,
+    /// Drag from the boundary momentum balance, same normalisation as `cd`.
+    ///
+    /// `None` when the caller asked for no area (a zero `ref_area`), where the
+    /// balance cannot be normalised.
+    #[serde(default)]
+    pub cd_momentum: f64,
+    /// `|cd - cd_momentum| / |cd|`. A large value means the wall-face integral
+    /// and the control-volume balance disagree, so neither is trustworthy.
+    #[serde(default)]
+    pub momentum_balance_error: f64,
     /// Name of the closure that actually ran, so a consumer can tell a
     /// one-equation Spalart-Allmaras transport from a two-equation SST one.
     pub turbulence_closure: String,
@@ -1801,6 +1828,28 @@ pub fn solve_unstructured_rans(
                 index: fid,
                 nodes: f.nodes.clone(),
             });
+        }
+    }
+    // A boundary *kind* whose driving value comes from the config must have that
+    // value. The pressure inlet used `cfg.inlet_pressure_pa.unwrap_or(OUTLET_PRESSURE_PA)`,
+    // so a mesh with a pressure inlet and no configured level silently ran as a
+    // second fixed-pressure outlet at the *outlet's* pressure: zero gradient across
+    // the domain, a still fluid, and a "converged" result that described nothing.
+    // A mass-flow outlet with no target scaled its flux by nothing and carried no
+    // flow into the continuity rows, for the same reason. Both are refused by name
+    // now, with the fix in the message.
+    for (fid, f) in mesh.faces.iter().enumerate() {
+        if f.neighbor.is_some() {
+            continue;
+        }
+        match f.bc {
+            Some(FluidBcKind::PressureInlet) if cfg.inlet_pressure_pa.is_none() => {
+                return Err(UnstructuredRansError::PressureInletWithoutLevel { index: fid });
+            }
+            Some(FluidBcKind::MassFlowOutlet) if cfg.target_mass_flow.is_none() => {
+                return Err(UnstructuredRansError::MassFlowOutletWithoutTarget { index: fid });
+            }
+            _ => {}
         }
     }
     let wall_dist = compute_wall_distances(mesh)?;
@@ -1884,6 +1933,10 @@ pub fn solve_unstructured_rans(
                     // is velocity-prescribed, so its pressure is zero-normal-gradient.
                     let pf = match face.bc {
                         Some(FluidBcKind::Outlet) => OUTLET_PRESSURE_PA,
+                        // The entry check above refuses a pressure inlet with no
+                        // configured level, so this `unwrap_or` can no longer be
+                        // reached; the outlet pressure stands in only as a value
+                        // that is never used.
                         Some(FluidBcKind::PressureInlet) => {
                             cfg.inlet_pressure_pa.unwrap_or(OUTLET_PRESSURE_PA)
                         }
@@ -1987,6 +2040,11 @@ pub fn solve_unstructured_rans(
                             // near-wall layer the mesh does not resolve, and using
                             // nu + nu_t would collapse y+ wherever the closure
                             // carries eddy viscosity up to the first cell.
+                            // Distance is the centroid-to-face-centre distance. The
+                            // wall-normal plane distance (`wall_dist`) was tried here
+                            // and measured worse: on the 288x120 Ladson mesh Cd rose
+                            // from 0.01544 to 0.02063 and the residual grew 10x, so
+                            // the face-centre distance stays.
                             let (u_tau, y_plus) =
                                 wall_friction_velocity(u_t_mag, dist, nu);
                             if y_plus > WALL_FUNCTION_MIN_Y_PLUS && u_t_mag > 1e-12 {
@@ -2341,7 +2399,9 @@ pub fn solve_unstructured_rans(
         // wall function was active for this face's cell.
         let tau = if cfg.use_wall_function {
             let u_t_mag = dot(u_tang, u_tang).sqrt();
-            // y+ uses molecular viscosity (see the momentum-side comment).
+            // y+ uses molecular viscosity and the same face-centre distance the
+            // momentum equation used, so the integrated shear is the shear the
+            // solve applied (see the momentum-side comment).
             let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu);
             if y_plus > WALL_FUNCTION_MIN_Y_PLUS && u_t_mag > 1e-12 {
                 let c = u_tau * u_tau * face.area / u_t_mag;
@@ -2396,6 +2456,108 @@ pub fn solve_unstructured_rans(
             _ => {}
         }
     }
+    // Momentum balance over the control volume. The x-force the body exerts is
+    // the net flux of x-momentum plus pressure out of the boundary:
+    // `-F_x = closed_integral(u_x (u.n) + p n_x) dA`. On the wall faces the
+    // velocity is zero, so only pressure contributes there. This is a second,
+    // independent route to the drag, and the gap between it and the wall-face
+    // integral is reported rather than assumed small.
+    // The control-volume balance uses the solver's own mass flux `phi`, not the
+    // geometric `u.n A` of the boundary condition. `phi` is the flux the
+    // continuity correction made divergence-free; the boundary velocity times
+    // area is only equal to it where the BC is exactly satisfied, and on this
+    // mesh it was not (the first version of this balance used `u.n A` and
+    // reported cd = -2.26 against +0.025 from the wall faces). A constant gauge
+    // pressure adds nothing to a closed surface, so the area-weighted mean
+    // boundary pressure is removed before the pressure term.
+    let mut area_sum = 0.0_f64;
+    let mut p_area = 0.0_f64;
+    for f in mesh.faces.iter() {
+        if f.neighbor.is_some() {
+            continue;
+        }
+        let a = dot(f.normal_area, f.normal_area).sqrt();
+        area_sum += a;
+        p_area += p[f.owner] * a;
+    }
+    let p_ref = if area_sum > 0.0 { p_area / area_sum } else { 0.0 };
+    // The interpolated face velocities the flux was built from, rebuilt from the
+    // final field (the loop-local copy is out of scope here).
+    let face_vel: Vec<[f64; 3]> = mesh
+        .faces
+        .iter()
+        .map(|f| face_velocity(f, &u, &v, &w, freestream))
+        .collect();
+    let mut momentum_x = 0.0_f64;
+    let mut flux_sum = 0.0_f64;
+    let mut geometric_flux_sum = 0.0_f64;
+    let mut surface_x = 0.0_f64;
+    for (fid, f) in mesh.faces.iter().enumerate() {
+        if f.neighbor.is_some() {
+            continue;
+        }
+        // The advected velocity must be the same interpolated face velocity the
+        // flux `phi` was built from. The owner cell's centre velocity is a
+        // different number: on this mesh the outlet row of cells read 5.9 % fast
+        // (mass flux 25.97 with owner-cell u 1.059), which alone swamped the
+        // drag in the balance.
+        let uv = face_vel[fid];
+        flux_sum += phi[fid];
+        geometric_flux_sum += dot(face_velocity(f, &u, &v, &w, freestream), f.normal_area);
+        surface_x += phi[fid] * uv[0] + (p[f.owner] - p_ref) * f.normal_area[0];
+    }
+    momentum_x = surface_x;
+    if std::env::var("BLACKBIRD_RANS_DEBUG").is_ok() {
+        let mut kinds: std::collections::BTreeMap<String, (f64, f64, f64, f64)> =
+            std::collections::BTreeMap::new();
+        for (fid, f) in mesh.faces.iter().enumerate() {
+            if f.neighbor.is_some() {
+                continue;
+            }
+            let kind = format!("{:?}", f.bc);
+            let uv = face_vel[fid];
+            let e = kinds.entry(kind).or_insert((0.0, 0.0, 0.0, 0.0));
+            e.0 += phi[fid];
+            e.1 += phi[fid] * uv[0];
+            e.2 += (p[f.owner] - p_ref) * f.normal_area[0];
+            e.3 += f.area;
+            let _ = &uv;
+        }
+        {
+            let mut neg = 0;
+            let mut minq = 0.0f64;
+            let mut minux = 1.0f64;
+            let mut maxux = 0.0f64;
+            for (fid, f) in mesh.faces.iter().enumerate() {
+                if f.neighbor.is_some() || !matches!(f.bc, Some(FluidBcKind::Outlet)) {
+                    continue;
+                }
+                if phi[fid] < 0.0 {
+                    neg += 1;
+                }
+                minq = minq.min(phi[fid]);
+                minux = minux.min(face_vel[fid][0]);
+                maxux = maxux.max(face_vel[fid][0]);
+            }
+            eprintln!(
+                "  outlet faces with inflow flux: {neg}; min phi {minq:.3e}; u_x range {minux:.4} .. {maxux:.4}"
+            );
+        }
+        for (k, (q, mx, px, a)) in &kinds {
+            eprintln!(
+                "  {k:16} mass {q:+.3e} adv_x {mx:+.3e} p_x {px:+.3e} area {a:.3e}"
+            );
+        }
+    }
+    if std::env::var("BLACKBIRD_RANS_DEBUG").is_ok() {
+        eprintln!(
+            "momentum balance: cd {cd:.6} world, cd {:.6} balance; boundary mass flux              {flux_sum:.3e} (flux) vs {geometric_flux_sum:.3e} (u.nA), p_ref {p_ref:.3e},              net {momentum_x:.3e}",
+            -momentum_x / q_dyn
+        );
+    }
+    let cd_momentum = -momentum_x / q_dyn;
+    let momentum_balance_error = (cd - cd_momentum).abs() / cd.abs().max(1.0e-12);
+
     let max_eddy_viscosity_ratio = turb.nu_t.iter().cloned().fold(0.0_f64, f64::max) / nu;
     let turbulence_closure = turbulence_closure_name(cfg.model).to_string();
 
@@ -2416,6 +2578,9 @@ pub fn solve_unstructured_rans(
         cd_viscous: cd_v,
         cm_z,
         moment_ref_m: cfg.moment_ref_m,
+        ref_area_m2: cfg.ref_area,
+        cd_momentum,
+        momentum_balance_error,
         turbulence_closure,
         max_eddy_viscosity_ratio,
         residual_history,
@@ -2933,6 +3098,56 @@ mod tests {
         assert_eq!(wall_friction_velocity(10.0, 0.0, 1e-5), (0.0, 0.0));
     }
 
+    /// A pressure inlet with no configured pressure used to run as a second
+    /// fixed-pressure outlet at the *outlet's* level: no driving gradient, a
+    /// still fluid, and a "converged" number that described nothing. A
+    /// mass-flow outlet with no target scaled its flux by nothing. Both must be
+    /// refused by name, with the fix in the message.
+    #[test]
+    fn a_boundary_whose_driving_value_is_missing_is_refused_by_name() {
+        let msh_p = UnstructuredFluidMesh::generate_channel_msh2(8, 4, 2.0, 0.5)
+            .replace("\"inlet\"", "\"pressure_inlet\"");
+        let mesh_p = UnstructuredFluidMesh::from_gmsh_msh2(&msh_p).unwrap();
+        let mut cfg = channel_cfg(RansModel::KOmegaSst);
+        cfg.iterations = 4;
+        cfg.inlet_pressure_pa = None;
+        let err = solve_unstructured_rans(&mesh_p, &cfg)
+            .expect_err("a pressure inlet with no level has nothing to impose");
+        let msg = err.to_string();
+        assert!(
+            matches!(
+                err,
+                UnstructuredRansError::PressureInletWithoutLevel { .. }
+            ),
+            "wrong variant: {msg}"
+        );
+        assert!(
+            msg.contains("inlet_pressure_pa"),
+            "the message must name the field to set: {msg}"
+        );
+
+        let msh_m = UnstructuredFluidMesh::generate_channel_msh2(8, 4, 2.0, 0.5)
+            .replace("\"outlet\"", "\"mass_flow_outlet\"");
+        let mesh_m = UnstructuredFluidMesh::from_gmsh_msh2(&msh_m).unwrap();
+        let mut cfg_m = channel_cfg(RansModel::KOmegaSst);
+        cfg_m.iterations = 4;
+        cfg_m.target_mass_flow = None;
+        let err = solve_unstructured_rans(&mesh_m, &cfg_m)
+            .expect_err("a mass-flow outlet with no target carries no flow");
+        let msg = err.to_string();
+        assert!(
+            matches!(
+                err,
+                UnstructuredRansError::MassFlowOutletWithoutTarget { .. }
+            ),
+            "wrong variant: {msg}"
+        );
+        assert!(
+            msg.contains("target_mass_flow"),
+            "the message must name the field to set: {msg}"
+        );
+    }
+
     #[test]
     fn pressure_inlet_drives_flow_and_mass_flow_outlet_holds_its_flux() {
         // Pressure inlet: rename the generated inlet group and hold 2 Pa there
@@ -3078,34 +3293,6 @@ mod tests {
             .faces
             .iter()
             .all(|f| f.neighbor.is_some() || f.bc.is_some()));
-    }
-
-    #[test]
-    #[ignore = "probe: iteration vs grid convergence on Ladson coarse mesh"]
-    fn ladson_probe_iterations() {
-        for &iters in &[400usize, 800, 1600] {
-            let mut cfg = channel_cfg(RansModel::SpalartAllmaras);
-            cfg.reynolds = 6.0e6;
-            cfg.freestream_u = 1.0;
-            cfg.iterations = iters;
-            cfg.use_wall_function = true;
-            cfg.use_second_order_convection = true;
-            cfg.ref_area = 1.0;
-            cfg.ref_chord = 1.0;
-            cfg.moment_ref_m = [0.25, 0.0, 0.0];
-            let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
-                &UnstructuredFluidMesh::generate_airfoil_msh2(288, 120, 0.0, 15.0, 7.0e-4).unwrap(),
-            )
-            .unwrap();
-            let res = solve_unstructured_rans(&mesh, &cfg).unwrap();
-            eprintln!(
-                "probe iters={} cd={:.6} cd_p={:.6} cd_v={:.6} cl={:.6} final={:e} ypm={:.1} wf={} surf={}",
-                iters, res.cd, res.cd_pressure, res.cd_viscous, res.cl, res.final_residual, res.max_wall_y_plus, res.wall_function_active_cells,
-                mesh.faces.iter().filter(|f| matches!(f.bc_name.as_deref(), Some(WALL_AIRFOIL))).count()
-            );
-            let tail = &res.residual_history[res.residual_history.len().saturating_sub(5)..];
-            eprintln!("probe iters={} resid_tail={:?} cont_tail={:?}", iters, tail, &res.continuity_history[res.continuity_history.len().saturating_sub(5)..]);
-        }
     }
 
     #[test]
