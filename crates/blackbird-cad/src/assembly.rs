@@ -36,6 +36,12 @@ pub struct AircraftComponentReport {
     /// frame but carry no declared placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_m: Option<[f64; 3]>,
+    /// How the written body was tessellated, when it differs from the counts
+    /// the assembly declared. The declared counts drive the solve
+    /// (`span_stations` is the VLM's `n_span`), so a coarse solve must not also
+    /// mean a faceted body; this records what was actually lofted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_note: Option<String>,
 }
 
 /// Report for the actuator-disk mesh of a propeller engine.
@@ -113,6 +119,81 @@ fn write_mesh_and_validation(mesh: &ValidatedMesh, mesh_path: &Path) -> Result<(
         source,
     })?;
     Ok(())
+}
+
+// ------------------------------------------------------------------
+// Display tessellation of an assembled body.
+//
+// The counts in an assembly (`span_stations`, `chord_points`,
+// `axial_stations`, `radial_points`) are the numbers the mesh builder is
+// given, and `span_stations` is also the VLM `n_span` (`solvers/aircraft.rs`).
+// A coarse VLM panel count is a legitimate choice, and the shipped trainer
+// uses 9 — which produced a 10 m wing of 824 triangles, 1.4 m per span
+// segment, and a 24-sided tube for a 1.7 m fuselage. That is what a faceted
+// solid looks like under a specular highlight.
+//
+// The assembly therefore lofts its bodies at a density taken from their
+// physical size, never below what the assembly declared, and reports the
+// counts it used. The solve is untouched: it reads the assembly numbers, not
+// these. `cad build wing` still lofts exactly the count it is given.
+// ------------------------------------------------------------------
+
+/// Spanwise segment length the assembled bodies aim for, in metres.
+pub const ASSEMBLY_SPAN_SEGMENT_M: f64 = 0.08;
+/// Axial segment length for a revolved body, in metres.
+pub const ASSEMBLY_AXIAL_SEGMENT_M: f64 = 0.10;
+/// Section points around an airfoil ring of an assembled wing.
+pub const ASSEMBLY_CHORD_POINTS: usize = 64;
+/// Points around a revolved ring (fuselage, nacelle).
+pub const ASSEMBLY_RADIAL_POINTS: usize = 48;
+/// Caps, so an absurd assembly cannot ask for unbounded work here.
+pub const ASSEMBLY_MAX_STATIONS: usize = 400;
+pub const ASSEMBLY_MAX_RADIAL: usize = 256;
+
+fn stations_for(length_m: f64, segment_m: f64, floor: usize) -> usize {
+    let n = (length_m / segment_m).ceil();
+    let n = if n.is_finite() && n > 0.0 { n as usize } else { floor };
+    n.clamp(floor, ASSEMBLY_MAX_STATIONS)
+}
+
+/// Wing build numbers with the display density applied, plus the note text.
+fn display_wing_params(p: &WingParams) -> (WingParams, String) {
+    let span_stations = stations_for(p.span_m, ASSEMBLY_SPAN_SEGMENT_M, p.span_stations);
+    let chord_points = p.chord_points.max(ASSEMBLY_CHORD_POINTS);
+    let mut out = p.clone();
+    out.span_stations = span_stations;
+    out.chord_points = chord_points;
+    let note = format!(
+        "lofted at {span_stations} span stations and {chord_points} section points          (one station per {ASSEMBLY_SPAN_SEGMENT_M} m of span); the assembly declares          {} / {}. The declared span count is the VLM n_span, so it sets the solve, not          the body",
+        p.span_stations, p.chord_points
+    );
+    (out, note)
+}
+
+fn display_fuselage_params(p: &FuselageParams) -> (FuselageParams, String) {
+    let axial_stations = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
+    let radial_points = p.radial_points.max(ASSEMBLY_RADIAL_POINTS).min(ASSEMBLY_MAX_RADIAL);
+    let mut out = p.clone();
+    out.axial_stations = axial_stations;
+    out.radial_points = radial_points;
+    let note = format!(
+        "lofted at {axial_stations} axial stations and {radial_points} ring points          (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares          {} / {}",
+        p.axial_stations, p.radial_points
+    );
+    (out, note)
+}
+
+fn display_nacelle_params(p: &NacelleParams) -> (NacelleParams, String) {
+    let axial_stations = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
+    let radial_points = p.radial_points.max(ASSEMBLY_RADIAL_POINTS).min(ASSEMBLY_MAX_RADIAL);
+    let mut out = p.clone();
+    out.axial_stations = axial_stations;
+    out.radial_points = radial_points;
+    let note = format!(
+        "lofted at {axial_stations} axial stations per skin and {radial_points} ring points          (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares          {} / {}",
+        p.axial_stations, p.radial_points
+    );
+    (out, note)
 }
 
 /// Build the flat actuator-disk mesh for a propeller engine.
@@ -254,6 +335,9 @@ pub fn build_aircraft(
         // Only an engine declares a placement; every other part is written in
         // its own local frame, as before.
         let mut declared_position: Option<[f64; 3]> = None;
+        // Every component kind assigns this, so it is declared without an
+        // initial value: `None` here was dead and the compiler said so.
+        let mesh_note: Option<String>;
 
         match component.kind.as_str() {
             "wing" => {
@@ -264,9 +348,11 @@ pub fn build_aircraft(
                             component.name, e
                         ))
                     })?;
-                built = build_wing(&params).map_err(|e| {
+                let (mesh_params, note) = display_wing_params(&params);
+                built = build_wing(&mesh_params).map_err(|e| {
                     CadError::InvalidBody(format!("component '{}': {}", component.name, e))
                 })?;
+                mesh_note = Some(note);
                 representation = "body".to_string();
             }
             "fuselage" => {
@@ -277,9 +363,11 @@ pub fn build_aircraft(
                             component.name, e
                         ))
                     })?;
-                built = build_fuselage(&params).map_err(|e| {
+                let (mesh_params, note) = display_fuselage_params(&params);
+                built = build_fuselage(&mesh_params).map_err(|e| {
                     CadError::InvalidBody(format!("component '{}': {}", component.name, e))
                 })?;
+                mesh_note = Some(note);
                 representation = "body".to_string();
             }
             "nacelle" => {
@@ -290,9 +378,11 @@ pub fn build_aircraft(
                             component.name, e
                         ))
                     })?;
-                built = build_nacelle(&params).map_err(|e| {
+                let (mesh_params, note) = display_nacelle_params(&params);
+                built = build_nacelle(&mesh_params).map_err(|e| {
                     CadError::InvalidBody(format!("component '{}': {}", component.name, e))
                 })?;
+                mesh_note = Some(note);
                 representation = "body".to_string();
             }
             "engine" => {
@@ -315,9 +405,11 @@ pub fn build_aircraft(
                     )));
                 }
                 declared_position = Some(position);
-                built = build_nacelle(&housing).map_err(|e| {
+                let (housing_mesh_params, note) = display_nacelle_params(&housing);
+                built = build_nacelle(&housing_mesh_params).map_err(|e| {
                     CadError::InvalidBody(format!("component '{}': {}", component.name, e))
                 })?;
+                mesh_note = Some(note);
                 match engine_kind.as_str() {
                     "propeller" => {
                         let propeller = propeller.ok_or_else(|| {
@@ -395,6 +487,7 @@ pub fn build_aircraft(
             representation,
             actuator_disk,
             position_m: declared_position,
+            mesh_note,
         });
     }
 
