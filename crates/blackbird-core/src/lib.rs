@@ -8,13 +8,16 @@ pub mod aircraft;
 pub mod airfoil;
 pub mod atmosphere;
 pub mod governor;
+pub mod ground;
 pub mod named_selection;
 pub mod preflight;
 pub mod preferences;
 pub mod project;
 pub mod reference_data;
 pub mod scene;
+pub mod suspension;
 pub mod verify_groups;
+pub mod wind;
 
 pub use aircraft::{
     AircraftAssembly, AircraftComponent, AircraftError, ComponentKind, ComponentParams,
@@ -45,3 +48,12 @@ pub use scene::{
     SceneError, SolverChoice, UnsteadyParams, WingConfig,
 };
 pub use verify_groups::VerifyGroup;
+pub use wind::{ShearLaw, Spectrum, WindConfig, WindField};
+pub use suspension::{
+    half_car_step, quarter_car_step, HalfCarParams, HalfCarState, HalfCarTyres, OleoGear,
+    OleoState, QuarterCarParams, QuarterCarState, SuspensionError, STANDARD_GRAVITY_M_S2,
+};
+pub use ground::{
+    bekker_pressure, evaluate_contact, janosi_traction, sinkage_for_load, ContactResult,
+    GroundMaterial, Terrain,
+};
