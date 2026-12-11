@@ -430,13 +430,27 @@ impl McpServer {
                 use blackbird_solvers::unstructured_rans::{
                     UnstructuredFluidMesh, UnstructuredRansConfig, solve_unstructured_rans,
                 };
-                let msh_str = match args.get("msh_path").and_then(|s| s.as_str()) {
-                    Some(rel) => {
-                        let p = resolve_project_script_path(&self.project_root, rel)?;
-                        std::fs::read_to_string(&p).map_err(|e| format!("failed to read '{}': {e}", p.display()))?
-                    }
-                    None => UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5),
-                };
+                // With no `msh_path` this runs the built-in 16x8 channel. The
+                // sibling `cfd.lbm_external` labels its demo cube in the result,
+                // and this one did not: an agent got a channel answer with
+                // nothing saying the geometry was not its own. The label is
+                // returned beside the numbers now.
+                let (msh_str, input_source) =
+                    match args.get("msh_path").and_then(|s| s.as_str()) {
+                        Some(rel) => {
+                            let p = resolve_project_script_path(&self.project_root, rel)?;
+                            (
+                                std::fs::read_to_string(&p).map_err(|e| {
+                                    format!("failed to read '{}': {e}", p.display())
+                                })?,
+                                format!("mesh:{rel}"),
+                            )
+                        }
+                        None => (
+                            UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5),
+                            "built-in 16x8 channel (no msh_path given)".to_string(),
+                        ),
+                    };
                 let re = num_arg(&args, "re", 1e5)?;
                 let iters = count_arg(&args, "iters", 25)? as usize;
                 let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh_str).map_err(|e| e.to_string())?;
@@ -453,11 +467,23 @@ impl McpServer {
                         inlet_pressure_pa: None,
                         target_mass_flow: None,
                         use_wall_function: false,
-            use_second_order_convection: false,
+                        use_second_order_convection: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;
-                text_content(&res)
+                // The label belongs in the payload, not on the `content`
+                // wrapper: an agent reads the payload, and `text_content` wraps
+                // whatever it is given, so inserting after the wrap would put the
+                // field beside `content` where the tool's own readers never look.
+                let mut payload = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+                payload["input_source"] = json!(input_source);
+                payload["gate_note"] = json!(
+                    "unstructured RANS: the S1 mesh-import path runs on a real .msh; \
+                     the S2 force/moment and S3 h-refinement gates are NOT met, so these \
+                     coefficients are measured on this mesh and are not validated against \
+                     reference data"
+                );
+                text_content(&payload)
             }
             "cfd.lbm_external" => {
                 use blackbird_gpu::external_lbm::{
@@ -815,6 +841,49 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that omits `msh_path` gets a channel answer. The sibling LBM
+    /// tool labelled its demo cube; this one returned numbers with nothing saying
+    /// the geometry was not the caller's. `input_source` must therefore be in the
+    /// payload, and it must name the file when one was given.
+    #[test]
+    fn cfd_rans_labels_which_geometry_it_solved() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-rans-src-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+
+        let req = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cfd.rans_unstructured","arguments":{"re":1000.0,"iters":3}}}"#;
+        let resp = srv.handle_jsonrpc_line(req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        let src = out["input_source"].as_str().unwrap_or("");
+        assert!(
+            src.contains("built-in") && src.contains("no msh_path"),
+            "a demo mesh must say so in the payload, got {src:?}"
+        );
+        // The numbers are still the real solve's numbers, not a stub.
+        assert!(out["cell_count"].as_u64().unwrap_or(0) > 0);
+
+        // With a real mesh file the label names it.
+        let msh = blackbird_solvers::unstructured_rans::UnstructuredFluidMesh::generate_channel_msh2(
+            8, 4, 2.0, 0.5,
+        );
+        std::fs::write(dir.join("chan.msh"), msh).unwrap();
+        let req = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"cfd.rans_unstructured","arguments":{"msh_path":"chan.msh","re":1000.0,"iters":3}}}"#;
+        let resp = srv.handle_jsonrpc_line(req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            out["input_source"].as_str().unwrap_or(""),
+            "mesh:chan.msh",
+            "a solved file must be named"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn mcp_server_submits_and_polls_run_to_completion() {
