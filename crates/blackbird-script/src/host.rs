@@ -187,6 +187,16 @@ impl ScriptHostState {
         Ok(hash)
     }
 
+    /// The same preflight the CLI's `scene validate` runs.
+    ///
+    /// This used to answer `"valid": true` for every scene it was handed: it
+    /// hashed the scene and evaluated the atmosphere, never calling
+    /// `blackbird_core::preflight`, so a script could load a scene with no
+    /// airfoil or `reynolds_number: 0.0`, be told it was valid, and submit a
+    /// run that `blackbird scene validate` refuses. The report here is the
+    /// preflight report itself, so a script that wants to gate on it reads
+    /// `.valid` or `.preflight.blockers` and gets the same blockers, codes and
+    /// messages the CLI prints.
     pub fn validate_active_scene(&self) -> Result<serde_json::Value, String> {
         self.check_deadline()?;
         let scene = self
@@ -195,10 +205,12 @@ impl ScriptHostState {
             .ok_or_else(|| "no active scene loaded".to_string())?;
         let hash = scene.canonical_hash().map_err(|e| e.to_string())?;
         let atmo = scene.atmosphere.evaluate().map_err(|e| e.to_string())?;
+        let report = blackbird_core::preflight(scene);
         Ok(serde_json::json!({
-            "valid": true,
+            "valid": report.ok,
             "scene_hash": hash,
             "density_kg_m3": atmo.density_kg_m3,
+            "preflight": report,
         }))
     }
 
