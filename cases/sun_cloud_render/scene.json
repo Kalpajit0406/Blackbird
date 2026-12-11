@@ -10,6 +10,7 @@
     "kind": "vlm"
   },
   "aircraft": {
+    "name": "render_wing",
     "components": [
       {
         "kind": "wing",
