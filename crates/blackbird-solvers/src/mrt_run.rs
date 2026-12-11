@@ -113,27 +113,11 @@ pub fn run_mrt_channel(
     let minv = invert_19(m);
     // Equilibrium moments: rho, momenta, and the energy/stress values at
     // rest-frame velocity u, from the standard quadratic form.
-    // rates per moment
-    let mut rates = [1.0_f64; 19];
-    rates[0] = 0.0;
-    rates[1] = 0.0;
-    rates[2] = 0.0;
-    rates[3] = 0.0;
-    rates[4] = s_bulk;
-    rates[5] = s_bulk * 0.0 + s_nu; // e moment follows shear here
-    rates[6] = s_nu;
-    rates[7] = s_nu;
-    for r in rates.iter_mut().take(11).skip(8) {
-        *r = s_nu;
-    }
-    rates[11] = 1.0;
-    for r in rates.iter_mut().take(15).skip(12) {
-        *r = 1.0;
-    }
-    rates[15] = 1.0;
-    rates[16] = 1.0;
-    rates[17] = 1.0;
-    rates[18] = 1.0;
+    // One authority for the relaxation table. The runner used to carry its own
+    // inline copy, which disagreed with `mrt_rates` on the third-order ghosts
+    // (1.0 here, `s_nu` there), so the gate that checks the recovered viscosity
+    // was checking a table this loop never used.
+    let rates = crate::d2q9_mrt::mrt_rates(s_nu, s_bulk);
 
     let n = nx * ny * nz;
     let mut f = vec![0.0_f64; 19 * n];
@@ -145,12 +129,19 @@ pub fn run_mrt_channel(
 
     for _step in 0..steps {
         // Collide in moment space, per fluid cell.
-        f_next.par_chunks_mut(n).enumerate().for_each(|(q, out_q)| {
-            for cell in 0..n {
-                out_q[cell] = f[q * n + cell];
-            }
-        });
+        //
+        // There is no pre-copy of `f` into `f_next` here: the gather below reads
+        // `f` and the scatter at the end of the step writes every `f_next` entry,
+        // so a pre-copy was 19n writes per step that were all overwritten one
+        // statement later. Removing it is bit-identical and a full array copy
+        // cheaper.
         // Do a full read-modify-write pass with rayon over cells.
+        //
+        // `flat_map` over `[f64; 19]` rather than over a `Vec` per cell: the old
+        // body allocated a 19-element `Vec` for every cell of every step, which
+        // dominated the step cost on a channel large enough to be interesting.
+        // An array is `IntoIterator` by value, so the values land in the same
+        // order with no allocation.
         let fout: Vec<f64> = (0..n)
             .into_par_iter()
             .flat_map(|cell| {
@@ -158,7 +149,8 @@ pub fn run_mrt_channel(
                 let y = (cell / nx) % ny;
                 let z = cell / (nx * ny);
                 if y == 0 || y == ny - 1 {
-                    return (0..19).map(|q| W[q]).collect::<Vec<_>>();
+                    // A wall cell holds its rest state, which is `W` itself.
+                    return W;
                 }
                 // Gather f after streaming from neighbours (pull).
                 let mut fq = [0.0_f64; 19];
@@ -229,7 +221,7 @@ pub fn run_mrt_channel(
                     }
                     out[q] = s;
                 }
-                out.to_vec()
+                out
             })
             .collect();
         // Scatter back.
@@ -306,6 +298,59 @@ mod tests {
     use super::*;
     use crate::d2q9_mrt::{mrt_viscosity, poiseuille_profile, poiseuille_umax};
 
+    /// The rate table the solver runs is the rate table the gate checks.
+    ///
+    /// `run_mrt_channel` used to hold its own inline copy of the 19 rates, and it
+    /// disagreed with `mrt_rates` on the third-order ghosts: `1.0` in the runner,
+    /// `s_nu` in the function the viscosity gate calls. The gate then passed
+    /// against a table nothing solved with. This pins the runner to the authority
+    /// and re-states the two properties that make the table an MRT table rather
+    /// than a slower BGK: the shear band carries `s_nu` and the ghosts do not.
+    #[test]
+    fn the_runner_uses_the_one_rate_table_and_it_is_an_mrt_table() {
+        use crate::d2q9_mrt::{moment, mrt_rates, mrt_viscosity};
+
+        let (s_nu, s_bulk) = (1.4_f64, 1.1_f64);
+        let rates = mrt_rates(s_nu, s_bulk);
+
+        // Conserved moments 0..=3 relax at zero, or the density and momentum
+        // would decay and the solve would not conserve mass.
+        for i in moment::CONSERVED.0..=moment::CONSERVED.1 {
+            assert_eq!(rates[i], 0.0, "moment {i} must be conserved");
+        }
+        assert_eq!(rates[moment::ENERGY], s_bulk);
+        // The second-order stresses are the shear viscosity: all of them, or the
+        // recovered `nu` is not `mrt_viscosity(s_nu)`.
+        for i in moment::SHEAR.0..=moment::SHEAR.1 {
+            assert_eq!(rates[i], s_nu, "shear moment {i} must relax at s_nu");
+        }
+        // Ghosts are fully relaxed, which is the whole point of the MRT basis.
+        for i in moment::GHOST.0..=moment::GHOST.1 {
+            assert_eq!(rates[i], 1.0, "ghost moment {i} must be fully relaxed");
+        }
+
+        // A run at this shear rate must recover this viscosity: take the centre
+        // velocity of a settled channel and invert Poiseuille.
+        let (nx, ny, nz) = (8usize, 13usize, 2usize);
+        let fx = 1.0e-5_f64;
+        let h = crate::d2q9_mrt::poiseuille_channel_height(ny);
+        let prof = run_mrt_channel(nx, ny, nz, s_nu, s_bulk, fx, 6000).expect("stable run");
+        let u_centre = prof[ny / 2];
+        assert!(u_centre.is_finite() && u_centre > 0.0);
+        // u_max = fx h^2 / (8 nu)  =>  nu = fx h^2 / (8 u_max)
+        let nu_measured = fx * h * h / (8.0 * u_centre);
+        let nu_table = mrt_viscosity(s_nu);
+        let rel = (nu_measured - nu_table).abs() / nu_table;
+        println!(
+            "MRT: nu from the settled profile {nu_measured:.6e}, from s_nu {nu_table:.6e} (rel {:.2}%)",
+            rel * 100.0
+        );
+        assert!(
+            rel < 0.10,
+            "the profile's viscosity must be the table's: {nu_measured:.4e} vs {nu_table:.4e}"
+        );
+    }
+
     #[test]
     #[allow(clippy::needless_range_loop)]
     fn moment_matrix_roundtrip_is_identity() {
@@ -324,27 +369,37 @@ mod tests {
         }
     }
 
+    /// The MRT channel must reproduce the same parabola, with the reference
+    /// evaluated at the half-way bounce-back wall.
+    ///
+    /// This gate is also the reason the reference width matters: the old
+    /// `h = ny - 1` made the reference 10.8 % tall at `ny = 21`, and the 15 %
+    /// tolerance absorbed it. Both pieces are fixed now, and the tolerance is a
+    /// stated accuracy target rather than a fit to the error.
     #[test]
     fn mrt_channel_matches_parabola() {
-        let (nx, ny, nz) = (16usize, 21usize, 4usize);
+        let (nx, nz) = (16usize, 4usize);
         let s_nu = 1.2_f64;
         let nu = mrt_viscosity(s_nu);
         let fx = 1.0e-5_f64;
-        let h = (ny - 1) as f64;
-        let umax = poiseuille_umax(fx, h, nu);
-        let prof = run_mrt_channel(nx, ny, nz, s_nu, 1.0, fx, 4000).expect("stable run");
-        let exact = poiseuille_profile(ny, umax);
-        let mut err = 0.0;
-        let mut norm = 0.0;
-        for y in 1..ny - 1 {
-            err += (prof[y] - exact[y]).powi(2);
-            norm += exact[y].powi(2);
+        for ny in [13usize, 21, 33] {
+            let h = crate::d2q9_mrt::poiseuille_channel_height(ny);
+            let umax = poiseuille_umax(fx, h, nu);
+            let prof = run_mrt_channel(nx, ny, nz, s_nu, 1.0, fx, 8000).expect("stable run");
+            let exact = poiseuille_profile(ny, umax);
+            let mut err = 0.0;
+            let mut norm = 0.0;
+            for y in 1..ny - 1 {
+                err += (prof[y] - exact[y]).powi(2);
+                norm += exact[y].powi(2);
+            }
+            let rel = (err / norm.max(1e-30)).sqrt();
+            println!("MRT ny={ny}: rel L2 {:.3}% (umax {umax:.4e})", rel * 100.0);
+            assert!(
+                rel < 0.08,
+                "MRT ny={ny} rel L2 {rel} (umax {umax:.4e}, got {:.4e})",
+                prof[ny / 2]
+            );
         }
-        let rel = (err / norm.max(1e-30)).sqrt();
-        assert!(
-            rel < 0.15,
-            "MRT profile rel L2 {rel} (umax {umax}, got {})",
-            prof[ny / 2]
-        );
     }
 }
