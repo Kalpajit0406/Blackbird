@@ -48,11 +48,11 @@ where
             "NACA 0012 at 4 deg, Re=1e6",
         ),
         (
-            r#"{"schema_version":"0.1.0","case_name":"demo_vlm","seed":0,"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0},"solver":{"kind":"vlm","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":24,"n_chord":4}}}"#,
+            r#"{"schema_version":"0.1.0","case_name":"demo_vlm","seed":0,"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0},"solver":{"kind":"vlm","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":32,"n_chord":6}}}"#,
             "3D horseshoe VLM wing (AR=6, alpha=5 deg)",
         ),
         (
-            r#"{"schema_version":"0.1.0","case_name":"demo_propwash","seed":0,"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"propwash","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":12,"n_chord":2},"propeller":{"radius_m":0.45,"hub_radius_m":0.08,"num_blades":2,"rpm":4500.0,"pitch_deg_at_75pct":22.0,"chord_m":0.06,"freestream_m_s":25.0,"rho_kg_m3":1.225,"y_center_m":0.0}}}"#,
+            r#"{"schema_version":"0.1.0","case_name":"demo_propwash","seed":0,"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"solver":{"kind":"propwash","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":16,"n_chord":3},"propeller":{"radius_m":0.45,"hub_radius_m":0.08,"num_blades":2,"rpm":4500.0,"pitch_deg_at_75pct":22.0,"chord_m":0.06,"freestream_m_s":25.0,"rho_kg_m3":1.225,"y_center_m":0.0}}}"#,
             "BEMT actuator disk + VLM propwash",
         ),
         (
@@ -60,12 +60,12 @@ where
             "Unsteady Leishman-Beddoes dynamic stall (k=0.10)",
         ),
         (
-            r#"{"schema_version":"0.1.0","case_name":"demo_rans","seed":0,"operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"solver":{"kind":"rans","rans":{"model":"k_omega_sst","reynolds":1000000.0,"freestream_u":1.0,"iterations":80,"nx":24,"ny":16,"nz":4}}}"#,
-            "Cell-centred k-omega SST RANS (24x16x4 demo mesh)",
+            r#"{"schema_version":"0.1.0","case_name":"demo_rans","seed":0,"operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"rans","rans":{"model":"k_omega_sst","reynolds":1000.0,"freestream_u":1.0,"iterations":800,"nx":32,"ny":16,"nz":2}}}"#,
+            "Cell-centred k-omega SST RANS backward-facing step (32x16x2, Re=1000)",
         ),
         (
-            r#"{"schema_version":"0.1.0","case_name":"demo_lbm_cpu","seed":0,"operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"lbm_poiseuille_cpu","lbm":{"nx":8,"ny":21,"nz":4,"steps":400,"omega":1.0,"body_fx":0.00001}}}"#,
-            "D3Q19 CPU Poiseuille channel (8x21x4, 400 steps)",
+            r#"{"schema_version":"0.1.0","case_name":"demo_lbm_cpu","seed":0,"operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"lbm_poiseuille_cpu","lbm":{"nx":8,"ny":21,"nz":4,"steps":800,"omega":1.0,"body_fx":0.00001}}}"#,
+            "D3Q19 CPU Poiseuille channel (8x21x4, 800 steps)",
         ),
     ];
 
@@ -79,17 +79,38 @@ where
         let h = out.receipt.headline_coefficients;
         // The gate string and the rule are one source of truth:
         // the string names exactly the band the booleans check.
+        // The demo is a smoke run of every solver, not a validation gate (that
+        // is `verify`). The RANS entry still has to reach a steady state and
+        // land in a physical drag band, but a looser residual is accepted than
+        // in `verify` because the demo mesh is deliberately cheap.
         let (passed, gate) = match out.receipt.solver.as_str() {
             "panel_2d" => (
                 h.cl > 0.35 && h.cl < 0.55 && h.cd > 0.0,
-                "Cl in 0.35..0.55, Cd > 0",
+                "Cl in 0.35..0.55, Cd > 0".to_string(),
             ),
-            "vlm" => (h.cl > 0.2 && h.cd > 0.0, "Cl > 0.2, Cd > 0"),
-            "propwash" => (h.cl > 0.2, "Cl > 0.2"),
-            "unsteady" => (h.cl > 1.2, "Cl > 1.2"),
-            "rans" => (h.cd >= 0.01 && h.cd <= 1.5, "Cd in 0.01..=1.5"),
-            "lbm_poiseuille_cpu" => (h.cl > 0.0, "Cl > 0"),
-            _ => (false, ""),
+            "vlm" => (h.cl > 0.2 && h.cd > 0.0, "Cl > 0.2, Cd > 0".to_string()),
+            "propwash" => (h.cl > 0.2, "Cl > 0.2".to_string()),
+            "unsteady" => (h.cl > 1.2, "Cl > 1.2".to_string()),
+            "rans" => (
+                (1.5..=6.0).contains(&h.cd) && out.residual.is_finite() && out.residual < 1e-1,
+                format!(
+                    "Cd in 1.5..=6.0 and residual < 1e-1 (got cd={:.3}, residual={:.2e})",
+                    h.cd, out.residual
+                ),
+            ),
+            // A Poiseuille channel has no lift, so the smoke check reads the
+            // measured peak lattice speed out of the results instead of the
+            // (correctly zero) headline Cl.
+            "lbm_poiseuille_cpu" => {
+                let u_max = out.results["lbm_poiseuille_cpu"]["u_max"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+                (
+                    u_max > 0.0,
+                    format!("peak lattice speed u_max > 0 (got {u_max:.4e}; no lift exists in a channel)"),
+                )
+            }
+            _ => (false, String::new()),
         };
         solvers.push(DemoSolverOutcome {
             solver: out.receipt.solver,
