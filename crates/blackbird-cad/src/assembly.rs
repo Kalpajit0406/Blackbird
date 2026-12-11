@@ -150,48 +150,113 @@ pub const ASSEMBLY_RADIAL_POINTS: usize = 48;
 pub const ASSEMBLY_MAX_STATIONS: usize = 400;
 pub const ASSEMBLY_MAX_RADIAL: usize = 256;
 
-fn stations_for(length_m: f64, segment_m: f64, floor: usize) -> usize {
+/// Station count for a body of `length_m` at `segment_m` per station.
+///
+/// Returns the count **and whether it had to be capped**, because the cap is
+/// silent otherwise: the note text used to say "one station per 0.08 m of span"
+/// for every body, so a 100 m wing that asked for 1,250 stations and got the
+/// `ASSEMBLY_MAX_STATIONS` 400 was described as four times denser than it is.
+/// The realised spacing is `length_m / count`; the caller reports that.
+fn stations_for(length_m: f64, segment_m: f64, floor: usize) -> (usize, bool) {
     let n = (length_m / segment_m).ceil();
     let n = if n.is_finite() && n > 0.0 { n as usize } else { floor };
-    n.clamp(floor, ASSEMBLY_MAX_STATIONS)
+    let capped = n > ASSEMBLY_MAX_STATIONS;
+    (n.clamp(floor, ASSEMBLY_MAX_STATIONS), capped)
+}
+
+/// `one station per 0.080 m` as realised, plus a clause naming the cap when it
+/// acted. The declared spacing is a *target*; this is the number the mesh has.
+fn station_density(length_m: f64, count: usize, segment_m: f64, capped: bool) -> String {
+    let realised = if count > 0 {
+        length_m / count as f64
+    } else {
+        segment_m
+    };
+    if capped {
+        format!(
+            "one station per {realised:.3} m (capped at {ASSEMBLY_MAX_STATIONS} stations, \
+             not the {segment_m} m target)"
+        )
+    } else {
+        format!("one station per {realised:.3} m")
+    }
+}
+
+/// `at N ring points`, naming whichever end of the clamp acted.
+///
+/// `clamp(min, max)` moves a request in both directions, and both were silent:
+/// a declared 8 ring points became 48, and a declared 4096 became 256, each
+/// reported as if the declared number had been used.
+fn radial_note(declared: usize, used: usize) -> String {
+    match used.cmp(&declared) {
+        std::cmp::Ordering::Greater => format!(
+            "at {used} ring points (raised from the declared {declared}; the minimum is {ASSEMBLY_RADIAL_POINTS})"
+        ),
+        std::cmp::Ordering::Less => format!(
+            "at {used} ring points (capped from the declared {declared}; the maximum is {ASSEMBLY_MAX_RADIAL})"
+        ),
+        std::cmp::Ordering::Equal => format!("at {used} ring points"),
+    }
+}
+
+/// `at N section points` / `at N ring points`, with a clause when the declared
+/// count was raised to the assembly minimum. A declared 16 chord points used to
+/// be reported as if it had been used.
+fn point_count_note(kind: &str, declared: usize, used: usize, minimum: usize) -> String {
+    if used > declared {
+        format!("at {used} {kind} (raised from the declared {declared}; the minimum is {minimum})")
+    } else {
+        format!("at {used} {kind}")
+    }
 }
 
 /// Wing build numbers with the display density applied, plus the note text.
 fn display_wing_params(p: &WingParams) -> (WingParams, String) {
-    let span_stations = stations_for(p.span_m, ASSEMBLY_SPAN_SEGMENT_M, p.span_stations);
+    let (span_stations, capped) = stations_for(p.span_m, ASSEMBLY_SPAN_SEGMENT_M, p.span_stations);
     let chord_points = p.chord_points.max(ASSEMBLY_CHORD_POINTS);
     let mut out = p.clone();
     out.span_stations = span_stations;
     out.chord_points = chord_points;
     let note = format!(
-        "lofted at {span_stations} span stations and {chord_points} section points (one station per {ASSEMBLY_SPAN_SEGMENT_M} m of span); the assembly declares {} / {}. The declared span count is the VLM n_span, so it sets the solve, not the body",
-        p.span_stations, p.chord_points
+        "lofted at {span_stations} span stations {} and {} ({}); the assembly declares {} / {}. \
+         The declared span count is the VLM n_span, so it sets the solve, not the body",
+        station_density(p.span_m, span_stations, ASSEMBLY_SPAN_SEGMENT_M, capped),
+        point_count_note("section points", p.chord_points, chord_points, ASSEMBLY_CHORD_POINTS),
+        if capped { "span cap reached" } else { "within the span cap of 400 stations" },
+        p.span_stations,
+        p.chord_points
     );
     (out, note)
 }
 
 fn display_fuselage_params(p: &FuselageParams) -> (FuselageParams, String) {
-    let axial_stations = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
+    let (axial_stations, capped) = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
     let radial_points = p.radial_points.clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
     let mut out = p.clone();
     out.axial_stations = axial_stations;
     out.radial_points = radial_points;
     let note = format!(
-        "lofted at {axial_stations} axial stations and {radial_points} ring points (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares {} / {}",
-        p.axial_stations, p.radial_points
+        "lofted at {axial_stations} axial stations {} and {}; the assembly declares {} / {}",
+        station_density(p.length_m, axial_stations, ASSEMBLY_AXIAL_SEGMENT_M, capped),
+        radial_note(p.radial_points, radial_points),
+        p.axial_stations,
+        p.radial_points
     );
     (out, note)
 }
 
 fn display_nacelle_params(p: &NacelleParams) -> (NacelleParams, String) {
-    let axial_stations = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
+    let (axial_stations, capped) = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
     let radial_points = p.radial_points.clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
     let mut out = p.clone();
     out.axial_stations = axial_stations;
     out.radial_points = radial_points;
     let note = format!(
-        "lofted at {axial_stations} axial stations per skin and {radial_points} ring points (one station per {ASSEMBLY_AXIAL_SEGMENT_M} m of length); the assembly declares {} / {}",
-        p.axial_stations, p.radial_points
+        "lofted at {axial_stations} axial stations per skin {} and {}; the assembly declares {} / {}",
+        station_density(p.length_m, axial_stations, ASSEMBLY_AXIAL_SEGMENT_M, capped),
+        radial_note(p.radial_points, radial_points),
+        p.axial_stations,
+        p.radial_points
     );
     (out, note)
 }
@@ -817,6 +882,91 @@ mod tests {
         let err = build_aircraft(&assembly, &dir).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("rocket"), "error was: {}", message);
+    }
+
+    /// The mesh note must describe the mesh that was built.
+    ///
+    /// It used to claim "one station per 0.08 m of span" for every wing, so a
+    /// body the `ASSEMBLY_MAX_STATIONS` cap cut short was described as denser
+    /// than it is, and a declared chord count below the minimum was reported as
+    /// if it had been used. A density that is not the one asked for has to say
+    /// so, or the report is the wrong description of its own output.
+    #[test]
+    fn the_mesh_note_reports_the_density_that_was_actually_built() {
+        // A 10 m wing: 125 stations at the 0.08 m target, under the 400 cap.
+        let (out, note) = display_wing_params(&WingParams {
+            span_m: 10.0,
+            root_chord_m: 1.5,
+            tip_chord_m: 1.0,
+            thickness_ratio: 0.12,
+            span_stations: 9,
+            chord_points: 24,
+        });
+        let expected = 10.0 / ASSEMBLY_SPAN_SEGMENT_M;
+        let expected = expected.ceil();
+        assert_eq!(out.span_stations, expected as usize, "{note}");
+        // 10 / 125 = 0.080 m exactly, and the note must state 0.080.
+        assert!(note.contains("one station per 0.080 m"), "{note}");
+        assert!(!note.contains("capped"), "the cap did not act: {note}");
+        // 24 declared chord points are below the minimum of 64 and must be
+        // reported as raised, not silently used.
+        assert_eq!(out.chord_points, ASSEMBLY_CHORD_POINTS);
+        assert!(note.contains("raised from the declared 24"), "{note}");
+
+        // A 100 m wing wants 1,250 stations and gets the cap. The note must say
+        // so and give the spacing the mesh really has.
+        let (out, note) = display_wing_params(&WingParams {
+            span_m: 100.0,
+            root_chord_m: 4.0,
+            tip_chord_m: 2.0,
+            thickness_ratio: 0.12,
+            span_stations: 9,
+            chord_points: 64,
+        });
+        assert_eq!(out.span_stations, ASSEMBLY_MAX_STATIONS, "{note}");
+        assert!(note.contains("capped at 400 stations"), "{note}");
+        // 100 / 400 = 0.25 m, not 0.08 m.
+        assert!(note.contains("one station per 0.250 m"), "{note}");
+        // And a chord count already at the minimum is not called raised.
+        assert_eq!(out.chord_points, 64);
+        assert!(!note.contains("raised from the declared"), "{note}");
+    }
+
+    /// The ring count is clamped in both directions, and both used to be silent.
+    #[test]
+    fn a_ring_count_outside_the_band_says_which_end_clamped_it() {
+        let low = FuselageParams {
+            length_m: 2.0,
+            max_radius_m: 0.6,
+            axial_stations: 6,
+            radial_points: 8,
+        };
+        let (out, note) = display_fuselage_params(&low);
+        assert_eq!(out.radial_points, ASSEMBLY_RADIAL_POINTS);
+        assert!(note.contains("raised from the declared 8"), "{note}");
+
+        let high = FuselageParams {
+            radial_points: 4_096,
+            ..low
+        };
+        let (out, note) = display_fuselage_params(&high);
+        assert_eq!(out.radial_points, ASSEMBLY_MAX_RADIAL);
+        assert!(note.contains("capped from the declared 4096"), "{note}");
+
+        // A count inside the band is reported plainly, with no clause.
+        let inside = FuselageParams {
+            radial_points: 96,
+            ..high
+        };
+        let (out, note) = display_fuselage_params(&inside);
+        assert_eq!(out.radial_points, 96);
+        assert_eq!(
+            radial_note(96, out.radial_points),
+            "at 96 ring points",
+            "a count inside the band needs no clause"
+        );
+        assert!(note.contains("at 96 ring points"), "{note}");
+        assert!(!note.contains("raised") && !note.contains("capped"), "{note}");
     }
 
     #[test]
