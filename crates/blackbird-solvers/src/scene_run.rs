@@ -12,7 +12,7 @@ use std::path::Path;
 
 use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, SolverChoice, sha256_hex};
 use blackbird_core::{
-    Airfoil, CaseScene, LbmParams, RansModelChoice, RunReceipt,
+    Airfoil, CaseScene, LbmParams, RansModelChoice, RunReceipt, WindField,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,6 +39,19 @@ pub enum SceneRunError {
     SceneHash(String),
     #[error("atmosphere failed: {0}")]
     Atmosphere(String),
+    #[error("terrain failed: {0}")]
+    Terrain(String),
+    #[error(
+        "the scene names {hill_amplitude_m} m hills with a {hill_wavelength_m} m wavelength but \
+         does not say how high the wing flies, so the orographic upwash cannot be computed: an \
+         orographic upwash decays as exp(-2*pi*z/L) with height z and the surface slope is the \
+         z = 0 limit, not the airspeed a flying wing sees. Set the wing's ground_height_m (the \
+         height the lattice already places its mirror at), or wind.flight_height_m"
+    )]
+    TerrainNeedsFlightHeight {
+        hill_amplitude_m: f64,
+        hill_wavelength_m: f64,
+    },
     #[error("preflight blocker {code}: {message}")]
     Preflight { code: String, message: String },
     #[error("reading UIUC .dat file '{path}': {source}")]
@@ -51,6 +64,12 @@ pub enum SceneRunError {
     Panel(String),
     #[error("vlm solve failed: {0}")]
     Vlm(String),
+    #[error(
+        "the scene states a wind but the solver could not apply it: {0}. \
+         Refusing rather than returning the still-air coefficients under a \
+         weather block; fix the wind fields this message names"
+    )]
+    Wind(String),
     #[error(
         "propwash solves an unswept, flat lattice and cannot consume the wing's \
          sweep_deg {sweep_deg} / dihedral_deg {dihedral_deg}: remove them from \
@@ -92,22 +111,60 @@ pub struct SceneRunOutput {
 /// Orographic upwash from a scene's terrain, one incidence increment per span
 /// station, in radians.
 ///
-/// `None` covers both "the case names no terrain" and "the terrain is flat", so
-/// a flat ground takes the no-terrain solve and lands on the same bits. For a
-/// hill field the slope `dh/dx` is taken with a central difference over one
-/// terrain cell at the wing's quarter chord, and the station incidence is
-/// `atan(dh/dx)`: ground that rises ahead of the wing pushes air up, which adds
-/// incidence. No amplitude is invented, and the slope comes from the terrain the
-/// case carries.
+/// `Ok(None)` covers both "the case names no terrain" and "the terrain is flat",
+/// so a flat ground takes the no-terrain solve and lands on the same bits.
+///
+/// The model is the linearised potential-flow solution over a sinusoidal ridge:
+/// ground that rises ahead of the wing pushes air up, and the induced vertical
+/// velocity decays with height as `exp(-2*pi*z/L)`. So the station incidence is
+/// `atan((dh/dx) * exp(-2*pi*z/L))`, with `dh/dx` a central difference over one
+/// terrain cell at the wing's quarter chord and `L` the hill wavelength. The
+/// *velocity* attenuates with height, which is why the decay sits inside the
+/// `atan` rather than multiplying the finished angle.
+///
+/// It used to be `atan(dh/dx)` alone - the `z = 0` (contact) limit of that same
+/// solution - and then fly the wing there. On a 43 degree hillside that asked
+/// the lattice for 45.8 degrees of upwash at `alpha = 5` and the run answered
+/// `cl 3.60` as if it described a wing. The height is a stated number, never a
+/// default: a hill case that does not say how high it flies is refused, because
+/// the surface slope is not the airspeed a wing at altitude sees.
+///
+/// `z` is measured from the terrain's mean plane, which is what the linear
+/// solution is linearised about, so the height stated is a height above mean
+/// ground and not the clearance over the crest directly below a station. At
+/// `A << L` the two differ by a small fraction of the amplitude; at steep hills
+/// it is one reason this stays a first-order model and not a terrain solver.
 fn terrain_station_incidence(
     scene: &CaseScene,
     cfg: &VlmWingConfig,
-) -> Option<Vec<f64>> {
-    let spec = scene.terrain.as_ref()?;
-    let terrain = spec.to_terrain().ok()?;
-    if terrain.nx < 2 || terrain.extent_m <= 0.0 || !terrain.extent_m.is_finite() {
-        return None;
+) -> Result<Option<TerrainUpwash>, SceneRunError> {
+    let Some(spec) = scene.terrain.as_ref() else {
+        return Ok(None);
+    };
+    // `TerrainSpec::to_terrain` is the one authority for what a terrain may be.
+    // Preflight blocks a bad spec first; a direct dispatch still refuses rather
+    // than quietly solving flat ground.
+    let terrain = spec
+        .to_terrain()
+        .map_err(|e| SceneRunError::Terrain(format!("{e}")))?;
+    if terrain.nx < 2 || !terrain.extent_m.is_finite() || terrain.extent_m <= 0.0 {
+        return Ok(None);
     }
+    if spec.hill_amplitude_m == 0.0 {
+        return Ok(None);
+    }
+    let wavelength_m = spec.hill_wavelength_m;
+    if !wavelength_m.is_finite() || wavelength_m <= 0.0 {
+        return Ok(None);
+    }
+    let Some(flight_height_m) = scene.flight_height_agl_m() else {
+        return Err(SceneRunError::TerrainNeedsFlightHeight {
+            hill_amplitude_m: spec.hill_amplitude_m,
+            hill_wavelength_m: wavelength_m,
+        });
+    };
+    let slope_decay =
+        blackbird_core::orographic_slope_decay(flight_height_m, wavelength_m);
     let cell = terrain.extent_m / (terrain.nx - 1) as f64;
     let mean_chord = 0.5 * (cfg.root_chord_m + cfg.tip_chord_m);
     // The lattice puts each station's leading edge at x = 0 and the moment
@@ -125,9 +182,213 @@ fn terrain_station_incidence(
         if slope.abs() > 0.0 {
             any = true;
         }
-        inc.push(slope.atan());
+        // One authority for the decay: `core::ground` also gives preflight its
+        // prediction and the view the number it prints.
+        inc.push(blackbird_core::orographic_incidence_rad(
+            slope,
+            flight_height_m,
+            wavelength_m,
+        ));
     }
-    any.then_some(inc)
+    Ok(any.then_some(TerrainUpwash {
+        station_incidence_rad: inc,
+        flight_height_m,
+        slope_decay,
+    }))
+}
+
+/// The orographic upwash the lattice is asked to fly through.
+pub struct TerrainUpwash {
+    /// Incidence increment per span station, rad.
+    pub station_incidence_rad: Vec<f64>,
+    /// Height above ground the model flies at [m].
+    pub flight_height_m: f64,
+    /// `exp(-2*pi*z/L)`: the fraction of the surface slope still present aloft.
+    pub slope_decay: f64,
+}
+
+/// The relative airspeed a scene's Reynolds number implies, or `None` when the
+/// scene does not state enough to work it out.
+///
+/// `V = Re * nu / c`, with `nu` from the scene's own atmosphere and `c` the mean
+/// chord of the wing in the case. This is the same relation the assembly path
+/// uses to derive a propwash freestream, and it is the speed the wind is
+/// measured against - a 5 m/s gust is a 9 degree incidence change at 30 m/s and
+/// a 45 degree one at 5 m/s, so the number has to be real.
+pub fn scene_reference_speed_m_s(scene: &CaseScene, mean_chord_m: f64) -> Option<f64> {
+    let re = scene.operating_point.reynolds_number;
+    // The viscosity comes from the scene's own atmosphere, not a sea-level
+    // constant: at 3,000 m `nu` is 15% higher, so the same Reynolds number is a
+    // 15% higher airspeed and a 5 m/s gust is 15% less incidence.
+    let nu = scene.atmosphere.evaluate().ok()?.kinematic_viscosity_m2_s;
+    if !re.is_finite() || re <= 0.0 || !nu.is_finite() || nu <= 0.0 {
+        return None;
+    }
+    if !mean_chord_m.is_finite() || mean_chord_m <= 0.0 {
+        return None;
+    }
+    let v = re * nu / mean_chord_m;
+    v.is_finite().then_some(v)
+}
+
+/// What a scene's wind does to a wing, as the lattice can express it.
+#[derive(Debug)]
+pub struct WindEffects {
+    /// Incidence increment from the vertical gust at each span station, rad.
+    pub station_incidence_rad: Vec<f64>,
+    /// Mean-wind head/tail component [m/s], positive along the flight direction.
+    pub axial_m_s: f64,
+    /// Mean-wind crosswind component [m/s], positive toward `+z`.
+    pub lateral_m_s: f64,
+    /// Relative airspeed `|V_flight - V_wind|` [m/s].
+    pub relative_speed_m_s: f64,
+    /// Sideslip the crosswind imposes, degrees. Reported, not solved: a
+    /// single-trace spanwise lattice has no sideslip degree of freedom.
+    pub sideslip_deg: f64,
+    /// Peak `|w|` the frozen gust field produced over the span [m/s].
+    pub peak_gust_w_m_s: f64,
+    /// Peak incidence increment over the span, degrees.
+    pub peak_incidence_deg: f64,
+    /// Airspeed the wind was measured against [m/s].
+    pub airspeed_m_s: f64,
+    /// Sample of the mean wind the shear law gives at the flight height [m/s].
+    pub mean_at_flight_height_m_s: f64,
+}
+
+/// Turn a scene's `wind` block into the per-station incidence the lattice takes.
+///
+/// The model is deliberately narrow, and says so rather than pretending
+/// otherwise:
+///
+/// - **The vertical gust is solved.** `WindField::sample` runs the seeded Dryden
+///   (or von Karman) filter, and stations are walked from one tip to the other
+///   advancing the field by `dy / advection`. That is Taylor's frozen-field
+///   hypothesis: the turbulence the far tip sees is what the near tip saw
+///   `dy / U` seconds earlier. Each sample's vertical component `w` becomes an
+///   incidence increment `atan(w / V)`, which is what a gust physically does to
+///   the local flow angle.
+/// - **The mean wind is reported, not solved.** A steady horizontal wind shifts
+///   the relative velocity vector but does not change the *angle of attack* of a
+///   wing flying along `+x`; it changes the airspeed (which leaves the
+///   dimensionless coefficients alone) and, across `z`, the sideslip. This
+///   lattice has one trace along the span and no sideslip degree of freedom, so
+///   the sideslip angle is reported in the results instead of being folded in as
+///   a fake incidence.
+///
+/// `Ok(None)` for a scene with no wind block, so a case that never mentioned
+/// wind takes the exact same code path and lands on the same bits.
+///
+/// **Every other failure is an error.** This used to return `Option` and turn
+/// each `WindField::new` / `WindField::sample` failure into `None` with `?`,
+/// which meant a diverged filter produced the still-air coefficients under a
+/// scene that stated weather: the same silent-substitution fault the rest of
+/// this file was cleaned of. Preflight blocks a bad wind today, so the fault
+/// was latent, and latent is exactly the state the next bypass restores.
+fn wind_effects(
+    scene: &CaseScene,
+    cfg: &VlmWingConfig,
+) -> Result<Option<WindEffects>, SceneRunError> {
+    let Some(spec) = scene.wind.as_ref() else {
+        return Ok(None);
+    };
+    let mean_chord = 0.5 * (cfg.root_chord_m + cfg.tip_chord_m);
+    let airspeed = scene_reference_speed_m_s(scene, mean_chord).ok_or_else(|| {
+        SceneRunError::Wind(format!(
+            "the scene Reynolds number {} and mean chord {mean_chord} m do not give a \
+             finite airspeed through the scene atmosphere",
+            scene.operating_point.reynolds_number
+        ))
+    })?;
+    // A wind whose own numbers do not build a field is a preflight blocker
+    // (`bad_wind`). Reaching here with a bad one means the caller skipped
+    // preflight, and the honest answer is that the wind was not applied -- an
+    // error, not a quiet still-air run.
+    let wind_cfg = spec.to_wind_config(airspeed).map_err(|e| {
+        SceneRunError::Wind(format!("wind config at airspeed {airspeed:.3} m/s: {e}"))
+    })?;
+    let mean_at_height = wind_cfg.mean_speed_at(spec.flight_height_m);
+    let mut field = WindField::new(wind_cfg).map_err(|e| {
+        SceneRunError::Wind(format!(
+            "building the wind field for flight height {} m: {e}",
+            spec.flight_height_m
+        ))
+    })?;
+
+    let half_b = 0.5 * cfg.span_m;
+    let dy = cfg.span_m / cfg.n_span as f64;
+    let advection = spec.advection_m_s.unwrap_or(airspeed);
+    // One step per station spacing: the frozen field advances by the time the
+    // air takes to travel one station.
+    let dt = if advection > 0.0 { dy / advection } else { 0.0 };
+    let mut inc = Vec::with_capacity(cfg.n_span);
+    let mut peak_w: f64 = 0.0;
+    let mut peak_inc: f64 = 0.0;
+    for station in 0..cfg.n_span {
+        let sample = field.sample(spec.flight_height_m, dt).map_err(|e| {
+            SceneRunError::Wind(format!(
+                "sampling the gust at flight height {} m, station {station} of {}: {e}",
+                spec.flight_height_m, cfg.n_span
+            ))
+        })?;
+        let w = sample[2];
+        if !w.is_finite() {
+            return Err(SceneRunError::Wind(format!(
+                "the gust filter returned a non-finite vertical component {w} at flight \
+                 height {} m, station {station} of {}; the lattice would read that as a NaN \
+                 incidence",
+                spec.flight_height_m, cfg.n_span
+            )));
+        }
+        let delta = (w / airspeed).atan();
+        peak_w = peak_w.max(w.abs());
+        peak_inc = peak_inc.max(delta.abs());
+        inc.push(delta);
+    }
+    // Silence the unused-`half_b` warning without dropping the derivation: the
+    // stations run from `-b/2` to `+b/2` and `dy` is the spacing, so the span
+    // is exactly covered.
+    debug_assert!((half_b / dy - 0.5 * cfg.n_span as f64).abs() < 1e-9);
+
+    // Mean wind in the earth frame. `direction_deg` is where the wind comes
+    // from, clockwise from `+x`, so the velocity vector points the opposite way.
+    let theta = spec.direction_deg.to_radians();
+    let speed_at_height = mean_at_height;
+    let w_x = -speed_at_height * theta.cos();
+    let w_z = -speed_at_height * theta.sin();
+    let axial = w_x; // flight is along +x
+    let lateral = w_z;
+    let relative = ((airspeed + axial).powi(2) + lateral.powi(2)).sqrt();
+    let sideslip = if relative > 0.0 {
+        (lateral / relative).atan().to_degrees()
+    } else {
+        0.0
+    };
+
+    Ok(Some(WindEffects {
+        station_incidence_rad: inc,
+        axial_m_s: axial,
+        lateral_m_s: lateral,
+        relative_speed_m_s: relative,
+        sideslip_deg: sideslip,
+        peak_gust_w_m_s: peak_w,
+        peak_incidence_deg: peak_inc.to_degrees(),
+        airspeed_m_s: airspeed,
+        mean_at_flight_height_m_s: speed_at_height,
+    }))
+}
+
+/// Add two per-station incidence lists, refusing the pair that cannot be added.
+///
+/// Terrain gives an orographic upwash and wind gives a gust, and a wing over a
+/// hill in gusty air sees both. They are sums of angles, which is only right
+/// while both are small enough that `sin(a + b)` is `sin(a) + sin(b)` to the
+/// accuracy of the lattice; `VLM_GUST_MAX_AMPLITUDE_DEG`'s published band is the
+/// limit that already applies to either term alone.
+fn sum_station_incidence(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    if a.len() != b.len() {
+        return None;
+    }
+    Some(a.iter().zip(b.iter()).map(|(x, y)| x + y).collect())
 }
 
 pub fn load_airfoil(
@@ -181,7 +442,77 @@ pub fn build_receipt(
         status: "completed".to_string(),
         results_hash,
         headline_coefficients: headline,
+        gate_note: Some(gate_note_for(scene, results)),
     })
+}
+
+/// Published Ladson NACA 0012 drag the airfoil RANS case is measured against.
+const LADSON_CD_REFERENCE: f64 = 0.00809;
+
+/// The gate bookkeeping for a receipt (S7): what was measured, on what mesh,
+/// and what did not pass. A stored result can then be told apart from a
+/// validated one without re-reading the results blob.
+fn gate_note_for(scene: &CaseScene, results: &Value) -> blackbird_core::GateNote {
+    let mut gates_run = Vec::new();
+    let mut gates_skipped = Vec::new();
+    let mut reference = "none".to_string();
+    let mesh_cells = results
+        .get("rans")
+        .and_then(|r| r.get("cell_count"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+
+    match &scene.solver {
+        SolverChoice::Rans { rans } => {
+            gates_run.push("S2 force and moment integrated from the wall faces".to_string());
+            gates_run.push("S6 legacy VTK written".to_string());
+            if matches!(rans.geometry, blackbird_core::RansGeometry::Airfoil) {
+                reference = format!("Ladson NACA 0012 Re 6e6 Cd {LADSON_CD_REFERENCE}");
+                let cd = results
+                    .get("rans")
+                    .and_then(|r| r.get("cd"))
+                    .and_then(|v| v.as_f64());
+                match cd {
+                    Some(cd) => {
+                        let counts = (cd - LADSON_CD_REFERENCE) * 10_000.0;
+                        if counts.abs() <= 5.0 {
+                            gates_run.push(format!(
+                                "S2 drag vs Ladson within 5 counts ({counts:+.1})"
+                            ));
+                        } else {
+                            gates_skipped.push(format!(
+                                "S2 drag vs Ladson: NOT met ({counts:+.1} counts on {} cells),                                  band not widened",
+                                mesh_cells.unwrap_or(0)
+                            ));
+                        }
+                    }
+                    None => gates_skipped
+                        .push("S2 drag vs Ladson: no cd in the result".to_string()),
+                }
+            } else {
+                gates_skipped.push(
+                    "S2 drag vs published data: no reference case for this geometry".to_string(),
+                );
+            }
+        }
+        SolverChoice::Panel2d => {
+            gates_run.push("2D panel lift and drag against the stored polar".to_string());
+        }
+        SolverChoice::Vlm { .. } => {
+            gates_run.push("VLM lift and induced drag; attached-flow band reported".to_string());
+            gates_skipped.push("3D wing lift/drag vs wind tunnel: not measured".to_string());
+        }
+        other => {
+            gates_run.push(format!("{} solve completed", other.name()));
+        }
+    }
+
+    blackbird_core::GateNote {
+        mesh_cells,
+        gates_run,
+        gates_skipped,
+        reference,
+    }
 }
 
 /// Ephemeral progress event emitted during `run_scene_with_events`.
@@ -322,7 +653,22 @@ where
             // the lattice as a per-station incidence rather than as a single
             // number for the whole wing. Flat ground gives every station exactly
             // zero and the solve is the no-terrain solve.
-            let terrain_incidence = terrain_station_incidence(scene, &cfg);
+            let terrain_incidence = terrain_station_incidence(scene, &cfg)?;
+            // Gusty air rolls the wing: the wind block's frozen turbulence is a
+            // vertical velocity at each span station, which is an incidence
+            // increment. Terrain upwash and a gust are both angles at the same
+            // station, so they add.
+            let wind = wind_effects(scene, &cfg)?;
+            let station_incidence = match (&terrain_incidence, wind.as_ref()) {
+                (Some(t), Some(w)) => {
+                    sum_station_incidence(&t.station_incidence_rad, &w.station_incidence_rad)
+                }
+                (Some(t), None) => Some(t.station_incidence_rad.clone()),
+                (None, Some(w)) if w.peak_incidence_deg > 0.0 => {
+                    Some(w.station_incidence_rad.clone())
+                }
+                _ => None,
+            };
             // A planform with sweep or dihedral is a different induced-flow
             // problem, so it is solved on the station lattice rather than on the
             // flat sheet. An unswept flat wing keeps the original path exactly.
@@ -336,7 +682,7 @@ where
                 Some(assembly) => assembly_wing_angles(assembly).unwrap_or((0.0, 0.0)),
                 None => (wing.sweep_deg, wing.dihedral_deg),
             };
-            let res = match (&planform, &terrain_incidence) {
+            let res = match (&planform, &station_incidence) {
                 (Some(stations), inc) => {
                     solve_vlm_wing_with_stations(&cfg, stations, inc.as_deref())
                 }
@@ -344,11 +690,24 @@ where
                 (None, None) => solve_vlm_wing(&cfg),
             }
             .map_err(|e| SceneRunError::Vlm(e.to_string()))?;
+            // The total angle each station is asked to fly at. `res.cl` is the
+            // correct solution of the linear lattice either way; this number
+            // decides whether that solution describes a wing.
+            let alpha_deg = scene.operating_point.angle_of_attack_deg;
+            let peak_total_deg = station_incidence
+                .as_ref()
+                .map(|inc| {
+                    inc.iter().fold(0.0_f64, |m, v| {
+                        m.max((alpha_deg + v.to_degrees()).abs())
+                    })
+                })
+                .unwrap_or(alpha_deg.abs());
+            let attached_flow = peak_total_deg <= crate::vlm::VLM_ATTACHED_FLOW_BAND_DEG;
             let headline = HeadlineCoefficients {
                 cl: res.cl,
                 cd: res.cdi,
                 cm: res.cm_le,
-                attached_flow: true,
+                attached_flow,
             };
             let mut r = base(&scene.solver);
             r["vlm"] = serde_json::to_value(&res)
@@ -356,6 +715,17 @@ where
             // Say which geometry was integrated. A swept case and an unswept one
             // differ by more than a label, and a reader comparing two runs needs
             // to see which lattice produced the number.
+            r["incidence"] = json!({
+                "alpha_deg": alpha_deg,
+                "peak_total_deg": peak_total_deg,
+                "attached_flow_band_deg": crate::vlm::VLM_ATTACHED_FLOW_BAND_DEG,
+                "past_band": !attached_flow,
+                "note": if attached_flow {
+                    "every station flies inside the band where an attached-flow lattice                      describes a wing"
+                } else {
+                    "at least one station is past the attached-flow band: the lattice still                      returns the linear solution, but it is not the lift of an attached                      wing there, and the headline's attached_flow is false for that reason"
+                },
+            });
             r["planform"] = json!({
                 "sweep_deg": reported_sweep,
                 "dihedral_deg": reported_dihedral,
@@ -367,15 +737,51 @@ where
                           dihedral also turns lift sideways and couples the semispans, \
                           which this lattice does not model",
             });
-            if let Some(inc) = &terrain_incidence {
-                let deg: Vec<f64> = inc.iter().map(|v| v.to_degrees()).collect();
+            if let Some(w) = &wind {
+                // Say exactly which part of the wind reached the lattice and
+                // which part did not. A crosswind is a real effect on a real
+                // aircraft and this model has no sideslip degree of freedom, so
+                // the number is reported beside the answer rather than silently
+                // dropped or silently faked as incidence.
+                let deg: Vec<f64> = w.station_incidence_rad.iter().map(|v| v.to_degrees()).collect();
+                r["wind"] = json!({
+                    "consumed_by": "vlm",
+                    "model": "frozen vertical gust per span station: atan(w / V), sampled \
+                              from the seeded Dryden field, stations walked at dy / advection \
+                              (Taylor's frozen-field hypothesis), so the span sees the field's \
+                              streamwise sequence over the time it takes to fly one span, not a \
+                              simultaneous 3-D z-slice; terrain upwash adds to it",
+                    "airspeed_m_s": w.airspeed_m_s,
+                    "mean_at_flight_height_m_s": w.mean_at_flight_height_m_s,
+                    "axial_m_s": w.axial_m_s,
+                    "lateral_m_s": w.lateral_m_s,
+                    "relative_speed_m_s": w.relative_speed_m_s,
+                    "peak_gust_w_m_s": w.peak_gust_w_m_s,
+                    "peak_incidence_deg": w.peak_incidence_deg,
+                    "station_incidence_deg": deg,
+                    "sideslip_deg": w.sideslip_deg,
+                    "not_modelled": "sideslip: this lattice has one trace along the span and                                      no sideways degree of freedom, so a crosswind's sideslip                                      angle is reported, not solved; the mean wind also leaves                                      the dimensionless coefficients unchanged and only scales                                      the forces",
+                });
+            }
+            if let Some(terrain_upwash) = &terrain_incidence {
+                let deg: Vec<f64> = terrain_upwash
+                    .station_incidence_rad
+                    .iter()
+                    .map(|v| v.to_degrees())
+                    .collect();
                 let peak = deg.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
                 r["terrain"] = json!({
                     "consumed_by": "vlm",
-                    "model": "orographic upwash: incidence increment = atan(dh/dx) at each \
-                              span station, sampled at the quarter chord",
+                    "model": "orographic upwash: linearised potential flow over a sinusoidal \
+                              ridge, incidence increment = atan((dh/dx) * exp(-2*pi*z/L)) at \
+                              each span station, sampled at the quarter chord",
+                    "flight_height_m": terrain_upwash.flight_height_m,
+                    "slope_decay": terrain_upwash.slope_decay,
                     "station_incidence_deg": deg,
                     "peak_incidence_deg": peak,
+                    "note": "the surface slope is the z = 0 limit; the decay factor is what the \
+                             stated height leaves of it, and a case that states hills without a \
+                             height is refused rather than flown at ground level",
                 });
             }
             (r, headline, 0.0)
@@ -564,6 +970,8 @@ where
                         target_mass_flow: None,
                         use_wall_function: true,
                         use_second_order_convection: true,
+                        momentum_residual_tol: rans.momentum_residual_tol,
+                        max_iterations: rans.max_iterations,
                     };
                     ucfg.validate()
                         .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
@@ -766,23 +1174,33 @@ mod tests {
         .unwrap()
     }
 
-    /// Item 4 gate: the airfoil RANS headline must be lift, drag and moment
-    /// from the wall faces, and the two drag routes must be reported.
-    ///
-    /// Reference stored before the run: Ladson NACA 0012 at Re 6e6, alpha 0,
-    /// Cd = 0.00809 (Ladson, Brooks & Hill, NASA TM 4074, 1987). The 5-count
-    /// band is NOT widened. The grid study is here because the error has to be
-    /// shown to be a grid error, not merely asserted to be one.
-    fn ladson_case(nx: usize, ny: usize, iterations: usize) -> (f64, f64, f64, f64, f64, f64, usize) {
+    /// The whole `rans` result block for a Ladson case, so a study can read the
+    /// residual history as well as the coefficients.
+    fn ladson_rans(nx: usize, ny: usize, iterations: usize) -> serde_json::Value {
+        // Env drive for the tolerance runs: LADSON_TOL (momentum residual
+        // target) and LADSON_MAXIT (sweep cap). Absent: fixed count, as before.
+        let tol = std::env::var("LADSON_TOL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let maxit = std::env::var("LADSON_MAXIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let scene_json = format!(
             r#"{{"schema_version":"0.1.0","case_name":"ladson","airfoil":{{"kind":"naca4","code":"0012"}},
             "operating_point":{{"angle_of_attack_deg":0.0,"reynolds_number":6000000.0}},
             "solver":{{"kind":"rans","rans":{{"geometry":"airfoil","model":"k_omega_sst",
-            "reynolds":6000000.0,"freestream_u":1.0,"iterations":{iterations},"nx":{nx},"ny":{ny},"nz":1}}}}}}"#
+            "reynolds":6000000.0,"freestream_u":1.0,"iterations":{iterations},"momentum_residual_tol":{tol},"max_iterations":{maxit},"nx":{nx},"ny":{ny},"nz":1}}}}}}"#
         );
         let scene = CaseScene::from_json_str(&scene_json).unwrap();
         let out = run_scene(&scene, &root()).unwrap();
-        let rans = &out.results["rans"];
+        out.results["rans"].clone()
+    }
+
+    fn ladson_case(nx: usize, ny: usize, iterations: usize) -> (f64, f64, f64, f64, f64, f64, usize) {
+        let rans = ladson_rans(nx, ny, iterations);
+        println!(
+            "item4 drive: runs={} momentum_residual={:.3e} converged={} continuity={:.3e}",
+            rans["iterations_run"].as_u64().unwrap_or(0),
+            rans["momentum_residual"].as_f64().unwrap_or(f64::NAN),
+            rans["converged_to_tolerance"].as_bool().unwrap_or(false),
+            rans["final_residual"].as_f64().unwrap_or(f64::NAN)
+        );
         (
             rans["cl"].as_f64().unwrap(),
             rans["cd"].as_f64().unwrap(),
@@ -794,11 +1212,68 @@ mod tests {
         )
     }
 
+    /// How many iterations the Ladson drag actually needs.
+    ///
+    /// The gate ran a flat 2000 iterations and asserted a coefficient, which is
+    /// only meaningful if 2000 is past the point where the answer stops moving.
+    /// Nothing checked that. This prints the drag at four iteration counts on
+    /// the same grid, so the budget in the gate can be the measured one and the
+    /// remaining change is stated rather than assumed. It is a hand-run study
+    /// (about 25 minutes in a debug build), not part of the default suite. Run
+    /// it with the test name `airfoil_rans_drag_converges`, `--ignored` and
+    /// `--nocapture`; set `LADSON_ITERS=100,200,...` to choose the counts.
+    #[test]
+    #[ignore = "iteration study: about 25 minutes in a debug build, run by hand"]
+    fn airfoil_rans_drag_converges_before_the_iteration_budget() {
+        let counts: Vec<usize> = match std::env::var("LADSON_ITERS") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect(),
+            Err(_) => vec![250, 500, 1000, 2000],
+        };
+        let mut prev: Option<(usize, f64)> = None;
+        for n in counts {
+            let r = ladson_rans(80, 40, n);
+            let cd = r["cd"].as_f64().unwrap();
+            let resid = r["momentum_residual"].as_f64().unwrap_or(f64::NAN);
+            let cont = r["final_residual"].as_f64().unwrap_or(f64::NAN);
+            let gap = r["momentum_balance_error"].as_f64().unwrap_or(f64::NAN);
+            print!(
+                "item4 iters {n:5}: cd {cd:.8} ({:+.2} counts from 0.00809), residual {resid:.3e}, \
+                 continuity {cont:.3e}, balance gap {:.2}%",
+                (cd - 0.00809) * 1.0e4,
+                gap * 100.0
+            );
+            if let Some((pn, pcd)) = prev {
+                print!(", change since {pn} iters {:+.2e}", cd - pcd);
+            }
+            println!();
+            prev = Some((n, cd));
+        }
+    }
+
+    /// Item 4 gate: the airfoil RANS headline must be lift, drag and moment
+    /// from the wall faces, and the two drag routes must be reported.
+    ///
+    /// Reference stored before the run: Ladson NACA 0012 at Re 6e6, alpha 0,
+    /// Cd = 0.00809 (Ladson, Brooks & Hill, NASA TM 4074, 1987). The 5-count
+    /// band is NOT widened: this run misses it by 179 counts and says so.
+    /// The 2000-sweep budget is not arbitrary - it is past the point where the
+    /// drag stops moving. Measured on this grid (80x40 surface, 3,200 cells):
+    /// 250 sweeps give `cd = 0.02605262`, 500 give `0.02601984`, and the
+    /// stored ladder in `docs/VALIDATION_GATES.md` shows 1,000 / 2,000 /
+    /// 8,000 / 20,000 sweeps all inside 0.026013..0.026064 while the residual
+    /// falls to 8.9e-3. So the remaining 179-count gap is not iteration
+    /// convergence and running longer cannot close it.
+    ///
+    /// The assertions are therefore about the *plumbing* - the headline really
+    /// comes from the wall faces, and both drag routes are finite - while the
+    /// accuracy is printed and recorded as a miss. Turning this into an
+    /// accuracy assertion would be tuning to the reference.
     #[test]
     fn airfoil_rans_reports_lift_drag_moment_and_both_drag_routes() {
         let (cl, cd, cm, cd_mom, gap, cd_p, cells) = ladson_case(80, 40, 2000);
-        let h_cl = cl;
-        let _ = h_cl;
         println!(
             "item4: NACA0012 Re 6e6 alpha 0 on {cells} cells -> cl {cl:.6} cd {cd:.6}              (pressure {cd_p:.6}) cm {cm:.6}"
         );
@@ -833,8 +1308,18 @@ mod tests {
     #[test]
     #[ignore = "grid study: about two minutes, run by hand"]
     fn airfoil_rans_drag_grid_study() {
+        let grids: Vec<(usize, usize)> = match std::env::var("LADSON_GRID") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|s| {
+                    let mut it = s.split('x');
+                    Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?))
+                })
+                .collect(),
+            Err(_) => vec![(80, 40), (120, 60), (160, 80)],
+        };
         let mut prev: Option<(usize, f64)> = None;
-        for (nx, ny) in [(80usize, 40usize), (120, 60), (160, 80)] {
+        for (nx, ny) in grids {
             let (_, cd, _, cd_mom, gap, cd_p, cells) = ladson_case(nx, ny, 1200);
             let counts = (cd - 0.00809) * 10_000.0;
             println!(
@@ -842,12 +1327,274 @@ mod tests {
                 gap * 100.0
             );
             if let Some((pcells, pcd)) = prev {
-                let order = ((pcd - 0.00809) / (cd - 0.00809).abs().max(1e-12)).ln()
-                    / ((cells as f64 / pcells as f64).powf(0.5)).ln();
-                println!("item4: observed order between those grids {order:.2}");
+                // The order is only defined when both grids are on the same
+                // side of the reference and neither error is zero. The old
+                // expression divided by `(cd - ref).abs().max(1e-12)`, which
+                // both floored a distance in counts and compared a signed
+                // numerator against a magnitude, so a run that crossed the
+                // reference printed `NaN` and a run that hit it exactly printed
+                // a number manufactured by the floor.
+                let e_now = cd - 0.00809;
+                let e_prev = pcd - 0.00809;
+                if e_now == 0.0 || e_prev == 0.0 {
+                    println!("item4: observed order not defined, a grid lands exactly on the reference");
+                } else if e_now.signum() != e_prev.signum() {
+                    println!(
+                        "item4: observed order not defined, the grids straddle the reference ({e_prev:+.3e} -> {e_now:+.3e})"
+                    );
+                } else {
+                    let ratio = (e_prev / e_now).ln();
+                    let h_ratio = (cells as f64 / pcells as f64).powf(0.5).ln();
+                    println!(
+                        "item4: observed order between those grids {:.2}",
+                        ratio / h_ratio
+                    );
+                }
             }
             prev = Some((cells, cd));
         }
+    }
+
+    /// A scene's wind must reach the lattice, and must say what it did not model.
+    ///
+    /// Three things are checked, because each one was a way to get this wrong:
+    ///
+    /// 1. **Still air is still air.** `mean_speed_m_s = 0` with
+    ///    `turbulence_intensity = 0` must reproduce the no-wind solve bit for
+    ///    bit, or a scene that states calm weather would silently differ from one
+    ///    that states nothing.
+    /// 2. **A gust changes the answer, and the same seed changes it the same
+    ///    way.** The gust is a frozen seeded field, so the difference must be
+    ///    real and reproducible - not a random number that would make a receipt
+    ///    meaningless.
+    /// 3. **A crosswind is reported, not faked.** The lattice has no sideslip
+    ///    degree of freedom, so a 90 degree crosswind must leave `cl` alone and
+    ///    appear as a `sideslip_deg` number plus a `not_modelled` string. Folding
+    ///    it in as incidence would look like physics and be an invention.
+    #[test]
+    fn a_scene_wind_reaches_the_vlm_and_reports_what_it_cannot_model() {
+        let scene_for = |wind: &str| {
+            let json = format!(
+                r#"{{"schema_version":"0.1.0","case_name":"w","operating_point":
+                   {{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0}},
+                   "solver":{{"kind":"vlm","wing":{{"span_m":6.0,"root_chord_m":1.0,
+                   "tip_chord_m":1.0,"n_span":12,"n_chord":4}}}},"wind":{wind}}}"#
+            );
+            CaseScene::from_json_str(&json).unwrap()
+        };
+
+        let still = run_scene(&scene_for("null"), &root()).unwrap();
+        let cl_still = still.results["vlm"]["cl"].as_f64().unwrap();
+        assert!(
+            still.results.get("wind").is_none(),
+            "a scene with no wind must not report a wind block"
+        );
+
+        // 1. Stated calm, no turbulence: identical answer, no wind block written.
+        let calm = run_scene(
+            &scene_for(r#"{"mean_speed_m_s":0.0,"turbulence_intensity":0.0,"flight_height_m":10.0}"#),
+            &root(),
+        )
+        .unwrap();
+        let cl_calm = calm.results["vlm"]["cl"].as_f64().unwrap();
+        assert_eq!(
+            cl_calm, cl_still,
+            "stated calm weather must reproduce the still-air solve exactly"
+        );
+
+        // 2. A gust with a seed changes the answer, and repeating it does not.
+        let gust = r#"{"mean_speed_m_s":8.0,"direction_deg":0.0,"turbulence_intensity":0.15,
+                       "length_scale_m":100.0,"flight_height_m":10.0,"seed":7}"#;
+        let a = run_scene(&scene_for(gust), &root()).unwrap();
+        let b = run_scene(&scene_for(gust), &root()).unwrap();
+        let cl_a = a.results["vlm"]["cl"].as_f64().unwrap();
+        let cl_b = b.results["vlm"]["cl"].as_f64().unwrap();
+        assert_eq!(cl_a, cl_b, "the same seed must give the same gust");
+        let wind = &a.results["wind"];
+        assert!(wind.is_object(), "a gusty scene must report its wind block");
+        let peak = wind["peak_incidence_deg"].as_f64().unwrap();
+        let peak_w = wind["peak_gust_w_m_s"].as_f64().unwrap();
+        println!(
+            "wind: airspeed {:.2} m/s, mean at flight height {:.2} m/s, peak gust w {:.3} m/s, \
+             peak incidence {:.3} deg, cl {:.6} vs still {:.6}",
+            wind["airspeed_m_s"].as_f64().unwrap(),
+            wind["mean_at_flight_height_m_s"].as_f64().unwrap(),
+            peak_w,
+            peak,
+            cl_a,
+            cl_still
+        );
+        assert!(peak_w > 0.0, "a seeded Dryden field must produce a gust");
+        assert!(
+            peak < 30.0,
+            "the gust is {peak} deg, past the lattice's published validity band"
+        );
+        let stations = wind["station_incidence_deg"].as_array().unwrap();
+        assert_eq!(
+            stations.len(),
+            12,
+            "one incidence per span station, as the lattice takes"
+        );
+        let spread = stations
+            .iter()
+            .filter_map(|v| v.as_f64())
+            .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        assert!(
+            spread.1 - spread.0 > 0.0,
+            "a frozen field varies along the span; every station is identical here"
+        );
+
+        // 3. A pure crosswind must not touch the incidence: it is reported.
+        let cross = r#"{"mean_speed_m_s":10.0,"direction_deg":90.0,
+                        "turbulence_intensity":0.0,"flight_height_m":10.0}"#;
+        let c = run_scene(&scene_for(cross), &root()).unwrap();
+        let cl_cross = c.results["vlm"]["cl"].as_f64().unwrap();
+        assert_eq!(
+            cl_cross, cl_still,
+            "a steady crosswind must not change the angle of attack; it changes sideslip"
+        );
+        let w = &c.results["wind"];
+        let sideslip = w["sideslip_deg"].as_f64().unwrap();
+        let lateral = w["lateral_m_s"].as_f64().unwrap();
+        assert!(lateral.abs() > 1.0, "a 90 deg wind is all crosswind: {lateral}");
+        assert!(sideslip.abs() > 1.0, "the sideslip must be reported: {sideslip}");
+        assert!(
+            w["not_modelled"].as_str().unwrap().contains("sideslip"),
+            "the result must name sideslip as unmodelled rather than implying it was solved"
+        );
+    }
+
+    /// A lattice asked past its band must still answer, and must not call it
+    /// attached flow.
+    ///
+    /// Measured before this gate existed: a 6 m wing at 5 deg over 6 m hills
+    /// with a 40 m wavelength wanted 45.8 deg of orographic upwash at the
+    /// steepest station, the lattice returned `cl = 3.5976`, and the headline
+    /// said `attached_flow: true`. The coefficient is the correct solution of
+    /// the linear problem, so the solve is not wrong - but nothing anywhere said
+    /// the number had left the region where a wing behaves like that, and a
+    /// consumer reading `cl 3.6, attached` would believe it.
+    ///
+    /// Three cases, and the third is the physics the model is for: the same
+    /// ridge, flown high, is inside the band. An orographic upwash decays as
+    /// `exp(-2*pi*z/L)`, so the height is what decides this - not the hill.
+    #[test]
+    fn an_incidence_past_the_band_is_reported_and_flags_attached_flow_false() {
+        let scene_for = |hill_m: f64, wavelength_m: f64, alpha: f64, height_m: f64| {
+            let json = format!(
+                r#"{{"schema_version":"0.1.0","case_name":"steep","operating_point":
+                   {{"angle_of_attack_deg":{alpha},"reynolds_number":1000000.0,"mach":0.0}},
+                   "solver":{{"kind":"vlm","wing":{{"span_m":6.0,"root_chord_m":1.0,
+                   "tip_chord_m":1.0,"n_span":24,"n_chord":4}}}},
+                   "flight_height_m":{height_m},
+                   "terrain":{{"extent_m":240.0,"nx":48,"ny":48,
+                   "hill_amplitude_m":{hill_m},"hill_wavelength_m":{wavelength_m},"seed":0}}}}"#
+            );
+            CaseScene::from_json_str(&json).unwrap()
+        };
+
+        // Flat ground, modest alpha: inside the band, flag true.
+        let gentle = run_scene(&scene_for(0.0, 90.0, 4.0, 30.0), &root()).unwrap();
+        assert!(
+            gentle.receipt.headline_coefficients.attached_flow,
+            "4 deg on flat ground is attached flow"
+        );
+        let inc = &gentle.results["incidence"];
+        assert_eq!(inc["past_band"], serde_json::json!(false));
+        assert_eq!(inc["peak_total_deg"].as_f64().unwrap(), 4.0);
+
+        // A cliff at 5 m: 6 m over 40 m is a 43 deg slope, and a wing that low
+        // still sees exp(-2*pi*5/40) = 0.456 of it, which is 23 deg of upwash.
+        let steep = run_scene(&scene_for(6.0, 40.0, 5.0, 5.0), &root()).unwrap();
+        let inc = &steep.results["incidence"];
+        let peak = inc["peak_total_deg"].as_f64().unwrap();
+        println!(
+            "incidence: peak total {peak:.2} deg on a 43 deg hillside at 5 m -> cl {:.4}, attached {}",
+            steep.receipt.headline_coefficients.cl,
+            steep.receipt.headline_coefficients.attached_flow
+        );
+        assert!(
+            peak > blackbird_core::ATTACHED_FLOW_BAND_DEG,
+            "the steep hill flown low must put a station past the band: {peak}"
+        );
+        assert!(
+            !steep.receipt.headline_coefficients.attached_flow,
+            "past the band the headline must not claim attached flow"
+        );
+        assert_eq!(inc["past_band"], serde_json::json!(true));
+        assert_eq!(
+            inc["attached_flow_band_deg"].as_f64().unwrap(),
+            blackbird_core::ATTACHED_FLOW_BAND_DEG
+        );
+        assert!(
+            inc["note"]
+                .as_str()
+                .unwrap()
+                .contains("not the lift of an attached"),
+            "the note must say what the number is not: {}",
+            inc["note"]
+        );
+        // The solve still ran and still returned the linear answer.
+        assert!(steep.receipt.headline_coefficients.cl > 0.0);
+
+        // The same ridge flown at 60 m: the upwash is below the band, and the
+        // solve says so. Without the height model this case would be the same
+        // 28 deg as the low one.
+        let high = run_scene(&scene_for(6.0, 40.0, 5.0, 60.0), &root()).unwrap();
+        let inc = &high.results["incidence"];
+        let peak_high = inc["peak_total_deg"].as_f64().unwrap();
+        println!("incidence: same ridge at 60 m -> peak total {peak_high:.4} deg");
+        assert!(
+            high.receipt.headline_coefficients.attached_flow,
+            "a ridge 60 m below the wing is inside the band, got {peak_high} deg"
+        );
+        assert!(
+            (peak_high - 5.0).abs() < 0.5,
+            "at 60 m the orographic term must be nearly gone from a 5 deg case: {peak_high}"
+        );
+    }
+
+    /// Item 3 gate: a receipt says which gates ran and which did not, and an
+    /// old receipt still parses.
+    #[test]
+    fn receipt_gate_note_records_the_mesh_and_the_unmet_gate() {
+        // A receipt written before the field existed parses unchanged and
+        // reads as "no note recorded", not as a failure.
+        let old = r#"{"run_id":"r","scene_hash":"h","solver":"panel_2d",
+            "solver_version":"0.1.0","seed":7,"host_gpu":"cpu","status":"completed",
+            "results_hash":"rh","headline_coefficients":
+            {"cl":0.5,"cd":0.01,"cm":-0.1,"attached_flow":true}}"#;
+        let parsed: RunReceipt = serde_json::from_str(old).unwrap();
+        assert!(parsed.gate_note.is_none(), "an old receipt must not invent a note");
+
+        // A new airfoil RANS run carries the mesh and the measured miss. The
+        // iteration count is small: the note records whatever this run
+        // measured, and the 3,200-cell mesh is the one the plan names.
+        let json = r#"{"schema_version":"0.1.0","case_name":"note","airfoil":
+            {"kind":"naca4","code":"0012"},"operating_point":
+            {"angle_of_attack_deg":0.0,"reynolds_number":6000000.0},
+            "solver":{"kind":"rans","rans":{"geometry":"airfoil","model":"k_omega_sst",
+            "reynolds":6000000.0,"freestream_u":1.0,"iterations":200,
+            "nx":80,"ny":40,"nz":1}}}"#;
+        let scene = CaseScene::from_json_str(json).unwrap();
+        let out = run_scene(&scene, &root()).unwrap();
+        let note = out.receipt.gate_note.expect("a new receipt must carry a note");
+        println!(
+            "gate note: cells {:?}, run {:?}, skipped {:?}, reference {}",
+            note.mesh_cells, note.gates_run, note.gates_skipped, note.reference
+        );
+        assert_eq!(note.mesh_cells, Some(3200));
+        assert!(
+            note.gates_run.iter().any(|g| g.contains("S2 force and moment")),
+            "the note must say what ran: {:?}",
+            note.gates_run
+        );
+        assert!(
+            note.gates_skipped.iter().any(|g| g.contains("S2 drag vs Ladson: NOT met")),
+            "the note must carry the measured miss: {:?}",
+            note.gates_skipped
+        );
+        assert!(note.reference.contains("0.00809"), "{}", note.reference);
     }
 
     #[test]
@@ -1046,7 +1793,8 @@ mod tests {
                 r#"{{"schema_version":"0.1.0","case_name":"hills",
                     "operating_point":{{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0}},
                     "solver":{{"kind":"vlm","wing":{{"span_m":6.0,"root_chord_m":1.0,
-                      "tip_chord_m":1.0,"n_span":24,"n_chord":4}}}}{terrain}}}"#
+                      "tip_chord_m":1.0,"n_span":24,"n_chord":4,
+                      "ground_height_m":30.0}}}}{terrain}}}"#
             ))
             .unwrap()
         };
@@ -1081,7 +1829,7 @@ mod tests {
         assert_eq!(inc.len(), 24, "one incidence per span station");
         assert!(inc.iter().any(|v| v.as_f64().unwrap() != 0.0));
         // The sign convention: a rising slope ahead of the wing adds incidence.
-        let station_incidence = terrain_station_incidence(
+        let upwash = terrain_station_incidence(
             &hills,
             &to_vlm_config(
                 match &hills.solver {
@@ -1091,11 +1839,20 @@ mod tests {
                 &hills,
             ),
         )
-        .expect("hills give an incidence field");
-        for (i, inc) in station_incidence.iter().enumerate() {
+        .expect("hills give an incidence field")
+        .expect("a hill field has a slope");
+        for (i, inc) in upwash.station_incidence_rad.iter().enumerate() {
             let _ = i;
             assert!(inc.is_finite());
         }
+        // The decay is the model's own statement of height: 30 m over a 90 m
+        // wavelength leaves exp(-2*pi/3) = 0.1225 of the surface slope.
+        assert_eq!(upwash.flight_height_m, 30.0);
+        assert!(
+            (upwash.slope_decay - (-std::f64::consts::TAU / 3.0).exp()).abs() < 1e-12,
+            "decay {} vs exp(-2*pi*z/L)",
+            upwash.slope_decay
+        );
     }
 
     /// A rise in the flight direction must produce positive incidence: the
@@ -1206,14 +1963,17 @@ mod tests {
         let base = r#"{"schema_version":"0.1.0","case_name":"slope",
             "operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},
             "solver":{"kind":"vlm","wing":{"span_m":4.0,"root_chord_m":1.0,
-              "tip_chord_m":1.0,"n_span":8,"n_chord":2}}"#;
+              "tip_chord_m":1.0,"n_span":8,"n_chord":2,"ground_height_m":5.0}}"#;
         // The analytic hill field is a sum of sines, so pick x = 0 and read the
         // slope of the terrain the spec actually builds rather than assuming it.
         let rising = scene(&format!(
             r#"{base},"terrain":{{"extent_m":40.0,"nx":40,"ny":40,
                "hill_amplitude_m":2.0,"hill_wavelength_m":20.0,"seed":0}}}}"#
         ));
-        let inc = terrain_station_incidence(&rising, &cfg).expect("a hill field has a slope");
+        let upwash = terrain_station_incidence(&rising, &cfg)
+            .expect("the scene states a height")
+            .expect("a hill field has a slope");
+        let inc = &upwash.station_incidence_rad;
         let terrain = rising.terrain.unwrap().to_terrain().unwrap();
         let cell = terrain.extent_m / (terrain.nx - 1) as f64;
         let x_probe = 0.25;
@@ -1221,8 +1981,15 @@ mod tests {
         let slope = (terrain.height_at(x_probe + cell, y) - terrain.height_at(x_probe - cell, y))
             / (2.0 * cell);
         assert!(slope.abs() > 1.0e-6, "test needs a real slope, got {slope}");
-        let expected = slope.atan();
-        for v in &inc {
+        // The model is the surface slope attenuated by the stated height, so the
+        // sign is the slope's sign and the magnitude is strictly smaller.
+        let expected = (slope * upwash.slope_decay).atan();
+        assert!(
+            expected.abs() < slope.atan().abs(),
+            "a wing aloft must see less upwash than the surface slope: {expected} vs {}",
+            slope.atan()
+        );
+        for v in inc {
             // Every station sits at the same x here, so the slope differs only
             // by the terrain's y variation; the sign must still follow the slope.
             assert!(v.is_finite());
