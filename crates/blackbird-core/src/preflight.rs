@@ -6,6 +6,21 @@ use crate::aircraft::ComponentKind;
 use crate::named_selection::{selection_target_problem, SelectionTarget};
 use crate::scene::{AirfoilSource, CaseScene, SolverChoice};
 
+/// Highest Mach the 2D panel solver will evaluate.
+///
+/// Mirrors `blackbird_solvers::panel_2d::MAX_KT_MACH` (core cannot depend on
+/// solvers, so the value is repeated here). The solver still refuses above it,
+/// so the two can never drift into a silent clamp: this constant only moves the
+/// refusal earlier, into `scene validate`.
+pub const PANEL_MACH_LIMIT: f64 = 0.85;
+
+/// Highest Mach the vortex lattice solver accepts, mirroring
+/// `blackbird_solvers::vlm::VLM_PG_MACH_LIMIT` (this crate cannot depend on the
+/// solver crate, so the value is repeated here). The solver still refuses above
+/// it (`VlmError::MachOutOfRange`); this constant only moves the refusal into
+/// `scene validate`, so a validated scene cannot fail later inside the solve.
+pub const VLM_MACH_LIMIT: f64 = 0.70;
+
 /// A single pre-flight issue, with a machine-readable code and a message naming the fix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,6 +183,34 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
             code: "bad_mach".to_string(),
             message: "Mach must satisfy 0 <= Mach < 1: the subsonic panel method needs 0 <= Mach < 1, set operating_point.mach accordingly".to_string(),
         });
+    } else if scene.solver.is_panel_2d() && op.mach > PANEL_MACH_LIMIT {
+        // The 2D panel method's Karman-Tsien correction is refused above this
+        // Mach (`panel_2d::MAX_KT_MACH`, same value). This blocker catches it
+        // before a solve so `scene validate` and `run` agree, rather than a
+        // validated scene failing later inside the solver.
+        blockers.push(PreflightIssue {
+            code: "mach_above_panel_limit".to_string(),
+            message: format!(
+                "the 2D panel method refuses Mach above {PANEL_MACH_LIMIT} because its \
+                 small-disturbance correction is not valid there and there is no shock model; \
+                 set operating_point.mach to {PANEL_MACH_LIMIT} or below, or choose the vlm \
+                 solver for a higher-Mach wing"
+            ),
+        });
+    } else if scene.solver.is_vlm_wing() && op.mach > VLM_MACH_LIMIT {
+        // `vlm::solve_vlm_wing` refuses above this Mach instead of clamping
+        // (`mach.clamp(0.0, 0.7)` used to answer a Mach 0.95 request with a
+        // Mach 0.7 result). Refusing here means `scene validate` and `run`
+        // agree on the same scene.
+        blockers.push(PreflightIssue {
+            code: "mach_above_vlm_limit".to_string(),
+            message: format!(
+                "the vortex lattice method refuses Mach above {VLM_MACH_LIMIT} because its \
+                 Prandtl-Glauert correction is not valid there; set operating_point.mach to \
+                 {VLM_MACH_LIMIT} or below, or use the viscous VLM path \
+                 (`solve_vlm_viscous_wing`, valid to 0.88) which is not reachable from a scene"
+            ),
+        });
     }
 
     if !op.n_crit.is_finite() || op.n_crit <= 0.0 {
@@ -225,12 +268,19 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
 
 #[cfg(test)]
 mod tests {
-    use super::preflight;
+    use super::{preflight, PANEL_MACH_LIMIT, VLM_MACH_LIMIT};
     use crate::scene::CaseScene;
-
     fn scene(airfoil_json: &str, alpha: f64, reynolds: f64, mach: f64, n_crit: f64) -> CaseScene {
         let json = format!(
             r#"{{"schema_version": "0.1.0", "case_name": "preflight-test", "airfoil": {airfoil_json}, "operating_point": {{"angle_of_attack_deg": {alpha}, "reynolds_number": {reynolds}, "mach": {mach}, "n_crit": {n_crit}}}, "atmosphere": {{"geometric_altitude_m": 0.0, "pressure_altitude_m": 0.0, "temperature_offset_k": 0.0}}, "solver": {{"kind": "panel2d"}}}}"#
+        );
+        CaseScene::from_json_str(&json).expect("valid scene JSON")
+    }
+
+    /// Same scene with a chosen solver block, for the per-solver Mach limits.
+    fn scene_for(solver_json: &str, mach: f64) -> CaseScene {
+        let json = format!(
+            r#"{{"schema_version": "0.1.0", "case_name": "preflight-test", "operating_point": {{"angle_of_attack_deg": 2.0, "reynolds_number": 1000000.0, "mach": {mach}, "n_crit": 9.0}}, "atmosphere": {{"geometric_altitude_m": 0.0, "pressure_altitude_m": 0.0, "temperature_offset_k": 0.0}}, "solver": {solver_json}}}"#
         );
         CaseScene::from_json_str(&json).expect("valid scene JSON")
     }
@@ -253,6 +303,70 @@ mod tests {
             "summary should mention Reynolds number: {}",
             report.summary
         );
+    }
+
+    /// A panel scene between 0.85 and 1.0 Mach used to pass every check and then
+    /// be silently clamped to 0.85 inside the solver, which reported a
+    /// transonic-ish answer for the caller's Mach 0.95 operating point. The
+    /// blocker names the limit and the alternative solver.
+    #[test]
+    fn mach_above_the_panel_limit_is_blocker() {
+        let ok = preflight(&scene(
+            r#"{"kind":"naca4","code":"0012"}"#,
+            2.0,
+            1_000_000.0,
+            PANEL_MACH_LIMIT - 0.01,
+            9.0,
+        ));
+        assert!(ok.ok, "blockers: {:?}", ok.blockers);
+
+        let high = preflight(&scene(
+            r#"{"kind":"naca4","code":"0012"}"#,
+            2.0,
+            1_000_000.0,
+            PANEL_MACH_LIMIT + 0.05,
+            9.0,
+        ));
+        assert!(!high.ok);
+        let b = high
+            .blockers
+            .iter()
+            .find(|b| b.code == "mach_above_panel_limit")
+            .expect("mach_above_panel_limit blocker");
+        assert!(b.message.contains("0.85"), "message: {}", b.message);
+    }
+
+    /// The 3D wing solvers used `mach.clamp(0.0, 0.7)`, so a Mach 0.9 VLM scene
+    /// solved as Mach 0.7 and the receipt still named the caller's operating
+    /// point. `vlm` and `propwash` share the one limit because both hand the
+    /// scene Mach to the same lattice.
+    #[test]
+    fn mach_above_the_vlm_limit_is_blocker() {
+        for solver in [
+            r#"{"kind":"vlm","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":24,"n_chord":4}}"#,
+            r#"{"kind":"propwash","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":24,"n_chord":4}}"#,
+        ] {
+            let ok = preflight(&scene_for(solver, VLM_MACH_LIMIT - 0.01));
+            assert!(
+                ok.blockers.iter().all(|b| b.code != "mach_above_vlm_limit"),
+                "Mach just below the limit must pass: {:?}",
+                ok.blockers
+            );
+
+            let high = preflight(&scene_for(solver, VLM_MACH_LIMIT + 0.05));
+            let b = high
+                .blockers
+                .iter()
+                .find(|b| b.code == "mach_above_vlm_limit")
+                .unwrap_or_else(|| panic!("mach_above_vlm_limit blocker: {:?}", high.blockers));
+            assert!(b.message.contains("0.7"), "message: {}", b.message);
+        }
+
+        // The panel blocker and the VLM blocker are not the same thing: a
+        // Mach 0.9 panel scene is blocked by the panel limit only.
+        let panel = preflight(&scene_for(r#"{"kind":"panel2d"}"#, 0.9));
+        assert!(panel.blockers.iter().any(|b| b.code == "mach_above_panel_limit"));
+        assert!(!panel.blockers.iter().any(|b| b.code == "mach_above_vlm_limit"));
     }
 
     #[test]
