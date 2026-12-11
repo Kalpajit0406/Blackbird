@@ -257,6 +257,14 @@ impl VlmGust {
     }
 }
 
+/// Incidence past which an attached-flow vortex lattice has no basis, degrees.
+///
+/// This is [`blackbird_core::ATTACHED_FLOW_BAND_DEG`], re-exported under the
+/// solver's own name. It is deliberately not a second constant: preflight warns
+/// a scene against the same number before any solve runs, and two copies would
+/// eventually disagree.
+pub const VLM_ATTACHED_FLOW_BAND_DEG: f64 = blackbird_core::scene::ATTACHED_FLOW_BAND_DEG;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VlmResult {
     pub aspect_ratio: f64,
@@ -846,6 +854,61 @@ pub fn solve_vlm_viscous_wing(
     })
 }
 
+/// Pitching-moment and lift slopes from the lattice, by central difference.
+///
+/// Two polars and a hand subtraction was the only way to get these, which made
+/// the step a hidden choice: a coarse difference is dominated by the nonlinear
+/// term, a fine one by round-off, and neither was recorded. Here the step is an
+/// input, it is echoed in the result, and a zero step is refused by name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StabilityDerivatives {
+    /// `dCL/dalpha`, per radian.
+    pub dcl_dalpha_per_rad: f64,
+    /// `dCm/dalpha`, per radian, about the leading edge.
+    pub dcm_dalpha_per_rad: f64,
+    /// The step actually used, degrees.
+    pub step_deg: f64,
+    /// The angle the differences were taken about, degrees.
+    pub alpha_deg: f64,
+    /// `dCL/dq`. `None`: this lattice has no pitch-rate term, so the number
+    /// does not exist here and inventing one would be a fabricated derivative.
+    pub dcl_dq: Option<f64>,
+    pub note: String,
+}
+
+/// Central-difference stability derivatives about `cfg.alpha_deg`.
+///
+/// `step_deg` must be finite and non-zero; it is refused rather than replaced,
+/// because a substituted step would make two runs impossible to compare.
+pub fn stability_derivatives(
+    cfg: &VlmWingConfig,
+    step_deg: f64,
+) -> Result<StabilityDerivatives, VlmError> {
+    if !step_deg.is_finite() || step_deg == 0.0 {
+        return Err(VlmError::BadConfig {
+            field: "step_deg",
+            value: step_deg,
+            reason: "a central difference needs a finite non-zero step; pass e.g. 1.0 deg",
+        });
+    }
+    let mut plus = *cfg;
+    plus.alpha_deg = cfg.alpha_deg + step_deg;
+    let mut minus = *cfg;
+    minus.alpha_deg = cfg.alpha_deg - step_deg;
+    let p = solve_vlm_wing(&plus)?;
+    let m = solve_vlm_wing(&minus)?;
+    let two_h = (2.0 * step_deg).to_radians();
+    Ok(StabilityDerivatives {
+        dcl_dalpha_per_rad: (p.cl - m.cl) / two_h,
+        dcm_dalpha_per_rad: (p.cm_le - m.cm_le) / two_h,
+        step_deg,
+        alpha_deg: cfg.alpha_deg,
+        dcl_dq: None,
+        note: "central difference on the VLM; dCL/dq is not reported because the                lattice has no pitch-rate (q) term"
+            .to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,5 +1396,62 @@ mod tests {
             (raised.cl - flat.cl).abs() > 1.0e-9,
             "dihedral was solved as the flat wing"
         );
+    }
+
+    /// Item 6 gate: the central difference recovers the lattice's own slope, it
+    /// is checked against the closed-form finite-wing value, a symmetric wing
+    /// gives a nose-down pitch slope, and a zero step is refused by name.
+    #[test]
+    fn stability_derivatives_are_measured_and_a_zero_step_is_refused() {
+        let cfg = VlmWingConfig {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 4.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+        let d = stability_derivatives(&cfg, 0.5).unwrap();
+        println!(
+            "derivatives at alpha {}: dCL/da {:.6} /rad, dCm/da {:.6} /rad, step {} deg",
+            d.alpha_deg, d.dcl_dalpha_per_rad, d.dcm_dalpha_per_rad, d.step_deg
+        );
+
+        // The lattice slope at alpha = 0, one sided and independent of the step.
+        let mut a = cfg;
+        a.alpha_deg = 0.0;
+        let mut b = cfg;
+        b.alpha_deg = 1.0;
+        let cl0 = solve_vlm_wing(&a).unwrap().cl;
+        let cl1 = solve_vlm_wing(&b).unwrap().cl;
+        let slope = (cl1 - cl0) / 1.0_f64.to_radians();
+        let rel = (d.dcl_dalpha_per_rad - slope).abs() / slope;
+        println!("central {:.6} vs one-sided {slope:.6}: {:.3}%", d.dcl_dalpha_per_rad, 100.0 * rel);
+        assert!(rel < 0.01, "dCL/dalpha differs from the lattice slope by {:.3}%", 100.0 * rel);
+
+        let aspect = cfg.span_m / ((cfg.root_chord_m + cfg.tip_chord_m) * 0.5);
+        let a0 = 2.0 * std::f64::consts::PI;
+        let closed = a0 / (1.0 + a0 / (std::f64::consts::PI * aspect));
+        println!("closed form a = {closed:.6} per rad");
+        assert!(
+            (d.dcl_dalpha_per_rad - closed).abs() / closed < 0.10,
+            "dCL/dalpha {:.6} vs closed form {closed:.6}",
+            d.dcl_dalpha_per_rad
+        );
+
+        // A symmetric wing at zero yaw pitches nose-down as alpha rises.
+        assert!(
+            d.dcm_dalpha_per_rad < 0.0,
+            "a symmetric wing must have dCm/dalpha < 0, got {}",
+            d.dcm_dalpha_per_rad
+        );
+        assert!(d.dcl_dq.is_none(), "the lattice has no pitch rate; dCL/dq must be absent");
+
+        match stability_derivatives(&cfg, 0.0) {
+            Err(VlmError::BadConfig { field, .. }) => assert_eq!(field, "step_deg"),
+            other => panic!("a zero step must be refused by name, got {other:?}"),
+        }
     }
 }
