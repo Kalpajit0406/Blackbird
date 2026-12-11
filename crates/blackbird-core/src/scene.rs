@@ -228,6 +228,15 @@ impl SolverChoice {
         matches!(self, SolverChoice::Panel2d)
     }
 
+    /// Whether this scene solves a 3D wing with the vortex lattice method.
+    ///
+    /// `vlm` and `propwash` both hand `operating_point.mach` to
+    /// `vlm::solve_vlm_wing`, which shares one Prandtl-Glauert limit, so
+    /// pre-flight treats them together.
+    pub fn is_vlm_wing(&self) -> bool {
+        matches!(self, SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. })
+    }
+
     /// Whether the demo may auto-select this solver. `gpu_lbm_bench` is a
     /// benchmark, not a case type, so the demo never auto-selects it.
     pub fn is_demo_eligible(&self) -> bool {
@@ -427,6 +436,13 @@ pub struct RunReceipt {
     pub solver: String,
     pub solver_version: String,
     pub seed: u64,
+    /// The adapter that ran the solve, or the CPU path and which queue ran it.
+    ///
+    /// A queue adapter that cannot probe `wgpu` must say so rather than
+    /// overwriting the name with a constant that reads like an adapter name:
+    /// `"cpu: daemon queue"` is a CPU path, and `"cpu"` from `run_scene` means
+    /// the same thing. Only `blackbird run` names a real adapter, because it is
+    /// the only place that probes one.
     pub host_gpu: String,
     pub status: String,
     pub results_hash: String,
