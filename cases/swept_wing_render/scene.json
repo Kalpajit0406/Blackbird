@@ -1,0 +1,32 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "swept_wing_render",
+  "operating_point": {
+    "angle_of_attack_deg": 4.0,
+    "reynolds_number": 1000000.0,
+    "mach": 0.0
+  },
+  "solver": {
+    "kind": "vlm"
+  },
+  "aircraft": {
+    "components": [
+      {
+        "kind": "wing",
+        "material": "Al 7075-T6",
+        "name": "main_wing",
+        "params": {
+          "chord_points": 24,
+          "kind": "wing",
+          "root_chord_m": 1.6,
+          "tip_chord_m": 0.8,
+          "span_m": 10.0,
+          "span_stations": 9,
+          "thickness_ratio": 0.12,
+          "sweep_deg": 25.0,
+          "dihedral_deg": 7.0
+        }
+      }
+    ]
+  }
+}
