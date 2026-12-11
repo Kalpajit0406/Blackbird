@@ -495,6 +495,8 @@ impl McpServer {
                         target_mass_flow: None,
                         use_wall_function: false,
                         use_second_order_convection: false,
+                        momentum_residual_tol: 0.0,
+                        max_iterations: 0,
                     },
                 )
                 .map_err(|e| e.to_string())?;
