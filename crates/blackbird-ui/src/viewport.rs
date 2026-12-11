@@ -20,9 +20,126 @@ struct Uniforms {
     sun_dir: [f32; 4],
     light_vp: [[f32; 4]; 4],
     pbr_mode: [f32; 4], // x = pbr on, y = sun intensity, z = env intensity, w = shadow strength
+    output: [f32; 4],   // x = apply the sRGB OETF (1) or not (0)
+    tex: [f32; 4],      // x = coarse frequency (cycles/m), y = fine frequency, z = model extent (m), w = reserved
+}
+
+/// Whether the render target applies the sRGB transfer function itself.
+///
+/// egui's `preferred_framebuffer_format` returns a plain `Rgba8Unorm` or
+/// `Bgra8Unorm` (it warns when it finds an `*Srgb` one), and the offscreen
+/// textures here inherit that format. A `*UnormSrgb` target is encoded by the
+/// hardware on write and a plain `*Unorm` target is not, so the shader has to
+/// know which one it is writing into or it will either double-encode or not
+/// encode at all. `TextureFormat::is_srgb` is not public in `wgpu-types` 31, so
+/// the common surface formats are matched explicitly; anything else is treated
+/// as un-encoded, which is what egui asks for.
+fn target_is_srgb(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+/// The `tex` uniform: model coarse frequency, model fine frequency, the model
+/// extent (so a test can recover the value that set it), and the environment's
+/// own coarse frequency. The environment's fine frequency rides in
+/// `output.y` — the two vec4s are the free uniform slots.
+fn tex_uniform(extent_m: f32, env_extent_m: f32) -> [f32; 4] {
+    let (coarse, fine) = texel_frequencies(extent_m);
+    [
+        coarse,
+        fine,
+        extent_m,
+        env_texel_frequencies(env_extent_m),
+    ]
+}
+
+/// How many coarse noise cells span the environment (the ground quad or the
+/// terrain). Far fewer than a body's [`TEX_CELLS_COARSE`]: ground is read at
+/// hill scale, not at panel scale.
+const ENV_CELLS_COARSE: f32 = 36.0;
+
+/// Presentation bounds on the environment cell size, metres. Below ~5 cm a
+/// ground cell is sub-pixel at any whole-scene view and shimmers; above ~8 m a
+/// single field of grass is a flat polygon.
+const ENV_CELL_MIN_M: f32 = 0.05;
+const ENV_CELL_MAX_M: f32 = 8.0;
+
+/// Coarse ground-noise frequency in cycles per metre, for an environment
+/// spanning `extent_m`.
+///
+/// The body and the ground cannot share one frequency: a case with a 6 m wing
+/// and a 240 m terrain differs by 40x, so the body's density gives the terrain
+/// 1400 cells (aliased mush) and the terrain's gives the wing 4 (a flat patch).
+/// Each gets its own cell count across its own extent instead.
+fn env_texel_frequencies(extent_m: f32) -> f32 {
+    let extent = if extent_m.is_finite() && extent_m > 0.0 {
+        extent_m
+    } else {
+        ENV_CELL_MIN_M
+    };
+    let cell = (extent / ENV_CELLS_COARSE).clamp(ENV_CELL_MIN_M, ENV_CELL_MAX_M);
+    1.0 / cell
+}
+
+/// The environment's fine frequency for the `output.y` slot, keeping the same
+/// octave separation the body texture uses.
+fn env_fine_frequency(env_extent_m: f32) -> f32 {
+    env_texel_frequencies(env_extent_m) * TEX_FINE_RATIO
+}
+
+/// The `output.x` uniform value for a target format.
+fn srgb_encode_flag(format: wgpu::TextureFormat) -> f32 {
+    if target_is_srgb(format) {
+        0.0
+    } else {
+        1.0
+    }
 }
 
 const SHADOW_RES: u32 = 2048;
+
+/// How many coarse noise cells span the model's largest dimension.
+///
+/// The surface pattern used to be evaluated at a fixed frequency in cycles per
+/// metre (`triplanar(p, n, 6.0)`), which makes the material a different-looking
+/// substance on every body: a 10 m wing got 60 mottling cells across it, a 1 m
+/// chord got 6, a 20 mm bracket got 0.12 cells (so it read as one flat patch of
+/// colour), and a 200 m terrain got 1200 (so it read as noise mush with visible
+/// pixel aliasing). Texel density should follow the body, the way a real paint
+/// film has the same orange-peel scale relative to the part it is on, not
+/// relative to the world origin.
+const TEX_CELLS_COARSE: f32 = 14.0;
+
+/// Ratio of fine to coarse frequency. 0.167 m and 0.024 m in the old fixed
+/// scheme is a factor of 7, and that separation is what makes two octaves read
+/// as panel ripple plus grain rather than as one band.
+const TEX_FINE_RATIO: f32 = 7.0;
+
+/// Bounds on the coarse cell size in metres.
+///
+/// Below ~2 mm a cell is smaller than a pixel at any usable camera distance, so
+/// it aliases into sparkle rather than texture. Above ~1.5 m the feature is
+/// larger than a whole small part and stops reading as surface at all. Both are
+/// *presentation* bounds and are stated here so a 1 mm micro-part and a 400 m
+/// terrain case are clamped for a named reason instead of silently.
+const TEX_CELL_MIN_M: f32 = 0.002;
+const TEX_CELL_MAX_M: f32 = 1.5;
+
+/// Noise frequencies `(coarse, fine)` in cycles per metre for a body spanning
+/// `extent_m`. Derived, not guessed: the coarse octave always has
+/// [`TEX_CELLS_COARSE`] cells across the body.
+fn texel_frequencies(extent_m: f32) -> (f32, f32) {
+    let extent = if extent_m.is_finite() && extent_m > 0.0 {
+        extent_m
+    } else {
+        TEX_CELL_MIN_M
+    };
+    let cell = (extent / TEX_CELLS_COARSE).clamp(TEX_CELL_MIN_M, TEX_CELL_MAX_M);
+    let coarse = 1.0 / cell;
+    (coarse, coarse * TEX_FINE_RATIO)
+}
 
 /// Screen-space-ish ribbon half width in world units for a model spanning
 /// `extent_m`. A fixed world width makes the wireframe invisible on a 10 m
@@ -136,7 +253,7 @@ impl ViewportRenderResources {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blackbird_ui_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -228,6 +345,8 @@ impl ViewportRenderResources {
                 sun_dir: Lighting::default().uniform_sun_dir(),
                 light_vp: Mat4::IDENTITY.to_cols_array_2d(),
                 pbr_mode: Lighting::default().uniform_pbr_mode(),
+                output: [srgb_encode_flag(target_format), 0.0, 0.0, 0.0],
+                tex: tex_uniform(1.0, 1.0),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -634,6 +753,20 @@ pub struct Lighting {
     pub shadow_strength: f32,
     /// Switches the material BRDF on or off (data surfaces bypass it anyway).
     pub pbr_enabled: bool,
+    /// A real place and instant. When set, the sun direction comes from
+    /// [`blackbird_core::solar`] and the two angles above are ignored, so the
+    /// light in the picture is the light at that place and hour.
+    pub sun_from_place: Option<blackbird_core::solar::SolarTime>,
+    /// Cloud cover, 0 (clear) to 1 (overcast). The shadow it casts moves with
+    /// the wind field's advection speed.
+    pub cloud_cover: f32,
+    /// Advection speed of the cloud pattern, m/s. A scene's wind field carries
+    /// the same number, so the shadow moves with the weather it belongs to.
+    pub cloud_advection_m_s: f32,
+    /// Full wavelength of the cloud pattern, metres.
+    pub cloud_wavelength_m: f32,
+    /// Scene time, seconds. Drives the cloud shadow's motion.
+    pub time_s: f32,
 }
 
 impl Default for Lighting {
@@ -647,15 +780,56 @@ impl Default for Lighting {
             env_intensity: 0.9,
             shadow_strength: 0.85,
             pbr_enabled: true,
+            sun_from_place: None,
+            cloud_cover: 0.0,
+            cloud_advection_m_s: 10.0,
+            cloud_wavelength_m: 400.0,
+            time_s: 0.0,
         }
     }
 }
 
 impl Lighting {
+    /// The sun's altitude and azimuth, from the place and instant when one is
+    /// set and from the typed angles otherwise.
+    pub fn sun_angles(&self) -> (f32, f32) {
+        if let Some(t) = self.sun_from_place {
+            if let Ok(p) = t.position() {
+                return (p.azimuth_deg as f32, p.elevation_deg as f32);
+            }
+        }
+        (self.sun_azimuth_deg, self.sun_elevation_deg)
+    }
+
+    /// Sunlight scale after the moving cloud shadow at a point, metres.
+    ///
+    /// The pattern is a unit-mean modulation, so cloud does not change the
+    /// average irradiance, only where it lands. The phase moves at
+    /// `cloud_advection_m_s`, which is the wind field's own advection speed.
+    pub fn cloud_shadow(&self, x_m: f32, z_m: f32) -> f32 {
+        let cover = self.cloud_cover.clamp(0.0, 1.0);
+        if cover <= 0.0 {
+            1.0
+        } else {
+            let k = std::f32::consts::TAU / self.cloud_wavelength_m.max(1.0);
+            let omega = k * self.cloud_advection_m_s;
+            let phase = k * x_m + 0.5 * k * z_m - omega * self.time_s;
+            let raw = 1.0 - cover * (0.5 + 0.5 * phase.sin());
+            // Divide by the pattern's own mean so the average stays 1.
+            raw / (1.0 - 0.5 * cover)
+        }
+    }
+
+    /// Sun intensity with the cloud shadow at the model's centre applied.
+    pub fn sun_intensity_now(&self) -> f32 {
+        self.sun_intensity * self.cloud_shadow(0.0, 0.0)
+    }
+
     /// Unit vector pointing from the surface toward the sun.
     pub fn sun_direction(&self) -> glam::Vec3 {
-        let az = self.sun_azimuth_deg.to_radians();
-        let el = self.sun_elevation_deg.clamp(-90.0, 90.0).to_radians();
+        let (az_deg, el_deg) = self.sun_angles();
+        let az = az_deg.to_radians();
+        let el = el_deg.clamp(-90.0, 90.0).to_radians();
         let v = glam::Vec3::new(el.cos() * az.cos(), el.sin(), el.cos() * az.sin());
         if v.length_squared() > 1.0e-8 {
             v.normalize()
@@ -672,12 +846,20 @@ impl Lighting {
     fn uniform_pbr_mode(&self) -> [f32; 4] {
         [
             if self.pbr_enabled { 1.0 } else { 0.0 },
-            self.sun_intensity,
+            self.sun_intensity_now(),
             self.env_intensity,
             self.shadow_strength,
         ]
     }
 }
+
+/// The viewport shader, as uploaded to `wgpu`.
+///
+/// A named constant rather than a literal `include_str!` at the call site so
+/// `shader_tests` can parse and validate the *same* bytes the renderer compiles.
+/// Without that, a WGSL typo only surfaces on a machine with a GPU, as a blank
+/// viewport.
+pub const SHADER_SOURCE: &str = include_str!("shaders.wgsl");
 
 pub struct ViewportCallback {
     pub camera: OrbitCamera,
@@ -711,6 +893,10 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         let vp = self.camera.view_proj(self.aspect);
         let eye = self.camera.eye();
         let extent = ((self.snapshot.bbox_max - self.snapshot.bbox_min).length() * 0.75).max(0.05);
+        // The ground receiver is appended after the model box is taken, so the
+        // snapshot carries its span separately. A body and the ground under it
+        // cannot share a texel density.
+        let env_extent = self.snapshot.ground_extent_m;
         let light_dir = self.lighting.sun_direction();
         // Union the ground receiver into the light frustum. Without this the
         // shadow map covered only the model's own box, so the ground quad
@@ -733,6 +919,13 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             sun_dir: self.lighting.uniform_sun_dir(),
             light_vp: lvp.to_cols_array_2d(),
             pbr_mode: self.lighting.uniform_pbr_mode(),
+            output: [
+                srgb_encode_flag(res.target_format),
+                env_fine_frequency(env_extent),
+                0.0,
+                0.0,
+            ],
+            tex: tex_uniform(extent, env_extent),
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1006,5 +1199,451 @@ mod tests {
         let dir = l.uniform_sun_dir();
         assert_eq!(dir[3], 0.0);
         assert!((dir[0].powi(2) + dir[1].powi(2) + dir[2].powi(2) - 1.0).abs() < 1.0e-6);
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    use super::{
+        ENV_CELLS_COARSE, ENV_CELL_MAX_M, ENV_CELL_MIN_M, SHADER_SOURCE, TEX_CELLS_COARSE,
+        TEX_CELL_MAX_M, TEX_CELL_MIN_M, TEX_FINE_RATIO, env_fine_frequency,
+        env_texel_frequencies, srgb_encode_flag, texel_frequencies,
+    };
+    use egui_wgpu::wgpu::TextureFormat;
+
+    /// The renderer compiles the shader only when a real GPU device exists, so
+    /// on a machine without one — and in CI, and in every headless build — a
+    /// WGSL typo reaches the user as a blank viewport and no test fails.
+    #[test]
+    fn the_shipped_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(SHADER_SOURCE)
+            .unwrap_or_else(|e| panic!("shaders.wgsl does not parse: {e:?}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("shaders.wgsl parses but does not validate: {e}"));
+    }
+
+    /// Every entry point the Rust side asks for must exist, with the stage it is
+    /// bound as, or `create_render_pipeline` fails at runtime only.
+    #[test]
+    fn every_entry_point_the_renderer_asks_for_exists() {
+        let module = naga::front::wgsl::parse_str(SHADER_SOURCE).expect("shaders.wgsl must parse");
+        let want = [
+            ("vs_mesh", naga::ShaderStage::Vertex),
+            ("fs_mesh", naga::ShaderStage::Fragment),
+            ("vs_ribbon", naga::ShaderStage::Vertex),
+            ("fs_ribbon", naga::ShaderStage::Fragment),
+            ("vs_shadow", naga::ShaderStage::Vertex),
+            ("vs_blit", naga::ShaderStage::Vertex),
+            ("fs_blit", naga::ShaderStage::Fragment),
+        ];
+        for (name, stage) in want {
+            assert!(
+                module
+                    .entry_points
+                    .iter()
+                    .any(|ep| ep.name == name && ep.stage == stage),
+                "shader is missing entry point {name} as {stage:?}; found {:?}",
+                module
+                    .entry_points
+                    .iter()
+                    .map(|ep| (ep.name.as_str(), ep.stage))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Smith shadowing is `G1(N.L) * G1(N.V)`. The call site once passed
+    /// `(nv, nh)`, computing the grazing-light term from the half vector, so the
+    /// specular lobe did not decay into the shadow side and a surface read as
+    /// polished right up to the terminal. A source assertion is the only way to
+    /// catch an argument swap inside WGSL from Rust.
+    #[test]
+    fn smith_shadowing_is_called_with_the_light_and_view_terms() {
+        assert!(
+            SHADER_SOURCE.contains("geom_smith(nl, nv, rough)"),
+            "geom_smith must be called with (N.L, N.V); N.H is not a shadowing term"
+        );
+        assert!(
+            !SHADER_SOURCE.contains("geom_smith(nv, nh"),
+            "the half-vector argument is back; Smith shadowing needs N.L"
+        );
+    }
+
+    /// The offscreen target inherits egui's swapchain format, which is a plain
+    /// `*Unorm`. Without the shader-side OETF every linear value lands in the
+    /// framebuffer unchanged and the model reads dark with flattened contrast.
+    /// The flag must therefore be `1` for a `Unorm` target and `0` for an
+    /// `*Srgb` one, where the hardware encodes on write.
+    #[test]
+    fn the_output_encoding_follows_the_target_format() {
+        assert_eq!(
+            srgb_encode_flag(TextureFormat::Bgra8Unorm),
+            1.0,
+            "a plain Unorm target is not encoded by the hardware"
+        );
+        assert_eq!(
+            srgb_encode_flag(TextureFormat::Rgba8Unorm),
+            1.0,
+            "a plain Unorm target is not encoded by the hardware"
+        );
+        assert_eq!(
+            srgb_encode_flag(TextureFormat::Bgra8UnormSrgb),
+            0.0,
+            "an Srgb target would be encoded twice"
+        );
+        assert_eq!(
+            srgb_encode_flag(TextureFormat::Rgba8UnormSrgb),
+            0.0,
+            "an Srgb target would be encoded twice"
+        );
+        // The uniform field exists in the shader and the PBR path uses it.
+        assert!(
+            SHADER_SOURCE.contains("present(col, in.clip_pos.xy)"),
+            "the PBR path must map through present() before it is stored"
+        );
+        assert!(
+            SHADER_SOURCE.contains("fn srgb_oetf"),
+            "the sRGB transfer function is missing from the shader"
+        );
+    }
+
+    /// The sky is a single-scatter Rayleigh model, not three authored colours.
+    /// These are the consequences that make it look like a sky; each is checked
+    /// on the model itself, evaluated here from the same coefficients the shader
+    /// uses, so a future edit that reintroduces a flat gradient fails.
+    #[test]
+    fn the_sky_model_scatters_blue_more_than_red() {
+        // Relative Rayleigh coefficients the shader uses for 680/550/440 nm.
+        let beta = [1.0_f64, 2.1, 5.4];
+        assert!(
+            beta[2] > beta[1] && beta[1] > beta[0],
+            "blue must scatter most and red least"
+        );
+        // Optical depth grows with air mass, so a grazing ray is far bluer.
+        let airmass = |cos_z: f64| 1.0 / (cos_z + 0.15 * cos_z.powf(0.2535));
+        let zenith = airmass(1.0);
+        let horizon = airmass(0.02);
+        // This fit is not normalised to 1 at the zenith: `0.15` of the
+        // denominator is the haze term, so the zenith value is 1/1.15. What
+        // matters is that the scale is O(1) overhead and grows steeply toward
+        // the horizon.
+        assert!(
+            (zenith - 1.0 / 1.15).abs() < 1e-12,
+            "zenith air mass must be 1/(1+haze), got {zenith}"
+        );
+        assert!(
+            horizon > 10.0,
+            "a grazing ray must cross many air masses, got {horizon}"
+        );
+        assert!(
+            airmass(0.5) > zenith && airmass(0.5) < horizon,
+            "air mass must grow monotonically toward the horizon"
+        );
+        // Transmittance ratio red/blue falls with path length: that is why a low
+        // sun reddens. `0.085` is the zenith optical-depth scale, so at the
+        // zenith the beam keeps most of its blue (~0.69 of the red channel) and
+        // at 13 air masses the ratio is ~1/140 — the blue end of the beam is
+        // essentially gone. This is the actual number the model reproduces, not
+        // a round target.
+        let ratio = |air: f64| (-0.085 * (5.4 - 1.0) * air).exp();
+        assert!(ratio(zenith) > 0.6, "zenith must keep most of the blue");
+        let grazing = ratio(horizon);
+        assert!(
+            grazing < 0.01,
+            "a grazing sun must lose the blue end, got {grazing}"
+        );
+        assert!(
+            (grazing * 140.0 - 1.0).abs() < 0.2,
+            "the measured red:blue ratio at the horizon should be about 140:1, got {:.1}:1",
+            1.0 / grazing
+        );
+        // And the shader must be using that structure, not fixed endpoints.
+        assert!(SHADER_SOURCE.contains("fn sky_env"));
+        assert!(
+            SHADER_SOURCE.contains("airmass"),
+            "the sky must integrate along an air mass"
+        );
+        assert!(
+            !SHADER_SOURCE.contains("let zenith = vec3<f32>(0.18, 0.38, 0.72)"),
+            "the authored zenith colour is back; the sky must come from scattering"
+        );
+        assert!(
+            SHADER_SOURCE.contains("fn sun_radiance"),
+            "the direct beam colour must come from its own path length"
+        );
+    }
+
+    /// Surface relief has to reach the normal, not just the albedo: a texture
+    /// that only darkens leaves the lighting flat, which is what "the model
+    /// looks static" means. The PBR path must perturb the normal and light with
+    /// the perturbed normal.
+    #[test]
+    fn surface_relief_perturbs_the_normal_used_for_lighting() {
+        assert!(
+            SHADER_SOURCE.contains("fn perturb_normal"),
+            "the bump function is missing"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let nl = max(dot(nb, sun_dir), 0.0)"),
+            "the diffuse term must use the perturbed normal"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let nv = max(dot(nb, view_dir), 1e-4)"),
+            "the specular term must use the perturbed normal"
+        );
+        assert!(
+            SHADER_SOURCE.contains("reflect(-view_dir, nb)"),
+            "the reflection must use the perturbed normal"
+        );
+        // `N.V` in the Smith term must never be exactly zero or the denominator
+        // in `geom_smith` is only saved by its own guard.
+        assert!(
+            !SHADER_SOURCE.contains("let nv = max(dot(n, view_dir), 0.0)"),
+            "a zero N.V makes the shadowing term 0/0 at grazing angles"
+        );
+    }
+
+    /// Texel density must follow the body, not the world origin.
+    ///
+    /// The pattern was evaluated at a fixed 6 and 42 cycles per metre. That is
+    /// 60 mottling cells across a 10 m wing but only 6 across a 1 m chord and
+    /// 0.12 across a 20 mm bracket — so a small part was one flat colour patch
+    /// and a large terrain was aliased mush. The frequency is now derived from
+    /// the model's extent, which makes the cell count per body constant and the
+    /// material read as the same substance at every size.
+    #[test]
+    fn texel_density_follows_the_body_not_the_world_origin() {
+        // Inside the unclamped band the cell count per body is exactly constant.
+        for extent in [0.5_f32, 1.0, 10.0] {
+            let (coarse, fine) = texel_frequencies(extent);
+            let cells_across = coarse * extent;
+            assert!(
+                (cells_across - TEX_CELLS_COARSE).abs() < 0.5,
+                "a {extent} m body must span ~{TEX_CELLS_COARSE} coarse cells, got {cells_across}"
+            );
+            assert!(
+                (fine / coarse - TEX_FINE_RATIO).abs() < 1e-4,
+                "the two octaves must stay {TEX_FINE_RATIO}x apart"
+            );
+        }
+
+        // Outside that band a presentation bound takes over. The contract is on
+        // the *cell size* (that is what aliases), not on the count: it must stay
+        // inside the stated band, so a feature is never smaller than 2 mm or
+        // physically larger than 1.5 m.
+        for extent in [1.0e-4_f32, 0.002, 0.02, 0.1, 1.0, 10.0, 100.0, 1.0e4] {
+            let (coarse, _) = texel_frequencies(extent);
+            let cell_m = 1.0 / coarse;
+            assert!(
+                (TEX_CELL_MIN_M * 0.999..=TEX_CELL_MAX_M * 1.001).contains(&cell_m),
+                "a {extent} m body gave a {cell_m} m cell, outside the stated band"
+            );
+        }
+
+        // The bounds are presentation limits with a stated reason, so they hold
+        // at the extremes instead of the frequency running away.
+        let (coarse_tiny, _) = texel_frequencies(1.0e-6);
+        assert!(
+            (coarse_tiny - 1.0 / TEX_CELL_MIN_M).abs() < 1e-3,
+            "a micro-part must clamp to the 2 mm cell floor, got {coarse_tiny}"
+        );
+        let (coarse_huge, _) = texel_frequencies(1.0e6);
+        assert!(
+            (coarse_huge - 1.0 / TEX_CELL_MAX_M).abs() < 1e-3,
+            "a terrain must clamp to the 1.5 m cell ceiling, got {coarse_huge}"
+        );
+
+        // A non-finite extent is not a body size; it must not produce NaN
+        // frequencies that blank the whole surface.
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -3.0] {
+            let (c, f) = texel_frequencies(bad);
+            assert!(c.is_finite() && c > 0.0, "extent {bad} gave {c}");
+            assert!(f.is_finite() && f > 0.0, "extent {bad} gave {f}");
+        }
+    }
+
+    /// The ground cannot share the body's texel density. A case with a 6 m wing
+    /// over a 240 m terrain differs by 40x, so the body's frequency gives the
+    /// terrain 1400 cells (aliased mush) and the terrain's gives the wing four
+    /// (a flat patch). Each side gets its own cell count across its own extent.
+    #[test]
+    fn the_ground_gets_its_own_texel_density() {
+        // A terrain-scale scene: 240 m across.
+        let env_240 = env_texel_frequencies(240.0);
+        let cells_240 = env_240 * 240.0;
+        assert!(
+            (cells_240 - ENV_CELLS_COARSE).abs() < 0.5,
+            "a 240 m ground must span ~{ENV_CELLS_COARSE} cells, got {cells_240}"
+        );
+
+        // The same scene's 6 m body: 14 cells across the body, which is *far*
+        // more per metre than the ground. That ratio is the whole reason the
+        // shader selects by surface class.
+        let (body_coarse, _) = texel_frequencies(6.0);
+        assert!(
+            body_coarse > env_240 * 10.0,
+            "a 6 m body must be an order of magnitude finer per metre than a 240 m \
+             ground: body {body_coarse} cycles/m, ground {env_240} cycles/m"
+        );
+
+        // The environment has its own presentation bounds.
+        for (extent, want_cell) in [(1.0e-4_f32, ENV_CELL_MIN_M), (1.0e6, ENV_CELL_MAX_M)] {
+            let freq = env_texel_frequencies(extent);
+            let cell = 1.0 / freq;
+            assert!(
+                (cell - want_cell).abs() < want_cell * 1e-3,
+                "a {extent} m ground must clamp to {want_cell} m cells, got {cell}"
+            );
+        }
+
+        // The fine octave keeps the body's separation on the ground too.
+        let fine = env_fine_frequency(240.0);
+        assert!(
+            (fine / env_texel_frequencies(240.0) - TEX_FINE_RATIO).abs() < 1e-4,
+            "the ground's two octaves must stay {TEX_FINE_RATIO}x apart"
+        );
+
+        // Non-finite input must not blank the ground either.
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -3.0] {
+            let f = env_texel_frequencies(bad);
+            assert!(f.is_finite() && f > 0.0, "env extent {bad} gave {f}");
+        }
+    }
+
+    /// The shader must read the frequency from the uniform. A re-introduced
+    /// literal is the exact defect this replaced, so it is checked at the
+    /// source, not only through the number on the Rust side.
+    #[test]
+    fn the_shader_takes_its_noise_frequency_from_the_uniform() {
+        // The frequency is chosen by surface class, so the two `select` calls
+        // carry both the model's scale and the ground's.
+        assert!(
+            SHADER_SOURCE.contains("let coarse_freq = select(u.tex.x, u.tex.w, is_env);"),
+            "the coarse frequency must come from the uniform, by surface class"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let fine_freq = select(u.tex.y, u.output.y, is_env);"),
+            "the fine frequency must come from the uniform, by surface class"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let is_env = in.surface.x > 0.5;"),
+            "the surface class must select between body and ground density"
+        );
+        for stale in [
+            "triplanar(in.world_pos, n, 6.0)",
+            "triplanar(in.world_pos, n, 42.0)",
+            "perturb_normal(n, in.world_pos, 6.0",
+            "perturb_normal(nb, in.world_pos, 42.0",
+        ] {
+            assert!(
+                !SHADER_SOURCE.contains(stale),
+                "a fixed cycles-per-metre literal is back: {stale}"
+            );
+        }
+        // The uniform block must actually carry the field, or the two agree only
+        // because `u.tex` would read as something else entirely.
+        assert!(
+            SHADER_SOURCE.contains("tex: vec4<f32>"),
+            "the uniform block must declare tex"
+        );
+        assert!(
+            SHADER_SOURCE.contains("@location(3) surface: vec2<f32>"),
+            "the vertex channel must be the surface class, not an unused uv"
+        );
+        assert!(
+            !SHADER_SOURCE.contains("@location(3) uv: vec2<f32>"),
+            "the display mesh carries no uv data; the channel is the surface class"
+        );
+    }
+
+    /// The cloud shadow must not dim the scene on average, and it must move at
+    /// the wind field's advection speed. Both are measured on the pattern.
+    #[test]
+    fn the_cloud_shadow_preserves_mean_light_and_moves_with_the_wind() {
+        let l = crate::viewport::Lighting {
+            cloud_cover: 0.8,
+            cloud_advection_m_s: 12.0,
+            cloud_wavelength_m: 400.0,
+            ..Default::default()
+        };
+
+        // Mean over a whole wavelength, at the wavelength's own resolution.
+        let n = 2000;
+        let lambda = l.cloud_wavelength_m;
+        let mean: f32 = (0..n)
+            .map(|i| l.cloud_shadow(lambda * i as f32 / n as f32, 0.0))
+            .sum::<f32>()
+            / n as f32;
+        println!("cloud shadow mean over one wavelength: {mean:.6}");
+        assert!(
+            (mean - 1.0).abs() < 0.01,
+            "cloud cover changed the mean irradiance: {mean}"
+        );
+
+        // The pattern moves at `advection` m/s: after one second the minimum has
+        // moved by that many metres.
+        let sample_min = |t: f32| -> f32 {
+            let mut best = (f32::INFINITY, 0.0_f32);
+            for i in 0..2000 {
+                let x = lambda * i as f32 / 2000.0;
+                let mut probe = l;
+                probe.time_s = t;
+                let v = probe.cloud_shadow(x, 0.0);
+                if v < best.0 {
+                    best = (v, x);
+                }
+            }
+            best.1
+        };
+        let x0 = sample_min(0.0);
+        let x1 = sample_min(1.0);
+        let moved = (x1 - x0).rem_euclid(lambda);
+        println!(
+            "cloud shadow minimum moves {moved:.2} m in 1 s (advection {:.2} m/s)",
+            l.cloud_advection_m_s
+        );
+        assert!(
+            (moved - l.cloud_advection_m_s).abs() < 1.5,
+            "the shadow must move at the advection speed: {moved} m/s"
+        );
+    }
+
+    /// A place and an hour drive the sun direction, and a place the solar
+    /// module refuses keeps the typed angles rather than going dark.
+    #[test]
+    fn a_place_and_an_hour_drive_the_sun() {
+        let mut l = crate::viewport::Lighting {
+            sun_from_place: Some(blackbird_core::solar::SolarTime {
+                latitude_deg: 51.5,
+                longitude_deg: 0.0,
+                year: 2024,
+                month: 6,
+                day: 1,
+                hour_utc: 12.0,
+            }),
+            ..Default::default()
+        };
+        let (az, el) = l.sun_angles();
+        // London at local noon in June: high and close to due south.
+        assert!(el > 55.0, "elevation {el}");
+        assert!((az - 180.0).abs() < 20.0, "azimuth {az}");
+
+        l.sun_from_place = Some(blackbird_core::solar::SolarTime {
+            latitude_deg: 200.0, // not a latitude
+            ..blackbird_core::solar::SolarTime {
+                latitude_deg: 0.0,
+                longitude_deg: 0.0,
+                year: 2024,
+                month: 1,
+                day: 1,
+                hour_utc: 0.0,
+            }
+        });
+        assert_eq!(l.sun_angles(), (l.sun_azimuth_deg, l.sun_elevation_deg));
     }
 }
