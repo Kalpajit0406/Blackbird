@@ -21,6 +21,22 @@ pub const PANEL_MACH_LIMIT: f64 = 0.85;
 /// `scene validate`, so a validated scene cannot fail later inside the solve.
 pub const VLM_MACH_LIMIT: f64 = 0.70;
 
+/// Sweep band the station lattice can integrate, degrees.
+///
+/// Mirrors `blackbird_solvers::vlm::VLM_SWEEP_BAND_DEG` (the solver refuses the
+/// same band, so `scene validate` and `run` agree). The force loop projects each
+/// bound vortex onto the span and takes its downwash in a straight-aft Trefftz
+/// plane; a wing swept much past this is a geometry that projection no longer
+/// describes.
+pub const WING_SWEEP_BAND_DEG: (f64, f64) = (-45.0, 45.0);
+
+/// Dihedral band the station lattice is built for, degrees.
+///
+/// Mirrors `blackbird_solvers::vlm::VLM_DIHEDRAL_BAND_DEG`. The lattice places
+/// the tip at `z = (b/2)*tan(dihedral)` but keeps lift vertical, so the sideways
+/// component a real dihedral produces is not modelled.
+pub const WING_DIHEDRAL_BAND_DEG: (f64, f64) = (-20.0, 20.0);
+
 /// A single pre-flight issue, with a machine-readable code and a message naming the fix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +59,44 @@ pub struct PreflightReport {
     pub summary: String,
     /// True when `blockers` is empty.
     pub ok: bool,
+}
+
+/// A wing planform the named solver will not integrate.
+///
+/// `solver_name` is the solver the case chose, because the same planform is
+/// admissible for `vlm` (station lattice) and not for `propwash` (flat sheet
+/// only). Every message names the field and the fix.
+fn check_wing_planform(
+    solver_name: &str,
+    sweep_deg: f64,
+    dihedral_deg: f64,
+    blockers: &mut Vec<PreflightIssue>,
+) {
+    for (field, value, band) in [
+        ("sweep_deg", sweep_deg, WING_SWEEP_BAND_DEG),
+        ("dihedral_deg", dihedral_deg, WING_DIHEDRAL_BAND_DEG),
+    ] {
+        if !value.is_finite() {
+            blockers.push(PreflightIssue {
+                code: format!("bad_wing_{field}"),
+                message: format!(
+                    "solver.{solver_name}.wing.{field} is not a finite angle; set it to a \
+                     number inside {}..{} degrees, or leave it out",
+                    band.0, band.1
+                ),
+            });
+        } else if !(band.0..=band.1).contains(&value) {
+            blockers.push(PreflightIssue {
+                code: format!("wing_{field}_outside_band"),
+                message: format!(
+                    "solver.{solver_name}.wing.{field} is {value} degrees, outside the \
+                     {}..{} degree band this lattice can integrate; set it inside the band \
+                     or leave it out for a straight wing",
+                    band.0, band.1
+                ),
+            });
+        }
+    }
 }
 
 /// Inspect a parsed scene and report blockers, warnings, and a plain-words summary.
@@ -227,6 +281,129 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
         });
     }
 
+    // Sweep and dihedral are lattice geometry, not display angles. `vlm` solves
+    // them on its station lattice; `propwash` wraps the flat sheet, which has no
+    // station list, so a swept wing there would be solved unswept while the case
+    // said otherwise.
+    match &scene.solver {
+        SolverChoice::Vlm { wing } => {
+            check_wing_planform("vlm", wing.sweep_deg, wing.dihedral_deg, &mut blockers);
+        }
+        SolverChoice::Propwash { wing, .. }
+            if wing.sweep_deg != 0.0 || wing.dihedral_deg != 0.0 =>
+        {
+            blockers.push(PreflightIssue {
+                code: "propwash_wing_planform".to_string(),
+                message: format!(
+                    "the propwash solver wraps an unswept, flat lattice and cannot consume \
+                     solver.propwash.wing.sweep_deg {} or dihedral_deg {}: remove them, or \
+                     use the vlm solver, which solves a station list",
+                    wing.sweep_deg, wing.dihedral_deg
+                ),
+            });
+        }
+        _ => {}
+    }
+
+    // An unsteady case that asks for turbulence must say where it flies.
+    // The Dryden scale length is `Lw = h` and the RMS gust is `0.1 x` the 20 ft
+    // wind, so the altitude and the wind *are* the gust. The solver used to type
+    // `60.0` m and `4.0` m/s into its filter for every scene, which made a 10 m
+    // case and a 300 m case the same turbulence and looked like physics.
+    if let SolverChoice::Unsteady { unsteady } = &scene.solver {
+        if unsteady.enable_gust {
+            let mut missing: Vec<&str> = Vec::new();
+            if unsteady.altitude_m.is_none() {
+                missing.push("solver.unsteady.altitude_m");
+            }
+            if unsteady.wind_20ft_m_s.is_none() {
+                missing.push("solver.unsteady.wind_20ft_m_s");
+            }
+            if !missing.is_empty() {
+                blockers.push(PreflightIssue {
+                    code: "unsteady_gust_missing_weather".to_string(),
+                    message: format!(
+                        "this unsteady case enables the Dryden gust but does not say where it \
+                         flies: set {} (altitude in metres above ground, wind in m/s at 20 ft), \
+                         or set solver.unsteady.enable_gust to false",
+                        missing.join(" and ")
+                    ),
+                });
+            }
+            if let Some(h) = unsteady.altitude_m {
+                if !h.is_finite() || h < 0.0 {
+                    blockers.push(PreflightIssue {
+                        code: "bad_unsteady_gust".to_string(),
+                        message: format!(
+                            "solver.unsteady.altitude_m is {h}: the Dryden scale length is \
+                             Lw = h, so the altitude must be a finite value at or above 0 m"
+                        ),
+                    });
+                }
+            }
+            if let Some(w) = unsteady.wind_20ft_m_s {
+                if !w.is_finite() || w < 0.0 {
+                    blockers.push(PreflightIssue {
+                        code: "bad_unsteady_gust".to_string(),
+                        message: format!(
+                            "solver.unsteady.wind_20ft_m_s is {w}: the RMS gust is 0.1 times \
+                             this, so the wind must be a finite value at or above 0 m/s"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // A ground description the contact model cannot build must stop the run
+    // before any solve: the display would draw a plane and the contact case
+    // would refuse later, so `scene validate` and `run` would disagree.
+    // `TerrainSpec::to_terrain` is the single authority here (it delegates to
+    // `Terrain::analytic`), so this block adds no second set of limits.
+    if let Some(spec) = scene.terrain.as_ref() {
+        match spec.to_terrain() {
+            Err(e) => blockers.push(PreflightIssue {
+                code: "bad_terrain".to_string(),
+                message: format!(
+                    "the case names a ground that cannot be built: {e}; fix the field the \
+                     message names in `terrain`, or remove `terrain` to solve against a flat \
+                     ground"
+                ),
+            }),
+            // A ground a solver cannot see is not an error, but it is a fact the
+            // run must state: otherwise a wing over 8 m hills returns exactly
+            // the flat-ground answer and nothing says so.
+            Ok(_) if spec.hill_amplitude_m.abs() > 0.0 => {
+                let consumer = match &scene.solver {
+                    SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {
+                        "the vortex lattice method reads the terrain slope as a per-station \
+                         upwash; the ground surface itself is not solved"
+                    }
+                    SolverChoice::Panel2d
+                    | SolverChoice::Unsteady { .. }
+                    | SolverChoice::Rans { .. }
+                    | SolverChoice::LbmPoiseuilleCpu { .. }
+                    | SolverChoice::GpuLbmBench { .. } => {
+                        "this solver does not consume terrain: the run is against a flat \
+                         ground, and results are the flat-ground answer"
+                    }
+                };
+                warnings.push(PreflightIssue {
+                    code: "terrain_not_consumed".to_string(),
+                    message: format!(
+                        "the case names a terrain with {:.3} m hills, but solver '{}' {}; \
+                         solvers that consume terrain: vlm and propwash (orographic upwash \
+                         from the slope at each span station)",
+                        spec.hill_amplitude_m,
+                        scene.solver.name(),
+                        consumer
+                    ),
+                });
+            }
+            Ok(_) => {}
+        }
+    }
+
     if op.angle_of_attack_deg.is_finite()
         && (op.angle_of_attack_deg < -5.0 || op.angle_of_attack_deg > 10.0)
     {
@@ -283,6 +460,125 @@ mod tests {
             r#"{{"schema_version": "0.1.0", "case_name": "preflight-test", "operating_point": {{"angle_of_attack_deg": 2.0, "reynolds_number": 1000000.0, "mach": {mach}, "n_crit": 9.0}}, "atmosphere": {{"geometric_altitude_m": 0.0, "pressure_altitude_m": 0.0, "temperature_offset_k": 0.0}}, "solver": {solver_json}}}"#
         );
         CaseScene::from_json_str(&json).expect("valid scene JSON")
+    }
+
+    /// Sweep and dihedral are lattice geometry: a case may state them, and a
+    /// case may not state one the lattice cannot integrate.
+    #[test]
+    fn a_wing_planform_is_admitted_inside_its_band_and_refused_outside() {
+        let vlm = |wing: &str| {
+            scene_for(
+                &format!(r#"{{"kind":"vlm","wing":{{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":8,"n_chord":2{wing}}}}}"#),
+                0.0,
+            )
+        };
+
+        // A straight wing states nothing and is admitted.
+        let straight = preflight(&vlm(""));
+        assert!(straight.ok, "blockers: {:?}", straight.blockers);
+
+        // A moderate sweep and dihedral are the geometry the station lattice
+        // was built for.
+        let swept = preflight(&vlm(r#","sweep_deg":30.0,"dihedral_deg":6.0"#));
+        assert!(swept.ok, "blockers: {:?}", swept.blockers);
+
+        // Past the band the force projection stops describing the wing.
+        let too_swept = preflight(&vlm(r#","sweep_deg":70.0"#));
+        assert!(!too_swept.ok);
+        let msg = too_swept
+            .blockers
+            .iter()
+            .find(|b| b.code == "wing_sweep_deg_outside_band")
+            .map(|b| b.message.clone())
+            .unwrap_or_default();
+        assert!(
+            msg.contains("70") && msg.contains("45"),
+            "the refusal must name the value and the band: {msg}"
+        );
+
+        let too_raised = preflight(&vlm(r#","dihedral_deg":40.0"#));
+        assert!(!too_raised.ok);
+        assert!(too_raised
+            .blockers
+            .iter()
+            .any(|b| b.code == "wing_dihedral_deg_outside_band"));
+
+        // Propwash wraps the flat lattice, so it refuses any planform it cannot
+        // consume, even one inside the vlm band.
+        let propwash = scene_for(
+            r#"{"kind":"propwash","wing":{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"n_span":8,"n_chord":2,"sweep_deg":20.0},"propeller":{"radius_m":0.6,"hub_radius_m":0.1,"num_blades":3,"rpm":6000.0,"pitch_deg_at_75pct":20.0,"chord_m":0.06,"freestream_m_s":30.0,"rho_kg_m3":1.225,"y_center_m":0.0}}"#,
+            0.0,
+        );
+        let report = preflight(&propwash);
+        assert!(!report.ok, "a swept propwash wing passed preflight");
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.code == "propwash_wing_planform"),
+            "{:?}",
+            report.blockers
+        );
+    }
+
+    /// An unsteady gust case must say where it flies.
+    ///
+    /// The solver typed `60.0` m and `4.0` m/s into its Dryden filter for every
+    /// scene, so an unsteady case could ask for turbulence and get a house
+    /// atmosphere without a word. The blocker names both fields and the way out.
+    #[test]
+    fn an_unsteady_gust_case_must_state_its_flight_condition() {
+        let bare = scene_for(
+            r#"{"kind":"unsteady","unsteady":{"chord_m":1.0,"freestream_m_s":30.0,"mean_alpha_deg":10.0,"amp_alpha_deg":10.0,"reduced_freq_k":0.1,"static_stall_deg":13.5,"steps_per_cycle":30,"cycles":1,"enable_gust":true}}"#,
+            0.0,
+        );
+        let report = preflight(&bare);
+        assert!(!report.ok, "a gust case with no weather passed");
+        let codes: Vec<&str> = report.blockers.iter().map(|b| b.code.as_str()).collect();
+        assert!(
+            codes.contains(&"unsteady_gust_missing_weather"),
+            "codes: {codes:?}"
+        );
+        let message = report
+            .blockers
+            .iter()
+            .find(|b| b.code == "unsteady_gust_missing_weather")
+            .map(|b| b.message.clone())
+            .unwrap_or_default();
+        assert!(
+            message.contains("solver.unsteady.altitude_m")
+                && message.contains("solver.unsteady.wind_20ft_m_s"),
+            "the blocker must name both missing fields: {message}"
+        );
+
+        // Stated: admitted, and the numbers reach the solver.
+        let stated = scene_for(
+            r#"{"kind":"unsteady","unsteady":{"chord_m":1.0,"freestream_m_s":30.0,"mean_alpha_deg":10.0,"amp_alpha_deg":10.0,"reduced_freq_k":0.1,"static_stall_deg":13.5,"steps_per_cycle":30,"cycles":1,"enable_gust":true,"altitude_m":120.0,"wind_20ft_m_s":7.0}}"#,
+            0.0,
+        );
+        let report = preflight(&stated);
+        assert!(report.ok, "blockers: {:?}", report.blockers);
+
+        // A value the filter cannot use is a different blocker, and it names the
+        // value: an altitude below ground is not a flight condition.
+        let bad = scene_for(
+            r#"{"kind":"unsteady","unsteady":{"chord_m":1.0,"freestream_m_s":30.0,"mean_alpha_deg":10.0,"amp_alpha_deg":10.0,"reduced_freq_k":0.1,"static_stall_deg":13.5,"steps_per_cycle":30,"cycles":1,"enable_gust":true,"altitude_m":-5.0,"wind_20ft_m_s":7.0}}"#,
+            0.0,
+        );
+        let report = preflight(&bad);
+        assert!(!report.ok);
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.code == "bad_unsteady_gust" && b.message.contains("-5")));
+
+        // A case with no gust needs no weather at all.
+        let calm = scene_for(
+            r#"{"kind":"unsteady","unsteady":{"chord_m":1.0,"freestream_m_s":30.0,"mean_alpha_deg":10.0,"amp_alpha_deg":10.0,"reduced_freq_k":0.1,"static_stall_deg":13.5,"steps_per_cycle":30,"cycles":1,"enable_gust":false}}"#,
+            0.0,
+        );
+        let report = preflight(&calm);
+        assert!(report.ok, "a gust-free case was blocked: {:?}", report.blockers);
     }
 
     #[test]
@@ -586,6 +882,44 @@ mod tests {
             "blockers: {:?}",
             report.blockers
         );
+    }
+
+    /// A ground description the contact model cannot build is a blocker, not a
+    /// warning: `scene validate` must refuse it so the run never starts, and the
+    /// message must name the field the physics refuses.
+    #[test]
+    fn a_ground_that_cannot_be_built_is_a_blocker_naming_the_field() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"bad-ground","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},"terrain":{"extent_m":0.0,"nx":1,"ny":1,"hill_amplitude_m":0.0}}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&scene);
+        assert!(!report.ok, "a 1x1 grid over a zero extent is not a terrain");
+        let blocker = report
+            .blockers
+            .iter()
+            .find(|b| b.code == "bad_terrain")
+            .unwrap_or_else(|| panic!("no bad_terrain blocker: {:?}", report.blockers));
+        assert!(
+            blocker.message.contains("terrain"),
+            "the message must point at the field to fix: {}",
+            blocker.message
+        );
+    }
+
+    /// A valid ground is not a blocker, and a scene without one is unchanged.
+    #[test]
+    fn a_valid_ground_and_no_ground_are_both_clean() {
+        let raw = r#"{"schema_version":"0.1.0","case_name":"hills","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},"terrain":{"extent_m":200.0,"nx":24,"ny":24,"hill_amplitude_m":6.0,"hill_wavelength_m":80.0}}"#;
+        let hilly = CaseScene::from_json_str(raw).unwrap();
+        let report = preflight(&hilly);
+        assert!(
+            report.blockers.iter().all(|b| b.code != "bad_terrain"),
+            "a valid ground must not be refused: {:?}",
+            report.blockers
+        );
+
+        let plain = scene("{\"kind\":\"naca4\",\"code\":\"0012\"}", 4.0, 1.0e6, 0.0, 9.0);
+        let report = preflight(&plain);
+        assert!(report.blockers.is_empty(), "blockers: {:?}", report.blockers);
     }
 
     #[test]
