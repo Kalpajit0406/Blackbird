@@ -6,6 +6,7 @@
 pub mod assemble;
 pub mod buckling;
 pub mod composites;
+pub mod constitutive;
 pub mod dynamics;
 pub mod element;
 pub mod explicit;
@@ -23,6 +24,7 @@ pub mod thermal;
 pub mod verify;
 
 pub use material::{Appearance, MaterialError, MaterialRecord, list_materials, load_material};
+pub use constitutive::{CurveBranch, StressStrainCurve, StressStrainPoint};
 pub use mesh::{
     ElementKind, ElementRecord, MeshError, MeshReceipt, MeshValidationReport, StructMesh,
     GMSH_PINNED_VERSION, generate_box_geo, generate_hex8_box, generate_mesh, gmsh_version,
