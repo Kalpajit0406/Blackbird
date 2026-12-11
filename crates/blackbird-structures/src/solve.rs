@@ -20,6 +20,38 @@ pub enum SolveError {
     DenseEigenLimitExceeded(usize),
     #[error("mass/stiffness matrix is not positive definite for generalized eigenvalue solve")]
     EigenFactorizationFailed,
+    #[error(
+        "{method} did not reach tolerance {:.1e}: {iterations} iterations, relative residual {rel_residual:.3e}",
+        .tolerance
+    )]
+    NotConverged {
+        method: &'static str,
+        iterations: usize,
+        rel_residual: f64,
+        tolerance: f64,
+    },
+    #[error(
+        "generalized eigenvalue {mode} is {eigenvalue:.6e} (< 0): the assembled stiffness is \
+         indefinite, so the model has a rigid-body mechanism or negative stiffness. Reporting it \
+         as a 0 Hz frequency would look like a valid mode"
+    )]
+    IndefiniteStiffness { mode: usize, eigenvalue: f64 },
+    #[error("vector '{name}' must hold n = {n} entries, got {got}")]
+    LengthMismatch {
+        name: &'static str,
+        n: usize,
+        got: usize,
+    },
+    #[error(
+        "Dirichlet BC on node {node} DOF {dof} maps to global DOF {gdof}, but the system has only \
+         {n_dof} DOFs; the support would have been silently ignored"
+    )]
+    BcOutOfRange {
+        node: usize,
+        dof: usize,
+        gdof: usize,
+        n_dof: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -43,10 +75,18 @@ pub fn solve_linear_system(sys: &AssembledSystem) -> Result<LinearSolveOutput, S
     let mut prescribed = vec![0.0_f64; n];
     for bc in &sys.dirichlet {
         let gdof = bc.node * sys.dof_per_node + bc.dof;
-        if gdof < n {
-            is_constrained[gdof] = true;
-            prescribed[gdof] = bc.value;
+        // An out-of-range BC used to be skipped, so the structure was solved
+        // with that support missing and the result looked like a valid answer.
+        if gdof >= n {
+            return Err(SolveError::BcOutOfRange {
+                node: bc.node,
+                dof: bc.dof,
+                gdof,
+                n_dof: n,
+            });
         }
+        is_constrained[gdof] = true;
+        prescribed[gdof] = bc.value;
     }
 
     let free_dofs: Vec<usize> = (0..n).filter(|&d| !is_constrained[d]).collect();
@@ -120,9 +160,15 @@ pub fn solve_generalized_eigen(
     let mut is_constrained = vec![false; n_dof];
     for bc in dirichlet {
         let gdof = bc.node * dof_per_node + bc.dof;
-        if gdof < n_dof {
-            is_constrained[gdof] = true;
+        if gdof >= n_dof {
+            return Err(SolveError::BcOutOfRange {
+                node: bc.node,
+                dof: bc.dof,
+                gdof,
+                n_dof,
+            });
         }
+        is_constrained[gdof] = true;
     }
     let free_dofs: Vec<usize> = (0..n_dof).filter(|&d| !is_constrained[d]).collect();
     let nf = free_dofs.len();
@@ -185,6 +231,15 @@ pub fn solve_generalized_eigen(
     let mut mode_shapes = Vec::with_capacity(keep);
 
     for &(lam, col) in pairs.iter().take(keep) {
+        // A negative eigenvalue used to be clamped to 0.0, which printed as a
+        // 0 Hz "mode" and hid an indefinite stiffness matrix (a mechanism the
+        // BCs do not remove, or negative stiffness).
+        if lam < -1e-10 * lam.abs().max(1.0) {
+            return Err(SolveError::IndefiniteStiffness {
+                mode: eigenvalues.len(),
+                eigenvalue: lam,
+            });
+        }
         let lam_pos = lam.max(0.0);
         eigenvalues.push(lam_pos);
         frequencies_hz.push(lam_pos.sqrt() / (2.0 * std::f64::consts::PI));
@@ -226,6 +281,28 @@ pub fn solve_cg_jacobi_warm(
     if n == 0 {
         return Err(SolveError::NoFreeDofs);
     }
+    if a.len() != n * n {
+        return Err(SolveError::LengthMismatch {
+            name: "a",
+            n: n * n,
+            got: a.len(),
+        });
+    }
+    if b.len() != n {
+        return Err(SolveError::LengthMismatch {
+            name: "b",
+            n,
+            got: b.len(),
+        });
+    }
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(SolveError::NotConverged {
+            method: "PCG (invalid tolerance)",
+            iterations: 0,
+            rel_residual: f64::NAN,
+            tolerance: tol,
+        });
+    }
     let mut inv_diag = vec![0.0_f64; n];
     for i in 0..n {
         let d = a[i * n + i];
@@ -237,7 +314,14 @@ pub fn solve_cg_jacobi_warm(
 
     let mut x = match x_init {
         Some(init) if init.len() == n => init.to_vec(),
-        _ => vec![0.0_f64; n],
+        Some(init) => {
+            return Err(SolveError::LengthMismatch {
+                name: "x_init",
+                n,
+                got: init.len(),
+            })
+        }
+        None => vec![0.0_f64; n],
     };
     let mut r = vec![0.0_f64; n];
     for i in 0..n {
@@ -256,6 +340,9 @@ pub fn solve_cg_jacobi_warm(
         let r_norm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
         if r_norm / b_norm <= tol {
             return Ok((x, iter));
+        }
+        if !r_norm.is_finite() {
+            return Err(SolveError::NonFiniteSolution);
         }
         let mut ap = vec![0.0_f64; n];
         for (i, ap_i) in ap.iter_mut().enumerate() {
@@ -282,7 +369,20 @@ pub fn solve_cg_jacobi_warm(
         }
         rz_old = rz_new;
     }
-    Ok((x, max_iter))
+    // Exhausting the iteration budget is not convergence. The old code returned
+    // `Ok((x, max_iter))`, so a caller could not tell a solved system from a
+    // truncated one: the "solution" was whatever the last iteration produced.
+    let rel_residual = r.iter().map(|v| v * v).sum::<f64>().sqrt() / b_norm;
+    if rel_residual <= tol {
+        Ok((x, max_iter))
+    } else {
+        Err(SolveError::NotConverged {
+            method: "PCG (Jacobi)",
+            iterations: max_iter,
+            rel_residual,
+            tolerance: tol,
+        })
+    }
 }
 
 /// Phase 5: Jacobi-preconditioned Conjugate Gradient solver for SPD systems
@@ -335,7 +435,10 @@ pub fn solve_iterative_lowest_eigen(
                 }
             }
             let w = solve_cg_jacobi(k, &mv, n, 1e-10, 500)?;
-            // Rayleigh quotient
+            // Rayleigh quotient. `den = w^T M w` must be positive (M is a mass
+            // matrix); `num = w^T K w` must be non-negative (K positive
+            // semi-definite). Both were previously forced through `.max(...)`,
+            // which turned an indefinite problem into a plausible frequency.
             let mut num = 0.0;
             let mut den = 0.0;
             for i in 0..n {
@@ -344,8 +447,18 @@ pub fn solve_iterative_lowest_eigen(
                     den += w[i] * m[i * n + j] * w[j];
                 }
             }
-            lam = (num / den.max(1e-30)).max(0.0);
-            let norm_m = den.sqrt().max(1e-18);
+            if !(den.is_finite() && den > 0.0) {
+                return Err(SolveError::EigenFactorizationFailed);
+            }
+            let rayleigh = num / den;
+            if rayleigh < 0.0 {
+                return Err(SolveError::IndefiniteStiffness {
+                    mode: eigenvalues.len(),
+                    eigenvalue: rayleigh,
+                });
+            }
+            lam = rayleigh;
+            let norm_m = den.sqrt();
             v = w.into_iter().map(|val| val / norm_m).collect();
         }
         eigenvalues.push(lam);
@@ -358,4 +471,115 @@ pub fn solve_iterative_lowest_eigen(
         frequencies_hz,
         mode_shapes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A budget too small to solve must fail, not return the last iterate as if
+    /// it were the answer. The old code returned `Ok((x, max_iter))`.
+    #[test]
+    fn cg_budget_exhaustion_is_an_error_not_a_silent_answer() {
+        // SP D 2x2, condition number ~4.
+        let a = [4.0, 1.0, 1.0, 3.0];
+        let b = [1.0, 2.0];
+        // 20 iterations is plenty; the exact solution is reached in 2.
+        let (x, iters) = solve_cg_jacobi_warm(&a, &b, None, 2, 1e-12, 20).unwrap();
+        assert!(iters <= 2, "2x2 SPD should converge in <= 2 steps, took {iters}");
+        assert!((4.0 * x[0] + x[1] - 1.0).abs() < 1e-10);
+        assert!((x[0] + 3.0 * x[1] - 2.0).abs() < 1e-10);
+
+        // One iteration at a tolerance it cannot reach must be reported.
+        let err = solve_cg_jacobi_warm(&a, &b, None, 2, 1e-15, 1)
+            .expect_err("one iteration cannot reach 1e-15 on a 2x2 SPD system");
+        match err {
+            SolveError::NotConverged { iterations, rel_residual, .. } => {
+                assert_eq!(iterations, 1);
+                assert!(rel_residual > 1e-15, "reported residual {rel_residual}");
+            }
+            other => panic!("expected NotConverged, got {other}"),
+        }
+    }
+
+    #[test]
+    fn cg_refuses_bad_shapes_and_guesses() {
+        let a = [4.0, 1.0, 1.0, 3.0];
+        let b = [1.0, 2.0];
+        // Matrix shorter than n*n.
+        assert!(matches!(
+            solve_cg_jacobi(&[4.0, 1.0], &b, 2, 1e-12, 10),
+            Err(SolveError::LengthMismatch { name: "a", .. })
+        ));
+        // Right-hand side shorter than n.
+        assert!(matches!(
+            solve_cg_jacobi(&a, &[1.0], 2, 1e-12, 10),
+            Err(SolveError::LengthMismatch { name: "b", .. })
+        ));
+        // A warm start of the wrong length is a caller bug, not a cold start.
+        assert!(matches!(
+            solve_cg_jacobi_warm(&a, &b, Some(&[0.0]), 2, 1e-12, 10),
+            Err(SolveError::LengthMismatch { name: "x_init", .. })
+        ));
+        // Zero diagonal.
+        assert!(matches!(
+            solve_cg_jacobi(&[0.0, 0.0, 0.0, 1.0], &b, 2, 1e-12, 10),
+            Err(SolveError::SingularMatrix)
+        ));
+    }
+
+    /// A BC on a DOF that does not exist is a bad model, not a support to skip.
+    #[test]
+    fn out_of_range_bc_is_refused_not_ignored() {
+        use crate::assemble::{AssembledSystem, DirichletBc};
+        let mut sys = AssembledSystem {
+            n_dof: 4,
+            dof_per_node: 2,
+            k_global: vec![0.0; 16],
+            f_global: vec![0.0; 4],
+            dirichlet: vec![DirichletBc { node: 9, dof: 0, value: 0.0 }],
+        };
+        for i in 0..4 {
+            sys.k_global[i * 4 + i] = 1.0;
+        }
+        assert!(matches!(
+            solve_linear_system(&sys),
+            Err(SolveError::BcOutOfRange { node: 9, .. })
+        ));
+        // A BC on a real DOF still solves.
+        sys.dirichlet = vec![DirichletBc { node: 0, dof: 0, value: 0.0 }];
+        assert!(solve_linear_system(&sys).is_ok());
+        // The same guard applies to the eigenvalue path.
+        assert!(matches!(
+            solve_generalized_eigen(
+                &[1.0, 0.0, 0.0, 1.0],
+                &[1.0, 0.0, 0.0, 1.0],
+                2,
+                1,
+                &[DirichletBc { node: 5, dof: 0, value: 0.0 }],
+                1
+            ),
+            Err(SolveError::BcOutOfRange { node: 5, .. })
+        ));
+    }
+
+    /// A negative generalized eigenvalue means the assembled stiffness is
+    /// indefinite. It used to be clamped to `0.0`, which printed as a valid
+    /// 0 Hz mode.
+    #[test]
+    fn negative_generalized_eigenvalue_is_refused_not_clamped_to_zero() {
+        // K indefinite (negative stiffness on the free DOF), M positive.
+        let k = [-1.0];
+        let m = [1.0];
+        let err = solve_generalized_eigen(&k, &m, 1, 1, &[], 1)
+            .expect_err("K = -1 is indefinite");
+        assert!(
+            matches!(err, SolveError::IndefiniteStiffness { .. }),
+            "expected IndefiniteStiffness, got {err}"
+        );
+        // The same system with positive stiffness gives the closed-form
+        // frequency sqrt(k/m) / 2 pi = 1/(2 pi).
+        let out = solve_generalized_eigen(&[1.0], &m, 1, 1, &[], 1).unwrap();
+        assert!((out.frequencies_hz[0] - 1.0 / (2.0 * std::f64::consts::PI)).abs() < 1e-12);
+    }
 }
