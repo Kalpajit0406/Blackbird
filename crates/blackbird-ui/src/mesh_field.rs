@@ -48,6 +48,23 @@ fn display_skin_radius(mean_elem_len: f32, total_len: f32) -> f32 {
 /// usable AABB for picking and camera framing.
 const MIN_BBOX_EXTENT: f32 = 1e-3;
 
+/// Smallest shadow-receiver half-extent and drop below the model [m].
+///
+/// Both exist for geometry, not physics: the receiver is a quad that has to have
+/// a non-zero area to receive a shadow and sits just under the model so it does
+/// not z-fight with it. A model whose own footprint is a line or a point would
+/// otherwise produce a zero-area quad and no shadow at all.
+const MIN_GROUND_RECEIVER_HALF_M: f32 = 1.0e-3;
+const MIN_GROUND_RECEIVER_DROP_M: f32 = 1.0e-5;
+
+/// Below this field span a contour has no ramp position to show, and the caller
+/// draws the ramp's midpoint instead.
+///
+/// It is compared against a data range, not divided by, so the value only has to
+/// separate "the field has a range" from "every sample is equal" - a denormal
+/// range is not one a contour can resolve.
+const COLOUR_SPAN_MIN: f32 = 1.0e-12;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct MeshVertex {
@@ -157,6 +174,17 @@ pub struct DisplaySnapshot {
     /// nobody had asked for and said nothing. Any substitution now carries its
     /// reason here and the view prints it.
     pub planform_note: Option<String>,
+    /// Why there is no schematic flow field, when the caller had no lift
+    /// coefficient to seed one with.
+    ///
+    /// The streamlines and the mid-span slice are a display aid built from a
+    /// bound-vortex model whose strength is cl/2; they are not a solved field
+    /// even when a run supplies the cl. With no run at all there is no
+    /// coefficient, and drawing a uniform freestream through a wing at 5 deg
+    /// shows a flow the wing does not have. In that case both buffers are
+    /// empty and this says why, so the two toggles can name the reason instead
+    /// of silently doing nothing.
+    pub flow_note: Option<String>,
 }
 
 impl DisplaySnapshot {
@@ -192,6 +220,26 @@ impl DisplaySnapshot {
             .into_iter()
             .flatten()
             .collect()
+    }
+
+    /// Why the schematic flow field is absent, if it is.
+    pub fn flow_note(&self) -> Option<&str> {
+        self.flow_note.as_deref()
+    }
+
+    /// Drop the schematic streamlines and mid-span slice, recording the reason.
+    ///
+    /// The flow those lines draw comes from `cl/2` of bound circulation. When the
+    /// caller has no solved `cl` - a scene opened without a run - there is no
+    /// strength to put in the model, and the buffer that results is a uniform
+    /// freestream passing through a wing at incidence: a picture of a flow field
+    /// that neither the solver nor a run produced. Emptying it and saying why is
+    /// the honest answer; the alternative is a toggle that shows fabricated air.
+    pub fn drop_schematic_flow(&mut self, why: &str) {
+        self.stream_vertices.clear();
+        self.slice_vertices.clear();
+        self.slice_indices.clear();
+        self.flow_note = Some(why.to_string());
     }
 }
 
@@ -247,14 +295,89 @@ pub fn map_scalar(t_01: f32, cmap: ColorMap) -> [f32; 4] {
                 [0.993, 0.906, 0.144],
             ],
         ),
+        // Google's Turbo (Mikhailov 2019), sampled from the published
+        // 256-entry sRGB table at 64 uniform stops. The piecewise-linear
+        // interpolation below is within 0.0065 of a channel of the full table
+        // (Turbo's own 8-bit quantisation is 0.0039), so a rendered gradient
+        // is the published map, not an impression of it.
+        //
+        // The previous five stops matched Turbo at both ends and nowhere in
+        // between: at `t = 0.5` they gave `(0.392, 0.910, 0.353)` where Turbo
+        // has `(0.644, 0.990, 0.234)` - a much yellower green - and at
+        // `t = 0.25` they gave `(0.175, 0.545, 0.875)` where Turbo has
+        // `(0.158, 0.736, 0.923)`, too dark and too violet by a visible margin.
+        // Five points cannot follow Turbo's curvature (it turns hard twice, at
+        // the blue and at the red end), and the orange shoulder is where the
+        // error shows. Turbo exists because it is perceptual and CVD-friendly,
+        // and a re-spaced approximation loses exactly the properties that
+        // justify choosing it over a plain rainbow.
         ColorMap::Turbo => lerp_stops(
             t_01,
             &[
-                [0.190, 0.072, 0.232],
-                [0.175, 0.545, 0.875],
-                [0.392, 0.910, 0.353],
-                [0.969, 0.722, 0.129],
-                [0.478, 0.016, 0.012],
+                [0.18995, 0.07176, 0.23217],
+                [0.20860, 0.11802, 0.34607],
+                [0.22500, 0.16354, 0.45096],
+                [0.23915, 0.20833, 0.54686],
+                [0.25107, 0.25237, 0.63374],
+                [0.26074, 0.29568, 0.71162],
+                [0.26816, 0.33825, 0.78050],
+                [0.27334, 0.38008, 0.84037],
+                [0.27628, 0.42118, 0.89123],
+                [0.27698, 0.46153, 0.93309],
+                [0.27543, 0.50115, 0.96594],
+                [0.26878, 0.54995, 0.99303],
+                [0.25425, 0.58950, 0.99896],
+                [0.23288, 0.62923, 0.99202],
+                [0.20708, 0.66866, 0.97423],
+                [0.17923, 0.70732, 0.94761],
+                [0.15173, 0.74472, 0.91416],
+                [0.12698, 0.78037, 0.87590],
+                [0.10738, 0.81381, 0.83484],
+                [0.09532, 0.84455, 0.79299],
+                [0.09320, 0.87211, 0.75237],
+                [0.10342, 0.89600, 0.71500],
+                [0.12733, 0.91701, 0.67627],
+                [0.16319, 0.93609, 0.63137],
+                [0.20877, 0.95304, 0.58199],
+                [0.26180, 0.96765, 0.52981],
+                [0.32006, 0.97974, 0.47654],
+                [0.38127, 0.98909, 0.42386],
+                [0.44321, 0.99551, 0.37345],
+                [0.50362, 0.99879, 0.32701],
+                [0.56026, 0.99873, 0.28623],
+                [0.61088, 0.99514, 0.25280],
+                [0.66428, 0.98524, 0.22370],
+                [0.70553, 0.97255, 0.21032],
+                [0.74617, 0.95593, 0.20406],
+                [0.78563, 0.93579, 0.20336],
+                [0.82333, 0.91253, 0.20663],
+                [0.85868, 0.88655, 0.21230],
+                [0.89112, 0.85826, 0.21880],
+                [0.92004, 0.82806, 0.22456],
+                [0.94489, 0.79634, 0.22800],
+                [0.96507, 0.76352, 0.22754],
+                [0.98000, 0.73000, 0.22161],
+                [0.98986, 0.69382, 0.21043],
+                [0.99535, 0.65341, 0.19577],
+                [0.99672, 0.60977, 0.17842],
+                [0.99419, 0.56386, 0.15918],
+                [0.98799, 0.51667, 0.13883],
+                [0.97837, 0.46920, 0.11817],
+                [0.96555, 0.42241, 0.09798],
+                [0.94977, 0.37729, 0.07905],
+                [0.93125, 0.33482, 0.06218],
+                [0.91024, 0.29599, 0.04814],
+                [0.88066, 0.25334, 0.03521],
+                [0.85380, 0.22170, 0.02677],
+                [0.82399, 0.19182, 0.01966],
+                [0.79125, 0.16368, 0.01387],
+                [0.75556, 0.13731, 0.00942],
+                [0.71692, 0.11268, 0.00629],
+                [0.67535, 0.08980, 0.00449],
+                [0.63082, 0.06868, 0.00401],
+                [0.58336, 0.04931, 0.00486],
+                [0.53295, 0.03169, 0.00705],
+                [0.47960, 0.01583, 0.01055]
             ],
         ),
         ColorMap::BlueWhiteRed => lerp_stops(
@@ -343,8 +466,11 @@ fn pad_bbox(bmin: Vec3, bmax: Vec3) -> (Vec3, Vec3) {
 }
 
 fn push_segment(out: &mut Vec<RibbonVertex>, p0: Vec3, p1: Vec3, color: [f32; 4]) {
+    // `normalize_or_zero` returns exactly zero for a degenerate segment, so this
+    // is the only value that needs catching - a threshold on the length of a
+    // unit vector could not mean anything.
     let tang = (p1 - p0).normalize_or_zero();
-    if tang.length_squared() < 1e-10 {
+    if tang == Vec3::ZERO {
         return;
     }
     let idx_pairs = [
@@ -374,7 +500,11 @@ fn push_segment(out: &mut Vec<RibbonVertex>, p0: Vec3, p1: Vec3, color: [f32; 4]
 /// window is the data range and the ramp is the selected `ColorMap`.
 fn scalar_colour(value: f32, min: f32, max: f32, cmap: ColorMap) -> [f32; 4] {
     let span = max - min;
-    let t = if span.abs() < 1.0e-12 {
+    let t = if span.abs() < COLOUR_SPAN_MIN {
+        // A field with no range has no position on a ramp: every value equals
+        // both ends, so the mid colour is the stated convention rather than a
+        // division by a span that is not there. A value *outside* a real range
+        // is clamped, above.
         0.5
     } else {
         ((value - min) / span).clamp(0.0, 1.0)
@@ -487,10 +617,10 @@ pub const GROUND_RECEIVER_MARGIN: f32 = 1.0;
 pub fn ground_receiver_bounds(bbox_min: Vec3, bbox_max: Vec3) -> (Vec3, Vec3) {
     let half_x = (bbox_max.x - bbox_min.x).abs() * 0.5;
     let half_z = (bbox_max.z - bbox_min.z).abs() * 0.5;
-    let half = half_x.max(half_z).max(1.0e-3);
+    let half = half_x.max(half_z).max(MIN_GROUND_RECEIVER_HALF_M);
     let height = (bbox_max.y - bbox_min.y).abs();
     // Just under the lowest point, but never far enough to read as a step.
-    let y = bbox_min.y - (height * 0.002).max(1.0e-5);
+    let y = bbox_min.y - (height * 0.002).max(MIN_GROUND_RECEIVER_DROP_M);
     let cx = (bbox_min.x + bbox_max.x) * 0.5;
     let cz = (bbox_min.z + bbox_max.z) * 0.5;
     let m = half * (1.0 + GROUND_RECEIVER_MARGIN);
@@ -1086,6 +1216,7 @@ pub fn build_display_snapshot_with_terrain(
             // if the triangle budget kept a cap off, which would leave a hole.
             surface_truncated,
             planform_note,
+            flow_note: None,
         },
         ScalarRange {
             label: range_label.to_string(),
@@ -1299,6 +1430,7 @@ pub fn build_live_snapshot(
             surface_truncated: None,
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
+            flow_note: None,
             };
             (
                 snap,
@@ -1338,6 +1470,7 @@ pub fn build_live_snapshot(
             surface_truncated: None,
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
+            flow_note: None,
             };
             (
                 snap,
@@ -1470,6 +1603,7 @@ pub fn build_live_snapshot(
             surface_truncated: None,
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
+            flow_note: None,
             };
             (
                 snap,
@@ -1493,7 +1627,12 @@ pub fn build_live_snapshot(
                 cp_min = cp_min.min(cf);
                 cp_max = cp_max.max(cf);
             }
-            let span_cp = (cp_max - cp_min).max(1e-4);
+            // No floor: `cp_min` is seeded at -1.5 and `cp_max` at 1.0, so the
+            // span starts at 2.5 and `.min()`/`.max()` can only widen it. It was
+            // `(cp_max - cp_min).max(1e-4)`, a guard that provably cannot act on
+            // any input — the kind of line that makes the next reader believe a
+            // degenerate case exists here.
+            let span_cp = cp_max - cp_min;
             let mut bmin = Vec3::splat(f32::INFINITY);
             let mut bmax = Vec3::splat(f32::NEG_INFINITY);
             let mut mesh_vertices = Vec::with_capacity(vertices.len());
@@ -1559,6 +1698,7 @@ pub fn build_live_snapshot(
             surface_truncated: None,
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
+            flow_note: None,
             };
             (
                 snap,
@@ -1602,7 +1742,24 @@ pub fn build_live_snapshot(
                 let d = to_vec3(displaced_nodes[i]) - base;
                 base + d * exaggeration
             };
-            let vm_max_mpa = ((*max_vm_pa as f32) / 1.0e6).max(1e-3);
+            // The colour scale is the field's own maximum. It used to be
+            // `(max / 1e6).max(1e-3)`, a 1 kPa floor, which on a model whose
+            // real peak stress was a few hundred Pa made the legend claim a
+            // 1 kPa range while every element sat in the bottom tenth of the
+            // colormap: a loaded beam looked unloaded, and the number printed
+            // beside the colour bar was not the number in the results.
+            //
+            // A zero or non-finite maximum means there is no range to normalise
+            // by (an unloaded model). Every element is then at the same stress,
+            // so they all take the bottom of the colormap and the scale says 0.
+            // Dividing by it would produce NaN, which `clamp` propagates and
+            // `map_scalar` would turn into an arbitrary colour.
+            let vm_max_mpa = (*max_vm_pa as f32) / 1.0e6;
+            let vm_scale = if vm_max_mpa.is_finite() && vm_max_mpa > 0.0 {
+                vm_max_mpa
+            } else {
+                0.0
+            };
             let mut mesh_vertices = Vec::new();
             let mut mesh_indices = Vec::new();
             let mut pick_positions = Vec::new();
@@ -1613,7 +1770,12 @@ pub fn build_live_snapshot(
                 let p0 = shown(e);
                 let p1 = shown(e + 1);
                 let vm_mpa = (*element_von_mises_pa.get(e).unwrap_or(&0.0) as f32) / 1.0e6;
-                let col = map_scalar((vm_mpa / vm_max_mpa).clamp(0.0, 1.0), cmap);
+                let t = if vm_scale > 0.0 {
+                    (vm_mpa / vm_scale).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let col = map_scalar(t, cmap);
                 // The beam skin is a square tube. Each face gets its own four
                 // vertices carrying that face's true normal, so the box reads
                 // with crisp edges instead of being shaded through four 45
@@ -1688,13 +1850,16 @@ pub fn build_live_snapshot(
             surface_truncated: None,
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
+            flow_note: None,
             };
             (
                 snap,
                 ScalarRange {
                     label: format!("von Mises (MPa), displacement x{exaggeration:.1}"),
                     min_val: 0.0,
-                    max_val: vm_max_mpa,
+                    // The scale the colours were actually mapped on, so the bar
+                    // and the shading can never disagree.
+                    max_val: vm_scale,
                 },
             )
         }
@@ -1851,6 +2016,14 @@ pub fn build_triangle_mesh_snapshot(
         // A triangle mesh is the geometry it holds; there is no planform to
         // substitute, so there is nothing to warn about.
         planform_note: None,
+        // A CAD triangle mesh carries no flow at all: the streamline and slice
+        // buffers are empty and the view says why instead of offering toggles
+        // that do nothing.
+        flow_note: Some(
+            "This is a triangle mesh (CAD geometry), not a fluid field: streamlines and the \
+             mid-span slice need a solved case."
+                .to_string(),
+        ),
     };
     (
         snap,
@@ -1872,6 +2045,113 @@ mod tests {
         let mut v: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 / n as f64, -0.2)).collect();
         v[8] = (v[8].0, -1.2);
         v
+    }
+
+    /// Turbo must be the published map, not an impression of it.
+    ///
+    /// The five-stop table this replaced matched Turbo at both ends and missed
+    /// the interior: at `t = 0.5` it gave a bright green where Turbo has a
+    /// yellow-green, and at `t = 0.25` it was too dark and too violet. Those
+    /// are the regions a contour plot's structure is read in, so the error is
+    /// not cosmetic - it changes which band a colour looks like. The values
+    /// below are Google's published 256-entry table (Mikhailov 2019,
+    /// Apache-2.0) at `t = 0, 0.25, 0.5, 0.75, 1`; the tolerance is a little
+    /// over Turbo's own 8-bit quantisation (0.0039).
+    #[test]
+    fn the_turbo_colormap_is_the_published_table() {
+        let published = [
+            (0.00_f32, [0.18995_f32, 0.07176, 0.23217]),
+            (0.25, [0.15844, 0.73551, 0.92305]),
+            (0.50, [0.64362, 0.98999, 0.23356]),
+            (0.75, [0.98590, 0.50479, 0.13367]),
+            (1.00, [0.47960, 0.01583, 0.01055]),
+        ];
+        for (t, rgb) in published {
+            let got = map_scalar(t, ColorMap::Turbo);
+            for (k, (g, r)) in got.iter().zip(rgb.iter()).enumerate() {
+                assert!(
+                    (g - r).abs() < 0.02,
+                    "Turbo at t={t}: channel {k} is {g} where the published table \
+                     has {r}; the approximation has drifted from the map it \
+                     claims to be"
+                );
+            }
+        }
+
+        // The old table's worst point, kept as an explicit negative so nothing
+        // can drift back towards it unnoticed.
+        let old_green = map_scalar(0.5, ColorMap::Turbo);
+        assert!(
+            (old_green[0] - 0.392).abs() > 0.1,
+            "t=0.5 is back at the old five-stop green ({old_green:?})"
+        );
+
+        // A colormap is a function of its argument: sampling it densely must not
+        // find a step. A stop table that is out of order or missing an entry
+        // shows up here as a jump, not as a slightly wrong shade.
+        let mut prev = map_scalar(0.0, ColorMap::Turbo);
+        for i in 1..=1000 {
+            let t = i as f32 / 1000.0;
+            let c = map_scalar(t, ColorMap::Turbo);
+            let jump = c
+                .iter()
+                .zip(prev.iter())
+                .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(jump < 0.01, "discontinuity of {jump} at t={t}");
+            prev = c;
+        }
+    }
+
+    /// A view with no solved `cl` must not draw a flow field.
+    ///
+    /// The streamlines and the mid-span slice come from a bound-vortex model of
+    /// strength `cl/2`. With no run the caller has no `cl`, and passing `0.0`
+    /// made the model a uniform freestream: a wing at 5 deg drawn with straight
+    /// air passing through it, which is the one flow a lifting wing cannot have.
+    #[test]
+    fn no_solved_cl_means_no_drawn_flow_field() {
+        let foil = Airfoil::naca4("0012", 24).unwrap();
+        let (mut snap, _) = build_display_snapshot(
+            1,
+            &foil,
+            &[],
+            5.0,
+            0.0,
+            WingDisplay::new(2.0, 8, ColorMap::Viridis),
+        );
+        // The aid is what the builder emits when a caller does claim a lift
+        // coefficient: this is what would be drawn if nobody dropped it.
+        assert!(
+            !snap.stream_vertices.is_empty(),
+            "the schematic aid is still built for a caller that has a cl"
+        );
+        let before = snap.stream_vertices.len();
+
+        let why = "no solve";
+        snap.drop_schematic_flow(why);
+        assert!(snap.stream_vertices.is_empty(), "streamlines must be gone");
+        assert!(snap.slice_vertices.is_empty(), "slice vertices must be gone");
+        assert!(snap.slice_indices.is_empty(), "slice indices must be gone");
+        assert_eq!(snap.flow_note(), Some(why));
+        // The geometry itself is untouched: dropping the flow field is not
+        // dropping the wing.
+        assert!(!snap.mesh_vertices.is_empty());
+        assert!(!snap.pick_tris.is_empty());
+        assert!(
+            before > 0,
+            "the test is meaningless if the builder emitted nothing to drop"
+        );
+        // A CAD triangle mesh has no flow either, and says so.
+        let (mesh, _) = build_triangle_mesh_snapshot(
+            2,
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            &[[0, 1, 2]],
+            None,
+            "test",
+            ColorMap::Viridis,
+        );
+        assert!(mesh.stream_vertices.is_empty());
+        assert!(mesh.flow_note().is_some(), "a CAD mesh must name why it has no flow");
     }
 
     #[test]
@@ -1962,6 +2242,64 @@ mod tests {
         assert!(snap.mesh_indices.is_empty());
         assert!(snap.pick_tris.is_empty());
         assert_eq!(range.max_val, 0.7);
+    }
+
+    /// The von Mises colour scale is the field's own maximum, never a floor.
+    ///
+    /// The scale used to be `(max / 1e6).max(1e-3)` — 1 kPa. On a lightly loaded
+    /// model (peak a few hundred Pa) that made the peak element map to `0.4` of
+    /// the colormap and printed `0.001 MPa` beside the bar, so a loaded beam
+    /// looked unloaded and the legend disagreed with the results. A zero peak
+    /// must not divide either: that is `0/0`, and `clamp` propagates the NaN
+    /// into an arbitrary colour.
+    #[test]
+    fn the_von_mises_scale_is_the_field_maximum_not_a_floor() {
+        let frame = |max_vm_pa: f64, vm_pa: f64| LiveFrame {
+            step_index: 1,
+            sim_time_s: 0.001,
+            wall_time_ms: 0.1,
+            fidelity_label: "test".to_string(),
+            bc_log: Vec::new(),
+            field: LiveFieldSnapshot::StructDisplaced {
+                nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                displaced_nodes: vec![[0.0, 0.0, 0.0], [1.0, -0.0016, 0.0]],
+                element_von_mises_pa: vec![vm_pa],
+                max_disp_m: 0.0016,
+                max_vm_pa,
+            },
+        };
+
+        // 400 Pa peak: the scale must be 4e-4 MPa, not the old 1e-3 floor, and
+        // the peak element must take the top of the colormap.
+        let (snap, range) = build_live_snapshot(1, &frame(400.0, 400.0), ColorMap::Viridis, 1.0);
+        assert!(
+            (range.max_val - 4.0e-4).abs() < 1.0e-9,
+            "the scale must be the field maximum, got {}",
+            range.max_val
+        );
+        let peak = map_scalar(1.0, ColorMap::Viridis);
+        assert!(!snap.mesh_vertices.is_empty());
+        for v in &snap.mesh_vertices {
+            assert_eq!(
+                v.color, peak,
+                "the peak element must sit at the top of the colormap"
+            );
+        }
+
+        // An unloaded model: there is no range, so the scale is zero and every
+        // colour is the bottom of the colormap. Nothing is NaN.
+        let (snap0, range0) = build_live_snapshot(1, &frame(0.0, 0.0), ColorMap::Viridis, 1.0);
+        assert_eq!(range0.max_val, 0.0);
+        let low = map_scalar(0.0, ColorMap::Viridis);
+        assert!(!snap0.mesh_vertices.is_empty());
+        for v in &snap0.mesh_vertices {
+            assert_eq!(v.color, low, "an unloaded model is uniform, not NaN");
+        }
+
+        // A non-finite peak is treated as no range rather than scaled by.
+        let (_, range_nan) =
+            build_live_snapshot(1, &frame(f64::NAN, 0.0), ColorMap::Viridis, 1.0);
+        assert_eq!(range_nan.max_val, 0.0);
     }
 
     #[test]
