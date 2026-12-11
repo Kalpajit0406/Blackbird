@@ -31,29 +31,65 @@ fn ribbon_half_width(extent_m: f32) -> f32 {
     (extent_m * 0.0025).clamp(0.0012, 0.02)
 }
 
-fn sun_view_proj(_eye: glam::Vec3, centre: glam::Vec3, extent: f32) -> glam::Mat4 {
-    let dir = glam::Vec3::new(0.45, 0.85, 0.35).normalize();
-    let light_eye = centre + dir * extent * 3.0;
+fn sun_view_proj(bbox_min: glam::Vec3, bbox_max: glam::Vec3, dir: glam::Vec3) -> glam::Mat4 {
+    let dir = dir.normalize_or(glam::Vec3::Y);
+    let centre = (bbox_min + bbox_max) * 0.5;
+    let radius = ((bbox_max - bbox_min).length() * 0.5).max(1.0e-3);
+    let camera_dist = radius * 3.0;
+    let light_eye = centre + dir * camera_dist;
     let f = (centre - light_eye).normalize_or_zero();
-    let s = f.cross(glam::Vec3::Y).normalize_or_zero();
-    let u = s.cross(f);
+    // A light straight overhead has no usable cross product with up; pick a
+    // horizontal reference so the basis stays orthonormal instead of collapsing
+    // to zero and blacking out the shadow map.
+    let up = if f.y.abs() > 0.999 {
+        glam::Vec3::Z
+    } else {
+        glam::Vec3::Y
+    };
+    let s = f.cross(up).normalize_or(glam::Vec3::X);
+    let u = s.cross(f).normalize_or(glam::Vec3::Z);
+
+    // Fit the eight bounding-box corners in light space instead of using one
+    // scalar for every axis. The old `extent` box was a guess: too small cut a
+    // long wing's shadow off, too large wasted the depth range and let the
+    // 2048 px map alias.
+    let mut lo = glam::Vec3::splat(f32::INFINITY);
+    let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);
+    for i in 0..8 {
+        let c = glam::Vec3::new(
+            if i & 1 == 0 { bbox_min.x } else { bbox_max.x },
+            if i & 2 == 0 { bbox_min.y } else { bbox_max.y },
+            if i & 4 == 0 { bbox_min.z } else { bbox_max.z },
+        ) - centre;
+        let p = glam::Vec3::new(c.dot(s), c.dot(u), c.dot(f));
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let margin = radius * 0.06 + 1.0e-3;
+    let (l, r) = (lo.x - margin, hi.x + margin);
+    let (b, t) = (lo.y - margin, hi.y + margin);
+    // The light camera sits `camera_dist` behind the centre, so a caster's
+    // view depth is `camera_dist + c.dot(f)`. A fixed 0.05 m near plane
+    // therefore clipped the model itself on any part smaller than a few
+    // centimetres and the shadow silently vanished. Depth is linear in an
+    // orthographic projection, so a zero near plane costs no precision: the
+    // far plane is fitted to the casters instead.
+    let far = (camera_dist + hi.z + margin).max(1.0e-3);
+
     let view = glam::Mat4::from_cols(
         glam::Vec4::new(s.x, u.x, -f.x, 0.0),
         glam::Vec4::new(s.y, u.y, -f.y, 0.0),
         glam::Vec4::new(s.z, u.z, -f.z, 0.0),
         glam::Vec4::new(-s.dot(light_eye), -u.dot(light_eye), f.dot(light_eye), 1.0),
     );
-    let e = extent.max(1e-3);
-    let near = 0.1_f32;
-    let far = extent * 6.0;
     // Orthographic light projection with the wgpu depth convention
     // z_ndc in [0, 1]: a right-handed view looks down -Z, so the depth scale
     // is negative (z_view = -near maps to 0, z_view = -far maps to 1).
     let proj = glam::Mat4::from_cols(
-        glam::Vec4::new(1.0 / e, 0.0, 0.0, 0.0),
-        glam::Vec4::new(0.0, 1.0 / e, 0.0, 0.0),
-        glam::Vec4::new(0.0, 0.0, -1.0 / (far - near), 0.0),
-        glam::Vec4::new(0.0, 0.0, -near / (far - near), 1.0),
+        glam::Vec4::new(2.0 / (r - l), 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 2.0 / (t - b), 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, -1.0 / far, 0.0),
+        glam::Vec4::new(-(r + l) / (r - l), -(t + b) / (t - b), 0.0, 1.0),
     );
     proj * view
 }
@@ -189,9 +225,9 @@ impl ViewportRenderResources {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 eye_pos: [0.0, 0.0, 3.0, 1.0],
                 flags: [0.006, 0.0, 0.0, 0.0],
-                sun_dir: [0.45, 0.85, 0.35, 0.0],
+                sun_dir: Lighting::default().uniform_sun_dir(),
                 light_vp: Mat4::IDENTITY.to_cols_array_2d(),
-                pbr_mode: [1.0, 3.0, 0.9, 0.85],
+                pbr_mode: Lighting::default().uniform_pbr_mode(),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -576,10 +612,78 @@ impl ViewportRenderResources {
     }
 }
 
+/// Directional sunlight plus a hemispherical sky term.
+///
+/// The three numbers the shader consumes (sun direction, sun and sky
+/// intensity, shadow strength) used to be two hardcoded literals, one in the
+/// buffer seed and one in the per-frame upload, so the two could drift apart
+/// and nothing in the UI could move the light. They live here instead, and the
+/// direction is derived from a real azimuth and elevation rather than typed as
+/// a vector nobody can interpret.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Lighting {
+    /// Compass direction the light comes *from*, degrees. 0 = +X, 90 = +Z.
+    pub sun_azimuth_deg: f32,
+    /// Height above the horizon, degrees. 90 = straight down.
+    pub sun_elevation_deg: f32,
+    /// Sun irradiance scale, in units of the shader's reference exposure.
+    pub sun_intensity: f32,
+    /// Sky/ground ambient scale.
+    pub env_intensity: f32,
+    /// 0 disables the shadow lookup, 1 is full occlusion.
+    pub shadow_strength: f32,
+    /// Switches the material BRDF on or off (data surfaces bypass it anyway).
+    pub pbr_enabled: bool,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        // Matches the direction the shader was tuned against:
+        // (0.45, 0.85, 0.35) normalised is azimuth 37.9 deg, elevation 56.3 deg.
+        Self {
+            sun_azimuth_deg: 37.9,
+            sun_elevation_deg: 56.3,
+            sun_intensity: 3.0,
+            env_intensity: 0.9,
+            shadow_strength: 0.85,
+            pbr_enabled: true,
+        }
+    }
+}
+
+impl Lighting {
+    /// Unit vector pointing from the surface toward the sun.
+    pub fn sun_direction(&self) -> glam::Vec3 {
+        let az = self.sun_azimuth_deg.to_radians();
+        let el = self.sun_elevation_deg.clamp(-90.0, 90.0).to_radians();
+        let v = glam::Vec3::new(el.cos() * az.cos(), el.sin(), el.cos() * az.sin());
+        if v.length_squared() > 1.0e-8 {
+            v.normalize()
+        } else {
+            glam::Vec3::Y
+        }
+    }
+
+    fn uniform_sun_dir(&self) -> [f32; 4] {
+        let d = self.sun_direction();
+        [d.x, d.y, d.z, 0.0]
+    }
+
+    fn uniform_pbr_mode(&self) -> [f32; 4] {
+        [
+            if self.pbr_enabled { 1.0 } else { 0.0 },
+            self.sun_intensity,
+            self.env_intensity,
+            self.shadow_strength,
+        ]
+    }
+}
+
 pub struct ViewportCallback {
     pub camera: OrbitCamera,
     pub aspect: f32,
     pub snapshot: Arc<DisplaySnapshot>,
+    pub lighting: Lighting,
     pub show_streamlines: bool,
     pub show_slice: bool,
     pub show_wireframe: bool,
@@ -606,9 +710,17 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
 
         let vp = self.camera.view_proj(self.aspect);
         let eye = self.camera.eye();
-        let centre = (self.snapshot.bbox_min + self.snapshot.bbox_max) * 0.5;
         let extent = ((self.snapshot.bbox_max - self.snapshot.bbox_min).length() * 0.75).max(0.05);
-        let lvp = sun_view_proj(eye, centre, extent);
+        let light_dir = self.lighting.sun_direction();
+        // Union the ground receiver into the light frustum. Without this the
+        // shadow map covered only the model's own box, so the ground quad
+        // sampled outside [0,1] (clamped) and anything beyond the silhouette
+        // read as fully shadowed rather than lit.
+        let (ground_lo, ground_hi) =
+            crate::mesh_field::ground_receiver_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
+        let shadow_lo = self.snapshot.bbox_min.min(ground_lo);
+        let shadow_hi = self.snapshot.bbox_max.max(ground_hi);
+        let lvp = sun_view_proj(shadow_lo, shadow_hi, light_dir);
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             eye_pos: [eye.x, eye.y, eye.z, 1.0],
@@ -618,9 +730,9 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                 if self.clip_z.is_some() { 1.0 } else { 0.0 },
                 self.clip_z.unwrap_or(0.0),
             ],
-            sun_dir: [0.45, 0.85, 0.35, 0.0],
+            sun_dir: self.lighting.uniform_sun_dir(),
             light_vp: lvp.to_cols_array_2d(),
-            pbr_mode: [1.0, 3.0, 0.9, 0.85],
+            pbr_mode: self.lighting.uniform_pbr_mode(),
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -773,13 +885,126 @@ mod tests {
         assert!((mid - 0.0025).abs() < 1e-6, "{mid}");
     }
 
+    fn bbox_corners(min: glam::Vec3, max: glam::Vec3) -> Vec<glam::Vec3> {
+        (0..8)
+            .map(|i| {
+                glam::Vec3::new(
+                    if i & 1 == 0 { min.x } else { max.x },
+                    if i & 2 == 0 { min.y } else { max.y },
+                    if i & 4 == 0 { min.z } else { max.z },
+                )
+            })
+            .collect()
+    }
+
+    fn assert_fits(min: glam::Vec3, max: glam::Vec3, dir: glam::Vec3) {
+        let lvp = sun_view_proj(min, max, dir);
+        for c in bbox_corners(min, max) {
+            let clip = lvp * c.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            assert!(
+                ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0,
+                "corner {c:?} outside the shadow map: {ndc:?}"
+            );
+            assert!(
+                (0.0..=1.0).contains(&ndc.z),
+                "corner {c:?} outside the depth range: {ndc:?}"
+            );
+        }
+    }
+
     #[test]
-    fn sun_light_matrix_maps_the_model_centre_into_clip_space() {
-        let centre = glam::Vec3::new(1.0, 0.5, -2.0);
-        let lvp = sun_view_proj(glam::Vec3::ZERO, centre, 2.0);
-        let clip = lvp * centre.extend(1.0);
-        let ndc = clip.truncate() / clip.w;
-        assert!(ndc.x.abs() < 0.5 && ndc.y.abs() < 0.5, "{ndc:?}");
-        assert!((0.0..=1.0).contains(&ndc.z), "depth {ndc:?} outside [0,1]");
+    fn the_shadow_frustum_contains_the_whole_model() {
+        // The old single-scalar box was an estimate; a long thin wing is the
+        // case it cut off. Every corner of every box must land inside the map.
+        for (min, max) in [
+            (
+                glam::Vec3::new(-0.5, 0.0, -0.05),
+                glam::Vec3::new(0.5, 0.12, 0.05),
+            ),
+            (
+                glam::Vec3::new(-1.0, -0.5, -10.0),
+                glam::Vec3::new(12.0, 3.0, 10.0),
+            ),
+            (
+                glam::Vec3::new(-0.01, -0.01, -0.01),
+                glam::Vec3::new(0.01, 0.01, 0.01),
+            ),
+        ] {
+            for dir in [
+                glam::Vec3::new(0.45, 0.85, 0.35),
+                glam::Vec3::Y,
+                -glam::Vec3::Y,
+                glam::Vec3::new(-1.0, 0.2, 0.0),
+                glam::Vec3::new(0.0, 0.001, 1.0),
+            ] {
+                assert_fits(min, max, dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_straight_overhead_does_not_collapse_the_shadow_basis() {
+        // f x up is zero when the light is vertical; the old code normalised a
+        // zero vector and produced a NaN matrix.
+        let lvp = sun_view_proj(
+            glam::Vec3::new(-1.0, 0.0, -1.0),
+            glam::Vec3::new(1.0, 2.0, 1.0),
+            glam::Vec3::Y,
+        );
+        for v in lvp.to_cols_array() {
+            assert!(v.is_finite(), "non-finite light matrix: {lvp:?}");
+        }
+    }
+
+    #[test]
+    fn the_light_direction_is_a_unit_vector_from_azimuth_and_elevation() {
+        let l = Lighting::default();
+        let d = l.sun_direction();
+        assert!((d.length() - 1.0).abs() < 1.0e-6, "{d:?}");
+        // The default reproduces the direction the shader was tuned against.
+        assert!((d.x - 0.4405).abs() < 5.0e-3, "{d:?}");
+        assert!((d.y - 0.8317).abs() < 5.0e-3, "{d:?}");
+
+        // Elevation 90 is straight up, 0 is on the horizon.
+        let up = Lighting {
+            sun_elevation_deg: 90.0,
+            ..l
+        };
+        assert!((up.sun_direction().y - 1.0).abs() < 1.0e-6);
+        let horizon = Lighting {
+            sun_elevation_deg: 0.0,
+            ..l
+        };
+        assert!(horizon.sun_direction().y.abs() < 1.0e-6);
+
+        // Azimuth rotates around the vertical axis.
+        let east = Lighting {
+            sun_azimuth_deg: 0.0,
+            sun_elevation_deg: 0.0,
+            ..l
+        };
+        let north = Lighting {
+            sun_azimuth_deg: 90.0,
+            sun_elevation_deg: 0.0,
+            ..l
+        };
+        assert!((east.sun_direction() - glam::Vec3::X).length() < 1.0e-6);
+        assert!((north.sun_direction() - glam::Vec3::Z).length() < 1.0e-6);
+    }
+
+    #[test]
+    fn the_uniform_pack_mirrors_the_lighting_state() {
+        let l = Lighting {
+            sun_intensity: 1.5,
+            env_intensity: 0.25,
+            shadow_strength: 0.5,
+            pbr_enabled: false,
+            ..Lighting::default()
+        };
+        assert_eq!(l.uniform_pbr_mode(), [0.0, 1.5, 0.25, 0.5]);
+        let dir = l.uniform_sun_dir();
+        assert_eq!(dir[3], 0.0);
+        assert!((dir[0].powi(2) + dir[1].powi(2) + dir[2].powi(2) - 1.0).abs() < 1.0e-6);
     }
 }
