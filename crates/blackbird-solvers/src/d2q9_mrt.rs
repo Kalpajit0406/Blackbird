@@ -20,11 +20,11 @@ pub const D2Q9_OPP: [usize; 9] = [0, 2, 1, 4, 3, 6, 5, 8, 7];
 pub fn d2q9_weights() -> [f64; 9] {
     let mut w = [0.0_f64; 9];
     w[0] = 4.0 / 9.0;
-    for i in 1..5 {
-        w[i] = 1.0 / 9.0;
+    for w_i in w.iter_mut().take(5).skip(1) {
+        *w_i = 1.0 / 9.0;
     }
-    for i in 5..9 {
-        w[i] = 1.0 / 36.0;
+    for w_i in w.iter_mut().skip(5) {
+        *w_i = 1.0 / 36.0;
     }
     w
 }
@@ -85,13 +85,13 @@ pub fn run_d2q9_channel(nx: usize, ny: usize, omega: f64, fx: f64, steps: usize)
     // Profile at mid-x.
     let mx = nx / 2;
     let mut prof = vec![0.0_f64; ny];
-    for y in 0..ny {
+    for (y, p) in prof.iter_mut().enumerate() {
         let cell = idx(mx, y);
         let mut ux = 0.0;
         for q in 0..9 {
             ux += f[q * n + cell] * D2Q9_CX[q] as f64;
         }
-        prof[y] = ux;
+        *p = ux;
     }
     prof
 }
@@ -127,8 +127,8 @@ pub fn mrt_rates(s_nu: f64, s_bulk: f64) -> [f64; 19] {
     s[4] = s_bulk; // energy / bulk
     s[5] = s_bulk; // energy square
     // Shear moments 7..=12 (symmetric stress) and 13..=15 (vector gamma).
-    for i in 7..=15 {
-        s[i] = s_nu;
+    for s_i in s.iter_mut().take(16).skip(7) {
+        *s_i = s_nu;
     }
     s[6] = s_nu; // e (second energy) follows shear in this build
     s[16] = s_nu;
