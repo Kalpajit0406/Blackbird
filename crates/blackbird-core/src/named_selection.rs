@@ -113,7 +113,15 @@ pub fn selection_list_json(scene: &CaseScene) -> serde_json::Value {
             .iter()
             .find(|assignment| assignment.selection == sel.name)
             .map(|assignment| assignment.material.clone());
-        let target = serde_json::to_value(&sel.target).unwrap_or_default();
+        // `SelectionTarget` is a string-only tagged enum, so this cannot fail;
+        // `unwrap_or_default()` would have printed a `null` target, which reads
+        // as "unresolved geometry" rather than as the bug it would be.
+        let target = serde_json::to_value(&sel.target).unwrap_or_else(|e| {
+            serde_json::json!({
+                "kind": "serialization_error",
+                "error": e.to_string(),
+            })
+        });
         selections.push(serde_json::json!({
             "name": sel.name,
             "target": target,
