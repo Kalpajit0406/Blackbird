@@ -21,9 +21,7 @@ use crate::{GpuError, block_on_ready, probe_gpu, request_compute_device, validat
 
 
 #[repr(C)]
-
 #[derive(Copy, Clone, Pod, Zeroable)]
-
 pub(crate) struct LbmParams {
 
     nx: u32,
@@ -73,13 +71,9 @@ pub(crate) struct LbmParams {
 
 
 /// Job 3 case settings for the general D3Q19 GPU runner. `flags` uses
-
 /// 0=fluid, 1=solid, 2=moving lid, 5=velocity inlet, 6=pressure outlet.
-
 /// `body_fx` is a Guo volume force; `cs_smag` 0 disables LES.
-
 #[derive(Debug, Clone)]
-
 pub struct LbmCase {
 
     pub nx: u32,
@@ -107,7 +101,6 @@ pub struct LbmCase {
     pub force_fp32: bool,
 
     /// Half-way through the run, swap body force to this value (on-the-fly).
-
     pub body_fx_second_half: Option<f64>,
 
     pub flags: Vec<u32>,
@@ -157,7 +150,6 @@ impl LbmCase {
 
 
     /// Channel flags: y=0 and y=ny-1 solid walls (half-way bounce-back).
-
     pub fn channel_flags(nx: u32, ny: u32, nz: u32) -> Vec<u32> {
 
         let mut flags = vec![0u32; (nx * ny * nz) as usize];
@@ -183,7 +175,6 @@ impl LbmCase {
 
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-
 pub struct LbmFieldResult {
 
     pub adapter_name: String,
@@ -209,23 +200,18 @@ pub struct LbmFieldResult {
     pub mean_abs_uy: f64,
 
     /// `ux` averaged over all x,z at each y (length ny).
-
     pub ux_by_y: Vec<f64>,
 
     /// `rho` averaged over all x,z at each y (length ny).
-
     pub rho_by_y: Vec<f64>,
 
     /// max |u| over fluid cells.
-
     pub max_speed: f64,
 
     /// RMS velocity fluctuation around the y-mean ux profile (LES on/off probe).
-
     pub rms_fluct: f64,
 
     /// L2 norm of the readback f array (field-level comparison).
-
     pub f_l2: f64,
 
 }
@@ -233,7 +219,6 @@ pub struct LbmFieldResult {
 
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-
 pub struct LbmGpuBenchResult {
 
     pub adapter_name: String,
@@ -265,21 +250,13 @@ pub struct LbmGpuBenchResult {
 
 
 /// Collision operator for the D3Q19 bench kernel (clean-room, Job 2).
-
 /// `Srt` is the classic single-relaxation BGK form. `Trt` relaxes the
-
 /// symmetric (even) part of each opposite pair with `omega_plus` and the
-
 /// antisymmetric (odd) part with `omega_minus`, following Ginzburg et al.'s
-
 /// two-relaxation-time formulation as summarised in public LBM_saclay /
-
 /// waLBerla documentation: f+ = (f_i + f_opp)/2, f- = (f_i - f_opp)/2,
-
 /// collide each part toward its equilibrium part at its own rate.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-
 pub enum LbmCollision {
 
     Srt,
@@ -321,21 +298,15 @@ impl LbmCollision {
 
 
 /// Magic parameter Lambda = (1/omega_plus - 1/2) * (1/omega_minus - 1/2).
-
 /// Lambda = 3/16 puts the effective bounce-back wall halfway between
-
 /// fluid and solid nodes for straight walls (public TRT literature).
-
 pub const TRT_MAGIC_LAMBDA: f64 = 3.0 / 16.0;
 
 
 
 /// Derive the TRT antisymmetric rate from the viscosity-linked symmetric
-
 /// rate so the magic parameter holds. Returns Err when no positive
-
 /// `omega_minus < 2` can satisfy it (omega_plus >= 2, or tau+ <= 1/2).
-
 pub fn trt_omega_minus(omega_plus: f64) -> Result<f64, String> {
 
     if !(omega_plus > 0.0 && omega_plus < 2.0) {
@@ -369,13 +340,9 @@ pub fn trt_omega_minus(omega_plus: f64) -> Result<f64, String> {
 
 
 /// Reference TRT pair collision in plain Rust (mirrors the WGSL formula).
-
 /// Used by unit tests; the GPU path implements the same equations in WGSL.
-
 /// With `omega_minus == omega_plus` this reduces exactly to SRT/BGK.
-
 #[allow(dead_code)]
-
 pub fn trt_collide_pair(
 
     f_pos: f64,
@@ -411,23 +378,14 @@ pub fn trt_collide_pair(
 
 
 /// Raw D3Q19 state read back from the GPU storage buffers (Job 8
-
 /// checkpoint). `lo`/`hi` hold the *stored* elements exactly as they sit
-
 /// in the buffers: decoded f32 moments (FP32 mode) or the raw FP16
-
 /// bit patterns' values (FP16 mode, one f32 per stored element holding
-
 /// the exact FP16 value, so no information is lost on the round trip).
-
 /// Layout matches `run_lbm_case` storage: lo = q 0..9 by cell, hi = q
-
 /// 10..18 by cell. `steps_done` fixes the Esoteric-Pull step parity, so
-
 /// a restart can continue the same step sequence.
-
 #[derive(Debug, Clone)]
-
 pub struct LbmCheckpoint {
 
     pub nx: u32,
@@ -451,9 +409,7 @@ pub struct LbmCheckpoint {
 impl LbmCheckpoint {
 
     /// FNV-1a 64-bit hash over the raw stored bytes (lo then hi), so a
-
     /// restart-equals-continuous-run gate can compare states exactly.
-
     pub fn state_hash(&self) -> u64 {
 
         fnv1a_bytes(&self.lo)
@@ -467,7 +423,6 @@ impl LbmCheckpoint {
 
 
     /// Number of stored elements (19 per cell when lo/hi are complete).
-
     pub fn stored_len(&self) -> usize {
 
         self.lo.len() + self.hi.len()
@@ -501,8 +456,13 @@ fn fnv1a_bytes(v: &[f32]) -> u64 {
 
 
 /// Decode one stored element to its f32 value (FP16: exact value of the
-
 /// stored FP16 bit pattern; FP32: the value itself).
+/// Decode `count` consecutive stored elements from a read-back buffer into f32 values.
+fn decode_all(bytes: &[u8], count: usize, elem_bytes: u64, use_f16: bool) -> Vec<f32> {
+    (0..count)
+        .map(|i| decode_stored(bytes, i * elem_bytes as usize, use_f16))
+        .collect()
+}
 
 fn decode_stored(bytes: &[u8], off: usize, use_f16: bool) -> f32 {
 
@@ -521,9 +481,7 @@ fn decode_stored(bytes: &[u8], off: usize, use_f16: bool) -> f32 {
 
 
 /// Encode one decoded f value into its raw stored element (FP16: stores
-
 /// f - w_q as IEEE FP16, the same shift the shader applies; FP32: identity).
-
 fn encode_stored(f: f32, w_q: f32, use_f16: bool) -> f32 {
 
     if use_f16 {
@@ -541,7 +499,6 @@ fn encode_stored(f: f32, w_q: f32, use_f16: bool) -> f32 {
 
 
 /// Runs a D3Q19 LBM GPU benchmark on the active `wgpu` adapter, enforcing the VRAM governor.
-
 pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpuBenchResult, GpuError> {
 
     run_lbm_gpu_bench_with_mode(nx, ny, nz, steps, false)
@@ -551,7 +508,6 @@ pub fn run_lbm_gpu_bench(nx: u32, ny: u32, nz: u32, steps: u32) -> Result<LbmGpu
 
 
 /// Runs a D3Q19 LBM GPU benchmark with optional `force_fp32` for FP16 vs FP32 comparison.
-
 pub fn run_lbm_gpu_bench_with_mode(
 
     nx: u32,
@@ -573,19 +529,12 @@ pub fn run_lbm_gpu_bench_with_mode(
 
 
 /// Full bench entry point: storage mode plus collision operator.
-
 /// The FP16 path stores DDFs as IEEE FP16 shifted by the rest-equilibrium
-
 /// weight of each direction (`f - w_q`, decode adds `w_q` back), so the
-
 /// stored deviations sit near zero where FP16 spacing is finer. This is
-
 /// the FP16S-style range-shifted hardware-convert scheme in public
-
 /// FluidX3D/LBM literature, implemented clean-room here; arithmetic stays
-
 /// FP32. `fp16_scheme` in the result names what actually ran.
-
 pub fn run_lbm_gpu_bench_opts(
 
     nx: u32,
@@ -1157,9 +1106,7 @@ fn make_params(
 
 
 /// Params variant for the blocked coupling runner: same layout, with the
-
 /// local particle force switched on at one cell.
-
 pub(crate) fn make_params_for_coupled(
 
     case: &LbmCase,
@@ -1244,85 +1191,12 @@ const CZ19: [i32; 19] = [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, 
 /// Run `case`, then capture the raw stored state as an `LbmCheckpoint`
 /// (Job 8). The checkpoint carries the exact stored elements and the
 /// step count, so `run_lbm_case_from_checkpoint` can continue the run.
+/// It is the single implementation of a GPU case run; `run_lbm_case`
+/// reuses it and drops the state.
 pub fn run_lbm_case_checkpointed(
     case: &LbmCase,
 ) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
-    let n_cells = (case.nx as u64) * (case.ny as u64) * (case.nz as u64);
-    if case.flags.len() as u64 != n_cells {
-        return Err(GpuError::DeviceRequest(format!(
-            "flags len {} != cells {n_cells}",
-            case.flags.len()
-        )));
-    }
-    let omega_minus: f64 = match case.collision {
-        LbmCollision::Srt => case.omega,
-        LbmCollision::Trt => trt_omega_minus(case.omega)
-            .map_err(|e| GpuError::DeviceRequest(format!("TRT setup: {e}")))?,
-    };
-    let report = probe_gpu()?;
-    let use_f16 = report.supports_f16 && !case.force_fp32;
-    let bytes_per_cell: u64 = if use_f16 { 55 } else { 96 };
-    let _plan = validate_lattice_budget(case.nx as u64, case.ny as u64, case.nz as u64, bytes_per_cell)?;
-    let fp16_scheme = if use_f16 {
-        "fp16_shifted_by_weight"
-    } else if case.force_fp32 {
-        "fp32_forced"
-    } else {
-        "fp32_no_sh16"
-    };
-    let instance = wgpu::Instance::default();
-    let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::None,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .or_else(|_| {
-        block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::None,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..Default::default()
-        }))
-    })
-    .map_err(|_| GpuError::NoAdapter)?;
-    let (device, queue, _) = request_compute_device(&adapter)?;
-    let elem_bytes: u64 = if use_f16 { 2 } else { 4 };
-    let nb = |n: u64| device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("lbm_ckpt"),
-        size: n * elem_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let (buf_lo, buf_hi) = (nb(10 * n_cells), nb(9 * n_cells));
-    let flag_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("lbm_ckpt_flags"),
-        contents: bytemuck::cast_slice(&case.flags),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    });
-    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, 0, case.steps, use_f16, true)?;
-    let lo_bytes = readback_bytes(&queue, &device, &buf_lo, (10 * n_cells) as usize, elem_bytes);
-    let hi_bytes = readback_bytes(&queue, &device, &buf_hi, (9 * n_cells) as usize, elem_bytes);
-    let nc = n_cells as usize;
-    let mut lo = vec![0.0_f32; 10 * nc];
-    for i in 0..10 * nc {
-        lo[i] = decode_stored(&lo_bytes, i * elem_bytes as usize, use_f16);
-    }
-    let mut hi = vec![0.0_f32; 9 * nc];
-    for i in 0..9 * nc {
-        hi[i] = decode_stored(&hi_bytes, i * elem_bytes as usize, use_f16);
-    }
-    let ckpt = LbmCheckpoint {
-        nx: case.nx,
-        ny: case.ny,
-        nz: case.nz,
-        steps_done: case.steps,
-        use_f16,
-        lo,
-        hi,
-    };
-    let (result, f) = finish_case(case, &report, use_f16, fp16_scheme, &lo_bytes, &hi_bytes, nc, elem_bytes, case.steps);
-    Ok((result, f, ckpt))
+    run_checkpointed_inner(case)
 }
 
 /// Continue a run from a checkpoint (Job 8). `case` supplies physics and
@@ -1416,17 +1290,13 @@ pub fn run_lbm_case_from_checkpoint(
         contents: bytemuck::cast_slice(&case.flags),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
+    let t0 = Instant::now();
     session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, ckpt.steps_done, case.steps, use_f16, false)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let lo_bytes = readback_bytes(&queue, &device, &buf_lo, 10 * nc, elem_bytes);
     let hi_bytes = readback_bytes(&queue, &device, &buf_hi, 9 * nc, elem_bytes);
-    let mut lo = vec![0.0_f32; 10 * nc];
-    for i in 0..10 * nc {
-        lo[i] = decode_stored(&lo_bytes, i * elem_bytes as usize, use_f16);
-    }
-    let mut hi = vec![0.0_f32; 9 * nc];
-    for i in 0..9 * nc {
-        hi[i] = decode_stored(&hi_bytes, i * elem_bytes as usize, use_f16);
-    }
+    let lo = decode_all(&lo_bytes, 10 * nc, elem_bytes, use_f16);
+    let hi = decode_all(&hi_bytes, 9 * nc, elem_bytes, use_f16);
     let next = LbmCheckpoint {
         nx: case.nx,
         ny: case.ny,
@@ -1436,22 +1306,18 @@ pub fn run_lbm_case_from_checkpoint(
         lo,
         hi,
     };
-    let (result, f) = finish_case(case, &report, use_f16, fp16_scheme, &lo_bytes, &hi_bytes, nc, elem_bytes, ckpt.steps_done + case.steps);
+    let (mut result, f) = finish_case(case, &report, use_f16, fp16_scheme, &lo_bytes, &hi_bytes, nc, elem_bytes, ckpt.steps_done + case.steps);
+    result.elapsed_ms = elapsed_ms;
+    result.mlups = ((nc as f64) * (case.steps as f64) / 1e6) / (elapsed_ms / 1000.0).max(1e-6);
     Ok((result, f, next))
 }
 
 /// Run a general Job 3 case (host flags, volume force, LES, inlet/outlet)
-
 /// on the GPU and read the cell-average field back to host. Readback uses
-
 /// moments (rho, u) gathered per cell; the raw f L2 norm is included for
-
 /// FP16-vs-FP32 comparison. Streaming parity handling: after an even
-
 /// number of steps the local f sets are the stored sets; after an odd
-
 /// number each opposite pair is swapped, which the host undoes here.
-
 /// Run init + steps on an existing device session (Job 8 plumbing).
 /// `steps_done` shifts the step parity so a restored run continues the
 /// same sequence as a continuous run. `run_init` is false for a restore
@@ -1620,7 +1486,7 @@ fn readback_bytes(
         let _ = tx.send(r);
     });
     let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-    let _ = rx.recv().expect("map callback").expect("map read");
+    rx.recv().expect("map callback").expect("map read");
     slice.get_mapped_range().expect("mapped range").to_vec()
 }
 
@@ -1708,13 +1574,13 @@ fn finish_case(
         cnt_by_y[y] += 1.0;
     }
     let mut rms_fluct = 0.0_f64;
-    for idx in 0..nc {
-        if case.flags[idx] == 1 || case.flags[idx] == 2 {
+    for (idx, (ux, flag)) in ux_cell.iter().zip(case.flags.iter()).enumerate() {
+        if *flag == 1 || *flag == 2 {
             continue;
         }
         let y = (idx / nx) % ny;
         let mean_y = if cnt_by_y[y] > 0.0 { ux_by_y[y] / cnt_by_y[y] } else { 0.0 };
-        let d = ux_cell[idx] - mean_y;
+        let d = ux - mean_y;
         rms_fluct += d * d;
     }
     rms_fluct = (rms_fluct / n_fluid.max(1.0)).sqrt();
@@ -1808,14 +1674,8 @@ fn run_checkpointed_inner(
     let lo_bytes = readback_bytes(&queue, &device, &buf_lo, (10 * n_cells) as usize, elem_bytes);
     let hi_bytes = readback_bytes(&queue, &device, &buf_hi, (9 * n_cells) as usize, elem_bytes);
     let nc = n_cells as usize;
-    let mut lo = vec![0.0_f32; 10 * nc];
-    for i in 0..10 * nc {
-        lo[i] = decode_stored(&lo_bytes, i * elem_bytes as usize, use_f16);
-    }
-    let mut hi = vec![0.0_f32; 9 * nc];
-    for i in 0..9 * nc {
-        hi[i] = decode_stored(&hi_bytes, i * elem_bytes as usize, use_f16);
-    }
+    let lo = decode_all(&lo_bytes, 10 * nc, elem_bytes, use_f16);
+    let hi = decode_all(&hi_bytes, 9 * nc, elem_bytes, use_f16);
     let ckpt = LbmCheckpoint {
         nx: case.nx,
         ny: case.ny,
@@ -1876,7 +1736,6 @@ fn f32_to_f16_bits(x: f32) -> u16 {
 }
 
 /// IEEE binary16 bits to f32 value (host decode for FP16 readback).
-
 fn f16_to_f32_bits(h: u16) -> f32 {
 
     let sign = ((h >> 15) & 1) as u32;
@@ -1918,7 +1777,6 @@ fn f16_to_f32_bits(h: u16) -> f32 {
 
 
 #[cfg(test)]
-
 mod tests {
 
     use super::*;
@@ -1926,7 +1784,6 @@ mod tests {
 
 
     #[test]
-
     fn trt_magic_parameter_holds() {
 
         for omega_plus in [0.6_f64, 1.0, 1.2, 1.7, 1.9] {
@@ -1952,7 +1809,6 @@ mod tests {
 
 
     #[test]
-
     fn trt_rejects_invalid_omega_plus() {
 
         assert!(trt_omega_minus(0.0).is_err());
@@ -1968,7 +1824,6 @@ mod tests {
 
 
     #[test]
-
     fn trt_reduces_to_srt_when_rates_equal() {
 
         let (f_pos, f_neg) = (0.11_f64, 0.03_f64);
@@ -1988,7 +1843,6 @@ mod tests {
 
 
     #[test]
-
     fn trt_conserves_pair_mass() {
 
         let omega_minus = trt_omega_minus(1.2).expect("valid");
