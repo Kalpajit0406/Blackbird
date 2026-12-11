@@ -1,0 +1,60 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "wing_gust_wind_re1e6",
+  "seed": 0,
+  "operating_point": {
+    "angle_of_attack_deg": 4.0,
+    "reynolds_number": 1000000.0,
+    "mach": 0.0
+  },
+  "atmosphere": {
+    "geometric_altitude_m": 0.0,
+    "pressure_altitude_m": 0.0,
+    "temperature_offset_k": 0.0
+  },
+  "solver": {
+    "kind": "vlm",
+    "wing": {
+      "span_m": 6.0,
+      "root_chord_m": 1.0,
+      "tip_chord_m": 0.6,
+      "n_span": 24,
+      "n_chord": 4
+    }
+  },
+  "terrain": {
+    "extent_m": 240.0,
+    "nx": 64,
+    "ny": 64,
+    "hill_amplitude_m": 2.0,
+    "hill_wavelength_m": 300.0,
+    "seed": 0
+  },
+  "wind": {
+    "mean_speed_m_s": 6.0,
+    "direction_deg": 20.0,
+    "reference_height_m": 10.0,
+    "shear": "power",
+    "power_exponent": 0.14,
+    "roughness_m": 0.03,
+    "turbulence_intensity": 0.04,
+    "length_scale_m": 150.0,
+    "spectrum": "dryden",
+    "flight_height_m": 20.0,
+    "seed": 11
+  },
+  "lighting": {
+    "sun": {
+      "latitude_deg": 51.5,
+      "longitude_deg": -0.13,
+      "year": 2026,
+      "month": 6,
+      "day": 21,
+      "hour_utc": 8.0
+    },
+    "cloud_cover": 0.55,
+    "cloud_advection_m_s": 6.0,
+    "cloud_wavelength_m": 180.0,
+    "time_s": 0.0
+  }
+}
