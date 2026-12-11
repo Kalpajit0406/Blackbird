@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use blackbird_core::scene::sha256_hex;
 use blackbird_core::{Airfoil, CaseScene, JournalEntry, RunReceipt};
-use blackbird_data::FrozenWeatherProvenance;
 use blackbird_solvers::{NeuralFoilSurrogate, Panel2dConfig, solve_airfoil_2d};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -100,6 +99,9 @@ impl ScriptHostState {
     }
 
     /// Resolves a relative path safely inside `project_root`, rejecting `..` escapes and absolute paths.
+    ///
+    /// When the path already exists, its canonical form must still live under the canonical
+    /// project root, so a symlink inside the tree cannot redirect a read outside it.
     pub fn resolve_scoped_path(&self, rel: &str) -> Result<PathBuf, String> {
         let p = Path::new(rel);
         if p.is_absolute() {
@@ -110,7 +112,24 @@ impl ScriptHostState {
                 return Err(format!("path '{rel}' escapes project directory"));
             }
         }
-        Ok(self.config.project_root.join(p))
+        let joined = self.config.project_root.join(p);
+        if joined.exists() {
+            let root = self
+                .config
+                .project_root
+                .canonicalize()
+                .map_err(|e| format!("project root '{}' is unusable: {e}", self.config.project_root.display()))?;
+            let real = joined
+                .canonicalize()
+                .map_err(|e| format!("path '{rel}' cannot be resolved: {e}"))?;
+            if !real.starts_with(&root) {
+                return Err(format!(
+                    "path '{rel}' escapes project directory through a link ({})",
+                    real.display()
+                ));
+            }
+        }
+        Ok(joined)
     }
 
     pub fn load_scene(&mut self, rel_path: &str) -> Result<CaseScene, String> {
@@ -183,11 +202,39 @@ impl ScriptHostState {
         }))
     }
 
+    /// Bytes currently held by stored runs (results JSON + receipt JSON) plus captured logs.
+    ///
+    /// This is a measured number, not a per-run constant: the memory budget is compared against
+    /// what the host actually holds.
+    pub fn stored_run_bytes(&self) -> usize {
+        // `Value`'s `Display` writer cannot fail, so the budget is a real
+        // measurement. The old `serde_json::to_vec(..).unwrap_or(0)` counted a
+        // serialization failure as zero bytes and let a run past the budget.
+        let runs: usize = self
+            .runs
+            .values()
+            .map(|r| {
+                r.results.to_string().len()
+                    + serde_json::to_string(&r.receipt)
+                        .map(|s| s.len())
+                        .unwrap_or_else(|_| std::mem::size_of::<RunReceipt>())
+            })
+            .sum();
+        let logs: usize = self.logs.iter().map(|l| l.len()).sum();
+        runs + logs
+    }
+
     pub fn submit_run(&mut self, scene_val: serde_json::Value) -> Result<String, String> {
         self.check_deadline()?;
-        // Enforce memory budget on stored runs
-        if self.runs.len() * 4096 > self.config.memory_limit_bytes {
-            return Err("script memory budget exceeded in run queue".to_string());
+        // Enforce the memory budget on what the host already holds. The VM heap has its own
+        // limit (`rune::alloc::limit`); this guards the host-side run store on top of it.
+        if self.stored_run_bytes() > self.config.memory_limit_bytes {
+            return Err(format!(
+                "script memory budget exceeded in run queue ({} B stored > {} B limit); \
+                 call run::cancel on a finished run to release its results",
+                self.stored_run_bytes(),
+                self.config.memory_limit_bytes
+            ));
         }
         let mut scene: CaseScene = serde_json::from_value(scene_val).map_err(|e| e.to_string())?;
         if self.config.seed != 0 {
@@ -209,7 +256,7 @@ impl ScriptHostState {
         let run_id = format!("run-{}-{}", &scene_hash[..10], self.run_counter);
         let mut receipt = out.receipt;
         receipt.run_id = run_id.clone();
-        receipt.host_gpu = "daemon-cpu-queue".to_string();
+        receipt.host_gpu = "script-host-cpu".to_string();
 
         self.last_results_hash = Some(results_hash.clone());
         self.runs.insert(
@@ -229,6 +276,31 @@ impl ScriptHostState {
             resulting_scene_hash: scene_hash,
         });
         Ok(run_id)
+    }
+
+    /// Marks a stored run cancelled and releases its results.
+    ///
+    /// Script runs execute synchronously inside `submit_run`, so there is nothing to interrupt;
+    /// what "cancel" means here is "discard this run's results and free the memory they hold".
+    /// A later `run::results(id)` fails loudly instead of returning discarded data.
+    pub fn cancel_run(&mut self, id: &str) -> Result<bool, String> {
+        self.check_deadline()?;
+        let run = match self.runs.get_mut(id) {
+            Some(r) => r,
+            None => return Ok(false),
+        };
+        if run.status == "cancelled" {
+            return Ok(true);
+        }
+        run.status = "cancelled".to_string();
+        run.results = serde_json::Value::Null;
+        self.journal.push(JournalEntry {
+            actor: format!("rune:{}", &self.script_sha256[..12]),
+            operation: "run.cancel".to_string(),
+            parameters: serde_json::json!({ "run_id": id }),
+            resulting_scene_hash: run.receipt.scene_hash.clone(),
+        });
+        Ok(true)
     }
 
     pub fn run_sweep_polar(
@@ -329,7 +401,11 @@ impl ScriptHostState {
                     if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
                         if let Ok(frozen) = blackbird_data::load_frozen_weather(&entry.path()) {
                             if (frozen.latitude - lat).abs() < 0.05 && (frozen.longitude - lon).abs() < 0.05 {
-                                return serde_json::to_value(&frozen).map_err(|e| e.to_string());
+                                let mut val = serde_json::to_value(&frozen).map_err(|e| e.to_string())?;
+                                // The frozen record carries its own fetch time; the caller's
+                                // requested time is echoed back so it is never silently ignored.
+                                val["requested_time_iso"] = serde_json::Value::String(time_iso.to_string());
+                                return Ok(val);
                             }
                         }
                     }
@@ -339,24 +415,19 @@ impl ScriptHostState {
         match blackbird_data::import_open_meteo(lat, lon) {
             Ok(imported) => {
                 let _ = blackbird_data::freeze_weather_to_dir(&data_dir, &imported);
-                serde_json::to_value(&imported).map_err(|e| e.to_string())
+                let mut val = serde_json::to_value(&imported).map_err(|e| e.to_string())?;
+                val["requested_time_iso"] = serde_json::Value::String(time_iso.to_string());
+                Ok(val)
             }
-            Err(err) => {
-                // Offline CI fallback only when network is unavailable; provenance explicitly marks offline-isa
-                let key = format!("{lat:.4},{lon:.4},{time_iso}");
-                let provenance = FrozenWeatherProvenance {
-                    source: format!("offline-isa-fallback ({err})"),
-                    url: format!("offline://isa/{lat:.4}/{lon:.4}/{time_iso}"),
-                    fetched_utc: time_iso.to_string(),
-                    sha256: sha256_hex(key.as_bytes()),
-                };
-                Ok(serde_json::json!({
-                    "provenance": provenance,
-                    "surface_temperature_k": 288.15,
-                    "surface_pressure_pa": 101_325.0,
-                    "reference_wind_10m_m_s": 6.5,
-                }))
-            }
+            // No invented numbers. A script that needs weather without network access must be
+            // given a frozen file: run `blackbird weather --lat .. --lon .. --out-dir data`
+            // once, and the frozen record is reused offline.
+            Err(err) => Err(format!(
+                "no frozen weather at data/weather_*.json is within 0.05 deg of ({lat:.4}, {lon:.4}), \
+                 and the live import failed: {err}. Fix: run \
+                 `blackbird weather --lat {lat} --lon {lon} --out-dir data` on a networked host, \
+                 commit the frozen file, and rerun. Blackbird does not fabricate weather."
+            )),
         }
     }
 }
