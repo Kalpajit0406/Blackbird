@@ -16,12 +16,39 @@ pub const MAX_DISPLAY_TRIS: usize = 200_000;
 pub const MAX_STREAMLINES: usize = 200;
 pub const MAX_STREAMLINE_PTS: usize = 200;
 
+/// Exaggeration applied to nodal *displacement* (never to the absolute
+/// position) in the structural display, so a millimetre-scale deflection on a
+/// metre-scale beam is visible. The colour-bar label states the factor.
+pub const DISPLACEMENT_EXAGGERATION: f64 = 25.0;
+
+/// Drawn beam skin radius as a fraction of the mean element length.
+const DISPLAY_SKIN_FRACTION: f32 = 0.35;
+/// Cap on the drawn skin radius as a fraction of the whole member length, so a
+/// two-element mesh does not render as a barrel.
+const DISPLAY_SKIN_MAX_OF_LENGTH: f32 = 0.06;
+
+/// Radius of the drawn beam skin for a member of `total_len` split into
+/// elements of `mean_elem_len`. Kept small enough that the drawn tube never
+/// grows past a few percent of the member length.
+fn display_skin_radius(mean_elem_len: f32, total_len: f32) -> f32 {
+    let by_element = DISPLAY_SKIN_FRACTION * mean_elem_len;
+    let by_member = DISPLAY_SKIN_MAX_OF_LENGTH * total_len;
+    by_element.min(by_member).max(MIN_BBOX_EXTENT)
+}
+
+/// Smallest allowed bounding-box side, so a degenerate (flat) part still has a
+/// usable AABB for picking and camera framing.
+const MIN_BBOX_EXTENT: f32 = 1e-3;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 4],
+    pub uv: [f32; 2],
+    /// Packed PBR params: x = metallic, y = roughness, z = dirt amount, w = emissive scale.
+    pub pbr: [f32; 4],
 }
 
 #[repr(C)]
@@ -33,11 +60,25 @@ pub struct RibbonVertex {
     pub color: [f32; 4],
 }
 
+/// What the scalar under the cursor means, so the readout never shows a
+/// pressure-coefficient relation for a stress or temperature field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickQuantity {
+    /// A pressure coefficient: `Cp = 1 - (V / V_inf)^2`.
+    PressureCoefficient,
+    /// Any other scalar (speed, stress, temperature): shown as a raw value.
+    Scalar,
+}
+
 #[derive(Clone, Debug)]
 pub struct PickHit {
     pub point: Vec3,
-    pub cp: f32,
-    pub speed: f32,
+    /// Scalar at the hit, in the units of the current colour bar.
+    pub value: f32,
+    /// `|V| / V_inf` when the scalar is a pressure coefficient and the
+    /// Bernoulli relation applies, otherwise `None`.
+    pub speed_ratio: Option<f32>,
+    pub quantity: PickQuantity,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +96,8 @@ pub struct DisplaySnapshot {
     pub pick_positions: Vec<[f32; 3]>,
     pub pick_cp: Vec<f32>,
     pub pick_tris: Vec<[u32; 3]>,
+    /// Meaning of `pick_cp`, used for the hover/tooltip readout.
+    pub pick_quantity: PickQuantity,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -147,6 +190,49 @@ pub fn build_ground_grid_and_axes(extent: f32, y_plane: f32) -> Vec<RibbonVertex
     verts
 }
 
+/// Axis-aligned bounds of a vertex list, padded so every side has a usable
+/// extent. An empty list returns the unit box.
+fn bbox_of(vertices: &[MeshVertex]) -> (Vec3, Vec3) {
+    if vertices.is_empty() {
+        return (Vec3::ZERO, Vec3::ONE);
+    }
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for v in vertices {
+        let p = Vec3::from_array(v.pos);
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    pad_bbox(bmin, bmax)
+}
+
+fn bbox_from_points(points: &[[f64; 3]]) -> (Vec3, Vec3) {
+    if points.is_empty() {
+        return (Vec3::ZERO, Vec3::ONE);
+    }
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for p in points {
+        let v = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        bmin = bmin.min(v);
+        bmax = bmax.max(v);
+    }
+    pad_bbox(bmin, bmax)
+}
+
+fn pad_bbox(bmin: Vec3, bmax: Vec3) -> (Vec3, Vec3) {
+    let mut lo = bmin;
+    let mut hi = bmax;
+    for k in 0..3 {
+        if hi[k] - lo[k] < MIN_BBOX_EXTENT {
+            let c = 0.5 * (hi[k] + lo[k]);
+            lo[k] = c - 0.5 * MIN_BBOX_EXTENT;
+            hi[k] = c + 0.5 * MIN_BBOX_EXTENT;
+        }
+    }
+    (lo, hi)
+}
+
 fn push_segment(out: &mut Vec<RibbonVertex>, p0: Vec3, p1: Vec3, color: [f32; 4]) {
     let tang = (p1 - p0).normalize_or_zero();
     if tang.length_squared() < 1e-10 {
@@ -223,6 +309,8 @@ pub fn build_display_snapshot(
                 pos: [x, y, z],
                 normal: n.to_array(),
                 color: cp_to_rgb(cp),
+                uv: [x, y],
+                pbr: [0.0, 0.6, 0.0, 0.0],
             });
             pick_positions.push([x, y, z]);
             pick_cp.push(cp);
@@ -303,6 +391,8 @@ pub fn build_display_snapshot(
                 pos: [x, y, -0.002],
                 normal: [0.0, 0.0, 1.0],
                 color: col,
+                uv: [x, y],
+                pbr: [0.0, 0.6, 0.0, 0.0],
             });
         }
     }
@@ -318,6 +408,7 @@ pub fn build_display_snapshot(
     }
 
     let grid_vertices = build_ground_grid_and_axes(1.5, -0.35);
+    let (bbox_min, bbox_max) = bbox_of(&mesh_vertices);
 
     DisplaySnapshot {
         version,
@@ -328,11 +419,12 @@ pub fn build_display_snapshot(
         stream_vertices,
         slice_vertices,
         slice_indices,
-        bbox_min: Vec3::new(0.0, -0.15, -half_b),
-        bbox_max: Vec3::new(1.0, 0.15, half_b),
+        bbox_min,
+        bbox_max,
         pick_positions,
         pick_cp,
         pick_tris,
+        pick_quantity: PickQuantity::PressureCoefficient,
     }
 }
 
@@ -409,14 +501,18 @@ pub fn pick_mesh(snap: &DisplaySnapshot, ray_origin: Vec3, ray_dir: Vec3) -> Opt
             if t < best_t {
                 best_t = t;
                 let w = 1.0 - u - v;
-                let cp = w * snap.pick_cp[i0 as usize]
+                let value = w * snap.pick_cp[i0 as usize]
                     + u * snap.pick_cp[i1 as usize]
                     + v * snap.pick_cp[i2 as usize];
-                let speed = (1.0 - cp).max(0.0).sqrt();
+                let speed_ratio = match snap.pick_quantity {
+                    PickQuantity::PressureCoefficient => Some((1.0 - value).max(0.0).sqrt()),
+                    PickQuantity::Scalar => None,
+                };
                 best_hit = Some(PickHit {
                     point: ray_origin + ray_dir * t,
-                    cp,
-                    speed,
+                    value,
+                    speed_ratio,
+                    quantity: snap.pick_quantity,
                 });
             }
         }
@@ -469,13 +565,15 @@ pub fn build_live_snapshot(
 ) -> (DisplaySnapshot, ScalarRange) {
     match &frame.field {
         LiveFieldSnapshot::PoiseuilleProfile(profile) => {
-            let ny = profile.len().max(2);
+            // A 1-point profile has no quads; draw it, do not index past it.
+            let ny = profile.len();
             let u_max = profile.iter().copied().fold(1e-9_f64, f64::max) as f32;
             let mut mesh_vertices = Vec::with_capacity(ny * 2);
             let mut pick_positions = Vec::with_capacity(ny * 2);
             let mut pick_cp = Vec::with_capacity(ny * 2);
+            let denom = (ny.max(2) - 1) as f32;
             for (iy, &u_val) in profile.iter().enumerate() {
-                let y = iy as f32 / (ny - 1) as f32;
+                let y = iy as f32 / denom;
                 let u_f = u_val as f32;
                 let t = (u_f / u_max).clamp(0.0, 1.0);
                 let col = map_scalar(t, cmap);
@@ -486,6 +584,8 @@ pub fn build_live_snapshot(
                         pos,
                         normal: [1.0, 0.0, 0.0],
                         color: col,
+                        uv: [pos[0], pos[1]],
+                        pbr: [0.0, 0.6, 0.0, 0.0],
                     });
                     pick_positions.push(pos);
                     pick_cp.push(u_f);
@@ -493,7 +593,7 @@ pub fn build_live_snapshot(
             }
             let mut mesh_indices = Vec::new();
             let mut pick_tris = Vec::new();
-            for iy in 0..(ny - 1) {
+            for iy in 0..ny.saturating_sub(1) {
                 let a = (iy * 2) as u32;
                 let b = a + 1;
                 let c = a + 3;
@@ -502,6 +602,7 @@ pub fn build_live_snapshot(
                 pick_tris.push([a, b, c]);
                 pick_tris.push([a, c, d]);
             }
+            let (bbox_min, bbox_max) = bbox_of(&mesh_vertices);
             let snap = DisplaySnapshot {
                 version,
                 mesh_vertices,
@@ -511,11 +612,12 @@ pub fn build_live_snapshot(
                 stream_vertices: Vec::new(),
                 slice_vertices: Vec::new(),
                 slice_indices: Vec::new(),
-                bbox_min: Vec3::new(-0.1, -0.55, -0.3),
-                bbox_max: Vec3::new(0.45, 0.55, 0.3),
+                bbox_min,
+                bbox_max,
                 pick_positions,
                 pick_cp,
                 pick_tris,
+                pick_quantity: PickQuantity::Scalar,
             };
             (
                 snap,
@@ -523,6 +625,39 @@ pub fn build_live_snapshot(
                     label: "u (m/s)".to_string(),
                     min_val: 0.0,
                     max_val: u_max,
+                },
+            )
+        }
+        LiveFieldSnapshot::ScalarTrace {
+            label,
+            primary,
+            secondary,
+        } => {
+            // No spatial field: crack length and Miner damage are scalars, not a
+            // flow profile. Draw nothing and report the scalars so the readout
+            // says what they are instead of colouring them as a velocity.
+            let snap = DisplaySnapshot {
+                version,
+                mesh_vertices: Vec::new(),
+                mesh_indices: Vec::new(),
+                wire_vertices: Vec::new(),
+                grid_vertices: build_ground_grid_and_axes(1.0, -0.6),
+                stream_vertices: Vec::new(),
+                slice_vertices: Vec::new(),
+                slice_indices: Vec::new(),
+                bbox_min: Vec3::new(-1.0, -1.0, -1.0),
+                bbox_max: Vec3::new(1.0, 1.0, 1.0),
+                pick_positions: Vec::new(),
+                pick_cp: Vec::new(),
+                pick_tris: Vec::new(),
+                pick_quantity: PickQuantity::Scalar,
+            };
+            (
+                snap,
+                ScalarRange {
+                    label: format!("{label}: {primary:.6e} / {secondary:.6e}"),
+                    min_val: primary.min(*secondary) as f32,
+                    max_val: primary.max(*secondary) as f32,
                 },
             )
         }
@@ -565,6 +700,8 @@ pub fn build_live_snapshot(
                         pos,
                         normal: [0.0, 0.0, 1.0],
                         color: col,
+                        uv: [pos[0], pos[1]],
+                        pbr: [0.0, 0.6, 0.0, 0.0],
                     });
                     pick_positions.push(pos);
                     pick_cp.push(spd);
@@ -639,6 +776,7 @@ pub fn build_live_snapshot(
                 pick_positions,
                 pick_cp,
                 pick_tris,
+                pick_quantity: PickQuantity::Scalar,
             };
             (
                 snap,
@@ -678,6 +816,8 @@ pub fn build_live_snapshot(
                     pos: p.to_array(),
                     normal: [0.0, 1.0, 0.0],
                     color: map_scalar(t, cmap),
+                    uv: [p.x, p.y],
+                    pbr: [0.0, 0.6, 0.0, 0.0],
                 });
                 pick_positions.push(p.to_array());
                 pick_cp.push(c);
@@ -719,6 +859,7 @@ pub fn build_live_snapshot(
                 pick_positions,
                 pick_cp,
                 pick_tris,
+                pick_quantity: PickQuantity::PressureCoefficient,
             };
             (
                 snap,
@@ -730,33 +871,48 @@ pub fn build_live_snapshot(
             )
         }
         LiveFieldSnapshot::StructDisplaced {
-            nodes: _,
+            nodes,
             displaced_nodes,
             element_von_mises_pa,
             max_disp_m: _,
             max_vm_pa,
         } => {
+            // Undeformed element length in real metres sets the drawn skin
+            // radius, so a 1 m beam and a 20 mm beam both read correctly.
+            let n_pts = nodes.len().min(displaced_nodes.len());
+            let n_elem = n_pts.saturating_sub(1);
+            let to_vec3 = |p: [f64; 3]| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+            let (mean_len_m, total_len_m) = if n_elem > 0 {
+                let mut total = 0.0_f32;
+                for e in 0..n_elem {
+                    total += (to_vec3(nodes[e + 1]) - to_vec3(nodes[e])).length();
+                }
+                let span = (to_vec3(nodes[n_elem]) - to_vec3(nodes[0])).length();
+                (total / n_elem as f32, span)
+            } else {
+                (0.0, 0.0)
+            };
+            let half_w = display_skin_radius(mean_len_m, total_len_m);
+
+            // Show a displaced node as node + exaggeration * (u_node - node).
+            // The undeformed position stays at its true scale, so the beam
+            // keeps its real length and the exaggeration is only visible in
+            // the deflection.
+            let shown = |i: usize| -> Vec3 {
+                let base = to_vec3(nodes[i]);
+                let d = to_vec3(displaced_nodes[i]) - base;
+                base + d * DISPLACEMENT_EXAGGERATION as f32
+            };
             let vm_max_mpa = ((*max_vm_pa as f32) / 1.0e6).max(1e-3);
-            let half_w = 0.035_f32;
             let mut mesh_vertices = Vec::new();
             let mut mesh_indices = Vec::new();
             let mut pick_positions = Vec::new();
             let mut pick_cp = Vec::new();
             let mut pick_tris = Vec::new();
-            let mut bmin = Vec3::splat(f32::INFINITY);
-            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
 
-            for e in 0..displaced_nodes.len().saturating_sub(1) {
-                let p0 = Vec3::new(
-                    displaced_nodes[e][0] as f32,
-                    displaced_nodes[e][1] as f32 * 25.0,
-                    displaced_nodes[e][2] as f32,
-                );
-                let p1 = Vec3::new(
-                    displaced_nodes[e + 1][0] as f32,
-                    displaced_nodes[e + 1][1] as f32 * 25.0,
-                    displaced_nodes[e + 1][2] as f32,
-                );
+            for e in 0..n_elem {
+                let p0 = shown(e);
+                let p1 = shown(e + 1);
                 let vm_mpa = (*element_von_mises_pa.get(e).unwrap_or(&0.0) as f32) / 1.0e6;
                 let col = map_scalar((vm_mpa / vm_max_mpa).clamp(0.0, 1.0), cmap);
                 let base = mesh_vertices.len() as u32;
@@ -769,12 +925,12 @@ pub fn build_live_snapshot(
                 for p in [p0, p1] {
                     for off in offsets {
                         let vp = p + off;
-                        bmin = bmin.min(vp);
-                        bmax = bmax.max(vp);
                         mesh_vertices.push(MeshVertex {
                             pos: vp.to_array(),
                             normal: off.normalize().to_array(),
                             color: col,
+                            uv: [vp.x, vp.y],
+                            pbr: [0.0, 0.6, 0.0, 0.0],
                         });
                         pick_positions.push(vp.to_array());
                         pick_cp.push(vm_mpa);
@@ -796,29 +952,30 @@ pub fn build_live_snapshot(
                     pick_tris.push([a, c, d]);
                 }
             }
-            if !bmin.is_finite() {
-                bmin = Vec3::ZERO;
-                bmax = Vec3::ONE;
-            }
+            let (bbox_min, bbox_max) = bbox_of(&mesh_vertices);
             let snap = DisplaySnapshot {
                 version,
                 mesh_vertices,
                 mesh_indices,
                 wire_vertices: Vec::new(),
-                grid_vertices: build_ground_grid_and_axes(1.5, -0.3),
+                grid_vertices: build_ground_grid_and_axes((bbox_max - bbox_min).length().max(1.0) * 0.75, bbox_min.y - 0.05),
                 stream_vertices: Vec::new(),
                 slice_vertices: Vec::new(),
                 slice_indices: Vec::new(),
-                bbox_min: bmin,
-                bbox_max: bmax,
+                bbox_min,
+                bbox_max,
                 pick_positions,
                 pick_cp,
                 pick_tris,
+                pick_quantity: PickQuantity::Scalar,
             };
             (
                 snap,
                 ScalarRange {
-                    label: "Stress (MPa, 25x disp)".to_string(),
+                    label: format!(
+                        "von Mises (MPa), displacement x{}",
+                        DISPLACEMENT_EXAGGERATION
+                    ),
                     min_val: 0.0,
                     max_val: vm_max_mpa,
                 },
@@ -830,6 +987,12 @@ pub fn build_live_snapshot(
 /// Builds a 3D `DisplaySnapshot` from an arbitrary triangle mesh (CAD FeatureTree,
 /// Assembly Mates, EMAG field, or Cluster slab domains) with wireframe edges,
 /// ground grid, and CPU ray-cast picking support.
+///
+/// `scalars`, when given, must hold one value per position; a shorter or
+/// longer array is ignored (with a note in the colour-bar label) rather than
+/// mixed with the geometric fallback, so a value and a coordinate can never be
+/// drawn on the same colour bar. Without scalars the height `y` is coloured and
+/// the label says so.
 pub fn build_triangle_mesh_snapshot(
     version: u64,
     positions: &[[f64; 3]],
@@ -838,33 +1001,53 @@ pub fn build_triangle_mesh_snapshot(
     label: &str,
     colormap: ColorMap,
 ) -> (DisplaySnapshot, ScalarRange) {
-    let mut bmin = Vec3::splat(f32::MAX);
-    let mut bmax = Vec3::splat(f32::MIN);
-    let mut pick_positions = Vec::with_capacity(positions.len());
-    let mut pick_cp = Vec::with_capacity(positions.len());
+    let scalar_len_ok = scalars.map(|s| s.len() == positions.len()).unwrap_or(false);
+    let used_scalars = if scalar_len_ok { scalars } else { None };
+    let mut label = label.to_string();
+    if scalars.is_some() && !scalar_len_ok && !positions.is_empty() {
+        label.push_str(&format!(
+            " (scalars ignored: {} values for {} points, colouring height instead)",
+            scalars.map(|s| s.len()).unwrap_or(0),
+            positions.len()
+        ));
+    }
+    // Every triangle-mesh case here draws a generic scalar (stress,
+    // temperature, field magnitude), never a pressure coefficient.
+    let pick_quantity = PickQuantity::Scalar;
+    if used_scalars.is_none() {
+        label = format!("{label} (height y)");
+    }
 
-    let (min_s, max_s) = if let Some(sc) = scalars {
-        let lo = sc.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        if (hi - lo).abs() < 1e-12 { (lo, lo + 1.0) } else { (lo, hi) }
-    } else {
-        let lo = positions.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-        let hi = positions.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
-        if (hi - lo).abs() < 1e-12 { (lo, lo + 1.0) } else { (lo, hi) }
+    // The single value source for both the colour and the pick readout.
+    let value_at = |i: usize| -> f64 {
+        match used_scalars {
+            Some(arr) => arr[i],
+            None => positions[i][1],
+        }
     };
 
+    let (min_s, max_s) = if positions.is_empty() {
+        (0.0, 1.0)
+    } else {
+        let lo = (0..positions.len()).map(value_at).fold(f64::INFINITY, f64::min);
+        let hi = (0..positions.len())
+            .map(value_at)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if (hi - lo).abs() < 1e-12 {
+            (lo, lo + 1.0)
+        } else {
+            (lo, hi)
+        }
+    };
+
+    let mut pick_positions = Vec::with_capacity(positions.len());
+    let mut pick_cp = Vec::with_capacity(positions.len());
     for (i, p) in positions.iter().enumerate() {
         let v = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-        bmin = bmin.min(v);
-        bmax = bmax.max(v);
         pick_positions.push(v.to_array());
-        let s = scalars.and_then(|arr| arr.get(i).copied()).unwrap_or(p[1]);
-        pick_cp.push(s as f32);
+        pick_cp.push(value_at(i) as f32);
     }
-    if positions.is_empty() {
-        bmin = Vec3::ZERO;
-        bmax = Vec3::ONE;
-    }
+    let (bmin, bmax) = bbox_from_points(positions);
 
     let max_tris = triangles.len().min(MAX_DISPLAY_TRIS);
     let mut mesh_vertices = Vec::with_capacity(max_tris * 3);
@@ -883,13 +1066,18 @@ pub fn build_triangle_mesh_snapshot(
         let n = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Y).to_array();
         let base = mesh_vertices.len() as u32;
         for &idx in &[i0, i1, i2] {
-            let s = scalars.and_then(|arr| arr.get(idx).copied()).unwrap_or(positions[idx][1]);
-            let norm_t = ((s - min_s) / (max_s - min_s)) as f32;
-            let p = Vec3::new(positions[idx][0] as f32, positions[idx][1] as f32, positions[idx][2] as f32);
+            let norm_t = ((value_at(idx) - min_s) / (max_s - min_s)) as f32;
+            let p = Vec3::new(
+                positions[idx][0] as f32,
+                positions[idx][1] as f32,
+                positions[idx][2] as f32,
+            );
             mesh_vertices.push(MeshVertex {
                 pos: p.to_array(),
                 normal: n,
                 color: map_scalar(norm_t, colormap),
+                uv: [p.x + p.y, p.z],
+                pbr: [0.0, 0.6, 0.0, 0.0],
             });
         }
         mesh_indices.extend_from_slice(&[base, base + 1, base + 2]);
@@ -915,6 +1103,7 @@ pub fn build_triangle_mesh_snapshot(
         pick_positions,
         pick_cp,
         pick_tris,
+        pick_quantity,
     };
     (
         snap,
@@ -960,8 +1149,127 @@ mod tests {
         // A ray down onto that station picks the saved Cp.
         let hit = pick_mesh(&snap, Vec3::new(foil.points[8][0] as f32, 2.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
         let hit = hit.expect("ray must hit the wing");
-        assert!((hit.cp - want).abs() < 0.35, "picked {} want {}", hit.cp, want);
+        assert!((hit.value - want).abs() < 0.35, "picked {} want {}", hit.value, want);
+        assert_eq!(hit.quantity, PickQuantity::PressureCoefficient);
+        let ratio = hit.speed_ratio.expect("a Cp pick must give a speed ratio");
+        assert!((ratio - (1.0 - hit.value).max(0.0).sqrt()).abs() < 1e-6, "{ratio}");
         let _ = le;
+    }
+
+    #[test]
+    fn the_pick_box_covers_the_whole_display_mesh() {
+        let foil = Airfoil::naca4("0012", 40).unwrap();
+        let snap = build_display_snapshot(1, &foil, &[], 0.0, 0.0, 6.0, 8);
+        for v in &snap.mesh_vertices {
+            let p = Vec3::from_array(v.pos);
+            assert!(
+                p.cmpge(snap.bbox_min).all() && p.cmple(snap.bbox_max).all(),
+                "vertex {p:?} outside bbox {:?}..{:?}",
+                snap.bbox_min,
+                snap.bbox_max
+            );
+        }
+        // A ray aimed at the tip station must not be culled by the AABB.
+        let tip_z = 0.5 * 6.0 * 0.95;
+        assert!(
+            pick_mesh(&snap, Vec3::new(0.5, 2.0, tip_z), Vec3::new(0.0, -1.0, 0.0)).is_some(),
+            "tip pick was rejected by the bounding box"
+        );
+    }
+
+    #[test]
+    fn a_single_point_profile_draws_without_indexing_past_the_array() {
+        let frame = LiveFrame {
+            step_index: 1,
+            sim_time_s: 0.001,
+            wall_time_ms: 0.1,
+            fidelity_label: "test".to_string(),
+            bc_log: Vec::new(),
+            field: LiveFieldSnapshot::PoiseuilleProfile(vec![0.7]),
+        };
+        let (snap, range) = build_live_snapshot(1, &frame, ColorMap::Viridis);
+        assert_eq!(snap.mesh_vertices.len(), 2);
+        assert!(snap.mesh_indices.is_empty());
+        assert!(snap.pick_tris.is_empty());
+        assert_eq!(range.max_val, 0.7);
+    }
+
+    #[test]
+    fn structural_display_exaggerates_deflection_not_position() {
+        let frame = LiveFrame {
+            step_index: 1,
+            sim_time_s: 0.001,
+            wall_time_ms: 0.1,
+            fidelity_label: "test".to_string(),
+            bc_log: Vec::new(),
+            field: LiveFieldSnapshot::StructDisplaced {
+                nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                displaced_nodes: vec![[0.0, 0.0, 0.0], [1.0, -0.0016, 0.0]],
+                element_von_mises_pa: vec![24.0e6],
+                max_disp_m: 0.0016,
+                max_vm_pa: 24.0e6,
+            },
+        };
+        let (snap, _) = build_live_snapshot(1, &frame, ColorMap::Viridis);
+        assert_eq!(snap.pick_quantity, PickQuantity::Scalar);
+        let xs: Vec<f32> = snap.pick_positions.iter().map(|p| p[0]).collect();
+        let x_max = xs.iter().cloned().fold(f32::MIN, f32::max);
+        // The beam keeps its real 1 m length: only the deflection is scaled.
+        assert!((x_max - 1.0).abs() < 0.1, "beam length drawn as {x_max}");
+        let ys: Vec<f32> = snap.pick_positions.iter().map(|p| p[1]).collect();
+        let y_min = ys.iter().cloned().fold(f32::MAX, f32::min);
+        let expected = -(0.0016_f32 * DISPLACEMENT_EXAGGERATION as f32);
+        let half_w = display_skin_radius(1.0, 1.0);
+        assert!(
+            (y_min - expected).abs() <= half_w + 1e-4,
+            "deflection drawn at {y_min}, expected {expected} +/- the {} m skin radius",
+            half_w
+        );
+    }
+
+    #[test]
+    fn skin_radius_stays_small_next_to_the_member() {
+        // A two-element 1 m beam must not render as a barrel.
+        assert!(display_skin_radius(0.5, 1.0) <= 0.06 + 1e-6);
+        // A finely meshed member keeps a visible but thin skin.
+        let fine = display_skin_radius(0.05, 1.0);
+        assert!(fine > 0.0 && fine < 0.06, "{fine}");
+        // A degenerate member still gets a non-zero radius.
+        assert!(display_skin_radius(0.0, 0.0) >= MIN_BBOX_EXTENT);
+    }
+
+    #[test]
+    fn a_short_scalar_array_is_refused_rather_than_mixed_with_coordinates() {
+        let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 5.0, 0.0]];
+        let triangles = vec![[0_usize, 1, 2]];
+        let (_, range) = build_triangle_mesh_snapshot(
+            1,
+            &positions,
+            &triangles,
+            Some(&[7.0, 8.0]),
+            "stress",
+            ColorMap::Viridis,
+        );
+        assert!(range.label.contains("scalars ignored"), "{}", range.label);
+        // Falls back to the geometric height only: no 7/8 values leak in.
+        assert_eq!(range.min_val, 0.0);
+        assert_eq!(range.max_val, 5.0);
+
+        let (_, ok) = build_triangle_mesh_snapshot(
+            1,
+            &positions,
+            &triangles,
+            Some(&[7.0, 8.0, 9.0]),
+            "stress",
+            ColorMap::Viridis,
+        );
+        assert_eq!(ok.min_val, 7.0);
+        assert_eq!(ok.max_val, 9.0);
+        assert_eq!(ok.label, "stress");
+
+        let (_, height) =
+            build_triangle_mesh_snapshot(1, &positions, &triangles, None, "height", ColorMap::Viridis);
+        assert!(height.label.contains("height y"), "{}", height.label);
     }
 
     #[test]
