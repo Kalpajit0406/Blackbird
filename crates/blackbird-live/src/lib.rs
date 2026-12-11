@@ -161,11 +161,25 @@ pub struct FixedDtAccumulator {
 }
 
 impl FixedDtAccumulator {
-    pub fn new(dt_s: f64) -> Self {
-        Self {
-            dt_s: dt_s.max(1e-9),
-            accumulator_s: 0.0,
+    /// Build an accumulator for a stepper's fixed time step.
+    ///
+    /// A non-positive or non-finite step used to be floored to `1e-9 s`. That
+    /// silently turned a broken stepper into one that asks for a billion steps
+    /// per second, then lets the `steps >= 64` guard drop all but 64 of them and
+    /// zero the accumulator — a live run that is not advancing and gives no
+    /// reason. The step is the stepper's own contract, so it is checked here and
+    /// the caller is told which value was refused.
+    pub fn try_new(dt_s: f64) -> Result<Self, LiveError> {
+        if !(dt_s.is_finite() && dt_s > 0.0) {
+            return Err(LiveError::Solver(format!(
+                "the live stepper reported dt_s = {dt_s}; a fixed-step accumulator needs a \
+                 finite positive time step, otherwise no stable frame pacing exists"
+            )));
         }
+        Ok(Self {
+            dt_s,
+            accumulator_s: 0.0,
+        })
     }
 
     /// Advances accumulator by `frame_dt` (clamped to `0.25 s`), returning
@@ -222,13 +236,22 @@ impl LiveHandle {
             let mut running = start_running;
             let mut speed = 1.0_f64;
             let mut bc_log: Vec<BcChangeEvent> = Vec::new();
-            let mut acc = FixedDtAccumulator::new(stepper.dt_s());
-            let mut last_tick = Instant::now();
             let record = |err: &Arc<Mutex<Option<String>>>, msg: String| {
                 if let Ok(mut slot) = err.lock() {
                     *slot = Some(msg);
                 }
             };
+            // A stepper that cannot state its own time step cannot be paced, so
+            // the worker stops with the reason instead of running at a floored
+            // rate that never advances the simulation.
+            let mut acc = match FixedDtAccumulator::try_new(stepper.dt_s()) {
+                Ok(a) => a,
+                Err(e) => {
+                    record(&worker_error, format!("live stepper rejected: {e}"));
+                    return;
+                }
+            };
+            let mut last_tick = Instant::now();
 
             while !worker_stop.load(Ordering::Relaxed) {
                 let mut step_once = false;
@@ -371,6 +394,39 @@ impl Drop for LiveHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The accumulator used to floor the step to `1e-9 s`, which turned a
+    /// stepper that reported a broken `dt_s` into one that asked for a billion
+    /// steps a second and then silently dropped all but 64 of them.
+    #[test]
+    fn the_accumulator_refuses_a_step_it_cannot_pace() {
+        let ok = FixedDtAccumulator::try_new(0.002).expect("2 ms is a usable step");
+        assert_eq!(ok.dt_s, 0.002);
+
+        for bad in [0.0, -0.001, f64::NAN, f64::INFINITY] {
+            let err = FixedDtAccumulator::try_new(bad)
+                .err()
+                .unwrap_or_else(|| panic!("dt_s = {bad} must be refused"));
+            let msg = err.to_string();
+            assert!(msg.contains("dt_s"), "the message must name the field: {msg}");
+        }
+    }
+
+    /// A frame delta longer than a quarter second is a stall, not physics: the
+    /// spiral-of-death guard keeps the accumulator bounded, and a paused run
+    /// (`speed = 0`) must not advance at all.
+    #[test]
+    fn a_stalled_frame_and_a_paused_run_do_not_advance_the_simulation() {
+        let mut acc = FixedDtAccumulator::try_new(0.002).expect("2 ms");
+        let (steps, _) = acc.advance(0.0, 0.0);
+        assert_eq!(steps, 0, "a paused run must not step");
+        assert_eq!(acc.accumulator_s, 0.0);
+
+        // 0.25 s of frame time at 2 ms per step is 125 steps, but the guard caps
+        // a single frame at 64 steps and drops the backlog.
+        let (steps, _) = acc.advance(10.0, 1.0);
+        assert!(steps <= 64, "a stalled frame must not queue unbounded steps: {steps}");
+    }
 
     struct ProbeStepper {
         fail_step: bool,
