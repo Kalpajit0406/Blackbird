@@ -146,11 +146,47 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   (`run_rans_grid_study`) stays as the numerical-consistency check. No
   block drag has been compared with published data, so S2/S3 are
   convergence and symmetry gates, not validation against experiment.
+- **S2/S3 Ladson validation measured (2026-12-11, second-order run):
+  the 5-count target is NOT met.** `run_ladson_grid_study` is the
+  reproducible case: body-fitted O-grid (`generate_airfoil_msh2`,
+  60%-normal rays from smoothed surface normals to a 15-chord far
+  circle), NACA 0012 at `Re = 6e6`, `alpha = 0`, freestream `1 m/s`,
+  chord `1 m`, Spalart-Allmaras, fully turbulent with the log-law wall
+  function on and opt-in second-order (deferred-correction, limited)
+  convection on, 400 SIMPLE iterations per mesh. Three meshes,
+  measured on this host (2026-12-11):
+
+  | cells | first height (m) | Cl | Cd | Cd pressure | Cd viscous | final continuity residual | wall-function faces (of surface) | max y+ |
+  |---|---|---|---|---|---|---|---|---|
+  | 34,560 (288x120) | 7.0e-4 | -0.00036 | 0.01544 | 0.00879 | 0.00665 | 5.3e-6 | 286 / 288 | 116.4 |
+  | 61,440 (384x160) | 5.0e-4 | 0.00055 | 0.01425 | 0.00744 | 0.00681 | 1.0e-5 | 380 / 384 | 84.8 |
+  | 112,640 (512x220) | 3.5e-4 | -0.00037 | 0.01265 | 0.00538 | 0.00727 | 1.4e-5 | 457 / 512 | 60.4 |
+
+  Published anchor (Ladson TM-4074, boundary-layer-tripped, `alpha = 0`):
+  `Cl = -0.007`, `Cd = 0.00809` (80.9 drag counts). Fine-grid delta:
+  `Cd 0.01265 - 0.00809 = +0.00456`, i.e. **+45.6 drag counts against a
+  5-count target: NOT met.** `Cl` is within `0.007` of published.
+  Grid evidence: total `Cd` now *falls* with refinement (`-8.3%`
+  coarse-to-mid, `-12.7%` mid-to-fine): pressure drag falls
+  (`0.0088 -> 0.0054`) and viscous drag is near-flat (`0.0066 -> 0.0073`).
+  The trend is toward the published value but has not converged to it
+  (changes grow, not shrink), so no grid-converged value can be claimed
+  and the 5-count gate stays open. Two further solver defects were
+  found and fixed for this run: second-order convection was added as
+  opt-in (`use_second_order_convection`, default off, limited
+  reconstruction in momentum only), and the wall-function momentum
+  diagonal was corrected from `A*u_tau/u_t` to `A*u_tau^2/u_t` (the old
+  form over-damped the first cell by `1/u_tau`, about x25). Earlier
+  first-order numbers on the same case (400 iterations, 96x48 to
+  192x80 meshes) gave a fine-grid delta of +230.7 counts; the wall
+  distance (to wall plane, not face centre) and molecular-`nu` `y+`
+  fixes from that run are retained.
 - Boundary condition coverage: inlet/farfield are velocity Dirichlet with
   zero-gradient pressure; wall is no-slip; outlet is zero-gradient velocity
-  with a fixed pressure; symmetry is slip. There is no pressure inlet, no
-  mass-flow outlet, and no wall function yet (the near-wall layer is
-  resolved by the mesh, which is why the channel is laminar).
+  with a fixed pressure; symmetry is slip. A pressure inlet, a mass-flow
+  outlet and a log-law wall function were added later (see the Ladson entry
+  below); where the first cell sits inside `y+ <= 30` the wall function
+  falls back to sublayer diffusion.
 
 ## Measured today: Structures (`blackbird-structures`, 28 gates in `verify`)
 - **Phase 0**: 10-bar planar truss (`disp_rel_err <= 1%`, `reaction_rel_err <= 1e-6`).
@@ -392,6 +428,58 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   wireframe and grid visible from a 20 mm part to a 20 m assembly.
 - **Camera pan works at the pole**: a top-down view no longer has a
   degenerate right vector, so panning moves the target.
+- **The 2D-to-3D wing display is a closed body, not an open shell**: the
+  display extrudes one airfoil section across the span so a panel/VLM
+  section can be seen in 3D. It used to stop one panel short of the
+  trailing edge and cap neither tip, so looking down the span showed the
+  back face of the far surface and the wing read as a bent sheet. The
+  spanwise strip now wraps a full ring and both tips get an outward-wound
+  fan cap. A Selig section carries the trailing edge **twice**
+  (`[1.0, -1.7e-17]` and `[1.0, +1.7e-17]`, not bit-identical), so wrapping
+  onto the unused duplicate vertex left a 36-edge slit down both trailing
+  edges; the ring wraps on the ring index, not the point list.
+  `the_display_wing_is_a_closed_body_not_an_open_shell` welds by position
+  and asserts 0 open hull edges (the ground receiver, appended last, is
+  excluded); `the_tip_caps_face_outward` checks each cap triangle's
+  geometric normal against the tip it sits on. A shortfall is reported
+  through `surface_truncated` (a cap that the triangle budget kept off),
+  never hidden. Measured: NACA 0012 (65 pt) on 16 span panels, 0 open
+  hull edges.
+- **A wing with no field is lit; a contour is not**: a section with no
+  saved Cp is geometry and takes the lit material path (`pbr.w = 0.0`); a
+  section carrying a saved Cp is a data surface and stays unlit
+  (`pbr.w = 1.0`) so the hue is exactly what the bar maps to. The panel
+  path used to set the unlit flag unconditionally, so a wing with no run
+  data shaded flat and read as a decal.
+  `a_wing_with_no_field_is_lit_and_a_contour_is_not`.
+
+## Measured today: Aeroacoustics duct modes (`blackbird-solvers::acoustics`)
+- **The mode filter is relative, not absolute**: the Helmholtz eigensolve
+  kept `lambda > 1e-3`, an **absolute** eigenvalue floor that is a
+  frequency floor in disguise. With `c = 343 m/s`, `lambda = 1e-3` is
+  `f = 1.72 Hz`, so every mode of a duct longer than ~100 m was silently
+  dropped: a 200 m duct lost its first two modes (0.86 Hz and 1.72 Hz) and
+  the caller received a list starting at the third. The cutoff is now
+  `MODE_EIGENVALUE_RELATIVE_FLOOR (1e-10) * lambda_max`, round-off sized
+  relative to the largest real mode.
+  `a_long_duct_keeps_its_lowest_modes` checks the first two modes of
+  1 m / 100 m / 200 m / 1000 m ducts against `c/2L` and `c/L` (within 2%).
+- **The element count is a resolution, never raised**: `n_el.max(4)` made a
+  request for one element silently solve a four-element duct and report a
+  different frequency. One element is coarse (its single non-zero mode is
+  `12c^2/L^2` against the exact `pi^2 c^2/L^2`) but it is the caller's
+  number; only an empty mesh is refused, with `BadElementCount(0)`.
+  `the_element_count_is_honoured_and_an_empty_mesh_is_refused`.
+
+## Measured today: Dryden gust time constant (`blackbird-solvers::gust`)
+- **The Dryden time constant is used as given**: `tau = (Lw / V).max(1e-3)`
+  shortened the gust correlation time for any fast (but legal) airspeed,
+  making the turbulence more broadband than MIL-F-8785C states, instead of
+  saying the input was out of range. `Lw >= MIN_DRYDEN_ALTITUDE_M` and
+  `V >= MIN_DRYDEN_AIRSPEED_M_S` are both enforced in
+  `DrydenGustFilter::new`, so `Lw / V` is already positive and the floor is
+  removed. The PSD/variance gates (`dryden_gust_spectrum_matches_dryden_lorentzian`,
+  `dryden_gust_variance_and_determinism_match_target`) stay green.
 
 ## Measured today: GPU external LBM (`blackbird-gpu::external_lbm`)
 - The CPU fallback mirrors the WGSL kernel line for line: same D3Q19
@@ -426,8 +514,18 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   |---|---|---|---|---|---|
   | 80x64x48 | 10.0 | 2000 | 1.3433 | 8.1% | +11.9% |
   | 120x96x72 | 16.0 | 3000 | 1.2167 | 11.9% | +1.4% |
+  | 120x96x72 | 16.0 | 4000 | 1.1215 | - | -6.5% |
   | 160x128x96 | 20.0 | 4000 | 1.2229 | 17.4% | +1.9% |
+  | 120x144x108 | 20.0 | - | 1.0957 | - | -8.7% |
+  | 120x192x144 | 20.0 | - | 1.0964 | - | -8.7% |
   | 160x128x96 | 20.0 | 8000 | 1.0954 | 7.3% | -8.7% |
+
+  The full re-measured set spans `1.0957`..`1.3433`, a **grid spread of
+  10.55%** against a 5% gate, and the drift is 7–17% everywhere tested.
+  There is no grid sequence that decreases monotonically toward 1.2: the
+  two 20 cells/D grids that give `~1.096` and the one that gives `1.2229`
+  differ only in aspect ratio and step count, which is why settling, not
+  resolution, is the remaining unknown.
 
   Reading: the time-averaging window is still not settled at any tested
   length (drift 7–17%, against the `< 1.5%` the earlier study reached),
@@ -439,6 +537,58 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   ~16% box blockage with free-slip side walls, the Smagorinsky constant,
   and a 10–20 cell/diameter boundary layer. The next step is a longer
   averaging window and a blockage study before touching the closure.
+- **Why the drag cannot converge here** (measured this cycle, printed by the
+  study): `tau_0 - 1/2 = 3 nu` is the part of the relaxation time that
+  represents resolved viscosity. At `u_inlet = 0.05` and `Re = 25,000` it is
+  `6.0e-5` at 10 cells/D and `1.2e-4` at 20 cells/D, so essentially all of the
+  shear is carried by the Smagorinsky term. Resolving the shear layer
+  (`tau_0 - 1/2 >= 0.05`) fixes the cells per diameter at
+  `tau * Re / (3 u) = 8,333`. The study now prints that requirement and the
+  measured `tau_0 - 1/2` beside each `Cd`, so the `10.4%` change between 4000
+  and 8000 steps reads as an under-resolved lattice rather than a noise floor.
+  This does not change the S4 verdict: the gate is still not met, and the
+  honest statement is that it cannot be met at this `Re` and inlet speed with
+  an affordable grid.
+- **Blockage study (measured, Dell RTX 3050, 2026-12-11)**:
+  `cylinder_re25000_blockage_study`, same 16 cells/D and 4000 steps, box
+  cross-section 1.0 / 1.5 / 2.0 m (blockage 16.0% / 10.7% / 8.0%):
+
+  | Box | blockage | Cd | drift | vs 1.2 |
+  |---|---|---|---|---|
+  | 1.0 m | 16.0% | 1.1215 | 8.7% | -6.5% |
+  | 1.5 m | 10.7% | 1.0957 | 7.9% | -8.7% |
+  | 2.0 m | 8.0% | 1.0964 | 7.9% | -8.6% |
+
+  Box effect is 2.2% and saturates between 1.5 m and 2.0 m (0.06%), so
+  blockage is **not** the cause of the -8.7% gap; the unresolved shear layer
+  (`tau - 1/2 = 9.6e-5`) is. S4 verdict unchanged: **NOT met**.
+- **Speed (measured, Dell RTX 3050, 2026-12-11, re-measured)**:
+  `blackbird lbm-bench` gives 832 MLUPS at 192^3 / 200 steps and
+  856 MLUPS at 256^3 / 120 steps (FP16 SRT). The 1,000 MLUPS target
+  is **not met** on this GPU; recorded, not rounded up.
+
+## Measured today: Parametric optimisation (`blackbird-ui` ParametricOpt tab)
+- **The objective is real aerodynamics, and the front is re-solved**: the tab
+  used to optimise the ZDT test problem only (`f1 = x^2+y^2`,
+  `f2 = (x-1)^2+y^2`) while carrying sliders labelled "LHS samples" and
+  "NSGA-II gens", so a Pareto front could be read as a design answer. The
+  default mode `DoeMode::AirfoilPolar` now runs the standard DOE loop on the
+  real solver: design variables are NACA 4-digit camber (0-8 %) and thickness
+  (6-24 %) at a fixed camber position, objectives are `panel_2d`'s `Cd`
+  (minimise) and `Cl` (maximise) at the user's `Re` and alpha, and every
+  rank-0 design is **re-solved** with `panel_2d` so the report carries the
+  surrogate's own error (`max |dCd|`, `max |dCl|`). The 33-point section
+  resolution is a stated constant (`DOE_SECTION_POINTS`), not a default, and a
+  design the solver refuses is left out of the fit, counted, and named.
+  The ZDT problem stays available and still says `no physics model`.
+- **The population is the caller's number**: the NSGA-II call was hardcoded to
+  `pop_size = 24` while the panel exposed `doe_samples`, so a slider reading 16
+  optimised a 24-individual search. Both modes now pass `doe_samples`, and the
+  report prints `population=` the run actually used.
+- Gate: `the_doe_objective_is_real_aerodynamics_with_a_validated_front` (front
+  non-empty, every plotted point a finite `(Cd, Cl)` from the solver, the front
+  spans a lift range, `L/D` is printed, `population=10` for ten samples, and a
+  NaN Reynolds number is refused with the value named).
 
 ## Measured today: UI result export (`blackbird-ui::q_window`)
 - `export_cgns_adf` is a **human-readable text dump**, not a conforming
@@ -447,6 +597,56 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   this writer with its own parser, never with the CGNS standard. Real ADF
   is fixed-block binary and real CGNS/SIDS needs the ADF or HDF5 library;
   use an external writer for a standards-compliant file.
+- `export_cgns_adf_binary` (added this cycle) writes a real fixed-block
+  binary ADF file (32-byte blocks, little-endian; test
+  `cgns_adf_binary_round_trips_exactly` round-trips the field bit-exactly
+  with our own reader). The cluster window writes this binary to
+  `cluster_field.cgns`. Interop with a reference CGNS reader is **not yet
+  verified**; that check stays open.
+
+## Built this cycle (were "not built yet")
+
+- **Propeller hover form** (`blackbird-solvers::propulsion`):
+  `solve_hover_bemt` dispatches on low free-stream instead of refusing.
+  Test: regime `hover`, thrust 437.6 N > 0, power > T * v_i, far wake =
+  2 * disk velocity (momentum theory).
+- **Dirlik rainflow** (`blackbird-structures::dynamics`): 3-term density,
+  self-normalised by fixed quadrature; tests integrate it to 1 in
+  broad- and narrow-band cases.
+- **RANS pressure inlet + mass-flow outlet + wall function**
+  (`blackbird-solvers::unstructured_rans`): new BC kinds and config
+  fields. Test: pressure inlet drives flow, mass-flow outlet holds flux
+  (mass balance < 2%), wall-function channel solves with positive drag.
+- **3D electromagnetics** (`blackbird-emag`): hex8 scalar potential.
+  Test: two-layer slab matches analytic interface potential, B_x, energy.
+- **Daemon REST** (`blackbird-daemon`): `DaemonRestServer`, HTTP/1.1 over
+  `std::net`, no new dependency. Test drives real HTTP submit/get/cancel.
+
+## Still open (not measured, honest)
+
+- S4 cylinder: NOT met (see above); cause is the unresolved shear layer.
+- S2/S3 RANS vs published data: Ladson NACA 0012 measured 2026-12-11
+  (second-order, wall-shear fix), fine-grid `Cd` delta `+45.6` counts,
+  5-count target NOT met (see the S2/S3 Ladson entry above). CRM: not
+  run — no CRM mesh exists in the repo and no counts can be claimed
+  without one.
+- GPU wing case (NACA 0012 3D wing): measured 2026-12-11 by
+  `crates/blackbird-gpu/tests/wing_grid_study.rs` (extruded section,
+  chord 1 m, span 2 m, alpha 4 deg, Re 100,000 on chord, planform-area
+  coefficients, RTX 3050). Cl = 0.2645 (160x96x224, 3.44M cells, 4000
+  steps), 0.2252 (240x144x336, 11.61M cells, 6000 steps), 0.2009
+  (272x160x384, 16.71M cells, 8000 steps); Cd = 0.2410 / 0.1763 / 0.1647;
+  drift 1.9% / 0.5% / 0.7%. Cl grid-to-grid change is 14.86% then
+  10.80%, so the under-3% convergence target is **not met**. A
+  320x192x448 grid (27.5M cells) ran out of GPU memory (wgpu Out of
+  Memory panic); the 30M-cell / 10,000-step target was not run.
+  Against the Ladson section band at alpha 4 deg (Cl ~0.428) the
+  finite-wing value is lower, as expected for aspect ratio 2 at this
+  Re; no wind-tunnel pass is claimed.
+- 1,000 MLUPS: re-measured 2026-12-11 at 832 (192^3) and 856 (256^3),
+  NOT met on this GPU.
+- CGNS reference-reader interop: not verified yet.
+- Roadmap P5-P8: no measured gates in the docs yet.
 
 ## Measured today: Live Real-Time (`blackbird-live`, 10 gates in `verify` -> `live_all_green`)
 - **Phase L0**: `poiseuille_live_steps` (L2 <= 3% at steps 1000/1500, mass conservation), `live_monitor_determinism` (`0.0` diff across 60 steps + mid-run BC).
@@ -566,6 +766,62 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   had drifted). `run_lbm_case_from_checkpoint` reports its own `elapsed_ms`
   and `mlups`; CLI `lbm-job8` asserts both are `> 0` for a restored run, so a
   zeroed timing field cannot pass again.
+- **A collapsed cell in the blocked two-way coupling is a divergence, not a
+  fast cell**: the host readback used `1.0 / rho.max(1e-6)`, so a cell at
+  `rho = 1e-20` reported a `1e14` velocity that was still finite, and
+  `max_speed` was returned as a measurement. Cells below
+  `blackbird_core::lattice::MIN_LATTICE_RHO` are now counted and left at rest,
+  and the run is refused with `GpuError::Diverged { step, min_rho, max_speed }`
+  (the same bound the CPU and GPU channel solvers use).
+
+## Measured today: NeuralFoil-style cross-check band (`blackbird-solvers::neuralfoil`)
+- **The Reynolds number reaches the coefficients, and an out-of-band point
+  says it is an extrapolation**: the lift-slope term used
+  `reynolds.max(5e4)` and the flat-plate friction `reynolds.max(1e4)`, so a
+  low-Re case was answered with a high-Re number and nothing said the input had
+  been moved. Both now use the given Reynolds number, and
+  `NeuralFoilPrediction.validity_note` names an operating point outside
+  `SURROGATE_REYNOLDS_BAND` (5e4..1e7) or `SURROGATE_MACH_MAX` (0.70), and says
+  that `panel_2d` carries the real compressible correction above it. A
+  non-positive Reynolds number is reported, never divided through. The
+  surrogate is still a **second opinion** (analytic coefficients, not trained
+  MLP weights). Gate:
+  `the_reynolds_number_reaches_the_coefficients_and_out_of_band_says_so`
+  (cd(6e4) > 1.2 cd(1e7) inside the band, `1e4`/`M 0.85`/`Re 0` each carry the
+  note they deserve).
+
+## Measured today: optimisation and cluster contracts (`blackbird-opt`, `blackbird-cluster`)
+- **NSGA-II population is a resolution, never raised**: `pop_size.max(8)`
+  silently solved an 8-individual problem for a request of 4, so the returned
+  Pareto front described a search the caller did not ask for. Two is the only
+  real lower bound (binary tournament needs a second individual); below that is
+  `OptError::BadPopulationSize(n)`. Gate:
+  `nsga2_minimize(&[…], 4, 0, …)` evaluates exactly 4 designs and returns 4
+  individuals, and a request of 1 is refused.
+- **A zero-rank thread team is empty**: `ThreadRankTeam::new_team` used
+  `size.max(1)`, so a request for 0 ranks answered with a 1-rank communicator —
+  a different decomposition than the caller asked for. A 1-rank team is a legal
+  single-process communicator, so the two cases are now distinct.
+  `a_zero_rank_team_is_empty_rather_than_silently_one_rank`.
+
+## Measured today: script maths domain (`blackbird-script`)
+- **A math call outside its domain is a script error, not a host abort**:
+  `f64::clamp` panics when `lo > hi` or a bound is NaN, and a panic inside a
+  Rune host function is a process abort — `math::clamp(x, 2.0, 1.0)` took the
+  whole host down. `math::ln` returned `-inf`/`NaN` for a non-positive argument
+  and that non-number flowed into a scene field. Both check their domain and
+  return a VM error naming the call; in-domain values are unchanged.
+  Gate: `a_math_call_outside_its_domain_is_a_script_error_not_a_host_abort`
+  (reversed bounds, `ln(0)`, and `clamp(7, 1, 4) = 4`, `ln(e) = 1`).
+
+## Measured today: daemon HTTP framing (`blackbird-daemon`)
+- **A malformed `Content-Length` and a short body are 400s that name the
+  framing**: `content_length = v.trim().parse().unwrap_or(0)` turned a typo
+  into an empty body, so the client was told `invalid scene JSON` for a header
+  bug it could fix. A non-integer header is answered with the header value, and
+  a body shorter than declared is answered with `incomplete body: Content-Length
+  N but only M bytes arrived`. Gate:
+  `a_malformed_content_length_or_a_short_body_is_a_400_that_names_the_framing`.
 
 ## Measured today: Daemon queue (`blackbird-daemon`)
 - **Orphaned jobs are recovered on open**: a `queued`/`running` record left
@@ -751,19 +1007,58 @@ error that names the field, never substitute a plausible zero.
 - **BEMT freestream floor** (`solvers/propulsion.rs`): `freestream_m_s.max(1.0)`
   meant a hover case (`V = 0`, the normal case for a multirotor) came back with
   the thrust and slipstream of a 1 m/s climb and nothing said the model had been
-  changed underneath it. The axial-momentum induction is singular at zero
-  inflow and the climb/hover form is not built, so a lower inflow is now
-  `PropulsionError::Invalid { field: "freestream_m_s" }` naming
-  `MIN_FREESTREAM_M_S` and the missing form. `solve_bemt_actuator_disk` and
-  `solve_propwash_vlm` return `Result`; the propwash path also stopped
-  `expect("valid wing")` on the VLM config (a bad span was a panic, now the VLM
-  error). `PropellerConfig::validate` refuses a hub at or beyond the tip radius,
-  zero blades, zero rpm, a negative chord, a pitch outside (0, 90) deg, and a
-  negative or non-finite freestream. Gates:
-  `a_hover_freestream_is_refused_by_name_instead_of_floored` (also checks that a
-  slower inflow at the same rpm really does make more thrust, so the floor is not
-  hiding an inverted trend), `impossible_propeller_geometry_is_refused_by_field`.
-  CLI `propwash --airspeed` refuses a value below the floor with the reason.
+  changed underneath it. The floor is gone: the freestream is used as given.
+  `solve_bemt_actuator_disk` and `solve_propwash_vlm` return `Result`; the
+  propwash path also stopped `expect("valid wing")` on the VLM config (a bad span
+  was a panic, now the VLM error). `PropellerConfig::validate` refuses a hub at
+  or beyond the tip radius, zero blades, zero rpm, a non-positive chord, a pitch
+  outside (0, 90) deg, and a negative or non-finite freestream.
+  `impossible_propeller_geometry_is_refused_by_field` covers that set.
+- **Assembly freestream refuses a zero MAC** (`solvers/aircraft.rs`):
+  `V = Re * nu / MAC` returned `f64`, so a wing with a zero root chord gave an
+  infinite freestream that surfaced later as an implausible propeller inflow,
+  naming the wrong field. It returns `Result` now and refuses a non-positive or
+  non-finite MAC with `AircraftSolverError::BadMeanChord(mac)`.
+  `freestream_derivation_is_re_times_nu_over_mac` checks the trainer value
+  (11.6856 m/s at Re 1e6) and the four refused MACs (0, -0.5, NaN, inf).
+- **Hover BEMT, three wrong answers and one measured one** (`solvers/propulsion.rs`).
+  Removing the floor exposed an honest gap, and closing it took three attempts,
+  each caught by a measurement rather than a review:
+  1. `a = sqrt(1 + a*) - 1` with `a* = sigma cn / (4 F sin^2 phi)`. At small
+     inflow `phi ~ a`, so the fixed point converges to `a^3 = sigma cn / (8 F)` —
+     a **cube-root** law for a square-root physics relation. Its thrust could not
+     have satisfied momentum theory at any inflow.
+  2. The textbook closure `lambda^2 = sigma cn / (8 F)` with the coefficient taken
+     from the momentum expression. The annulus balance is
+     `4 pi rho r v_i (V + v_i) F = 1/2 rho W^2 B c cn`, and with
+     `sigma = B c / (2 pi r)` that is `sigma cn / 4`, not `/ 8`. Measured:
+     `momentum_thrust_ratio = 0.531`, i.e. the closure produced **half** the
+     momentum thrust it claimed to be solving for.
+  3. The coefficient fixed, still `0.970`. Cause measured by experiment (forcing
+     `W = v_tan` moved the ratio to `1.000000`): the blade element uses the
+     **resultant** speed `W`, so the axial induced component belongs in the
+     equality, and the small-angle closure drops it. Balancing exactly instead,
+     with `k = sigma cn / (4 F)` and `z = v_i + V`, gives
+     `z^2 (1 - k) - z V - k t^2 = 0` for `t = Omega r (1 - a')`; its positive root
+     is the inflow, and the ratio is `1.0000`.
+  The closure also mixed the **tip** climb ratio `V/(Omega R)` with the **local**
+  inflow ratio `v_i/(Omega r)`; both are local now.
+  What the branch reports, so the agreement is checked rather than asserted:
+  `momentum_thrust_ratio` (integrated momentum thrust / blade-element thrust),
+  `figure_of_merit` (`T v_i / P`), and `regime`. Measured on the default rotor
+  (0.45 m tip, 0.08 m hub, 2 blades, 4500 rpm, 22 deg at 75%):
+  `T = 670.9 N`, `Q = 37.78 Nm`, `P = 17.80 kW`, disk-mean `v_i = 23.61 m/s`
+  against the uniform-loading `sqrt(T / 2 rho A) = 21.08 m/s` (12% apart, which is
+  the twist's loading spread), ratio `1.0000`, `FM = 0.890`. Climb at 5 m/s:
+  ratio `1.0000`, less thrust than hover at the same rpm.
+  Gates: `hover_satisfies_momentum_theory_and_reports_its_own_residual` (ratio
+  within 0.2%, `v_i` within 15% of the uniform-loading value, far wake exactly
+  `2 v_i`, `0.5 <= FM < 1`, shaft power above ideal induced power, climb closes
+  and makes less thrust, the axial branch reports `None` for both fields, and zero
+  inflow is `regime: "hover"` rather than floored) and
+  `a_station_past_the_momentum_limit_is_refused_by_name` (a 60 deg / 0.5 m chord
+  / 6-blade rotor drives an annulus past `k = 1`, where the quadratic has no
+  positive root, and is refused by field name).
 - **Dryden filter step and airspeed** (`solvers/gust.rs`): `dt_s` was never
   checked. `dt = 0` collapsed `a_coeff = exp(0) = 1`, `b_coeff = 0`, i.e. a
   constant zero gust that reads as "calm air, measured"; a **negative** `dt`
@@ -963,6 +1258,501 @@ error that names the field, never substitute a plausible zero.
   field pointed at the wall is counted more than 100 times while the position
   stays in the domain; a parabolic no-slip channel gives exactly 0 over 2000
   steps).
+
+- **One density floor for every lattice backend** (`core::lattice`, `gpu`,
+  `solvers`): the CPU solver refused at `MIN_LATTICE_RHO = 1e-2`, while both GPU
+  steppers divided every cell by `rho.max(1e-4)`. That floor is not a guard, it
+  is an *amplifier*: a cell at `1e-20` becomes a `1e16` velocity, so a local
+  collapse reported an enormous drag instead of a divergence. The two numbers
+  now live once, in `blackbird_core::lattice`, and the GPU uniforms are filled
+  from them (`CylParams.rho_floor`, `ExtLbmParams.rho_floor`), so a shader cannot
+  refuse at a value its CPU twin accepts. A collapsed cell is left **at rest**,
+  never rescaled, and the step is refused: `GpuError::Diverged { step, min_rho,
+  max_speed }` names the floor and the fix. Gates:
+  `the_cylinder_uses_the_shared_lattice_bounds` (the constants are the shipped
+  values; the floor itself counts as a collapse, `NaN` and `+inf` too) and
+  `a_collapsed_cylinder_cell_is_refused_not_reported_as_drag` (a healthy grid
+  reports `min_rho` near 1 and a peak speed inside the BGK band; a drained
+  interior is visible in `min_rho`, the drained cells are *exactly* at rest, and
+  `step_n` returns `Diverged`). The external-LBM CPU reference path reports
+  `min_rho`/`max_speed` in `ExternalLbmResult` and refuses the run; the GPU path
+  reports `None` for both, because its readback carries force and cell speed and
+  not density — a backend that cannot take a measurement says so rather than
+  inventing one.
+- **TRT could silently run as SRT** (`gpu/lbm.rs`, `gpu/job5_blocked.rs`):
+  `trt_omega_minus(case.omega).unwrap_or(case.omega)` replaced a failed
+  derivation of the antisymmetric rate with the symmetric one, so a TRT case with
+  an out-of-band `omega` ran SRT while its result still said `collision: "trt"`.
+  The antisymmetric rate is what carries the magic parameter `Lambda = tau+ *
+  (tau- - 1/2)`; dropping it changes the scheme. `trt_omega_minus_for_case` now
+  returns the resolved rate or a `BadInput` naming `omega` and the fix, and
+  `make_params_for_coupled` takes the resolved value so the fallback cannot be
+  reintroduced inside a parameter builder.
+- **A panel count is a resolution, not a floor** (`core/airfoil.rs`):
+  `Airfoil::naca4` and `CstAirfoil::to_coordinates` clamped `points_per_side` up
+  to `MIN_POINTS_PER_SIDE`, so a caller asking for 5 points got 24 and a
+  resolution study could not actually coarsen. The count is now used as given and
+  only `points_per_side < MIN_POINTS_PER_SIDE = 3` is refused
+  (`AirfoilError::TooFewPoints { requested, minimum }`). Gate:
+  `a_panel_count_is_honoured_or_refused_never_raised`.
+- **A typed dimension is moved and reported, never silently replaced**
+  (`ui/workbench.rs`): the sketch, extrude, pattern, duct and cluster inputs were
+  clamped inline with `.max()`/`.min()`, so a user typing a 0.02 m sketch leg got
+  0.05 m and no indication. The bounds are named constants
+  (`SKETCH_LEG_MIN/MAX_M`, `EXTRUDE_DEPTH_MIN/MAX_M`, `PATTERN_COUNT_MIN/MAX`,
+  `PATTERN_PITCH_MIN/MAX_M`, `DUCT_LENGTH_MIN/MAX_M`, `CLUSTER_DIM_MIN/MAX`),
+  `bounded`/`bounded_count` return the value *and* a note, and the CAD report
+  starts with `Input adjusted:` naming each field. `DragValue::range` uses the
+  same constants so the widget and the solver cannot disagree. Gate:
+  `a_typed_dimension_is_reported_not_silently_replaced` (0.02 m / 0.004 m are
+  reported by field name; 0.2 m / 0.05 m produce no note).
+- **MCP refuses a non-positive dimension** (`mcp/lib.rs`): `cad.sketch` legs and
+  `cad.feature_tree` pitch/count used `.max(0.1)` / `.max(0.01)` / `.max(1)`, so
+  `{"leg_a": -4}` solved as 0.1 m. A new `pos_arg` reads a strictly positive
+  finite number and names the key and the value found. Gate extended in
+  `physics_args_with_the_wrong_type_are_refused` (leg 0.0 and -4, pitch 0 and
+  -0.25, count 0 are refused; a 0.05 / 0.07 m leg is honoured as given).
+- **A documented Maxwell-stress API that did not exist** (`emag`): the module
+  header promised a force and torque from the Maxwell stress tensor and the code
+  only had the `J x B` Lorentz volume force. `maxwell_stress_force_torque_2d`
+  integrates `T = (1/mu)(B B^T - |B|^2 I / 2)` along a user contour (winding
+  auto-detected from the signed area so the normal points outward) and returns
+  `force_n_m` and `torque_nm_per_m`; a contour point outside the mesh, a
+  degenerate segment, too few points and a per-element length mismatch are all
+  named errors. Three gates. `emag` remains 2D planar magnetostatics only.
+
+- **A segment count is a resolution, never raised** (`cad/feature_tree.rs`):
+  `RevolveCylinder` built the ring with `(*segments).max(8)`, so a requested
+  3-sided preview became an 8-sided one and the triangle count did not match the
+  feature that was written. `Fillet` was worse: `(*segments).clamp(1, 32)` ran
+  *before* the `if seg == 0 { 4 }` default test, so the documented
+  `#[serde(default)]` sentinel could never reach it and **every fillet built from
+  an omitted count was a single flat strip** rather than the four-facet arc the
+  doc describes. The bounds are named now (`REVOLVE_MIN_SEGMENTS = 3`,
+  `REVOLVE_MAX_SEGMENTS = 512`, `FILLET_DEFAULT_SEGMENTS = 4`,
+  `FILLET_MAX_SEGMENTS = 64`), a count is used as given, `0` means "use the
+  default", and anything outside the band is refused by name. Gate:
+  `a_segment_count_is_honoured_or_refused_never_raised` (the revolve facet count
+  is checked against `append_cylinder`'s own `12 + 4 * segments` formula at 3, 4,
+  6 and 16 segments, `REVOLVE_MIN_SEGMENTS - 1` and `REVOLVE_MAX_SEGMENTS + 1`
+  are refused, an omitted fillet count produces exactly the
+  `FILLET_DEFAULT_SEGMENTS` mesh and strictly more facets than a one-segment
+  fillet, and `FILLET_MAX_SEGMENTS + 1` is refused).
+- **A chart that clipped its own data** (`ui/styled_plot.rs`): the materials
+  stress-strain chart fitted its view with `include_y(ultimate)` only, so a
+  recorded fracture strain fell off the right edge and any model peak above the
+  catalogue ultimate fell off the top — the curve could stop before its own last
+  point. The view is now fitted to every series actually drawn (rising curve,
+  necking branch and the 0.2% offset construction line) with 2% / 6% margins, and
+  the 0.2%-offset yield and ultimate are drawn as labelled points as well as
+  reference lines. The minimum plot size was `120 x 90 px`, narrow enough that in
+  the narrow materials column the axis labels overlapped the ticks and the curve;
+  it is `PLOT_MIN_WIDTH_PX = 260` by `PLOT_MIN_HEIGHT_PX = 140`. Gates:
+  `the_stress_strain_view_contains_every_series_it_draws` (three materials,
+  including one with no recorded elongation: every drawn point and both markers
+  lie inside the computed view) and
+  `a_styled_plot_keeps_a_readable_minimum_size`.
+- **Circuit: a panic, an alias, and four silent floors** (`blackbird-circuit`):
+  - `f64::clamp(vss, vdd)` **panics** when `vss > vdd`, so an op-amp with a
+    mistyped supply rail killed the solve instead of being reported.
+  - `idx(node)` was `Some(node - 1)` with no upper bound, so a node past the end
+    read whatever followed the node block in the unknown vector — which is a
+    *branch current*. A mistyped node silently returned amperes as volts, and ran
+    off the vector on the next one.
+  - `ohms.max(1e-12)`, `henrys.max(1e-15)` and `freq_hz.max(1e-9)` were applied in
+    the stamping path. A 0 ohm resistor became a 1e12 S conductor (a "short" that
+    is really a 1 pS resistor), a 0 H inductor a near-short, and a 0 Hz "sine" a
+    constant that reads as a solved DC bias.
+  `Circuit::validate_elements` runs from `dc_operating_point`, `transient_step`
+  and `ac_sweep`, checks node ids against `n_nodes` by element index and field
+  name, requires `ohms > 0` and `henrys > 0` (the ideal short is a 0 V source, as
+  in SPICE) while allowing `farads == 0` (an open), and `SourceWave::value_at`
+  returns `Result` and validates its own shape so a direct caller cannot get the
+  floored behaviour back. Gates:
+  `an_unphysical_element_is_refused_by_name_not_floored` (negative ohms, henrys
+  and farads, inverted op-amp supply, `is_a = 0`, negative MOSFET `k` and a 0 Hz
+  sine are each refused by field name; a 0 ohm resistor and a 0 H inductor are
+  refused; a 0 V source is the legal short and a 0 F capacitor the legal open; a
+  sane op-amp still validates) and `a_negative_sweep_frequency_is_refused`.
+
+
+- **A chart that fought its own panel** (`ui/styled_plot.rs`,
+  `ui/main.rs`). The stress-strain chart produced **seven legend rows** for
+  five lines: the curve, the necking branch, the 0.2% offset construction line,
+  two *named datum dots* and two *named reference lines*. egui draws the legend
+  inside the plot rectangle, so in a 240 px box the legend covered the curve -
+  the chart read as a cluttered box with a line somewhere behind it. Three
+  compounding causes, each fixed:
+  1. The datum dots carried names. An unnamed `Points` item is filtered out of
+     the legend, so the dots stay as visual anchors without a row each. The
+     dotted `yield` / `ultimate` reference lines already name those levels and
+     the readout states the strains.
+  2. The plot kept its intrinsic width inside an `egui::Window` with no
+     `default_width`, so its width came from the longest label line and it
+     collapsed to the 260 px minimum. The Materials window is
+     `default_width(560)` and the chart now takes the width it is offered.
+  3. The readout printed `fit_residual` (a *relative gap*) in a sentence that
+     claimed "model peak is 3.2e-3 relative from the catalogue ultimate". It now
+     states the peak the fit produced - `model_peak_stress_pa()` - and the gap
+     as a percentage.
+  The chart geometry moved into a pure builder, `stress_strain_chart`, so the
+  painter and the tests read the same series, markers and view bounds instead of
+  the test re-deriving them (a change to the series set could previously pass a
+  test that computed the bounds differently). Gates:
+  `the_stress_strain_view_contains_every_series_it_draws` (three materials,
+  including one with no recorded elongation: every point of every drawn line and
+  both datum markers lie inside `0..x_hi, 0..y_hi`) and
+  `the_stress_strain_legend_lists_only_the_lines_it_draws` (the three named
+  series are exactly the curve, the necking branch and the offset line; total
+  legend rows equal `STRESS_STRAIN_LEGEND_MAX_ROWS = 5`; no row describes an
+  empty series).
+- **Wind at the ground and a mistyped height** (`core/wind.rs`). `mean_speed_at`
+  used `z.max(0.1)`, so a query at the ground reported **52% of the reference
+  speed** (5.2 m/s for a 10 m/s reference at 10 m, exponent 0.14) and a landing
+  vehicle solved against wind that is not there; it also broke monotonicity
+  below 0.1 m. The power law is already 0 at `z = 0` and finite, so the floor is
+  gone. A `NaN` height was worse than a floor: `f64::max` returns the *other*
+  operand when one side is `NaN`, so `NaN` silently became the floor value. A
+  non-finite height now returns `NaN` from both `mean_speed_at` and `sigma_at`,
+  which is visible in the result instead of hidden. The turbulence scale floor is
+  a named constant (`SIGMA_SCALE_MIN_MEAN_M_S = 0.5`) with its reason stated: a
+  real surface layer is *more* turbulent near the ground, not less. The log law
+  keeps its own `z0 * 1.01` evaluation height because `ln(z/z0)` is negative
+  below the roughness and undefined at it. Gate:
+  `the_ground_has_no_wind_and_a_nan_height_is_not_a_wind_speed`.
+- **Ground-contact floors** (`core/ground.rs`): `bekker_pressure` divided by
+  `patch_width_m.max(1e-6)`, `sinkage_for_load` by `stiffness_n_m.max(1.0)`, and
+  `janosi_traction` by `shear_modulus_k_m.max(1e-6)`. Same class of silent
+  substitution as the BEMT floor: a material or patch the caller asked for was
+  replaced by one the model could evaluate. A 0.5 N/m stiffness reported half the
+  sinkage of the value supplied, and a patch narrower than a micron produced
+  `k_c / 1e-6` rather than saying the patch is not a patch.
+  They are now converted, because `GroundMaterial` is a public struct with no
+  constructor and any caller can build one by hand:
+  `GroundMaterial::validate` checks every field the laws divide by or scale with
+  (positive stiffness, non-negative `friction_mu`/`k_c`/`k_phi`/`cohesion_pa`,
+  positive `exponent_n`, `friction_angle_rad` in `[0, pi/2)` so `tan(phi)` is
+  finite, positive `shear_modulus_k_m`); `MIN_PATCH_WIDTH_M = 1e-3` is a named
+  lower bound on the *patch the caller asked for* (not on the computed pressure);
+  `bekker_pressure`, `sinkage_for_load`, `janosi_traction` and
+  `evaluate_contact` all return `Result<_, TerrainError>` with
+  `TerrainError::BadGroundMaterial { field, value, reason }`. A load the soil
+  cannot carry within the 1 m bisection bracket is refused by field name instead
+  of being reported at the top of the bracket. `pad_equilibrium` in the drone
+  scenario propagates the first refusal. Gate:
+  `the_contact_laws_refuse_a_bad_material_or_patch` (zero stiffness, zero shear
+  modulus, `phi = pi/2`, zero/negative patch, and an impossible load; plus a
+  0.5 N/m stiffness that must report the caller's `1000 m` sinkage and not
+  `500 m`).
+- **Wind config fields** (`core/wind.rs`). `WindConfig` is a public struct with
+  no constructor, and two of its fields were silently edited:
+  `roughness_m.clamp(1e-4, 10.0)` replaced a declared surface roughness, and
+  `reference_height_m` was used unvalidated (`(z / zh).powf(alpha)` with `zh = 0`
+  is `inf`, and the log law's `ln(z / z0)` with `z0 = 0` is `-inf`).
+  `WindConfig::validate` now checks every field the shear laws divide by or take
+  a logarithm of (`reference_height_m`, `power_exponent`, `roughness_m`, the
+  Taylor advection speed, `turbulence_intensity`, `length_scale_m`) and
+  `WindField::new` returns `Result<Self, WindError>` with
+  `WindError::BadConfig { field, value, reason }`. The power law returns exactly
+  `0.0` at or below the datum rather than a negative height raised to a
+  fractional power. Gate:
+  `a_wind_step_or_advection_that_is_not_physical_is_refused` (a zero advection
+  config is refused *at construction*, and a slow 0.05 m/s advection is used as
+  given, so the 0.1 m/s floor is provably gone).
+
+
+- **A truncated surface reported the wrong total** (`ui/mesh_field.rs`,
+  `ui/main.rs`). Two display budgets exist: `MAX_DISPLAY_TRIS = 200_000` for the
+  shaded surface and `MAX_WIRE_TRIS = 12_000` for the ribbon wireframe. Only the
+  wireframe had a truncation note, and it reported `(drawn, pick_tris.len())` -
+  where `pick_tris` is already cut to `MAX_DISPLAY_TRIS`. A 300,000-triangle mesh
+  therefore read "Wireframe shows 12000 of 200000 triangles", stating the
+  *already truncated* surface count as the mesh total. Worse, the note was drawn
+  only inside `if self.show_wireframe`, so with the wireframe switched off a cut
+  surface said nothing at all. `DisplaySnapshot.surface_truncated` is now a
+  separate field carrying the mesh's real triangle count, rendered by
+  `surface_note()` outside the wireframe toggle, and `truncation_notes()` returns
+  both sentences in order. Gate:
+  `a_truncated_surface_reports_the_mesh_total_not_the_truncated_total` (a mesh of
+  `MAX_DISPLAY_TRIS + 5000` triangles reports `drawn = MAX_DISPLAY_TRIS`,
+  `total = 205_000` and a note containing `205000`; both notes are present; a
+  mesh inside both budgets reports nothing).
+
+
+- **A brushed-DC motor that could not turn backwards** (`circuit/lib.rs`). Three
+  faults in one eight-line stepper:
+  1. `if omega < 0 { omega = 0 }` truncated a genuinely back-driven machine. A
+     reversed supply (`voltage_v = -12`) drove the shaft negative, the clip put it
+     back to zero every step, and the run reported a **stalled motor** with zero
+     back-EMF while the current grew without limit. Measured after the fix: the
+     reversed run settles at `-509.3 rad/s` against an analytic `-509.3`, its
+     thrust is **negative** (the old `thrust_ct * omega^2` reported forward thrust
+     for a reversing rotor), and the forward case is unchanged.
+  2. Coulomb friction was applied as `coulomb * signum(omega)` inside the
+     integrated torque and then cleaned up by the same clip. Friction is a
+     *bounded resistive* torque: it may stop the shaft but cannot spin it
+     backwards. It is now applied as a stick band of `(c + load) * dt / J`; inside
+     the band the speed is exactly zero, outside it the drag is removed in the
+     direction the drive gave. A shaft at rest under no drive stays at rest, and a
+     coast from 40 rad/s reaches exactly zero and never crosses it (asserted every
+     step).
+  3. `inductance_h.max(1e-12)`, `inertia_kg_m2.max(1e-15)` and
+     `kt_n_m_per_a.max(1e-15)` turned an impossible motor into a finite answer.
+     `MotorModel::validate` refuses a non-finite or non-positive `resistance_ohm`,
+     `inductance_h`, `ke_v_per_rad_s`, `kt_n_m_per_a`, `inertia_kg_m2`, a negative
+     `viscous_n_m_s` / `coulomb_n_m` / `thrust_ct`, a non-finite supply voltage, a
+     non-positive step, and a **negative load torque** (which used to be
+     `abs()`-ed into a positive load: a mis-signed driving torque silently became
+     drag). `steady_speed` returns `Result` and is **signed**, so a check against
+     it can see a reversing drive; `MotorModel::step` returns `Result`.
+  Gates: `a_back_driven_motor_keeps_its_negative_speed`,
+  `coulomb_friction_stops_the_shaft_without_reversing_it`,
+  `a_bad_motor_parameter_is_refused_by_name`. The `motor-esc` scenario still
+  reports `gates_all_ok: true` and the CLI now checks the sign separately from the
+  magnitude (`speed_sign_matches`), so a magnitude-only comparison cannot hide a
+  reversal.
+  Note the physically correct asymmetry: with Coulomb friction the machine is
+  **not** antisymmetric in the supply — the reversed speed is slightly faster
+  because friction opposes rotation in either direction. The gate asserts the odd
+  balance holds only for the friction-free model (`coulomb_n_m = 0`), which pins
+  the asymmetry to friction rather than to a stray sign.
+- **Floors in the live aeroelastic and wind paths** (`live/fsi.rs`,
+  `live/uvlm.rs`, `live/cylinder.rs`, `live/structures.rs`). Same class as the
+  BEMT floor, all reachable through public config fields:
+  - `fsi.rs` floored the effective inflow at `0.1 m/s`. An along-wind gust larger
+    than the freestream is reversed flow, which the 2-DOF quasi-steady section
+    cannot state; it now stops and names `u_inf` and the gust. The mass-matrix
+    determinant was floored at `1e-6`, so a **negative** determinant
+    (`S^2 > m I`) had its sign flipped and produced accelerations of the wrong
+    sign that read as flutter; `AeroelasticConfig::validate` refuses a
+    non-positive-definite mass matrix by name and every other non-positive term.
+    The section modulus was floored at `1e-12` (`sigma = M/W` for a zero W is not a
+    stress), a requested `InletSpeed(0.0)` became `0.1` m/s, and the wind sample
+    height was floored to `0.1 m`. `solve_typical_section_flutter` returns
+    `Result` and propagates a refused step instead of `unwrap`-ing it, and
+    `divergence_speed_m_s` returns `INFINITY` for a section whose aerodynamic
+    centre is not ahead of the elastic axis (no divergent moment exists at any
+    speed; the old floor invented a finite one).
+  - `uvlm.rs` divided panel pressure by `q_dyn.max(1e-12)`, so a gust that
+    cancelled the freestream turned every `cp` into an enormous number of the
+    right sign. It refuses the reversed-flow case instead.
+  - `cylinder.rs` scaled the gust by `u_inlet / wind_reference_speed_m_s.max(1e-6)`:
+    a zero reference speed became a **1e6 amplification** of the gust that then
+    drove real tracer advection.
+  - `structures.rs` `NewmarkCantileverStepper::new` accepted `e_pa = 0` or
+    `rho = 0`; the stiffness or mass matrix came out zero, `partial_piv_lu` divided
+    by zero pivots and the stepper streamed `NaN` displacement as a live result.
+    Every divided-by input is validated by name, and the factorization is probed
+    once at build time so a singular effective stiffness is refused where it is
+    built. The Rayleigh stiffness damping `damping_ratio / w1.max(1e-6)` became
+    `damping_ratio / w1` now that `w1` is a real mode.
+  Gates: `a_gust_that_stops_the_inflow_is_refused_not_floored`,
+  `a_mass_matrix_that_cannot_be_inverted_is_refused`,
+  `a_zero_section_modulus_is_refused_not_floored`,
+  `a_requested_inlet_speed_that_is_not_a_speed_is_refused`,
+  `a_statically_stable_section_has_no_finite_divergence_speed`,
+  `the_wind_sample_height_is_not_moved_by_the_setter`,
+  `a_cantilever_that_cannot_be_integrated_is_refused_by_name`,
+  `the_rayleigh_damping_uses_the_real_first_frequency`.
+- **VLM configuration trusted, and compressibility applied twice**
+  (`solvers/vlm.rs`). `VlmWingConfig` is a public struct with no constructor,
+  and nine of its fields were used unvalidated:
+  `solve_vlm_wing` had a single `if span <= 0 || root_chord <= 0 || n_span < 2 ||
+  n_chord < 1` that named no field, and the Mach number had **no check at all**:
+  `cfg.mach.clamp(0.0, 0.7)` answered a Mach 0.95 request with a Mach 0.7 result
+  while the receipt still carried the caller's operating point. The viscous path
+  had a *different* silent limit (`clamp(0.0, 0.88)`), so the same scene Mach
+  produced two different answers depending on which solver was called.
+  `VlmWingConfig::validate` now names every field (`VlmError::BadConfig
+  { field, value, reason }`) and each solver refuses above its own
+  **published validity band**: `VLM_PG_MACH_LIMIT = 0.7` for the
+  Prandtl-Glauert form and `VLM_KORN_MACH_LIMIT = 0.88` for the Karman-Tsien +
+  Lock-Korn wave-drag form (`VlmError::MachOutOfRange`). The Reynolds number
+  was floored at `1e4` and the thickness ratio clamped to `0.04..0.25`; both are
+  now refused by name, so a Re = 400 solve reports the drag of Re = 400
+  (`cf = 0.074/Re^0.2` makes it 2.6x the Re = 3e6 value).
+  **Physics defect found while doing it**: `solve_vlm_viscous_wing` called
+  `solve_vlm_wing` at the caller's Mach (which applies the Prandtl-Glauert
+  `1/beta` factor) and then applied the Karman-Tsien factor again, so lift was
+  compressibility-corrected *twice*: a Mach 0.5 request came back 23.9% above the
+  incompressible value instead of the 7.2% the single KT factor gives. The
+  lattice is Mach-independent in this linear method, so the viscous path now
+  solves it incompressibly and corrects once; the returned `inviscid` field is
+  that incompressible lattice, which makes the correction measurable against
+  something rather than against itself. Gates:
+  `a_config_the_method_cannot_use_is_refused_not_clamped` (Mach 0.95 refused by
+  both paths, 0.85 refused inviscid and accepted viscous, a zero
+  `ground_height_m` refused instead of being moved to `0.05 * MAC`, Re = 0 and a
+  2% thickness refused, Re = 400 measurably draggier than Re = 3e6) and
+  `compressibility_is_applied_exactly_once` (the lift ratio equals the
+  closed-form KT factor to 1e-9, and `inviscid.cl` is identical at both Mach
+  numbers).
+- **A ground plane of zero height** (`solvers/vlm.rs`). `h_eff =
+  ground_height_m.map(|h| h.max(0.05 * mac))` moved a wing *on* the ground onto
+  `0.05 * MAC` and said nothing. At zero the mirror plane coincides with the wing
+  plane and the horseshoe influence is singular, so the config check refuses
+  `ground_height_m <= 0` and names `None` as the no-ground-effect value. The
+  `0.05 * MAC` height and the hard `0.85` lift knock inside it are now named
+  constants (`VLM_GROUND_MIN_HEIGHT_FRACTION`, `VLM_GROUND_LIFT_FACTOR`) and
+  declared a **modelling substitute** in the module: a linear method cannot
+  compute the separation that extreme ground effect produces, and the factor
+  biases lift downwards.
+- **A VLM Mach limit that `scene validate` did not know about**
+  (`core/preflight.rs`, `core/scene.rs`). The solver refused above 0.7 and
+  pre-flight accepted any Mach below 1, so a validated scene failed inside the
+  solve. Blocker `mach_above_vlm_limit` with `VLM_MACH_LIMIT = 0.70` covers both
+  `vlm` and `propwash` (`SolverChoice::is_vlm_wing`), because both hand
+  `operating_point.mach` to the same lattice, and the message names the viscous
+  path as the higher-Mach alternative. Gate:
+  `mach_above_the_vlm_limit_is_blocker` (both kinds blocked at 0.75, accepted at
+  0.69, and a Mach 0.9 panel scene blocked by `mach_above_panel_limit` only, so
+  the two limits are proven distinct).
+- **A mesh generator that raised or clamped every argument**
+  (`solvers/unstructured_rans.rs`). `generate_airfoil_msh2` applied
+  `n_surface.max(24)`, `n_radial.max(16)`, `far_radius.max(2.0)` and
+  `first_height.clamp(1e-6, 0.05)`, so a caller asking for 12 surface points or a
+  0.2 m first cell got a different mesh than requested with no way to tell. Each
+  is now refused with `UnstructuredRansError::BadMeshParameter { field, value,
+  reason }` against named bounds (`AIRFOIL_MIN_SURFACE_POINTS`,
+  `AIRFOIL_MIN_RADIAL_POINTS`, `AIRFOIL_MIN_FAR_RADIUS_M`,
+  `AIRFOIL_FIRST_HEIGHT_BAND_M`). **Second defect**: the radial growth bisection
+  had only `(1.001, 1.80]` to work with, so a wall layer that could not fit the
+  shortest surface-to-far-field ray returned the bracket end and produced
+  overlapping cells that still parsed as a mesh; `first_height * n_radial` at or
+  above the shortest ray is now refused by name. Gate:
+  `the_mesh_generator_refuses_a_parameter_it_cannot_honour` (each of the five
+  refusals, plus the smallest in-band mesh 24x16 at 1e-6 m still building with
+  its `wall_airfoil` group).
+- **An airplane envelope check that read a JSON typo as "absent"**
+  (`cad/vehicles.rs`). `g(k).unwrap_or(defaults.tail_arm_m)` treated
+  `"tail_arm_m": "1.2"` as a missing optional key and checked the envelope
+  against the default arm, so the bbox gate passed on geometry it was not
+  actually checking. A key that is *present* but not a number is now an error
+  naming the key and the value found (`serde_json::Value::Null` still counts as
+  absent, which is what an omitted optional key serialises to). The same
+  closure now backs `require`, so a required key has the two distinct messages.
+  Gate: extended `an_incomplete_parameter_block_is_refused_instead_of_unchecked`.
+- **A tail plane with its leading edge on the nose** (`cad/vehicles.rs`).
+  `tail_le_x = (...).max(0.0)` moved a tail that overran the fuselage onto the
+  nose; the merged body was still closed and validated, so the only symptom was
+  a tailplane inside the cockpit. `build_airplane` and `expected_bbox` both
+  refuse it (`CadError::InvalidBody`, message naming `tail_arm_m` and the
+  computed x). Gate: `a_tail_plane_that_lands_on_the_nose_is_refused` (a 40 m
+  tail chord on a 7 m fuselage: the quarter-chord chain lands at -2.81 m; the
+  shipped default still builds).
+- **Panel boundary layer fabricated for a degenerate side**
+  (`solvers/panel_2d.rs`). `march_one_side` returned a *plausible* boundary
+  layer (`theta_te = 1 mm`, `H = 1.4`, `Ue_te = 0.9`) for any side with fewer
+  than three panel points, and that value went straight into the Squire-Young
+  drag. A degenerate inviscid solution (the stagnation point landing on an end
+  point) therefore reported a normal profile drag. It returns `Option` and the
+  caller names the side: `Panel2dError::BoundaryLayerTooCoarse { side, points }`.
+  The function was also over clippy's 7-argument limit, which is why the `side`
+  name lives at the caller.
+- **`Panel2dConfig` trusted, not validated** (`solvers/panel_2d.rs`). It is a
+  public struct with no constructor, so every field is now checked by the solver:
+  `max_viscous_iters = 0` would have skipped the boundary layer and reported an
+  inviscid airfoil with no drag (`NoViscousIterations`), `relaxation` outside
+  `(0, 1]` is not an under-relaxation (`BadRelaxation`), and `mach` was
+  `.clamp(0.0, 0.85)`, so a Mach 0.95 request came back as a Mach 0.85 answer
+  labelled with the caller's operating point (`MachOutOfRange` above
+  `MAX_KT_MACH = 0.85`). Gate:
+  `an_invalid_config_is_refused_rather_than_clamped`.
+- **Inline floors in the integral boundary layer**
+  (`solvers/panel_2d.rs`). Twenty-four bare `.max()`/`.clamp()` literals sat in
+  front of divisions. Each is now a named constant with the kind of bound stated
+  in its doc comment — a **published validity band** (`RE_THETA_TURB_MIN`,
+  `CF_MIN`, `FALKNER_SKAN_H_BAND`, `THWAITES_LAMBDA_BAND`, `H_TURB_BAND`,
+  `H_EQ_BAND`, `H_TE_BAND`, `ALPHA_SS_LOG_RE_BAND`), a **numerical guard**
+  (`THETA2_MIN`, `THETA_MIN`, `DUE_DS0_MIN`, `S_LOCAL_MIN`, `DS_MIN`,
+  `PANEL_LEN_MIN`, `UE_RATIO_BAND`, `H_RELAX_STEP_MAX`, `D_RE_D_ST_MIN`,
+  `SQUIRE_YOUNG_UE_TE_MIN`, `CD_TOTAL_MIN`), or a **documented modelling
+  substitute** (`UE_TE_CLOSURE = 0.92`). `UE_TE_CLOSURE` is the one that changes
+  a physics answer: it forces the edge velocity to at least `0.92 U_inf` over the
+  last 15% of chord, standing in for the wake a single-airfoil method does not
+  compute, and it biases drag **upwards** — so trailing-edge agreement with the
+  XFOIL reference is partly the closure, and the module header says so. No
+  constant is tuned per case.
+- **A chord-independent panel Mach limit in preflight**
+  (`core/preflight.rs`). The solver refused `M > 0.85` and `scene validate`
+  accepted it, so a scene validated then failed inside the solve. `PANEL_MACH_LIMIT
+  = 0.85` and blocker `mach_above_panel_limit` move the refusal to `scene
+  validate`, naming `vlm` as the higher-Mach alternative. Gate:
+  `mach_above_the_panel_limit_is_blocker`.
+- **A structures gate that panicked the harness** (`structures/verify.rs`).
+  Each of the 28 gates now runs inside `gate_or_failure` (`catch_unwind`), so a
+  gate that panics reports `measured_value = NaN` (serialized `null`) as a failed
+  gate and the run continues instead of aborting the whole `blackbird verify`.
+- **A fatigue mean stress above static strength** (`structures/fatigue.rs`).
+  A mean stress at or above the material's static strength is a failed part, not
+  an infinite-life point with a negative equivalent stress; it returns
+  `FatigueError::StaticFailureAtMeanStress`. `equivalent_reversed_stress` returns
+  `Result` instead of silently taking the positive branch.
+- **An element crushed through itself** (`structures/explicit.rs`). A Taylor
+  impact that inverted an element gave it a fabricated positive length; the
+  element is now retired and counted (`TaylorImpactResult.collapsed_elements`),
+  and the gate drives a 40 km/s inversion to prove the count rises.
+- **Element direction geometry is relative** (`structures/element.rs`,
+  `structures/buckling.rs`). `normalize3`/`norm3_v` return `Option` rather than a
+  floored unit vector, and a Tri3 sliver is refused by `TRI3_MIN_EDGE_RATIO =
+  1e-9` (relative to the longest edge, so the test is scale-invariant). Gate:
+  a 1e-12 m sliver and its 1e6-scaled twin are both refused, proving the
+  threshold is relative, not an absolute length.
+- **Dirlik on a narrow-band spectrum** (`structures/dynamics.rs`). The
+  rainflow-range PDF's `x^k` underflowed to zero for a Rayleigh-like spectrum and
+  the moment ratio blew up; `DIRLIK_MIN_ALPHA = 1e-6` switches to the Rayleigh
+  limit, which is the correct narrow-band answer. Gate: a pure sine spectrum
+  (alpha -> 0) returns the Rayleigh range distribution.
+- **SIMP void and bisection constants** (`structures/optimize.rs`).
+  `SIMP_VOID_DENSITY = 1e-3` and `OC_BISECTION_RTOL = 1e-4` are named (the void
+  density is not zero because `E(rho)` must stay positive-definite); a zero
+  initial compliance is `NoInitialCompliance` and an empty filter is
+  `EmptyFilter`, both refused.
+- **A degenerate magnetic contour** (`emag/lib.rs`). The contour nudge floor was
+  removed; a degenerate contour returns `EmagError::DegenerateContour` instead of
+  a nudged, plausible contour.
+- **A relative error with a zero reference** (`cli/main.rs`). Four verification
+  gates divided by a reference that could be zero (`.max(1e-30)`), so a zero
+  reference produced an enormous but finite "error" or a false pass. `relative_l2`
+  and `relative_gap` return `Option<f64>` (`None` when the reference is zero), and
+  the gate helpers treat `None` as "not comparable" rather than as a number. The
+  motor and refinement gates likewise report `Option` and carry `ok_speed` /
+  `peak_converged` so a zero-denominator comparison is visible.
+- **A degenerate STL facet** (`cli/main.rs` `write_terrain_stl`). A zero-area
+  facet wrote a fabricated normal; it now writes `(0, 0, 0)`, which is what STL
+  means by "use the winding".
+- **A CLI leg length / pattern count / pitch is the user's number**
+  (`cli/main.rs`). `cad sketch` refuses non-positive `--leg-a`/`--leg-b`,
+  `cad feature-tree` refuses `--pattern-count 0` and a non-positive `--pitch`,
+  and `Terrain::analytic` call sites propagate the new `Result` instead of
+  flooring the grid and wavelength.
+- **A live gate that failed on machine load, not on the solver**
+  (`live/verify.rs`). `cantilever_live_newmark` integrated 800 steps, read the
+  displacement and stress against the closed-form cantilever values, and
+  required `wall_per_step <= 5 ms` (debug). Under
+  `cargo test --workspace --locked` it failed at `6.08 ms/step` with
+  `delta = 1.600000e-3 m` against `1.600000e-3` and `sigma_max = 2.4000e7 Pa`
+  against `2.4000e7` — relative errors of `7.4e-11`, i.e. a physically perfect
+  answer rejected by a timing sample taken beside 20 other test binaries. The
+  same stepper measures about `25 us/step` on an idle machine, so the number
+  that failed was the machine's load, not the code. The wall-clock pass now
+  retries up to `CANTILEVER_WALL_ATTEMPTS = 3` and reports the best sample; a
+  genuinely slow stepper misses every attempt, and the physics assertions stay
+  on the deterministic step sequence. The details string reports the attempt
+  count and the budget it was measured against
+  (`wall=... ms/step over N attempt(s) of 800 steps (budget 5 ms)`), so a
+  contended run is visible in the report instead of being silently retried.
+- **The L0 live gate raced the test runner** (`live/verify.rs`). `phase_l0_gates_and_handle_pass`
+  sent `StepOnce`, slept a fixed **30 ms** and asserted a frame arrived. Under
+  `cargo test --workspace` (21 test binaries in parallel, plus an ignored GPU grid
+  study building beside it) the worker thread was scheduled late and the gate
+  failed with `StepOnce must emit a frame` on a healthy stepper. It now waits on a
+  10 s deadline, polling every 2 ms, which asserts the same requirement without
+  guessing the scheduling delay. `blackbird-circuit` also stopped flooring the
+  inductor companion conductance (`geq.max(1e-300)`): `dt` and `L` are validated
+  positive by `assemble`, so an underflowed conductance now produces the
+  non-finite matrix the solver refuses instead of a finite 1e300 ohm branch.
+
 
 ## Reference Provenance Note
 - Active `blackbird verify` attached-flow $C_l/C_d$ gates use `cases/naca0012_re1e6/xfoil_ref.json` and `cases/naca2412_re1e6/xfoil_ref.json` (`Re=1e6, Ncrit=9`).- AirfoilTools XFOIL 6.96 polars (`xf-n0012-il-1000000`, `xf-naca2412-il-1000000`) provide the `Top_Xtr` transition and $C_{l,\max}$ reference tables in `panel_2d.rs` and `blackbird report`.
