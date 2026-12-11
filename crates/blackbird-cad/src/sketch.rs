@@ -24,6 +24,14 @@ const LM_LAMBDA_MIN: f64 = 1e-12;
 const LM_LAMBDA_MAX: f64 = 1e12;
 const LM_MAX_DAMPING_TRIES: usize = 40;
 
+/// Smallest relative pivot magnitude that counts as an independent constraint
+/// row when the sketch's mobility is measured.
+///
+/// The Jacobian is a forward difference with `eps = 1e-7`, so its entries carry
+/// roughly `1e-8` relative error; a smaller rank tolerance would treat that
+/// difference noise as independent rows and over-report `free_dofs`.
+const MIN_RELATIVE_PIVOT_TOL: f64 = 1e-12;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SketchPoint {
     pub id: usize,
@@ -266,6 +274,14 @@ impl Sketch2d {
     /// Numeric rank of the constraint Jacobian, from a row echelon reduction
     /// with a relative pivot tolerance. This is what decides how much mobility
     /// the sketch has left.
+    ///
+    /// The Jacobian is formed by a forward difference with `eps = 1e-7`, so each
+    /// entry carries a relative error around `1e-8`. A caller tolerance below
+    /// [`MIN_RELATIVE_PIVOT_TOL`] would then accept pivots that are pure
+    /// difference noise and report more mobility than the sketch has, so the
+    /// rank test uses the larger of the two. This is a numerical resolution
+    /// bound (stated here once), not a physics floor: the caller's `tol` is
+    /// still what decides convergence.
     fn jacobian_rank(&mut self, var_map: &[(usize, usize)], tol: f64) -> Result<usize, SketchError> {
         if var_map.is_empty() {
             return Ok(0);
@@ -278,7 +294,11 @@ impl Sketch2d {
             .iter()
             .flat_map(|r| r.iter())
             .fold(0.0_f64, |m, v| m.max(v.abs()));
-        let pivot_tol = if scale > 0.0 { tol.max(1e-12) * scale } else { tol };
+        let pivot_tol = if scale > 0.0 {
+            tol.max(MIN_RELATIVE_PIVOT_TOL) * scale
+        } else {
+            tol
+        };
         let mut rank = 0usize;
         for col in 0..n_vars {
             let Some(piv) = (rank..rows.len()).max_by(|&a, &b| {
