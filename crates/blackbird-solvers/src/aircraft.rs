@@ -33,11 +33,15 @@ pub enum AircraftSolverError {
     MissingPropellerNumbers { assembly: String, engine: String },
 }
 
-/// Mean aerodynamic chord of the assembly's first wing
-/// (`S / span` = `0.5 * (root + tip)` for the straight tapered wing),
-/// or `None` when the assembly has no wing. Used to derive the
-/// freestream speed from the scene Reynolds number (see
-/// `assembly_freestream_m_s`).
+/// Mean aerodynamic chord (MAC) of the assembly's first wing, or `None`
+/// when the assembly has no wing.
+///
+/// For a straight tapered wing with root chord `c_r` and taper ratio
+/// `lambda = c_t / c_r` the spanwise MAC is
+/// `(2/3) * c_r * (1 + lambda + lambda^2) / (1 + lambda)`.
+/// This is the reference length for a Reynolds number. It is NOT the
+/// mean geometric chord `(c_r + c_t) / 2`, which is what an earlier
+/// version of this function returned and mislabelled as the MAC.
 pub fn assembly_mean_chord_m(assembly: &AircraftAssembly) -> Option<f64> {
     let wing = assembly.first_wing()?;
     if let ComponentParams::Wing {
@@ -46,10 +50,27 @@ pub fn assembly_mean_chord_m(assembly: &AircraftAssembly) -> Option<f64> {
         ..
     } = &wing.params
     {
-        Some(0.5 * (root_chord_m + tip_chord_m))
+        Some(mean_aerodynamic_chord_m(*root_chord_m, *tip_chord_m))
     } else {
         None
     }
+}
+
+/// Spanwise mean aerodynamic chord of a straight tapered wing. A
+/// non-positive root chord or a negative tip chord is not a wing
+/// section, so the caller's own component validation is expected to
+/// have rejected it already; this function stays total and returns
+/// the root chord in that impossible case.
+pub fn mean_aerodynamic_chord_m(root_chord_m: f64, tip_chord_m: f64) -> f64 {
+    let usable = root_chord_m.is_finite()
+        && root_chord_m > 0.0
+        && tip_chord_m.is_finite()
+        && tip_chord_m >= 0.0;
+    if !usable {
+        return root_chord_m;
+    }
+    let lambda = tip_chord_m / root_chord_m;
+    (2.0 / 3.0) * root_chord_m * (1.0 + lambda + lambda * lambda) / (1.0 + lambda)
 }
 
 /// Freestream speed implied by a scene for an assembly run:
@@ -309,7 +330,41 @@ mod tests {
         // Trainer at Re 1e6, sea-level nu, MAC 1.25 m.
         let v = assembly_freestream_m_s(1_000_000.0, 1.4607e-5, 1.25);
         assert!((v - 11.6856).abs() < 1e-3, "V = {v}");
+        // Trainer wing: root 1.5 m, tip 1.0 m, so lambda = 2/3 and the
+        // spanwise MAC is (2/3)*1.5*(1 + 2/3 + 4/9)/(5/3) = 1.266667 m.
+        // The mean geometric chord, (1.5+1.0)/2 = 1.25 m, is a different
+        // number and is not the Reynolds reference length.
         let assembly = trainer_assembly();
-        assert!((assembly_mean_chord_m(&assembly).unwrap() - 1.25).abs() < 1e-12);
+        let mac = assembly_mean_chord_m(&assembly).expect("trainer has a wing");
+        assert!((mac - 1.266_666_666_666_666_7).abs() < 1e-12, "MAC = {mac}");
+        assert!((mac - 1.25).abs() > 1e-3, "MAC must differ from the geometric mean");
+    }
+
+    #[test]
+    fn mean_aerodynamic_chord_matches_the_tapered_wing_integral() {
+        // MAC is defined as (1/S) * integral c(y)^2 dy over the semispan.
+        // Integrating the linear taper numerically must agree with the
+        // closed form, which is the only way to trust the constant.
+        for &(root, tip) in &[(1.0_f64, 1.0_f64), (1.5, 1.0), (1.0, 0.4), (2.0, 0.0)] {
+            let b = 10.0_f64;
+            let c = |eta: f64| root + (tip - root) * eta;
+            let n = 200_000usize;
+            let (mut area, mut chord_sq) = (0.0, 0.0);
+            for i in 0..n {
+                let eta = (i as f64 + 0.5) / n as f64;
+                let dy = b * 0.5 / n as f64;
+                area += c(eta) * dy;
+                chord_sq += c(eta) * c(eta) * dy;
+            }
+            let integral = chord_sq / area;
+            let closed = mean_aerodynamic_chord_m(root, tip);
+            assert!(
+                (closed - integral).abs() < 1e-4 * integral.max(1e-6),
+                "root {root} tip {tip}: closed form {closed:.9} vs integral {integral:.9}"
+            );
+        }
+        // A rectangular wing has MAC = chord; a point tip has MAC = 2/3 root.
+        assert!((mean_aerodynamic_chord_m(1.2, 1.2) - 1.2).abs() < 1e-12);
+        assert!((mean_aerodynamic_chord_m(1.2, 0.0) - 0.8).abs() < 1e-12);
     }
 }
