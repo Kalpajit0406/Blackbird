@@ -23,6 +23,24 @@ pub enum FeatureTreeError {
     InvalidParam(String),
 }
 
+/// Fewest segments a closed cylindrical ring can be built from. Two points
+/// cannot close a surface, so a smaller request is refused rather than raised.
+pub const REVOLVE_MIN_SEGMENTS: usize = 3;
+
+/// Most segments a revolve is tessellated at. Above this the triangle count
+/// grows with no visible gain, so the request is refused by name rather than
+/// quietly reduced (the mesh would not be the one that was asked for).
+pub const REVOLVE_MAX_SEGMENTS: usize = 512;
+
+/// Segment count used when a fillet omits `segments`
+/// (`#[serde(default)]` supplies `0`, which is the documented "use the
+/// default" sentinel, not a resolution).
+pub const FILLET_DEFAULT_SEGMENTS: usize = 4;
+
+/// Most segments a fillet arc is tessellated at, for the same reason as
+/// [`REVOLVE_MAX_SEGMENTS`].
+pub const FILLET_MAX_SEGMENTS: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FeatureOp {
@@ -31,7 +49,13 @@ pub enum FeatureOp {
     ExtrudeProfile { polygon_xy: Vec<[f64; 2]>, depth_m: f64 },
     /// Loft through closed rings with equal point counts, capped both ends.
     Loft { sections: Vec<Vec<[f64; 3]>> },
+    /// Cylinder from a profile revolve. `segments` is a resolution: it is used
+    /// as given, and a value below [`REVOLVE_MIN_SEGMENTS`] or above
+    /// [`REVOLVE_MAX_SEGMENTS`] is refused by name.
     RevolveCylinder { radius_m: f64, height_m: f64, segments: usize },
+    /// Round every convex edge. `segments` is the arc resolution; omitting it
+    /// (`0`, from `#[serde(default)]`) uses [`FILLET_DEFAULT_SEGMENTS`], and any
+    /// value above [`FILLET_MAX_SEGMENTS`] is refused by name.
     Fillet { radius_m: f64, #[serde(default)] segments: usize },
     Chamfer { distance_m: f64 },
     Shell { thickness_m: f64 },
@@ -133,7 +157,23 @@ impl FeatureTree {
                     if *radius_m <= 0.0 || *height_m <= 0.0 {
                         return Err(err("RevolveCylinder dimensions must be > 0"));
                     }
-                    append_cylinder(&mut positions, &mut triangles, *radius_m, *height_m, (*segments).max(8));
+                    // A resolution is used as asked or refused by name. The old
+                    // `(*segments).max(8)` turned a requested 3-sided ring into
+                    // an 8-sided one, so a coarse preview was impossible and the
+                    // triangle count did not match the feature that was written.
+                    if *segments < REVOLVE_MIN_SEGMENTS {
+                        return Err(err(&format!(
+                            "RevolveCylinder segments must be >= {REVOLVE_MIN_SEGMENTS} \
+                             (a closed ring needs at least a triangle), got {segments}"
+                        )));
+                    }
+                    if *segments > REVOLVE_MAX_SEGMENTS {
+                        return Err(err(&format!(
+                            "RevolveCylinder segments must be <= {REVOLVE_MAX_SEGMENTS}, \
+                             got {segments}; raise the constant if the extra facets are wanted"
+                        )));
+                    }
+                    append_cylinder(&mut positions, &mut triangles, *radius_m, *height_m, *segments);
                     script.push_str(&format!(
                         "c = Part.makeCylinder({radius_m}, {height_m})\nshape = c if shape is None else shape.fuse(c)\n"
                     ));
@@ -145,8 +185,22 @@ impl FeatureTree {
                     if positions.is_empty() {
                         return Err(err("Fillet needs a base solid"));
                     }
-                    let seg = (*segments).clamp(1, 32);
-                    let (p, t) = fillet_mesh(&positions, &triangles, *radius_m, if seg == 0 { 4 } else { seg })?;
+                    // `0` is the serde default, i.e. "no opinion": use the
+                    // documented default. The old `clamp(1, 32)` ran *before*
+                    // the `if seg == 0 { 4 }` test, so an omitted count could
+                    // never reach it and every default fillet was built from a
+                    // single flat strip instead of four arc facets.
+                    let seg = if *segments == 0 {
+                        FILLET_DEFAULT_SEGMENTS
+                    } else if *segments > FILLET_MAX_SEGMENTS {
+                        return Err(err(&format!(
+                            "Fillet segments must be <= {FILLET_MAX_SEGMENTS}, got {segments}; \
+                             raise the constant if the extra facets are wanted"
+                        )));
+                    } else {
+                        *segments
+                    };
+                    let (p, t) = fillet_mesh(&positions, &triangles, *radius_m, seg)?;
                     positions = p;
                     triangles = t;
                     script.push_str(&format!("fillet r={radius_m} segments={seg}\n"));
@@ -685,7 +739,10 @@ fn edge_cut_mesh(positions: &[V3], triangles: &[[usize; 3]], radius: Option<f64>
                 continue;
             }
             let inward_bis = unit(mul(add(na, nb), -1.0));
-            let dist = r / (0.5 * alpha).sin().max(1e-6);
+            // `alpha` is confined to (0.05, pi - 0.05) above, so
+            // `sin(alpha/2) >= sin(0.025) = 0.025`. The old `.max(1e-6)` was
+            // unreachable and would have produced a 1e6-scale fillet centre.
+            let dist = r / (0.5 * alpha).sin();
             let mk = |pa: V3, pb: V3, station: V3| -> Vec<V3> {
                 let centre = add(station, mul(inward_bis, dist));
                 let ua = unit(sub(pa, centre));
@@ -861,7 +918,10 @@ fn edge_cut_mesh(positions: &[V3], triangles: &[[usize; 3]], radius: Option<f64>
                     .iter()
                     .map(|&idx| (len(sub(out_pos[idx], origin)), idx))
                     .collect();
-                cand.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                // `total_cmp` rather than `partial_cmp().unwrap()`: a
+                // non-finite station distance (a degenerate feature edge)
+                // would panic the whole build rather than sorting to one end.
+                cand.sort_by(|a, b| a.0.total_cmp(&b.0));
                 if cand.len() >= 2 {
                     add_edge(&mut adj, cand[0].1, cand[1].1);
                 }
@@ -1273,5 +1333,133 @@ mod tests {
             rollback_index: None,
         };
         assert!(bad.evaluate().is_err());
+    }
+
+    /// A segment count is a resolution: it is used as asked, or refused by name.
+    /// `RevolveCylinder` used to raise a requested count to 8, so a 3-sided ring
+    /// silently became an 8-sided one, and `Fillet` resolved `segments: 0` to a
+    /// single flat strip because `clamp(1, 32)` ran before the default test.
+    #[test]
+    fn a_segment_count_is_honoured_or_refused_never_raised() {
+        let base = || FeatureNode {
+            id: "b".into(),
+            suppressed: false,
+            op: FeatureOp::ExtrudeBox {
+                width_m: 1.0,
+                height_m: 0.5,
+                depth_m: 0.2,
+            },
+        };
+
+        // Revolve: the requested facet count is the one that reaches the mesh.
+        let count_facets = |segments: usize| -> usize {
+            let tree = FeatureTree {
+                features: vec![
+                    base(),
+                    FeatureNode {
+                        id: "r".into(),
+                        suppressed: false,
+                        op: FeatureOp::RevolveCylinder {
+                            radius_m: 0.1,
+                            height_m: 0.4,
+                            segments,
+                        },
+                    },
+                ],
+                rollback_index: None,
+            };
+            tree.evaluate().unwrap().triangles.len()
+        };
+        // 12 box triangles + `append_cylinder`'s four triangles per segment:
+        // two on the ring (one per wall quad) and one fan triangle per cap.
+        let expected = |segments: usize| 12 + 4 * segments;
+        for segments in [3_usize, 4, 6, 16] {
+            assert_eq!(
+                count_facets(segments),
+                expected(segments),
+                "a revolve asked for {segments} segments must build {segments}"
+            );
+        }
+
+        let revolve_err = |segments: usize| -> String {
+            FeatureTree {
+                features: vec![
+                    base(),
+                    FeatureNode {
+                        id: "r".into(),
+                        suppressed: false,
+                        op: FeatureOp::RevolveCylinder {
+                            radius_m: 0.1,
+                            height_m: 0.4,
+                            segments,
+                        },
+                    },
+                ],
+                rollback_index: None,
+            }
+            .evaluate()
+            .expect_err("an unusable segment count must be refused")
+            .to_string()
+        };
+        let low = revolve_err(REVOLVE_MIN_SEGMENTS - 1);
+        assert!(low.contains("segments"), "{low}");
+        let high = revolve_err(REVOLVE_MAX_SEGMENTS + 1);
+        assert!(high.contains("segments"), "{high}");
+
+        // Fillet: omitted `segments` is the documented default, not one facet.
+        let fillet_tris = |segments: usize| -> usize {
+            FeatureTree {
+                features: vec![
+                    base(),
+                    FeatureNode {
+                        id: "f".into(),
+                        suppressed: false,
+                        op: FeatureOp::Fillet {
+                            radius_m: 0.02,
+                            segments,
+                        },
+                    },
+                ],
+                rollback_index: None,
+            }
+            .evaluate()
+            .unwrap()
+            .triangles
+            .len()
+        };
+        let default_fillet = fillet_tris(0);
+        assert_eq!(
+            default_fillet,
+            fillet_tris(FILLET_DEFAULT_SEGMENTS),
+            "an omitted segment count must use the default arc, not a single strip"
+        );
+        assert!(
+            default_fillet > fillet_tris(1),
+            "the default fillet must be smoother than a one-segment fillet \
+             ({} vs {})",
+            default_fillet,
+            fillet_tris(1)
+        );
+        // And an explicit count is honoured up the scale.
+        assert!(fillet_tris(8) > fillet_tris(2));
+
+        let over = FeatureTree {
+            features: vec![
+                base(),
+                FeatureNode {
+                    id: "f".into(),
+                    suppressed: false,
+                    op: FeatureOp::Fillet {
+                        radius_m: 0.02,
+                        segments: FILLET_MAX_SEGMENTS + 1,
+                    },
+                },
+            ],
+            rollback_index: None,
+        }
+        .evaluate()
+        .expect_err("an absurd fillet resolution must be refused")
+        .to_string();
+        assert!(over.contains("segments"), "{over}");
     }
 }
