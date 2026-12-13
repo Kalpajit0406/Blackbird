@@ -20,7 +20,8 @@ struct Uniforms {
     sun_dir: [f32; 4],
     light_vp: [[f32; 4]; 4],
     pbr_mode: [f32; 4], // x = pbr on, y = sun intensity, z = env intensity, w = shadow strength
-    output: [f32; 4],   // x = apply the sRGB OETF (1) or not (0), y = env fine frequency
+    output: [f32; 4],   // x = sRGB OETF flag, y = env fine frequency,
+                        // z = horizon dissolve near distance (m), w = far distance (m)
     tex: [f32; 4],      // x = model coarse freq, y = model fine freq, z = model extent, w = env coarse freq
     cloud: [f32; 4],    // x = cover, y = advection m/s, z = wavelength m, w = time s
     /// Inverse of `view_proj`, for the sky background's unprojection.
@@ -931,6 +932,18 @@ impl Lighting {
     }
 }
 
+/// Fraction of the furthest ground point where the horizon dissolve starts.
+///
+/// The visible dissolve is a depth band, not a world-space ring: a flat ground's
+/// rim is always seen at a grazing angle, and grazing incidence compresses world
+/// distance by the sine of the angle (about 60:1 at one degree), so a ring wide
+/// enough to see would dissolve the whole floor. From `GROUND_HAZE_NEAR_FRAC` of
+/// the receiver's furthest point to `GROUND_HAZE_FAR_FRAC` of it the ground
+/// converges on the sky along the same ray. Both ends are fractions of the
+/// receiver, not of the camera, so orbiting and zooming do not move the haze.
+const GROUND_HAZE_NEAR_FRAC: f32 = 0.35;
+const GROUND_HAZE_FAR_FRAC: f32 = 0.98;
+
 /// The viewport shader, as uploaded to `wgpu`.
 ///
 /// A named constant rather than a literal `include_str!` at the call site so
@@ -980,10 +993,32 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         // shadow map covered only the model's own box, so the ground quad
         // sampled outside [0,1] (clamped) and anything beyond the silhouette
         // read as fully shadowed rather than lit.
-        let (ground_lo, ground_hi) =
-            crate::mesh_field::ground_receiver_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
+        //
+        // The receiver's measured bounds are used when the snapshot carries
+        // them: a terrain is not a quad derived from the model box, and a wing
+        // at 30 m over 90 m of hills had its ground 30 m below that derived
+        // quad, so the relief sampled the map outside its own coverage.
+        let (ground_lo, ground_hi) = self
+            .snapshot
+            .ground_bounds
+            .unwrap_or_else(|| {
+                crate::mesh_field::ground_receiver_bounds(
+                    self.snapshot.bbox_min,
+                    self.snapshot.bbox_max,
+                )
+            });
         let shadow_lo = self.snapshot.bbox_min.min(ground_lo);
         let shadow_hi = self.snapshot.bbox_max.max(ground_hi);
+        // Where the finite receiver dissolves into the horizon, in metres from
+        // the eye. The near end is a fraction of the furthest ground point, so
+        // the ground under the model stays solid and the far part converges on
+        // the sky it meets. Distance is the right space: a flat ground's rim is
+        // seen at a grazing angle, where a world-space band compresses to a line.
+        let ground_centre = (ground_lo + ground_hi) * 0.5;
+        let ground_rim = (eye - ground_centre).length()
+            + 0.5 * (ground_hi - ground_lo).length();
+        let haze_far = (ground_rim * GROUND_HAZE_FAR_FRAC).max(1.0e-3);
+        let haze_near = (haze_far * GROUND_HAZE_NEAR_FRAC).min(haze_far);
         let lvp = sun_view_proj(shadow_lo, shadow_hi, light_dir);
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -1000,8 +1035,8 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             output: [
                 srgb_encode_flag(res.target_format),
                 env_fine_frequency(env_extent),
-                0.0,
-                0.0,
+                haze_near,
+                haze_far,
             ],
             tex: tex_uniform(extent, env_extent),
             cloud: self.lighting.uniform_cloud(),
@@ -1074,6 +1109,25 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             pass.set_pipeline(&res.sky_pipeline);
             pass.draw(0..3, 0..1);
 
+            if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
+                if res.mesh_icount > 0 {
+                    pass.set_pipeline(&res.mesh_pipeline);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..res.mesh_icount, 0, 0..1);
+                }
+            }
+
+            // **After** the opaque geometry, never before it. The ribbon pipeline
+            // does not write depth (`depth_ro`: `LessEqual`, write off), so a grid
+            // drawn first leaves the depth buffer empty and the ground surface,
+            // drawn next, paints straight over every line. That is exactly what
+            // happened: the datum grid and the axes triad's two horizontal arms
+            // vanished wherever the ground receiver covered them, so
+            // `cases/swept_wing_render` showed a blank slab with one green spike
+            // (the `+Y` arm, which stood clear of the ground's silhouette). Drawn
+            // here, the grid's `LessEqual` test hides the parts behind the ground
+            // and keeps the parts in front of it.
             if self.show_grid {
                 if let Some(vb) = &res.grid_vbuf {
                     if res.grid_vcount > 0 {
@@ -1081,15 +1135,6 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.draw(0..res.grid_vcount, 0..1);
                     }
-                }
-            }
-
-            if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
-                if res.mesh_icount > 0 {
-                    pass.set_pipeline(&res.mesh_pipeline);
-                    pass.set_vertex_buffer(0, vb.slice(..));
-                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..res.mesh_icount, 0, 0..1);
                 }
             }
 
@@ -1447,6 +1492,113 @@ mod shader_tests {
         // And it must go through the same transfer function as the geometry, or
         // the background is encoded once and the model twice.
         assert!(SHADER_SOURCE.contains("present(sky_env(ray), in.clip_pos.xy)"));
+        // Below the horizon the sky is the air over distant ground, graded into
+        // the horizon colour - not one constant. The old single `ground` term
+        // painted the whole lower hemisphere flat, so the background of every
+        // picture was one grey the terrain edge simply ended in.
+        assert!(
+            SHADER_SOURCE.contains("let downward = 1.0 - smoothstep(-0.55, 0.0, mu);"),
+            "the sky below the horizon is a flat colour again"
+        );
+        assert!(
+            SHADER_SOURCE.contains("var c = mix(air_above, ground_lit, downward);"),
+            "the below-horizon sky must blend the ground albedo into the air colour"
+        );
+        assert!(
+            !SHADER_SOURCE.contains("let above = smoothstep(-0.02, 0.06, mu);"),
+            "the old constant below-horizon term is back"
+        );
+        // The finite shadow catcher dissolves into that sky at its rim. The
+        // helper has to sample the same `sky_env` through the same `present` as
+        // `fs_sky`, or the rim leaves a seam instead of vanishing, and both
+        // shading paths have to call it: the ground takes the Lambert path when
+        // `pbr_enabled` is off.
+        assert!(
+            SHADER_SOURCE.contains("fn dissolve_ground("),
+            "the ground receiver has no horizon dissolve"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let horizon = present(sky_env(-to_eye), px);"),
+            "the dissolve must converge on the sky `fs_sky` draws, not a constant"
+        );
+        // `view_dir` points from the surface *toward* the eye. Passing it to
+        // `sky_env` sampled the zenith, so every ground plane faded to pale
+        // overhead blue instead of the horizon it meets. The ray has to leave
+        // the eye, which is `-to_eye`.
+        assert!(
+            !SHADER_SOURCE.contains("present(sky_env(view_dir), px)"),
+            "the dissolve is sampling the sky behind the eye again"
+        );
+        assert_eq!(
+            SHADER_SOURCE
+                .matches("dissolve_ground(")
+                .count(),
+            3,
+            "one definition plus the Lambert and PBR call sites"
+        );
+    }
+
+    /// The scene states a cloud cover; the sky has to show it.
+    ///
+    /// `cases/sun_cloud_render` states 0.7 cover and was solved under a broken
+    /// sky while every picture showed a clear blue one: the cover only entered
+    /// `cloud_shadow_at`, which darkens the ground and draws nothing overhead.
+    /// The deck is the same density field (`cloud_density`) intersected at a
+    /// stated height, so what is overhead and what is dark on the ground are one
+    /// object, and the sun's aureole is occluded by it.
+    ///
+    /// Three things this gate pins, each of which was a measured defect while it
+    /// was being built:
+    ///
+    /// * one density field with an **explicit** spacing, called twice. Folding
+    ///   the deck's floored spacing into the field itself silently overrode the
+    ///   scene's stated ground spacing;
+    /// * the deck is a plane intersection at `CLOUD_DECK_HEIGHT_M`, not a
+    ///   function of the direction alone;
+    /// * the ground passes `u.cloud.z`, so a stated spacing is never replaced.
+    #[test]
+    fn the_scene_cloud_cover_is_drawn_in_the_sky_it_shades() {
+        assert!(
+            SHADER_SOURCE.contains("fn cloud_density(ground_xz: vec2<f32>, spacing_m: f32) -> f32 {"),
+            "the cloud field must take its spacing, not decide one"
+        );
+        assert_eq!(
+            SHADER_SOURCE.matches("cloud_density(").count(),
+            3,
+            "one definition plus the ground shadow and the deck"
+        );
+        assert!(
+            SHADER_SOURCE.contains("cloud_density(p.xz, u.cloud.z)"),
+            "the ground transmittance must use the scene's own cloud spacing"
+        );
+        assert!(
+            SHADER_SOURCE.contains("cloud_density(hit, cloud_deck_spacing_m())"),
+            "the deck must use its own floored spacing"
+        );
+        assert!(
+            SHADER_SOURCE.contains("const CLOUD_DECK_HEIGHT_M: f32 = 1200.0;"),
+            "the deck needs a stated height; a direction alone cannot place it"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let t_hit = (deck_y - u.eye_pos.y) / max(dir.y, 1.0e-3);"),
+            "the deck must be the ray's intersection with its own plane"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let glow = 1.0 - 0.92 * alpha;"),
+            "the sun's aureole must be occluded by the deck in front of it"
+        );
+        assert!(
+            SHADER_SOURCE.contains("const CLOUD_DECK_CELL_MIN_FRAC: f32 = 0.18;"),
+            "the deck's visible cell size needs its named floor"
+        );
+        // One definition, one doc reference in `cloud_density`'s own note, and
+        // one call site: a second *call* site would draw the deck twice, which
+        // is why the count is pinned rather than only the presence.
+        assert_eq!(
+            SHADER_SOURCE.matches("cloud_deck_spacing_m()").count(),
+            3,
+            "definition, its doc reference, and the deck call site"
+        );
     }
 
     /// The offscreen target inherits egui's swapchain format, which is a plain
