@@ -17,6 +17,47 @@
 //!
 //! References: Nagel, "SPICE" (1973) MNA formulation; Shichman & Hodges
 //! (1968) MOSFET level-1; standard Ebers-Moll BJT equations.
+//!
+//! # MODEL_LIMITS — what these devices do not do
+//!
+//! Every model here is the level-1 form named above. The limits below are
+//! deliberate and are what a result may not be excused with; none of them is
+//! silently approximated, and a circuit whose answer depends on one of them is
+//! outside what this module can say:
+//!
+//! - **Diode**: Shockley conduction only. No reverse breakdown (Zener or
+//!   avalanche), no series resistance, no junction capacitance, no
+//!   recombination current. A reverse-biased diode therefore stays at `-Is`
+//!   however far past its breakdown voltage it is driven; a clamp or avalanche
+//!   circuit is not modelled, not even wrongly.
+//! - **BJT**: forward-active Ebers-Moll with a smooth saturation factor. Reverse
+//!   active is zero, the base-collector diode is not a separate junction, and
+//!   there are no junction or diffusion capacitances, so there is no stored
+//!   charge, no switching time and no `f_T`. A saturated transistor's stored
+//!   charge (the reason a real one is slow to turn off) does not exist here.
+//! - **MOSFET**: Shichman-Hodges level-1. No subthreshold conduction, no gate or
+//!   body capacitance, no body diode, no mobility degradation, and `k` /
+//!   `vth` do not move with temperature. The device is symmetric: with the
+//!   drain below the source the model swaps the terminals, as a level-1 device
+//!   does.
+//! - **Op-amp**: finite gain and a hard output clamp at `vss`/`vdd` (the
+//!   *saturation limits*, not the supply pins). Zero output impedance, infinite
+//!   bandwidth, no slew rate, no input bias current, no common-mode range and
+//!   no output current limit. AC analysis linearises at the DC operating point,
+//!   and a saturated stage is linearised with zero gain.
+//! - **Mutual**: ideal coupling `M = k sqrt(L1 L2)` with a dot convention. No
+//!   leakage beyond `k`, no core saturation, no winding capacitance.
+//! - **Integration**: backward Euler or trapezoidal at a fixed `dt` supplied by
+//!   the caller, with no local truncation control and no step rejection. A
+//!   transient's accuracy is a property of the `dt` chosen, not of this module.
+//! - **Convergence**: undamped Newton with a 1 V-per-iteration node-step guard
+//!   and a fixed iteration cap that returns [`CircuitError::NoConverge`] by
+//!   name. There is no `gmin` stepping and no source stepping; a circuit that
+//!   needs either is refused rather than given a plausible wrong answer.
+//! - **Digital**: ideal event-driven gates with a propagation delay. No rise
+//!   time, no drive strength, no metastability; a delay-free feedback loop is
+//!   refused by [`DigitalCircuit::validate`].
+
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -580,13 +621,21 @@ impl Circuit {
                 vec![(a, i), (b, -i)]
             }
             Element::BjtNpn { c, b, e, beta, is_a } => {
-                let (ib, ic) = bjt_currents(v(b) - v(e), v(c) - v(e), beta, is_a, 1.0);
+                let (ib, ic) = bjt_currents(v(b) - v(e), v(c) - v(e), beta, is_a);
                 vec![(c, ic), (b, ib), (e, -(ib + ic))]
             }
             Element::BjtPnp { c, b, e, beta, is_a } => {
-                // Swap roles: veb, vec positive in forward operation.
-                let (ib, ic) = bjt_currents(v(e) - v(b), v(e) - v(c), beta, is_a, -1.0);
-                vec![(c, ic), (b, ib), (e, -(ib + ic))]
+                // `bjt_currents` returns forward-active magnitudes, so it is
+                // given the emitter-referenced voltages (`veb`, `vec`). The
+                // **stamp** is what makes it a PNP: current enters the emitter
+                // and leaves the collector and the base, the opposite of the NPN
+                // stamp. It used to return the NPN pattern with the PNP
+                // magnitudes - the right current on the wrong terminals - so a
+                // PNP with its emitter on +5 V drove its collector to -2.4 V
+                // instead of +2.4 V. Measured by
+                // `a_pnp_conducts_from_its_emitter_not_into_its_collector`.
+                let (ib, ic) = bjt_currents(v(e) - v(b), v(e) - v(c), beta, is_a);
+                vec![(e, ib + ic), (b, -ib), (c, -ic)]
             }
             Element::MosfetN { d, g, s, k, vth_v, lambda } => {
                 let id = mosfet_id(v(g) - v(s), v(d) - v(s), k, vth_v, lambda);
@@ -652,13 +701,24 @@ impl Circuit {
                 }
                 Element::OpAmp { out, p, n, gain, vss, vdd } => {
                     let r = branch_row(ei, self);
-                    let vp = self.v_of(x_guess, p);
-                    let vn = self.v_of(x_guess, n);
-                    let val = (gain * (vp - vn)).clamp(vss, vdd);
-                    if let Some(i) = self.idx(out) { am[i][r] += 1.0; }
-                    if let Some(j) = self.idx(p) { am[r][j] += gain; }
-                    if let Some(j) = self.idx(n) { am[r][j] -= gain; }
-                    z[r] = val;
+                    let (a_eff, c_eff) = opamp_output_law(
+                        self.v_of(x_guess, p),
+                        self.v_of(x_guess, n),
+                        gain,
+                        vss,
+                        vdd,
+                    );
+                    // Row: `v_out - a_eff*(vp - vn) = c_eff`. The `v_out`
+                    // coefficient is what makes this a voltage-output device;
+                    // it was missing, so the row enforced a virtual short and
+                    // left the output node unconstrained by the amplifier.
+                    if let Some(i) = self.idx(out) {
+                        am[i][r] += 1.0;
+                        am[r][i] += 1.0;
+                    }
+                    if let Some(j) = self.idx(p) { am[r][j] -= a_eff; }
+                    if let Some(j) = self.idx(n) { am[r][j] += a_eff; }
+                    z[r] = c_eff;
                 }
                 Element::Capacitor { a, b, farads } => {
                     if mode == 0 { continue; }
@@ -698,8 +758,11 @@ impl Circuit {
                         let r = branch_row(ei, self);
                         // inds: HashMap<usize,(i_prev, v_prev)> packed via
                         // the (f64,f64) value carried in ind_currents.
-                        let (i_p, v_p) = inds.get(&ei).copied().unwrap_or((0.0, 0.0));
-                        let _ = i_p;
+                        // Only the previous voltage is needed: the previous
+                        // branch current is already bound as `i_prev` beside
+                        // this match arm. A second binding of the same number
+                        // then had to be discarded to keep the compiler quiet.
+                        let v_p = inds.get(&ei).map(|s| s.1).unwrap_or(0.0);
                         let (geq, i_hist) = match method {
                             Integration::BackwardEuler => (dt / henrys, i_prev),
                             Integration::Trapezoidal => {
@@ -1066,11 +1129,27 @@ impl Circuit {
                     if let Some(i) = self.idx(to) { z[i].0 += ac_a; }
                     if let Some(j) = self.idx(from) { z[j].0 -= ac_a; }
                 }
-                Element::OpAmp { out, p, n: nnode, gain, .. } => {
+                Element::OpAmp { out, p, n: nnode, gain, vss, vdd } => {
                     let r = brow(ei, &branches, nn);
-                    if let Some(i) = self.idx(out) { am[i][r].0 += 1.0; }
-                    if let Some(j) = self.idx(p) { am[r][j].0 += gain; }
-                    if let Some(j) = self.idx(nnode) { am[r][j].0 -= gain; }
+                    // The small-signal gain is the derivative of the same
+                    // output law: `gain` in the linear band, **zero** when the
+                    // amplifier is on a rail. An AC sweep used to be taken
+                    // through the infinite-gain virtual short whatever the DC
+                    // operating point was, so a saturated stage still showed a
+                    // closed-loop gain it could not deliver.
+                    let (a_eff, _) = opamp_output_law(
+                        self.v_of(xop, p),
+                        self.v_of(xop, nnode),
+                        gain,
+                        vss,
+                        vdd,
+                    );
+                    if let Some(i) = self.idx(out) {
+                        am[i][r].0 += 1.0;
+                        am[r][i].0 += 1.0;
+                    }
+                    if let Some(j) = self.idx(p) { am[r][j].0 -= a_eff; }
+                    if let Some(j) = self.idx(nnode) { am[r][j].0 += a_eff; }
                 }
                 Element::Diode { .. } | Element::BjtNpn { .. } | Element::BjtPnp { .. } | Element::MosfetN { .. } | Element::MosfetP { .. } => {
                     let base = self.device_currents(e, xop);
@@ -1150,11 +1229,21 @@ fn cdiv(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     ((a.0 * b.0 + a.1 * b.1) / d, (a.1 * b.0 - a.0 * b.1) / d)
 }
 
-/// BJT terminal currents (into device): returns (Ib, Ic).
-/// `sign` = +1 for NPN (vbe, vce forward), -1 for PNP (veb, vec forward).
-/// Exponential Ebers-Moll core with smooth saturation factor
-/// Ic *= (1 - exp(-Vce/Vt)) for Vce > 0 so Ic -> 0 at Vce = 0.
-fn bjt_currents(vbe_fwd: f64, vce_fwd: f64, beta: f64, is_a: f64, sign: f64) -> (f64, f64) {
+/// BJT forward-active magnitudes, `(Ib, Ic)`, as positive numbers.
+///
+/// `vbe_fwd` / `vce_fwd` are the **junction-forward** pair for whichever
+/// polarity is being modelled: `vbe`, `vce` for an NPN and `veb`, `vec` for a
+/// PNP. The function takes no polarity argument on purpose - the polarity lives
+/// in the caller's stamp, where it decides which terminal carries which
+/// current. It used to take a `sign` that was immediately discarded
+/// (`let _ = sign;`), and the PNP call site then stamped the NPN pattern: a dead
+/// parameter hiding a live bug.
+///
+/// Exponential Ebers-Moll core with a smooth saturation factor
+/// `Ic *= (1 - exp(-Vce/Vt))` for `Vce > 0`, so `Ic -> 0` at `Vce = 0`.
+/// Reverse active and the base-collector diode are not modelled; this is a
+/// level-1 core.
+fn bjt_currents(vbe_fwd: f64, vce_fwd: f64, beta: f64, is_a: f64) -> (f64, f64) {
     let ib = is_a * ((vbe_fwd / VT).exp().min(1e30) - 1.0);
     let mut ic = beta * ib;
     if vce_fwd > 0.0 {
@@ -1162,9 +1251,6 @@ fn bjt_currents(vbe_fwd: f64, vce_fwd: f64, beta: f64, is_a: f64, sign: f64) -> 
     } else {
         ic = 0.0; // reverse active neglected in this level model
     }
-    // Include base-collector diode reverse component for PNP/NPN symmetry:
-    // (kept in the ib term through vbe only; acceptable level-1 model)
-    let _ = sign;
     (ib, ic)
 }
 
@@ -1183,6 +1269,38 @@ fn mosfet_id(vgs: f64, vds: f64, k: f64, vth: f64, lambda: f64) -> f64 {
         k * (2.0 * vov * vds - vds * vds) * (1.0 + lambda * vds)
     } else {
         k * vov * vov * (1.0 + lambda * vds)
+    }
+}
+
+/// The op-amp output law, written as the linear row it becomes at a guess or
+/// an operating point: `v_out = a_eff * (vp - vn) + c_eff`.
+///
+/// The device's output is a hard clamp of `gain * (vp - vn)` to `[vss, vdd]`,
+/// which is piecewise linear. Inside the band the row is
+/// `v_out - gain*(vp - vn) = 0` (finite gain), and outside it the row is
+/// `v_out = rail` with **no** dependence on the inputs, because a saturated
+/// amplifier's output does not follow its inputs any more.
+///
+/// This replaces a row that was neither. The old row carried `gain*(vp - vn)`
+/// and `clamp(...)` on the right-hand side but **no `v_out` coefficient**, so
+/// the equation it actually enforced was `vp = vn`: a nullor with an
+/// infinite-gain virtual short. The clamp was divided by `gain` on the way
+/// through, so it never engaged, and an op-amp asking for 20 V from a +-15 V
+/// supply returned 20 V with its feedback node still tracking the input --
+/// exactly the two things a saturated amplifier cannot do. Measured by
+/// `an_opamp_that_cannot_reach_its_target_sits_on_its_rail`.
+///
+/// `vss` / `vdd` are the **saturation limits** (where the output stops), not
+/// the supply pin voltages; a real rail-to-rail part stops a little inside its
+/// rails, and a caller who cares states that limit here.
+fn opamp_output_law(vp: f64, vn: f64, gain: f64, vss: f64, vdd: f64) -> (f64, f64) {
+    let lin = gain * (vp - vn);
+    if lin >= vdd {
+        (0.0, vdd)
+    } else if lin <= vss {
+        (0.0, vss)
+    } else {
+        (gain, 0.0)
     }
 }
 
@@ -1889,6 +2007,128 @@ mod tests {
         assert!((vo - 10.0).abs() < 0.05, "opamp out {vo}");
     }
 
+    /// A PMOS must source current from its source, not its drain.
+    ///
+    /// The PNP beside it was stamped with the NPN pattern and no test built one,
+    /// so the PMOS gets the same treatment: source on a 5 V rail, gate at 4.0 V
+    /// (`Vsg = 1.0 V` against a 0.7 V threshold), drain through 1 k to ground.
+    /// A PMOS that conducts must pull its drain up towards the rail; one stamped
+    /// with its terminals reversed pulls it negative.
+    #[test]
+    fn a_pmos_sources_current_from_its_source_not_its_drain() {
+        let mut c = Circuit::new(4);
+        // node 0 = ground, 1 = rail, 2 = gate, 3 = drain.
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 5.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::VoltageSource { a: 2, b: GND, dc_v: 4.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::Resistor { a: 3, b: GND, ohms: 1000.0 });
+        c.add(Element::MosfetP { d: 3, g: 2, s: 1, k: 2.0e-3, vth_v: 0.7, lambda: 0.0 });
+        let x = c.dc_operating_point().expect("a PMOS bias point exists");
+        let vd = c.node_voltage(&x, 3);
+        // Vsg = 1.0, Vov = 0.3. Saturation while Vsd > Vov, i.e. vd < 4.7:
+        // Id = k*Vov^2 = 1.8e-4 A, so vd = 0.18 V.
+        let id = 2.0e-3 * 0.3 * 0.3;
+        let expected = id * 1000.0;
+        assert!(
+            vd > 0.0,
+            "a PMOS with its source on +5 V must pull its drain up, got {vd} V"
+        );
+        assert!(
+            (vd - expected).abs() < 0.05,
+            "drain at {vd} V, saturation answer is {expected} V"
+        );
+    }
+
+    #[test]
+    fn an_opamp_that_cannot_reach_its_target_sits_on_its_rail() {
+        // Non-inverting, gain 10, 2 V in: the ideal answer is 20 V, but the
+        // supplies are +-15. A real op-amp saturates at the rail and its inputs
+        // are then no longer equal (the feedback node sits at 1.5 V).
+        let mut c = Circuit::new(4);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 2.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::OpAmp { out: 3, p: 1, n: 2, gain: 100_000.0, vss: -15.0, vdd: 15.0 });
+        c.add(Element::Resistor { a: 2, b: GND, ohms: 1000.0 });
+        c.add(Element::Resistor { a: 3, b: 2, ohms: 9000.0 });
+        let x = c.dc_operating_point().expect("a bias point exists");
+        let vo = c.node_voltage(&x, 3);
+        let vn = c.node_voltage(&x, 2);
+        assert!(
+            (vo - 15.0).abs() < 0.2,
+            "the output must sit on the +15 V rail, it is at {vo} V"
+        );
+        assert!(
+            (vn - 1.5).abs() < 0.05,
+            "a saturated op-amp is not a virtual short: the fed-back node must be at \
+             1.5 V, it is at {vn} V (the clamp is not in the circuit)"
+        );
+
+        // The other rail.
+        let mut d = Circuit::new(4);
+        d.add(Element::VoltageSource { a: 1, b: GND, dc_v: -2.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        d.add(Element::OpAmp { out: 3, p: 1, n: 2, gain: 100_000.0, vss: -15.0, vdd: 15.0 });
+        d.add(Element::Resistor { a: 2, b: GND, ohms: 1000.0 });
+        d.add(Element::Resistor { a: 3, b: 2, ohms: 9000.0 });
+        let y = d.dc_operating_point().expect("a bias point exists");
+        let vo = d.node_voltage(&y, 3);
+        assert!(
+            (vo + 15.0).abs() < 0.2,
+            "the output must sit on the -15 V rail, it is at {vo} V"
+        );
+    }
+
+    #[test]
+    fn an_opamp_ac_sweep_uses_the_gain_it_actually_has() {
+        // Non-inverting, gain 10, 100 Hz: the closed-loop magnitude is 10. The
+        // row used to be an infinite-gain virtual short, so the sweep and the
+        // DC solve could disagree about what the amplifier was.
+        let mut c = Circuit::new(4);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 0.0, wave: SourceWave::Dc, ac_v: 1.0 });
+        c.add(Element::OpAmp { out: 3, p: 1, n: 2, gain: 100_000.0, vss: -15.0, vdd: 15.0 });
+        c.add(Element::Resistor { a: 2, b: GND, ohms: 1000.0 });
+        c.add(Element::Resistor { a: 3, b: 2, ohms: 9000.0 });
+        let sweep = c.ac_sweep(&[100.0]).expect("an AC sweep exists");
+        let (re, im) = sweep[0][2]; // node 3, ground excluded
+        let mag = re.hypot(im);
+        assert!(
+            (mag - 10.0).abs() < 0.05,
+            "closed-loop AC gain {mag}, expected 10"
+        );
+
+        // The same stage driven onto its rail: a saturated amplifier has no
+        // small-signal gain left, whatever the open-loop number says.
+        let mut s = Circuit::new(4);
+        s.add(Element::VoltageSource { a: 1, b: GND, dc_v: 2.0, wave: SourceWave::Dc, ac_v: 1.0 });
+        s.add(Element::OpAmp { out: 3, p: 1, n: 2, gain: 100_000.0, vss: -15.0, vdd: 15.0 });
+        s.add(Element::Resistor { a: 2, b: GND, ohms: 1000.0 });
+        s.add(Element::Resistor { a: 3, b: 2, ohms: 9000.0 });
+        let sat = s.ac_sweep(&[100.0]).expect("an AC sweep exists");
+        let (re, im) = sat[0][2];
+        let mag = re.hypot(im);
+        assert!(
+            mag < 0.01,
+            "a saturated op-amp must have no small-signal gain, got {mag}"
+        );
+    }
+
+    #[test]
+    fn an_opamp_closed_loop_gain_follows_its_open_loop_gain() {
+        // Gain 100, feedback factor beta = R1/(R1 + Rf) = 0.1. The closed-loop
+        // gain is A/(1 + A*beta) = 100/11 = 9.0909..., not 10: `gain` is a real
+        // finite gain, not a number carried in the struct and ignored. The old
+        // row enforced vp = vn unconditionally and returned 10 for every gain.
+        let mut c = Circuit::new(4);
+        c.add(Element::VoltageSource { a: 1, b: GND, dc_v: 1.0, wave: SourceWave::Dc, ac_v: 0.0 });
+        c.add(Element::OpAmp { out: 3, p: 1, n: 2, gain: 100.0, vss: -15.0, vdd: 15.0 });
+        c.add(Element::Resistor { a: 2, b: GND, ohms: 1000.0 });
+        c.add(Element::Resistor { a: 3, b: 2, ohms: 9000.0 });
+        let x = c.dc_operating_point().expect("a bias point exists");
+        let vo = c.node_voltage(&x, 3);
+        let expected = 100.0 / 11.0;
+        assert!(
+            (vo - expected).abs() < 0.02,
+            "output {vo} V, finite-gain answer is {expected} V"
+        );
+    }
+
     #[test]
     fn mosfet_switch_passes_current() {
         // NMOS: gate 5 V, drain via 100 ohm to 5 V, source gnd. Vgs=5, Vth=2.
@@ -1903,6 +2143,75 @@ mod tests {
         // 5vd^2 - 31vd + 5 = 0 -> vd = (31 - sqrt(861))/10.
         let vd_exp = (31.0 - (861.0_f64).sqrt()) / 10.0;
         assert!((vd - vd_exp).abs() < 0.01, "mosfet vd {vd} expect {vd_exp}");
+    }
+
+    /// A PNP transistor must conduct in the PNP direction.
+    ///
+    /// It did not. `device_currents` returned `(c, +ic), (b, +ib), (e, -(ib+ic))`
+    /// for both polarities, which is the NPN stamp: current entering the
+    /// collector and leaving the emitter. A PNP's current enters the **emitter**
+    /// and leaves the collector and the base, so the model had the right
+    /// magnitudes on the wrong terminals. `bjt_currents`'s `sign` argument was
+    /// discarded (`let _ = sign;`) and no test ever built a PNP, so the whole
+    /// device type was dead code that looked alive.
+    ///
+    /// The circuit: emitter on a 5 V rail, base held at 4.4 V (a stiff source,
+    /// so Veb = 0.6 V), collector through 1 k to ground. Forward active, the
+    /// collector sits at `beta * Is * exp(Veb/Vt) * 1k`. With `beta = 20` and
+    /// `Is = 1e-14` that is about 2.4 V, well inside forward active
+    /// (`Vce = 2.6 V`), so the answer is not a saturation limit.
+    #[test]
+    fn a_pnp_conducts_from_its_emitter_not_into_its_collector() {
+        let mut c = Circuit::new(4);
+        // node 0 is ground by convention: 1 = VCC, 2 = base, 3 = collector.
+        c.add(Element::VoltageSource {
+            a: 1,
+            b: 0,
+            dc_v: 5.0,
+            wave: SourceWave::Dc,
+            ac_v: 0.0,
+        });
+        c.add(Element::VoltageSource {
+            a: 2,
+            b: 0,
+            dc_v: 4.4,
+            wave: SourceWave::Dc,
+            ac_v: 0.0,
+        });
+        c.add(Element::Resistor { a: 3, b: 0, ohms: 1000.0 });
+        c.add(Element::BjtPnp {
+            c: 3,
+            b: 2,
+            e: 1,
+            beta: 20.0,
+            is_a: 1.0e-14,
+        });
+        let x = c.dc_operating_point().expect("a PNP bias point exists");
+        let vc = c.node_voltage(&x, 3);
+        let ve = c.node_voltage(&x, 1);
+        let vb = c.node_voltage(&x, 2);
+        assert!(
+            (ve - 5.0).abs() < 1.0e-6 && (vb - 4.4).abs() < 1.0e-6,
+            "the rails must be 5.0 / 4.4 V, got {ve} / {vb}"
+        );
+        let vev = ve - vb;
+        let ic = 20.0 * 1.0e-14 * ((vev / VT).exp() - 1.0) * (1.0 - (-(ve - vc) / VT).exp());
+        let expected = (ic * 1000.0).clamp(0.0, 4.0);
+        assert!(
+            vc > 0.1,
+            "a PNP with its emitter up must pull its collector up, got {vc} V"
+        );
+        // The premise of a relative comparison is asserted, not floored: the
+        // forward-active answer is volts here, so dividing by it is meaningful.
+        assert!(
+            expected > 1.0,
+            "the forward-active collector answer must be volts, got {expected} V"
+        );
+        assert!(
+            (vc - expected).abs() / expected < 0.08,
+            "collector at {vc} V, forward-active answer is {expected} V"
+        );
+        assert!(vc < vb - 0.2, "the device must be forward active, not saturated");
     }
 
     #[test]
