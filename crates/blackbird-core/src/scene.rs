@@ -177,6 +177,21 @@ pub enum RansGeometry {
     Airfoil,
 }
 
+/// Wall treatment on the RANS body walls.
+///
+/// `off` is the sublayer diffusion on every wall face, `log` is the classic log
+/// law applied only where the first cell centre is in the log layer
+/// (`y+ > 30`), and `scalable` holds the log law at its `y+` limit so the
+/// buffer layer (`5 <= y+ < 30`) is covered instead of skipped. Absent means
+/// `log`, which is what the airfoil path has always used.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RansWallFunction {
+    Off,
+    Log,
+    Scalable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RansParams {
     #[serde(default)]
@@ -198,6 +213,39 @@ pub struct RansParams {
     /// Hard sweep cap used only when `momentum_residual_tol` > 0. `0` = no cap.
     #[serde(default)]
     pub max_iterations: usize,
+    /// Wall treatment on the body walls. Absent means the classic log law; the
+    /// solver reports which law it ran (`wall_law`) and where the first cells
+    /// sit, so the choice is measured, not promised. Null (absent) is not
+    /// written, so every existing scene keeps its hash and its numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_function: Option<RansWallFunction>,
+    /// Imported Gmsh `.msh` v2 mesh to solve instead of a mesh built in code.
+    ///
+    /// The path is used as stated (relative to the working directory, or
+    /// absolute). Boundary faces are mapped to inlet/outlet/wall/... by their
+    /// **physical-group names** in the file, and an unmapped or ungrouped face
+    /// is an error, never a silent wall. When this is set the geometry is the
+    /// file's, so `ref_chord_m` and `ref_area_m2` are required: a mass-scale
+    /// reference derived from a bounding box would be a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_path: Option<String>,
+    /// Reference chord [m] for the imported mesh's coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_chord_m: Option<f64>,
+    /// Reference area [m^2] for the imported mesh's coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_area_m2: Option<f64>,
+    /// Point the pitching moment is taken about, in the mesh's frame [m].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_ref_m: Option<[f64; 3]>,
+    /// Static pressure [Pa] held on `pressure_inlet` faces of the imported
+    /// mesh. `None` leaves such faces at the outlet's level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inlet_pressure_pa: Option<f64>,
+    /// Volume flow [m^3/s] imposed on `mass_flow_outlet` faces of the imported
+    /// mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mass_flow: Option<f64>,
     pub nx: usize,
     pub ny: usize,
     pub nz: usize,
@@ -214,6 +262,13 @@ impl Default for RansParams {
             iterations: 60,
             momentum_residual_tol: 0.0,
             max_iterations: 0,
+            wall_function: None,
+            mesh_path: None,
+            ref_chord_m: None,
+            ref_area_m2: None,
+            moment_ref_m: None,
+            inlet_pressure_pa: None,
+            target_mass_flow: None,
             nx: 24,
             ny: 12,
             nz: 6,
