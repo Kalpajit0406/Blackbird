@@ -1,7 +1,27 @@
 //! Phase 4: Composite laminates — Classical Laminate Theory (CLT), ABD matrices,
-//! ply stresses, and in-plane failure criteria (Max Stress, Max Strain,
-//! Tsai-Wu, Hashin 2D). Puck IFF and interlaminar/delamination criteria are
-//! not implemented; `delamination_risk` is a matrix-mode proxy only.
+//! ply stresses, and *in-plane* failure criteria (Max Stress, Max Strain,
+//! Tsai-Wu, Hashin 2D).
+//!
+//! What is not modelled is reported, never implied. There is no interlaminar
+//! (delamination) analysis and no Puck inter-fibre criterion:
+//!
+//! - Delamination is an interlaminar event. It needs the transverse shear and
+//!   peel stresses through the thickness (`Qx`, `Qz`, and a free-edge model),
+//!   and CLT does not produce them — the signature takes only the in-plane
+//!   stress resultants `N` and the bending moments `M`. The result therefore
+//!   emits **no** delamination verdict at all; an earlier `delamination_risk`
+//!   boolean was the matrix-mode Hashin index wearing a delamination name, and
+//!   `hashin_matrix_fi` already reports that number.
+//! - Puck IFF is not implemented. Its plane-stress Mode B/C split needs
+//!   inclination parameters (`p_perp_parallel_pos/neg`, `p_perp_perp`) that the
+//!   material file does not carry, and the published recommended set does not
+//!   produce a Mode B surface that meets the Mode C surface for this material
+//!   (`2*p_perp_parallel_neg*Yc/S12 = 2.37 > 1`, so the two never intersect).
+//!   Shipping a guess would move the first-ply load factor silently.
+//!
+//! `LaminateResult::assumptions` carries those statements on the wire, and
+//! `implemented_criteria` names only criteria that have a matching per-ply
+//! field (gate `reported_criteria_have_a_field_and_no_verdict_is_faked`).
 
 use std::path::Path;
 
@@ -39,7 +59,6 @@ pub struct PlyResult {
     pub tsai_wu_fi: f64,
     pub hashin_fiber_fi: f64,
     pub hashin_matrix_fi: f64,
-    pub delamination_risk: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -49,7 +68,11 @@ pub struct LaminateResult {
     pub curvature: [f64; 3],
     pub plies: Vec<PlyResult>,
     pub first_ply_failure_load_factor: f64,
+    /// Criteria that actually produced a per-ply index in this result.
     pub implemented_criteria: Vec<String>,
+    /// What this analysis does **not** model, and what it would need. Stated on
+    /// the wire so a consumer cannot read a number as a verdict it is not.
+    pub assumptions: Vec<String>,
     pub results_hash: String,
 }
 
@@ -146,11 +169,17 @@ fn ply_failure_indices(
     } else {
         (-s1 / st.xc_pa).powi(2)
     };
+    // The compressive matrix branch is a function of the transverse *shear*
+    // strength `S23`, not of `S12`. The material file carries no `S23`, so
+    // `S12` stands in for it — a modelling assumption that moves this index and
+    // is therefore named here and reported in `LaminateResult::assumptions`,
+    // rather than hidden inside the arithmetic.
+    let s23 = st.s12_pa;
     let hashin_matrix = if s2 >= 0.0 {
         (s2 / st.yt_pa).powi(2) + (t12 / st.s12_pa).powi(2)
     } else {
-        (s2 / (2.0 * st.s12_pa)).powi(2)
-            + ((st.yc_pa / (2.0 * st.s12_pa)).powi(2) - 1.0) * (s2 / st.yc_pa)
+        (s2 / (2.0 * s23)).powi(2)
+            + ((st.yc_pa / (2.0 * s23)).powi(2) - 1.0) * (s2 / st.yc_pa)
             + (t12 / st.s12_pa).powi(2)
     };
 
@@ -287,9 +316,6 @@ pub fn analyze_clt_laminate(
             tsai_wu_fi: tw,
             hashin_fiber_fi: hf,
             hashin_matrix_fi: hm,
-            // Proxy only: matrix-mode Hashin failure. No interlaminar stress
-            // is computed here, so this is not a true delamination criterion.
-            delamination_risk: hm >= 1.0,
         });
     }
 
@@ -310,6 +336,18 @@ pub fn analyze_clt_laminate(
             "max_strain".into(),
             "tsai_wu".into(),
             "hashin_2d".into(),
+        ],
+        assumptions: vec![
+            "hashin_matrix_compression: S23 is not in the material file, so S12 is \
+used ('S23 = S12') and this moves the compressive matrix index"
+                .into(),
+            "interlaminar_delamination: not modelled - CLT yields no transverse \
+shear (Qx, Qz) or peel stress through the thickness, so no delamination \
+verdict is reported"
+                .into(),
+            "puck_iff: not modelled - the plane-stress Mode B/C inclination \
+parameters are not in the material file"
+                .into(),
         ],
         results_hash,
     })
@@ -514,5 +552,65 @@ mod tests {
         )
         .expect_err("a non-finite resultant must be refused");
         assert!(err.to_string().contains("finite"), "unexpected: {err}");
+    }
+
+    /// A reported criterion must have a field, and a criterion that was not run
+    /// must not be reported as a verdict.
+    ///
+    /// The old result carried `delamination_risk: bool`, computed from the
+    /// matrix-mode Hashin index. Nothing in CLT computes an interlaminar stress,
+    /// so that boolean was a delamination verdict the solver never reached - a
+    /// consumer reading `delamination_risk: true` was told a delamination
+    /// analysis had run and failed. It is gone; `hashin_matrix_fi` already
+    /// reports the number, and the missing criterion is named in `assumptions`.
+    #[test]
+    fn reported_criteria_have_a_field_and_no_verdict_is_faked() {
+        let t = 1.25e-4;
+        let plies = [
+            PlySpec { angle_deg: 0.0, thickness_m: t },
+            PlySpec { angle_deg: 45.0, thickness_m: t },
+        ];
+        // A shear-heavy resultant so every criterion is exercised, not just the
+        // transverse-tension one.
+        let res = analyze_clt_laminate(
+            "criteria_gate",
+            "CFRP Unidirectional",
+            &plies,
+            [2.0e5, 1.0e5, 1.5e5],
+            [0.0; 3],
+            Some(&materials_dir()),
+        )
+        .expect("a valid laminate solves");
+
+        for criterion in &res.implemented_criteria {
+            let has_field = match criterion.as_str() {
+                "max_stress" => res.plies.iter().all(|p| p.max_stress_fi.is_finite()),
+                "max_strain" => res.plies.iter().all(|p| p.max_strain_fi.is_finite()),
+                "tsai_wu" => res.plies.iter().all(|p| p.tsai_wu_fi.is_finite()),
+                "hashin_2d" => res
+                    .plies
+                    .iter()
+                    .all(|p| p.hashin_fiber_fi.is_finite() && p.hashin_matrix_fi.is_finite()),
+                other => panic!("`{other}` is reported as implemented but has no field"),
+            };
+            assert!(has_field, "`{criterion}` is reported but carries no number");
+        }
+
+        // Nothing in the wire format may claim a criterion that was not run.
+        let wire = serde_json::to_string(&res).expect("result serialises");
+        for absent in ["delamination_risk", "puck_iff_fi"] {
+            assert!(
+                !wire.contains(absent),
+                "the result still carries `{absent}`, which nothing computes"
+            );
+        }
+        // ...and the gaps are stated, machine-readably, rather than implied.
+        for needed in ["delamination", "puck_iff", "S23"] {
+            assert!(
+                res.assumptions.iter().any(|a| a.contains(needed)),
+                "`{needed}` is not reported in assumptions: {:?}",
+                res.assumptions
+            );
+        }
     }
 }
