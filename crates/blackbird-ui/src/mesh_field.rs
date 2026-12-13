@@ -703,6 +703,16 @@ pub struct WingDisplay {
     /// hills, which is a picture of a case nobody ran. The terrain's mean plane
     /// is y = 0 (Terrain::analytic is zero-mean), so this is measured from it.
     pub height_m: f32,
+    /// Draw the zero-thickness lifting sheet at all.
+    ///
+    /// True for every scene this module built before the flag existed, because
+    /// a section run's Cp lives on the sheet. An assembly wing that is drawn as
+    /// a validated 3D CAD body (`blackbird_cad::build_wing`) has no zero-
+    /// thickness surface to show: the sheet would sit *inside* the solid, and a
+    /// second surface that is never visible is a second description of the same
+    /// wing. Turning it off leaves the body, the plans and the terrain exactly
+    /// as they were.
+    pub suppress_sheet: bool,
 }
 
 impl WingDisplay {
@@ -720,6 +730,7 @@ impl WingDisplay {
             dihedral_deg: 0.0,
             colormap,
             height_m: 0.0,
+            suppress_sheet: false,
         }
     }
 
@@ -744,6 +755,7 @@ impl WingDisplay {
             dihedral_deg: 0.0,
             colormap,
             height_m: 0.0,
+            suppress_sheet: false,
         }
     }
 
@@ -764,6 +776,16 @@ impl WingDisplay {
     /// at 0, which is the only place left to stand.
     pub fn at_height(mut self, height_m: f32) -> Self {
         self.height_m = height_m;
+        self
+    }
+
+    /// Draw only the assembly's CAD bodies: no zero-thickness section.
+    ///
+    /// Used when the wing is drawn as a validated 3D body, so the view shows
+    /// one surface for one wing. Picking then has no wing surface to report a
+    /// Cp for, which is correct: a VLM assembly run saves no section field.
+    pub fn without_sheet(mut self) -> Self {
+        self.suppress_sheet = true;
         self
     }
 
@@ -1216,6 +1238,7 @@ fn build_wing_snapshot(
         mut dihedral_deg,
         colormap,
         height_m,
+        suppress_sheet,
     } = wing;
     // A chord that cannot scale a section is not a planform. Say so through the
     // returned note rather than drawing a wing from a NaN.
@@ -1393,7 +1416,14 @@ fn build_wing_snapshot(
             z,
         ]
     };
-    for j in 0..=n_span {
+    let emit_sheet = !suppress_sheet;
+    let span_rings: std::ops::RangeInclusive<usize> = if emit_sheet {
+        0..=n_span
+    } else {
+        // An empty range: `1..=0` yields nothing.
+        1..=0
+    };
+    for j in span_rings {
         let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
         let c_j = chord_at(z);
         let dc_dz = dc_dz_at(z);
@@ -1458,7 +1488,8 @@ fn build_wing_snapshot(
     let mut mesh_indices = Vec::new();
     let mut pick_tris = Vec::new();
     let mut surface_full = false;
-    for j in 0..n_span {
+    let span_cells = if emit_sheet { n_span } else { 0 };
+    for j in 0..span_cells {
         if surface_full {
             break;
         }
@@ -1484,7 +1515,7 @@ fn build_wing_snapshot(
     // flat face -- sharing the strip's contour normals would smooth-shade it into
     // the surface and hide the edge.
     let mut capped_tips = 0usize;
-    if pick_tris.len() + 4 * n_sec <= MAX_DISPLAY_TRIS {
+    if emit_sheet && pick_tris.len() + 4 * n_sec <= MAX_DISPLAY_TRIS {
         // Signed area of the section in x-y decides which way the loop runs, so
         // the fan winding can be chosen to face outward instead of guessing.
         let mut area2 = 0.0_f32;
@@ -1780,7 +1811,7 @@ aid, not a laid-out airframe.",
     // is still an open shell and the view must say so rather than show a hole that
     // reads as geometry.
     let expected_tris = n_span * n_ring * 2 + 2 * n_ring;
-    let surface_truncated = (capped_tips < 2 || pick_tris.len() < expected_tris)
+    let surface_truncated = (emit_sheet && (capped_tips < 2 || pick_tris.len() < expected_tris))
         .then_some((pick_tris.len(), expected_tris.max(pick_tris.len())));
 
     // A cast shadow needs a surface to land on. The quad is appended after the
