@@ -871,10 +871,15 @@ impl WorkbenchState {
             DUCT_LENGTH_MAX_M,
         );
         let duct_str = match solve_helmholtz_duct_modes_hz(duct_length, SPEED_OF_SOUND_M_S, DUCT_ELEMENTS) {
+            // The report claims "modes 1..2", so it must have two. Printing a
+            // NaN for a mode the solver did not return reads as a measurement.
+            Ok(modes) if modes.len() >= 2 => {
+                format!("duct modes 1..2 = {:.1}, {:.1} Hz", modes[0], modes[1])
+            }
             Ok(modes) => format!(
-                "duct modes 1..2 = {:.1}, {:.1} Hz",
-                modes.first().copied().unwrap_or(f64::NAN),
-                modes.get(1).copied().unwrap_or(f64::NAN),
+                "duct modes: the solver returned {} mode(s) for {DUCT_ELEMENTS} elements; \
+                 two were asked for, so no pair is reported",
+                modes.len()
             ),
             Err(e) => format!("duct modes rejected: {e}"),
         };
@@ -1169,9 +1174,15 @@ impl WorkbenchState {
         }
         let mut table = String::new();
         for (code, cl, cd) in front.iter().take(4) {
-            let ld = if *cd > 0.0 { cl / cd } else { f64::NAN };
+            // A non-positive drag has no L/D to print; "NaN" on the panel reads
+            // as a number someone could still trust.
+            let ld = if *cd > 0.0 {
+                format!("{:.1}", cl / cd)
+            } else {
+                format!("n/a (Cd={cd:.3e})")
+            };
             table.push_str(&format!(
-                "\n   NACA {code}: Cl={cl:.4}, Cd={cd:.5}, L/D={ld:.1}"
+                "\n   NACA {code}: Cl={cl:.4}, Cd={cd:.5}, L/D={ld}"
             ));
         }
         let refused_text = if refused.is_empty() {
@@ -1213,7 +1224,14 @@ impl WorkbenchState {
     /// physics model, and every report it writes says so.
     pub fn run_doe_zdt(&mut self) {
         let bounds = [(0.0, 1.0), (0.0, 1.0)];
-        let t = [self.doe_target_x.clamp(0.0, 1.0), self.doe_target_y.clamp(0.0, 1.0)];
+        // The target is a typed input, so an out-of-range one is reported by
+        // name like every other field here, not silently bent to the bound.
+        let mut notes: Vec<String> = Vec::new();
+        let (tx, n) = bounded("ZDT target x", self.doe_target_x, 0.0, 1.0);
+        notes.extend(n);
+        let (ty, n) = bounded("ZDT target y", self.doe_target_y, 0.0, 1.0);
+        notes.extend(n);
+        let t = [tx, ty];
         // Each step reports its own rejection by name; a bad number never
         // becomes a plausible-looking Pareto front.
         let samples = match latin_hypercube_sample(&bounds, self.doe_samples, 42) {
@@ -1265,10 +1283,15 @@ impl WorkbenchState {
             }
         }
         self.opt_report = format!(
-            "objective: analytic distance-to-target (f = |x-t|^2) + ZDT-style two-objective \
+            "{}objective: analytic distance-to-target (f = |x-t|^2) + ZDT-style two-objective \
              Pareto test; no physics model is evaluated here\n\
              LHS samples={}, target=({:.3}, {:.3}), RBF pred at target={:.4e} (|err| {:.2e})\n\
              NSGA-II population={}, rank-0 Pareto size={}, front trades off={trades_off}",
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("Input adjusted: {}\n", notes.join("; "))
+            },
             samples.len(),
             t[0],
             t[1],
@@ -1297,20 +1320,33 @@ impl WorkbenchState {
         let (ranks, n) = bounded_count("cluster ranks", self.cluster_ranks, 1, 64);
         notes.extend(n);
         let slabs = partition_lbm_slabs(nx, ny, nz, ranks);
-        // Gap is a fraction of one rank's span, so the drawing stays readable.
+        // The gutter is a fraction of one rank's span, so the drawing stays
+        // readable. Each box is *inset* by half of it: the old form widened a
+        // thin box past its own span with a `+ 1e-6` floor, so the diagram
+        // could show a rank wider than the cells it owns. A rank narrower than
+        // the gutter cannot be inset that far, so it is drawn at its true span
+        // and counted in the report.
         let gap = if slabs.len() > 1 {
             0.25 / slabs.len() as f64
         } else {
             0.0
         };
+        let half_gap = 0.5 * gap;
         let mut pos = Vec::new();
         let mut tris = Vec::new();
         let mut scalars = Vec::new();
+        let mut too_thin_to_inset = 0usize;
         for slab in &slabs {
             let x0 = slab.x_start as f64 / nx as f64;
             let x1 = slab.x_end as f64 / nx as f64;
+            let (xa, xb) = if x1 - x0 > 2.0 * half_gap {
+                (x0 + half_gap, x1 - half_gap)
+            } else {
+                too_thin_to_inset += 1;
+                (x0, x1)
+            };
             let start = pos.len();
-            push_box_mesh(&mut pos, &mut tris, [x0, 0.0, 0.0], [x1.max(x0 + gap + 1e-6), 0.5, 0.5]);
+            push_box_mesh(&mut pos, &mut tris, [xa, 0.0, 0.0], [xb, 0.5, 0.5]);
             for _ in start..pos.len() {
                 scalars.push(slab.rank as f64);
             }
@@ -1334,7 +1370,8 @@ impl WorkbenchState {
             "{note_str}Hardware GPUs detected: {} ({})\n\
              LBM slab decomposition: {nx}x{ny}x{nz} = {cells} cells over {} ranks\n\
              per-rank X span: {:?}\n\
-             diagram: partition boxes only (rank colours), no solve",
+             diagram: partition boxes only (rank colours), no solve; gutter {gap:.3} of the \
+             domain, {too_thin_to_inset} rank(s) narrower than the gutter drawn at true span",
             inv.hardware_gpu_count,
             inv.adapter_names.join("; "),
             slabs.len(),
