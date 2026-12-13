@@ -494,6 +494,7 @@ impl McpServer {
                         inlet_pressure_pa: None,
                         target_mass_flow: None,
                         use_wall_function: false,
+                        scalable_wall_function: false,
                         use_second_order_convection: false,
                         momentum_residual_tol: 0.0,
                         max_iterations: 0,
