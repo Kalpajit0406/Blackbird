@@ -1214,7 +1214,43 @@ pub struct WingParams {
     /// Chordwise points in each surface half (upper and lower).
     /// Must be at least 4.
     pub chord_points: usize,
+    /// Leading-edge sweep in degrees. Positive sweeps the tip aft (`+x`).
+    ///
+    /// The leading edge is placed at `x = |y| * tan(sweep)`, the **same**
+    /// convention as `blackbird_solvers::vlm::stations_from_planform`, so the
+    /// body the CAD builder lofts and the lattice the VLM solves describe one
+    /// wing instead of two. A shear of the whole span (both tips go aft), not
+    /// the signed `y * tan(sweep)` form that drew one tip forward.
+    ///
+    /// Not written when zero, so an unswept wing hashes and lofts exactly as
+    /// it did before this field existed.
+    #[serde(default, skip_serializing_if = "is_zero_planform_angle")]
+    pub sweep_deg: f64,
+    /// Dihedral in degrees. Positive raises each tip above the centreline.
+    ///
+    /// Placed at `z = |y| * tan(dihedral)`, matching the VLM station list. Not
+    /// written when zero (see [`Self::sweep_deg`]).
+    #[serde(default, skip_serializing_if = "is_zero_planform_angle")]
+    pub dihedral_deg: f64,
 }
+
+/// Serde skip for a planform angle that is exactly zero: an unswept, flat wing
+/// must keep the hash it had before these fields existed.
+fn is_zero_planform_angle(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// The band over which `build_wing` will loft a swept or dihedral wing.
+///
+/// Past this, the planform is not the shear the VLM models: the solver has its
+/// own, narrower band (`VLM_SWEEP_BAND_DEG` = (-45, 45), `VLM_DIHEDRAL_BAND_DEG`
+/// = (-20, 20)) because lift past those is no longer the Kutta-Joukowski force
+/// on the vortex line. `blackbird-cad` is standalone and does not link the
+/// solver, so it refuses only a planform it cannot loft; preflight names the
+/// solve band on top of that.
+pub const WING_DIHEDRAL_LOFT_BAND_DEG: (f64, f64) = (-89.0, 89.0);
+/// See [`WING_DIHEDRAL_LOFT_BAND_DEG`].
+pub const WING_SWEEP_LOFT_BAND_DEG: (f64, f64) = (-89.0, 89.0);
 
 /// Numbers for a fuselage tube. Length runs along X from the nose
 /// (x = 0) to the tail (x = length). Each ring is a circle in the
@@ -1259,6 +1295,8 @@ impl Default for WingParams {
             thickness_ratio: 0.12,
             span_stations: 9,
             chord_points: 24,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
         }
     }
 }
@@ -1322,6 +1360,35 @@ impl WingParams {
             return Err(CadError::InvalidBody(format!(
                 "chord_points must be at least 4 (got {})",
                 self.chord_points
+            )));
+        }
+        // A planform angle is a loft input: a non-finite one would shear every
+        // station by NaN, and one at +-90 deg makes `tan` infinite so the tip
+        // is at an unbounded `x`. Both are refused by name, never clamped.
+        if !self.sweep_deg.is_finite() {
+            return Err(CadError::InvalidBody(format!(
+                "sweep_deg must be finite (got {})",
+                self.sweep_deg
+            )));
+        }
+        if !self.dihedral_deg.is_finite() {
+            return Err(CadError::InvalidBody(format!(
+                "dihedral_deg must be finite (got {})",
+                self.dihedral_deg
+            )));
+        }
+        let (s_lo, s_hi) = WING_SWEEP_LOFT_BAND_DEG;
+        if !(s_lo..=s_hi).contains(&self.sweep_deg) {
+            return Err(CadError::InvalidBody(format!(
+                "sweep_deg {} is outside the loft band ({s_lo}, {s_hi}) deg; past it the                  leading edge is no longer a shear of the span",
+                self.sweep_deg
+            )));
+        }
+        let (d_lo, d_hi) = WING_DIHEDRAL_LOFT_BAND_DEG;
+        if !(d_lo..=d_hi).contains(&self.dihedral_deg) {
+            return Err(CadError::InvalidBody(format!(
+                "dihedral_deg {} is outside the loft band ({d_lo}, {d_hi}) deg",
+                self.dihedral_deg
             )));
         }
         Ok(())
@@ -1494,14 +1561,20 @@ pub fn build_wing(params: &WingParams) -> Result<ValidatedMesh, CadError> {
         // Root chord at the centre, tip chord at both ends.
         let taper = (2.0 * s - 1.0).abs();
         let chord = params.root_chord_m + (params.tip_chord_m - params.root_chord_m) * taper;
+        // The planform shear, the same `|y| * tan(angle)` the VLM station list
+        // places its leading edges with. Zero angles give exactly 0.0, so an
+        // unswept wing lofts to the same points it did before these fields
+        // existed.
+        let x_le = y.abs() * params.sweep_deg.to_radians().tan();
+        let z_le = y.abs() * params.dihedral_deg.to_radians().tan();
         let mut ring: Vec<[f64; 3]> = Vec::with_capacity(2 * m - 2);
         // Upper surface, leading edge to trailing edge.
         for k in 0..m {
             let x = 0.5 * (1.0 + (std::f64::consts::PI * k as f64 / (m - 1) as f64).cos());
             ring.push([
-                x * chord,
+                x_le + x * chord,
                 y,
-                naca00_half_thickness(x, params.thickness_ratio) * chord,
+                z_le + naca00_half_thickness(x, params.thickness_ratio) * chord,
             ]);
         }
         // Lower surface, just behind the leading edge back to the
@@ -1510,9 +1583,9 @@ pub fn build_wing(params: &WingParams) -> Result<ValidatedMesh, CadError> {
         for k in (1..m - 1).rev() {
             let x = 0.5 * (1.0 + (std::f64::consts::PI * k as f64 / (m - 1) as f64).cos());
             ring.push([
-                x * chord,
+                x_le + x * chord,
                 y,
-                -naca00_half_thickness(x, params.thickness_ratio) * chord,
+                z_le - naca00_half_thickness(x, params.thickness_ratio) * chord,
             ]);
         }
         rings.push(ring);
@@ -1841,6 +1914,130 @@ mod tests {
         std::env::temp_dir().join(format!("blackbird_test_{name}"))
     }
 
+
+    /// The CAD wing lofts the same planform the VLM solves.
+    ///
+    /// `build_wing` placed every station at `x = 0`, so a swept wing was built
+    /// as an unswept slab and the body the assembly exported did not describe
+    /// the lattice `stations_from_planform` solved. The shear is
+    /// `x = |y| * tan(sweep)` with **both** tips aft; a single-tip assertion
+    /// passes for a chevron, so this checks both ends and that they are level.
+    #[test]
+    fn a_swept_wing_lofts_both_tips_aft_and_a_dihedral_wing_raises_them() {
+        let mut params = WingParams::default();
+        params.sweep_deg = 30.0;
+
+        // The leading-edge x of the ring at span station `y`: the ring's first
+        // point is the shared leading-edge point of the section.
+        let le_at = |mesh: &ValidatedMesh, y_target: f64| -> ([f64; 3], [f64; 3]) {
+            let m = params.chord_points;
+            let ring_len = 2 * m - 2;
+            let mut best = ([f64::NAN; 3], [f64::NAN; 3]);
+            let mut best_dy = f64::INFINITY;
+            for ring in 0..params.span_stations {
+                let p = mesh.vertices_m[ring * ring_len];
+                let dy = (p[1] - y_target).abs();
+                if dy < best_dy - 1e-9 {
+                    best_dy = dy;
+                    // The ring runs trailing edge first (the loop starts at
+                    // x = chord) and ends at the shared leading-edge point, so
+                    // index m - 1 is the LE and index 0 the TE of this
+                    // station.
+                    let q = mesh.vertices_m[ring * ring_len + m - 1];
+                    best = (q, p);
+                }
+            }
+            best
+        };
+
+        let half = params.span_m * 0.5;
+        let swept = build_wing(&params).unwrap();
+        assert!(swept.report.valid_for_solver, "errors: {:?}", swept.report.errors);
+        let (root_le, root_te) = le_at(&swept, 0.0);
+        let (left_le, left_te) = le_at(&swept, -half);
+        let (right_le, right_te) = le_at(&swept, half);
+
+        let expected = half * params.sweep_deg.to_radians().tan();
+        assert!(root_le[0].abs() < 1e-9, "root LE x = {}", root_le[0]);
+        assert!(
+            (left_le[0] - expected).abs() < 1e-6,
+            "left tip LE x = {}, expected {expected}",
+            left_le[0]
+        );
+        assert!(
+            (right_le[0] - expected).abs() < 1e-6,
+            "right tip LE x = {}, expected {expected}",
+            right_le[0]
+        );
+        // The chord is carried, not sheared apart: LE and TE move together.
+        assert!((root_te[0] - params.root_chord_m).abs() < 1e-9);
+        assert!(
+            (left_te[0] - (expected + params.tip_chord_m)).abs() < 1e-6,
+            "left TE x = {}",
+            left_te[0]
+        );
+        assert!(
+            (right_te[0] - (expected + params.tip_chord_m)).abs() < 1e-6,
+            "right TE x = {}",
+            right_te[0]
+        );
+        // Level: sweep does not raise a tip.
+        assert!(left_le[2].abs() < 1e-12 && right_le[2].abs() < 1e-12);
+
+        // Dihedral raises both tips by the same amount.
+        let mut d = WingParams::default();
+        d.dihedral_deg = 5.0;
+        let raised = build_wing(&d).unwrap();
+        assert!(raised.report.valid_for_solver, "errors: {:?}", raised.report.errors);
+        let expected_z = half * d.dihedral_deg.to_radians().tan();
+        let z_at = |mesh: &ValidatedMesh, y_target: f64| -> f64 {
+            let ring_len = 2 * d.chord_points - 2;
+            let mut best = f64::NAN;
+            let mut best_dy = f64::INFINITY;
+            for ring in 0..d.span_stations {
+                // The LE point (index chord_points - 1) is the lowest index in
+                // the ring that is on the chord line, so it carries the shear
+                // without the airfoil thickness.
+                let p = mesh.vertices_m[ring * ring_len + d.chord_points - 1];
+                let dy = (p[1] - y_target).abs();
+                if dy < best_dy - 1e-9 {
+                    best_dy = dy;
+                    best = p[2];
+                }
+            }
+            best
+        };
+        assert!(z_at(&raised, 0.0).abs() < 1e-12, "root must stay on the datum");
+        assert!(
+            (z_at(&raised, half) - expected_z).abs() < 1e-6,
+            "right tip z = {}, expected {expected_z}",
+            z_at(&raised, half)
+        );
+        assert!(
+            (z_at(&raised, -half) - expected_z).abs() < 1e-6,
+            "left tip z = {}, expected {expected_z}",
+            z_at(&raised, -half)
+        );
+
+        // An unswept wing is bit-for-bit where it was: the new terms are
+        // exactly 0.0, so nothing about the old geometry moved.
+        let flat = build_wing(&WingParams::default()).unwrap();
+        let ring_len = 2 * WingParams::default().chord_points - 2;
+        for ring in 0..WingParams::default().span_stations {
+            let p = flat.vertices_m[ring * ring_len + WingParams::default().chord_points - 1];
+            assert!(p[0].abs() < 1e-12 && p[2].abs() < 1e-12);
+        }
+
+        // A planform that cannot be lofted is refused by name.
+        let mut bad = WingParams::default();
+        bad.sweep_deg = f64::NAN;
+        let err = build_wing(&bad).expect_err("a NaN sweep is not a wing");
+        assert!(format!("{err}").contains("sweep_deg"), "{err}");
+        let mut bad = WingParams::default();
+        bad.dihedral_deg = 95.0;
+        let err = build_wing(&bad).expect_err("a 95 deg dihedral is not a loft");
+        assert!(format!("{err}").contains("dihedral_deg"), "{err}");
+    }
 
     #[test]
     fn generated_wing_validates_with_no_hand_editing() {
