@@ -124,7 +124,8 @@ pub fn run_q_window() -> WindowAction {
          ({:.2} s wall)\n\
          Q peak: {peak:.3e}, iso at {:.0}% of peak ({iso:.3e})\n\
          cells above iso: {}\n\
-         iso triangles: {}\n\
+         iso triangles: {} (the 2-D slice tiled {nz} cells deep, so the surface is an \
+         extrusion of a planar field, not a 3-D volume)\n\
          {label}",
         wall_ms / 1000.0,
         Q_ISO_FRACTION * 100.0,
@@ -134,7 +135,12 @@ pub fn run_q_window() -> WindowAction {
     let mesh = if pos.is_empty() {
         None
     } else {
-        Some((pos, tris, None, "Q isosurface of the solved cylinder field".to_string()))
+        Some((
+            pos,
+            tris,
+            None,
+            "Q isosurface of the solved 2-D cylinder slice".to_string(),
+        ))
     };
     (report, mesh)
 }
