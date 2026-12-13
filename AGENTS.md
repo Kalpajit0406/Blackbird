@@ -536,8 +536,38 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   to the linear solve and the continuity residual converges. Measured
   16x8 channel at `Re = 1000`, 80 iterations: continuity `1.4e-8`,
   `cd = 0.1896` (all viscous). S2 (body force/moment vs reference data)
-  and S3 (h-refined body drag) are **not met**; there is no pressure
-  inlet, mass-flow outlet, or wall function yet. See
+  and S3 (h-refined body drag) are **not met**.
+  **Boundary-condition values** are config, not guesses:
+  `inlet_pressure_pa` (static pressure on `pressure_inlet` faces),
+  `target_mass_flow` (volume flow on `mass_flow_outlet` faces), and
+  `moment_ref_m`. A `pressure_inlet` or `mass_flow_outlet` face with no
+  driving value is refused by name.
+  **Wall law** — `WallLaw` (`Diffuse` / `Log` / `Scalable`) is the one
+  authority for both the implicit momentum diagonal and
+  `wall_traction`, compiled from `use_wall_function` /
+  `scalable_wall_function` (a contradictory pair is `BadConfigField`).
+  `wall_shear_coefficient` measures `u_tau` and `y+` on **every** wall
+  face whatever law runs (the histogram describes the mesh), and applies
+  the law only above its floor: `WALL_FUNCTION_MIN_Y_PLUS = 30` for
+  `Log`, `WALL_SCALABLE_MIN_Y_PLUS = 5` for `Scalable`.
+  `Scalable` holds the log law's `y+` argument at
+  `WALL_Y_PLUS_LIMIT = 11.06` (Grotjans & Menter 1998), so the buffer
+  layer (`5 <= y+ < 30`), which the classic form skips entirely, is
+  covered. Results carry `wall_law` and
+  `max_wall_friction_velocity_m_s`; the verdict still reports where the
+  first cells are, which is a mesh property. Measured on a 24x20 airfoil
+  grid (`Re = 1e5`, all 24 wall faces in the buffer layer): classic =
+  0 of 24 faces treated, scalable = 18 of 24, `Cd` `0.05790` ->
+  `0.05881`. Default `Log`, so old scenes keep their numbers.
+  **A scene runs an imported mesh (S1's letter).** `RansParams.mesh_path`
+  solves the named `.msh` file instead of a code-built mesh; BC kinds come
+  from the file's physical-group names, and `ref_chord_m` /
+  `ref_area_m2` are required (`RansImportNeedsReference`, naming the
+  field) because the reference length is never derived from a bounding
+  box. The results carry `rans_mesh {path, cells, faces}`. The gate's
+  fixture is written by the solver's own generator; an externally meshed
+  file is the CLI path (`mesh generate` + `cfd rans-unstructured --msh`),
+  so what is untested is provenance, not the mapping. See
   `docs/VALIDATION_GATES.md`.
 - **`stubs.rs` is gone** (removed in `161ae73`). It held three design-only
   traits that returned only a tier name and had no caller. Real code lives in
@@ -1173,7 +1203,7 @@ steps below use outside programs, not a linked kernel.
 
 | # | Step | Gate |
 |---|---|---|
-| S1 | RANS mesh file import (CGNS or VTK from an outside mesher such as Gmsh), with boundary conditions named in the scene (inlet, outlet, wall). This is the largest single step. | A RANS case runs on an imported mesh, not a mesh built in code. |
+| S1 | RANS mesh file import (CGNS or VTK from an outside mesher such as Gmsh), with boundary conditions named in the scene (inlet, outlet, wall). This is the largest single step. | Letter met (2026-12-14): Gmsh `.msh` v2 import from a scene (`RansParams.mesh_path`, BCs by physical-group name, `ref_chord_m`/`ref_area_m2` required). Gate fixture is solver-generated; an external Gmsh `.msh` is CLI-only and not in `verify`, and CGNS/VTK are not read. |
 | S2 | Real force and moment report for RANS from the mesh surface (lift, drag, moment), replacing the drag-only headline. | Ladson NACA 0012 drag within 5 counts; reference data stored first. |
 | S3 | Grid study gate: same case on 3 mesh sizes; `verify` reports the change between sizes. | The gate prints all 3 sizes and their differences. |
 | S4 | GPU LBM on a real body: voxelise a validated mesh, curved-wall rule, force integration. Code is built (voxelizer, Bouzidi walls, Smagorinsky LES, time-averaged momentum-exchange forces, `cd_window_drift` settling check, shared lattice bounds with `GpuError::Diverged`). | Cylinder drag within 5% at Re 25,000. **Measured, NOT met**: finest time-refined grid `Cd = 1.0954` at 20.0 cells/D (`-8.7%` vs `1.2`, window drift `7.3%`); coarser grids `1.3433` / `1.2167` / `1.2229`, grid spread `10.55%`. Cause measured: `tau_0 - 1/2 = 1.2e-4`, so the LES term carries the shear, and a resolved `tau` would need ~8,333 cells/D. |
