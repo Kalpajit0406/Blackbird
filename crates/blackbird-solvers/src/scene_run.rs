@@ -12,7 +12,7 @@ use std::path::Path;
 
 use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, SolverChoice, sha256_hex};
 use blackbird_core::{
-    Airfoil, CaseScene, LbmParams, RansModelChoice, RunReceipt, WindField,
+    Airfoil, CaseScene, LbmParams, RansModelChoice, RansWallFunction, RunReceipt, WindField,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -94,6 +94,22 @@ pub enum SceneRunError {
     LbmSolve(String),
     #[error("rans solve failed: {0}")]
     RansSolve(String),
+    #[error("reading the RANS mesh '{path}': {source}")]
+    ReadRansMesh {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "the RANS scene imports the mesh '{path}' but states no {field}, so the coefficients have \
+         no mass scale. The imported geometry is the file's, not a generated body: add \
+         {field} to the scene's solver block (the mesh's own chord in metres), instead of letting \
+         the solver guess a reference length from a bounding box"
+    )]
+    RansImportNeedsReference {
+        path: String,
+        field: &'static str,
+    },
     #[error("gpu_lbm_bench is handled by the adapter (blackbird-gpu), not by run_scene")]
     GpuHandledByAdapter,
     #[error("result serialization failed: {0}")]
@@ -106,6 +122,31 @@ pub struct SceneRunOutput {
     pub results: Value,
     /// Real residual where the solver gives one (RANS). `0.0` means not tracked.
     pub residual: f64,
+}
+
+/// The sweep and dihedral to report beside a solve, in degrees.
+///
+/// Whichever source built the solver config also owns the planform: an assembly
+/// wins over the inline wing, so its angles win too. There is no default. An
+/// assembly with no usable wing used to report `(0.0, 0.0)`, which is a claim
+/// that the lattice solved an unswept flat sheet - the exact substitution the
+/// swept-wing work removed. Refusing is the honest answer; in practice the
+/// config builder has already failed by then.
+fn reported_wing_angles(
+    scene: &CaseScene,
+    inline: (f64, f64),
+) -> Result<(f64, f64), SceneRunError> {
+    match &scene.aircraft {
+        Some(assembly) => assembly_wing_angles(assembly).ok_or_else(|| {
+            SceneRunError::Aircraft(
+                "the aircraft assembly has no wing, so the planform the lattice solved cannot \
+                 be reported; add a wing component, or remove the assembly and state the wing \
+                 inline"
+                    .to_string(),
+            )
+        }),
+        None => Ok(inline),
+    }
 }
 
 /// Orographic upwash from a scene's terrain, one incidence increment per span
@@ -680,10 +721,8 @@ where
                 Some(assembly) => aircraft_wing_stations(assembly),
                 None => wing_planform_stations(wing),
             };
-            let (reported_sweep, reported_dihedral) = match &scene.aircraft {
-                Some(assembly) => assembly_wing_angles(assembly).unwrap_or((0.0, 0.0)),
-                None => (wing.sweep_deg, wing.dihedral_deg),
-            };
+            let (reported_sweep, reported_dihedral) =
+                reported_wing_angles(scene, (wing.sweep_deg, wing.dihedral_deg))?;
             let res = match (&planform, &station_incidence) {
                 (Some(stations), inc) => {
                     solve_vlm_wing_with_stations(&cfg, stations, inc.as_deref())
@@ -797,10 +836,8 @@ where
             // unswept flat one while the case said otherwise. Refuse instead of
             // substituting. The assembly's angles count too, because an assembly
             // wins over the inline wing above.
-            let (pw_sweep, pw_dihedral) = match &scene.aircraft {
-                Some(assembly) => assembly_wing_angles(assembly).unwrap_or((0.0, 0.0)),
-                None => (wing.sweep_deg, wing.dihedral_deg),
-            };
+            let (pw_sweep, pw_dihedral) =
+                reported_wing_angles(scene, (wing.sweep_deg, wing.dihedral_deg))?;
             if pw_sweep != 0.0 || pw_dihedral != 0.0 {
                 return Err(SceneRunError::PropwashWingPlanform {
                     sweep_deg: pw_sweep,
@@ -938,7 +975,78 @@ where
             // A failed RANS solve is an error. It used to come back as a
             // zeroed report (`cd_total: 0.0`, `separated_cells: 0`), which
             // reads as an attached frictionless body rather than a failure.
-            match rans.geometry {
+            let out = match &rans.mesh_path {
+                // An imported mesh has its own geometry, so it is solved as it
+                // is; `geometry` only chooses between the code-built meshes.
+                Some(path) => {
+                    let ref_chord = rans.ref_chord_m.ok_or_else(|| {
+                        SceneRunError::RansImportNeedsReference {
+                            path: path.clone(),
+                            field: "ref_chord_m",
+                        }
+                    })?;
+                    let ref_area =
+                        rans
+                            .ref_area_m2
+                            .ok_or_else(|| SceneRunError::RansImportNeedsReference {
+                                path: path.clone(),
+                                field: "ref_area_m2",
+                            })?;
+                    let msh = std::fs::read_to_string(path).map_err(|source| {
+                        SceneRunError::ReadRansMesh {
+                            path: path.clone(),
+                            source,
+                        }
+                    })?;
+                    let mesh =
+                        UnstructuredFluidMesh::from_gmsh_msh2(&msh).map_err(|e| {
+                            SceneRunError::RansSolve(format!("importing '{path}': {e}"))
+                        })?;
+                    let law = rans.wall_function.unwrap_or(RansWallFunction::Log);
+                    let ucfg = UnstructuredRansConfig {
+                        model: match rans.model {
+                            RansModelChoice::SpalartAllmaras => RansModel::SpalartAllmaras,
+                            RansModelChoice::KOmegaSst => RansModel::KOmegaSst,
+                        },
+                        reynolds: rans.reynolds,
+                        freestream_u: rans.freestream_u,
+                        ref_area,
+                        ref_chord,
+                        iterations: rans.iterations,
+                        moment_ref_m: rans.moment_ref_m.unwrap_or([0.0; 3]),
+                        inlet_pressure_pa: rans.inlet_pressure_pa,
+                        target_mass_flow: rans.target_mass_flow,
+                        use_wall_function: law != RansWallFunction::Off,
+                        scalable_wall_function: law == RansWallFunction::Scalable,
+                        use_second_order_convection: true,
+                        momentum_residual_tol: rans.momentum_residual_tol,
+                        max_iterations: rans.max_iterations,
+                    };
+                    ucfg.validate()
+                        .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
+                    let res = solve_unstructured_rans(&mesh, &ucfg)
+                        .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
+                    let headline = HeadlineCoefficients {
+                        cl: res.cl,
+                        cd: res.cd,
+                        cm: res.cm_z,
+                        attached_flow: false,
+                    };
+                    let residual = res.final_residual;
+                    let mut r = base(&scene.solver);
+                    r["rans"] = serde_json::to_value(&res)
+                        .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
+                    // Where the geometry came from, and how much of it there is:
+                    // a run on an imported mesh is not reproducible from the
+                    // scene alone unless the file is named.
+                    r["rans_mesh"] = json!({
+                        "path": path,
+                        "cells": mesh.cells.len(),
+                        "faces": mesh.faces.len(),
+                    });
+                    (r, headline, residual)
+                }
+                None => match rans.geometry {
                 blackbird_core::RansGeometry::Airfoil => {
                     // An airfoil case goes to the unstructured solver, which
                     // integrates the wall faces and reports lift and moment. The
@@ -973,7 +1081,12 @@ where
                         moment_ref_m: [0.25, 0.0, 0.0],
                         inlet_pressure_pa: None,
                         target_mass_flow: None,
-                        use_wall_function: true,
+                        // The scene names the law; absent is the classic log
+                        // law, which is what every existing case measured.
+                        use_wall_function: rans.wall_function
+                            != Some(blackbird_core::RansWallFunction::Off),
+                        scalable_wall_function: rans.wall_function
+                            == Some(blackbird_core::RansWallFunction::Scalable),
                         use_second_order_convection: true,
                         momentum_residual_tol: rans.momentum_residual_tol,
                         max_iterations: rans.max_iterations,
@@ -1024,6 +1137,8 @@ where
                     (r, headline, residual)
                 }
             }
+            };
+            out
         }
         SolverChoice::LbmPoiseuilleCpu { lbm } => {
             if lbm.nx == 0 || lbm.ny == 0 || lbm.nz == 0 || lbm.ny < 3 {
@@ -1211,7 +1326,9 @@ mod tests {
             rans["cd"].as_f64().unwrap(),
             rans["cm_z"].as_f64().unwrap(),
             rans["cd_momentum"].as_f64().unwrap(),
-            rans["momentum_balance_error"].as_f64().unwrap(),
+            // `null` when the gap is undefined (a zero wall-face drag), which
+            // the assertion below reports rather than panicking in the helper.
+            rans["momentum_balance_error"].as_f64().unwrap_or(f64::NAN),
             rans["cd_pressure"].as_f64().unwrap(),
             rans["cell_count"].as_u64().unwrap() as usize,
         )
@@ -2047,5 +2164,98 @@ mod tests {
             mid.abs() < slope.atan().abs(),
             "a wing aloft must see less upwash than the contact slope"
         );
+    }
+
+    /// A scene solves a RANS case on a mesh it **imported**, not one built in
+    /// code: the file's physical-group names choose the boundary conditions and
+    /// the file's geometry is what is integrated.
+    ///
+    /// This is S1's letter. The mesh here is the solver's own airfoil generator
+    /// written to a file, so what the test exercises is the scene -> file ->
+    /// boundary-condition-by-name path and the reference lengths, not the
+    /// mesher.
+    /// Removes a scratch file when it goes out of scope, including on a
+    /// panic. A test that panics midway used to leave its `.msh` behind in the
+    /// temp directory.
+    struct ScratchFile(std::path::PathBuf);
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_scene_runs_rans_on_an_imported_mesh() {
+        let msh2 = UnstructuredFluidMesh::generate_airfoil_msh2(24, 20, 0.0, 15.0, 5.0e-3)
+            .expect("airfoil mesh text");
+        let path = std::env::temp_dir().join(format!(
+            "blackbird_rans_import_{}.msh",
+            std::process::id()
+        ));
+        let _scratch = ScratchFile(path.clone());
+        std::fs::write(&path, &msh2).expect("write the mesh file");
+        let json_path = path.display().to_string().replace('\\', "\\\\");
+        let scene_json = format!(
+            r#"{{"schema_version":"0.1.0","case_name":"imported",
+            "airfoil":{{"kind":"naca4","code":"0012"}},
+            "operating_point":{{"angle_of_attack_deg":0.0,"reynolds_number":100000.0}},
+            "solver":{{"kind":"rans","rans":{{"mesh_path":"{json_path}",
+            "ref_chord_m":1.0,"ref_area_m2":1.0,"reynolds":100000.0,"freestream_u":1.0,
+            "iterations":20,"wall_function":"scalable","moment_ref_m":[0.25,0.0,0.0],
+            "nx":24,"ny":20,"nz":1}}}}}}"#
+        );
+        let scene = CaseScene::from_json_str(&scene_json).expect("scene parses");
+        let out = match run_scene(&scene, &root()) {
+            Ok(out) => out,
+            Err(e) => panic!("an imported RANS mesh must solve: {e}"),
+        };
+        let rans = &out.results["rans"];
+        let cl = out.receipt.headline_coefficients.cl;
+        let cd = out.receipt.headline_coefficients.cd;
+        println!(
+            "imported mesh: cells {} faces {} wall_law {} y+ {:?} -> cl {cl:.5} cd {cd:.5}",
+            out.results["rans_mesh"]["cells"],
+            out.results["rans_mesh"]["faces"],
+            rans["wall_law"],
+            rans["wall_y_plus_bins"]
+        );
+        assert_eq!(out.receipt.solver, "rans");
+        assert_eq!(rans["wall_law"], "scalable", "the scene's own wall law");
+        assert!(
+            out.results["rans_mesh"]["cells"].as_u64().unwrap_or(0) > 0,
+            "the run must record the imported mesh it solved"
+        );
+        assert_eq!(
+            out.results["rans_mesh"]["path"].as_str(),
+            Some(path.display().to_string().as_str())
+        );
+        assert!(cl.abs() < 0.05, "cl {cl} at alpha 0");
+        assert!(cd > 0.0 && cd.is_finite(), "cd {cd}");
+        assert!(!out.receipt.headline_coefficients.attached_flow);
+    }
+
+    /// An imported mesh with no stated reference chord is refused by name: the
+    /// geometry is the file's, so the mass scale cannot be derived from it.
+    #[test]
+    fn an_imported_mesh_without_a_reference_chord_is_refused_by_name() {
+        let scene_json = r#"{"schema_version":"0.1.0","case_name":"imported_bad",
+            "airfoil":{"kind":"naca4","code":"0012"},
+            "operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":100000.0},
+            "solver":{"kind":"rans","rans":{"mesh_path":"does_not_matter.msh",
+            "ref_area_m2":1.0,"reynolds":100000.0,"freestream_u":1.0,"iterations":5,
+            "nx":24,"ny":20,"nz":1}}}"#;
+        let scene = CaseScene::from_json_str(scene_json).expect("scene parses");
+        let err = run_scene(&scene, &root()).expect_err("a missing reference must be refused");
+        match &err {
+            SceneRunError::RansImportNeedsReference { field, path } => {
+                assert_eq!(*field, "ref_chord_m");
+                assert_eq!(path, "does_not_matter.msh");
+            }
+            other => panic!("expected RansImportNeedsReference, got {other}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains("ref_chord_m"), "{msg}");
+        assert!(msg.contains("bounding box"), "the message must name the alternative it refuses: {msg}");
     }
 }
