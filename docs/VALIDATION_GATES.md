@@ -188,6 +188,77 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
   below); where the first cell sits inside `y+ <= 30` the wall function
   falls back to sublayer diffusion.
 
+### Wall law: measurable, and the buffer layer is coverable (2026-12-14)
+
+The classic log law is applied only where the first cell centre is in the log
+layer (`y+ > 30`); a first cell at `5 <= y+ < 30` gets **no wall model at all**
+and the report says `buffer_layer`. `WallLaw` (`Diffuse` / `Log` / `Scalable`)
+is now the single authority for both the implicit momentum diagonal and the
+wall traction, so the solved diagonal and the reported drag cannot disagree
+about which law ran, and every run reports `wall_law` and
+`max_wall_friction_velocity_m_s`.
+
+- `wall_shear_coefficient` measures the friction velocity on **every** wall
+  face whatever law is applied (the histogram describes the mesh), and applies
+  the log law only where the law's `y+` floor is met: `30` for `Log`, `5` for
+  `Scalable`. `Scalable` freezes the log law's `y+` argument at
+  `WALL_Y_PLUS_LIMIT = 11.06` (Grotjans & Menter 1998), the root of
+  `y+ = (1/0.41) ln(9 y+)`.
+- Unit gate `the_three_wall_laws_answer_differently_on_one_buffer_layer_cell`:
+  one cell at `u_t = 0.1 m/s`, `d = 1 cm`, `nu = 1e-5` sits at `y+ = 9.28` for
+  all three laws (they all measure the same cell). `Diffuse` returns
+  `mu_eff A / d = 1.0e-3`; `Log` also returns `1.0e-3` because it declines the
+  buffer layer; `Scalable` applies the law and returns `A u_tau^2 / u_t =
+  8.6e-4`, i.e. a different closure, not a relabel. Above `y+ = 30` the two
+  log forms agree to `1e-15`.
+- Solver gate `a_scalable_wall_function_covers_the_buffer_layer_a_classic_one_skips`
+  (24x20 airfoil O-grid, 480 cells, `Re = 1e5`, 40 iterations, first height
+  5 mm — all 24 wall faces land in the buffer layer):
+
+  | law | y+ bins `<1,1-5,5-30,30-300,>=300` | active faces | max y+ | max u_tau (m/s) | Cd |
+  |---|---|---|---|---|---|
+  | off | `[0, 6, 18, 0, 0]`, `buffer_layer` | 0 | 18.44 | 0.0747 (measured, not applied) | 0.05790 |
+  | log | `[0, 6, 18, 0, 0]`, `buffer_layer` | 0 | 18.44 | 0.0747 | 0.05790 |
+  | scalable | `[0, 6, 18, 0, 0]`, `buffer_layer` | 18 | 18.07 | 0.0731 | 0.05881 |
+
+  `off` and `log` agree bit for bit here **by construction**: `Log` declines
+  every face on this mesh, so both runs use the same sublayer coefficient on
+  every wall face. That is the defect the scalable form addresses. The scalable
+  form covers 18 of 24 faces the classic form skipped and changes `Cd` by
+  `+1.6 %`. The verdict stays `buffer_layer` in every row on purpose:
+  it describes where the **first cells** are, which is a property of the mesh,
+  not of the law. Default is `Log`, so every existing scene keeps its measured
+  numbers; `scalable_wall_function` with `use_wall_function = false` is refused
+  by name (`BadConfigField`), never silently enabled.
+- CLI: `cfd rans-unstructured --wall-function off|log|scalable`.
+- **Not claimed**: the scalable form is not validated against data. It makes
+  the answer insensitive to first-cell placement; whether that answer is right
+  is still the Ladson gate's question, and that gate is still NOT met.
+
+### S1 — a scene runs RANS on an imported mesh (2026-12-14)
+
+`RansParams.mesh_path` makes the scene solve the `.msh` file it names instead
+of a mesh built in code. Boundary kinds come from the file's **physical-group
+names** (`FluidBcKind::from_group_name`); an unmapped name or a face with no
+group is refused by the importer, never treated as a silent wall. Because the
+geometry is the file's, `ref_chord_m` and `ref_area_m2` are required and a
+missing one is `SceneRunError::RansImportNeedsReference` naming the field and
+the fix — the reference length is not derived from a bounding box.
+`inlet_pressure_pa` / `target_mass_flow` / `moment_ref_m` / `wall_function` are
+optional and default to the classic law and the origin.
+
+- Gate `a_scene_runs_rans_on_an_imported_mesh`: NACA 0012 O-grid written to a
+  `.msh` file (480 cells, 984 faces, `Re = 1e5`, 20 iterations, scalable law),
+  solved through `run_scene`. Measured `cl = -0.00552`, `cd = 0.07083`,
+  wall-face `y+` bins `[0, 0, 24, 0, 0]`, `wall_law = "scalable"`, receipt
+  solver `rans`, and the results carry `rans_mesh {path, cells, faces}`.
+- Gate `an_imported_mesh_without_a_reference_chord_is_refused_by_name`.
+- **S1 is met in its letter, not its spirit.** The fixture is written by the
+  solver's own generator; an externally meshed (Gmsh) file is reachable through
+  `blackbird mesh generate` + `cfd rans-unstructured --msh` and is not yet in
+  `verify`. The scene path and the CLI path share one importer, so what is
+  untested is the file's provenance, not the mapping.
+
 ## Measured today: Structures (`blackbird-structures`, 28 gates in `verify`)
 - **Phase 0**: 10-bar planar truss (`disp_rel_err <= 1%`, `reaction_rel_err <= 1e-6`).
 - **Phase 1**: Cantilever beam (`1%`), simply supported beam (`1%`), plate with circular hole `Kt = 3.0` (`3%`), Lamé thick-walled cylinder (`2%`), Hex8/Tet4 solid patch test (`1e-10`).
