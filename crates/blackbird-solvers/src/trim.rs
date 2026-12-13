@@ -196,12 +196,12 @@ mod tests {
         // Chordwise refinement: if the gap is discretisation it must fall as
         // n_chord rises. This is the check the 1% band needs before the gap can
         // be called a solver error.
-        let mut finer = cfg.clone();
+        let mut finer = cfg;
         finer.n_chord = 16;
         finer.n_span = 40;
-        let mut fp = finer.clone();
+        let mut fp = finer;
         fp.alpha_deg = h;
-        let mut fm = finer.clone();
+        let mut fm = finer;
         fm.alpha_deg = -h;
         let slope_fine = (solve_vlm_wing(&fp).unwrap().cl - solve_vlm_wing(&fm).unwrap().cl)
             / (2.0 * h.to_radians().sin());
