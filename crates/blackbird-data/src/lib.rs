@@ -19,6 +19,26 @@ pub enum DataError {
     Io(#[from] std::io::Error),
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
+    /// A frozen weather file does not match the record hash it carries.
+    ///
+    /// The hash inside a frozen file was recorded provenance only: it names the
+    /// source body the numbers were parsed from, and nothing re-derived it on
+    /// load. A file edited on disk therefore still claimed the original source
+    /// sample. `record_sha256` covers the record itself, and this is what a
+    /// mismatch reports.
+    #[error(
+        "frozen weather {path} does not match its own record hash: recorded {recorded}, \
+         recomputed {actual}. The file was edited after it was frozen, or it was copied \
+         from another sample; re-freeze it from the source rather than using these numbers"
+    )]
+    HashMismatch {
+        /// File that was read.
+        path: String,
+        /// Hash stored in the file.
+        recorded: String,
+        /// Hash recomputed from the values in the file.
+        actual: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +62,14 @@ pub struct FrozenWeatherProvenance {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub frozen_at_utc: String,
     pub sha256: String,
+    /// SHA-256 over this record's own canonical JSON, with this field blanked.
+    ///
+    /// `sha256` above names the source body the numbers came from; it cannot
+    /// detect a frozen file that was edited afterwards. This one can: it is
+    /// recomputed on load and refused on a mismatch. Empty for files frozen
+    /// before it existed, which is reported as unverified rather than as valid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub record_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +174,9 @@ pub fn import_open_meteo(lat: f64, lon: f64) -> Result<FrozenWeatherData, DataEr
             sample_utc,
             frozen_at_utc: utc_now_iso8601(),
             sha256: sha256_hex(body_str.as_bytes()),
+            // Filled by `freeze_weather_to_dir`: the record hash covers the
+            // frozen file, and this route has not built one yet.
+            record_sha256: String::new(),
         },
         latitude: lat,
         longitude: lon,
@@ -211,6 +242,9 @@ pub fn import_metar(icao: &str) -> Result<FrozenWeatherData, DataError> {
             sample_utc,
             frozen_at_utc: utc_now_iso8601(),
             sha256: sha256_hex(body_str.as_bytes()),
+            // Filled by `freeze_weather_to_dir`: the record hash covers the
+            // frozen file, and this route has not built one yet.
+            record_sha256: String::new(),
         },
         latitude: lat,
         longitude: lon,
@@ -284,18 +318,72 @@ pub fn utc_now_iso8601() -> String {
     )
 }
 
+/// The record hash of a frozen weather file: SHA-256 over its canonical JSON
+/// with `provenance.record_sha256` blanked.
+///
+/// Blanking the field is what makes the hash checkable: the value it would
+/// otherwise contain is the hash of the value, which has no fixed point.
+pub fn weather_record_sha256(data: &FrozenWeatherData) -> Result<String, DataError> {
+    let mut copy = data.clone();
+    copy.provenance.record_sha256 = String::new();
+    Ok(sha256_hex(
+        serde_json::to_string(&copy)?.as_bytes(),
+    ))
+}
+
 /// Freezes imported weather data to `<dir>/weather_<hash12>.json` and returns the path.
+///
+/// The written file carries `provenance.record_sha256`, so a later load can tell
+/// whether the numbers are still the ones this process froze.
 pub fn freeze_weather_to_dir(dir: &Path, data: &FrozenWeatherData) -> Result<PathBuf, DataError> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("weather_{}.json", &data.provenance.sha256[..12]));
-    std::fs::write(&path, serde_json::to_string_pretty(data)?)?;
+    let mut record = data.clone();
+    record.provenance.record_sha256 = weather_record_sha256(data)?;
+    std::fs::write(&path, serde_json::to_string_pretty(&record)?)?;
     Ok(path)
 }
 
-/// Reads a previously frozen weather JSON file (used at solve time; never hits network).
-pub fn load_frozen_weather(path: &Path) -> Result<FrozenWeatherData, DataError> {
+/// Whether a loaded record carries a hash that covers its own values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordIntegrity {
+    /// The file carried a record hash and it matched the values read back.
+    Verified,
+    /// The file predates the record hash, so its values are unverified.
+    Unrecorded,
+}
+
+/// Reloads a frozen file **without** checking its record hash.
+///
+/// Only for readers that deliberately want the numbers of an old file; every
+/// solve should go through [`load_frozen_weather`].
+pub fn load_frozen_weather_unchecked(path: &Path) -> Result<FrozenWeatherData, DataError> {
     let raw = std::fs::read_to_string(path)?;
     Ok(serde_json::from_str(&raw)?)
+}
+
+/// Reads a previously frozen weather JSON file at solve time; never hits the network.
+///
+/// A file whose `provenance.record_sha256` does not match its own values is
+/// refused by name. A file frozen before the field existed is returned with
+/// [`RecordIntegrity::Unrecorded`] so the caller can say the numbers are
+/// unverified instead of implying they were checked.
+pub fn load_frozen_weather(
+    path: &Path,
+) -> Result<(FrozenWeatherData, RecordIntegrity), DataError> {
+    let data = load_frozen_weather_unchecked(path)?;
+    if data.provenance.record_sha256.is_empty() {
+        return Ok((data, RecordIntegrity::Unrecorded));
+    }
+    let actual = weather_record_sha256(&data)?;
+    if !actual.eq_ignore_ascii_case(&data.provenance.record_sha256) {
+        return Err(DataError::HashMismatch {
+            path: path.display().to_string(),
+            recorded: data.provenance.record_sha256.clone(),
+            actual,
+        });
+    }
+    Ok((data, RecordIntegrity::Verified))
 }
 
 #[cfg(test)]
@@ -350,6 +438,7 @@ mod tests {
                 sample_utc: "2026-12-11T00:00".into(),
                 frozen_at_utc: "2026-12-11T03:04:05Z".into(),
                 sha256: "0123456789abcdef0123456789abcdef".into(),
+                record_sha256: String::new(),
             },
             latitude: 51.5,
             longitude: -0.1,
@@ -368,13 +457,124 @@ mod tests {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("weather_0123456789ab")));
-        let back = load_frozen_weather(&path).expect("load");
+        let (back, integrity) = load_frozen_weather(&path).expect("load");
+        assert_eq!(integrity, RecordIntegrity::Verified);
         assert_eq!(back.provenance.sha256, data.provenance.sha256);
         assert_eq!(back.provenance.sample_utc, data.provenance.sample_utc);
         assert_eq!(back.provenance.frozen_at_utc, data.provenance.frozen_at_utc);
         assert!((back.surface_temperature_k - 283.15).abs() < 1e-12);
         assert_eq!(back.pressure_levels.len(), 1);
         assert!((back.pressure_levels[0].wind_speed_m_s - 9.0).abs() < 1e-12);
+    }
+
+    /// Rewrites the committed frozen samples with their record hash.
+    ///
+    /// `#[ignore]`d because it touches the repository's data files: it is a
+    /// maintenance step, not a gate. It changes no number - the freeze path
+    /// serializes the record it parsed - and it is what puts a checkable hash on
+    /// the two committed samples.
+    #[test]
+    #[ignore = "rewrites data/weather_*.json; run by hand after a format change"]
+    fn refresh_committed_weather_hashes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("data");
+        let mut rewritten = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("data dir").flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let data = load_frozen_weather_unchecked(&path).expect("committed sample parses");
+            let written = freeze_weather_to_dir(&dir, &data).expect("refreeze");
+            let (back, integrity) = load_frozen_weather(&written).expect("verify");
+            assert_eq!(integrity, RecordIntegrity::Verified);
+            assert_eq!(back.provenance.sample_utc, data.provenance.sample_utc);
+            rewritten += 1;
+        }
+        assert!(rewritten >= 1, "no committed weather samples were found");
+        println!("rewrote {rewritten} frozen weather sample(s) with their record hash");
+    }
+
+    /// A frozen file is checked against the hash it carries, not just read.
+    ///
+    /// The hash inside a frozen file named the *source body* the numbers were
+    /// parsed from; nothing re-derived it on load, so a file edited afterwards
+    /// still claimed the original sample and a solve happily used the edited
+    /// numbers. `record_sha256` covers the record, and a mismatch is refused by
+    /// name with both hashes.
+    #[test]
+    fn an_edited_frozen_file_is_refused_by_its_record_hash() {
+        let data = FrozenWeatherData {
+            provenance: FrozenWeatherProvenance {
+                source: "unit-test".into(),
+                url: "https://example.invalid/data".into(),
+                sample_utc: "2026-12-11T00:00".into(),
+                frozen_at_utc: "2026-12-11T03:04:05Z".into(),
+                sha256: "fedcba9876543210fedcba9876543210".into(),
+                record_sha256: String::new(),
+            },
+            latitude: 51.5,
+            longitude: -0.1,
+            surface_temperature_k: 283.15,
+            surface_pressure_pa: 101_325.0,
+            reference_wind_10m_m_s: 4.5,
+            wind_direction_10m_deg: 220.0,
+            pressure_levels: vec![PressureLevelSample {
+                pressure_hpa: 850.0,
+                wind_speed_m_s: 9.0,
+            }],
+        };
+        let dir = std::env::temp_dir().join("blackbird_weather_tamper_test");
+        let path = freeze_weather_to_dir(&dir, &data).expect("freeze");
+        let (clean, integrity) = load_frozen_weather(&path).expect("clean load");
+        assert_eq!(integrity, RecordIntegrity::Verified);
+        assert_eq!(clean.provenance.sample_utc, data.provenance.sample_utc);
+
+        // Edit one number in the file, exactly as a hand edit would.
+        let text = std::fs::read_to_string(&path).expect("read");
+        let edited = text.replace("283.15", "313.15");
+        assert_ne!(edited, text, "the fixture must contain the value to edit");
+        std::fs::write(&path, &edited).expect("write");
+
+        match load_frozen_weather(&path) {
+            Err(DataError::HashMismatch {
+                path: named,
+                recorded,
+                actual,
+            }) => {
+                assert!(named.ends_with("weather_fedcba987654.json") || named.contains("weather_"));
+                assert_ne!(recorded, actual);
+            }
+            other => panic!("an edited file must be refused, got {other:?}"),
+        }
+
+        // The unchecked reader still returns the numbers, which is what makes
+        // this a check rather than an inability to read the file at all.
+        let raw = load_frozen_weather_unchecked(&path).expect("unchecked load");
+        assert!((raw.surface_temperature_k - 313.15).abs() < 1e-12);
+    }
+
+    /// A file frozen before the record hash existed is reported as unverified,
+    /// never as verified.
+    #[test]
+    fn a_file_without_a_record_hash_is_reported_unverified() {
+        let dir = std::env::temp_dir().join("blackbird_weather_nohash_test");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("weather_old.json");
+        std::fs::write(
+            &path,
+            r#"{"provenance":{"source":"s","url":"u","sample_utc":"2026-12-09T00:00",
+"sha256":"45c47514a8a23a5157259aa6b19991776b32e4556f9730e6371ed11e32e6b494"},
+"latitude":22.5,"longitude":88.3,"surface_temperature_k":291.55,
+"surface_pressure_pa":101320.0,"reference_wind_10m_m_s":0.61,
+"wind_direction_10m_deg":256.0,"pressure_levels":[]}"#,
+        )
+        .expect("write");
+        let (data, integrity) = load_frozen_weather(&path).expect("old file loads");
+        assert_eq!(integrity, RecordIntegrity::Unrecorded);
+        assert_eq!(data.provenance.sample_utc, "2026-12-09T00:00");
     }
 
     /// A file frozen before the rename still reads, and its `fetched_utc` is
