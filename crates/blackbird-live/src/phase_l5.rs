@@ -353,10 +353,21 @@ impl PodRomPreview {
                 "POD ROM snapshots must be non-empty and uniform length".to_string(),
             ));
         }
+        // A snapshot parameter has to be a number the ROM can interpolate
+        // between. A NaN sorts to an end under `total_cmp`, which would put
+        // `p_min`/`p_max` at NaN and make every hull test false - the ROM would
+        // answer "unverified" for every query instead of saying the basis is bad.
+        if let Some((bad, _)) = snapshots.iter().find(|(p, _)| !p.is_finite()) {
+            return Err(LiveError::Solver(format!(
+                "POD ROM snapshot parameter {bad} is not a finite value; a convex hull                  cannot be built from it"
+            )));
+        }
         let mut sorted = snapshots.to_vec();
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let p_min = sorted.first().map(|s| s.0).unwrap_or(0.0);
-        let p_max = sorted.last().map(|s| s.0).unwrap_or(0.0);
+        // `len() >= 2` is checked above, so both ends exist. The old
+        // `unwrap_or(0.0)` could only have invented a parameter.
+        let p_min = sorted[0].0;
+        let p_max = sorted[m - 1].0;
         let params: Vec<f64> = sorted.iter().map(|s| s.0).collect();
 
         let mat = Mat::<f64>::from_fn(n_dof, m, |i, j| sorted[j].1[i]);
@@ -394,6 +405,20 @@ impl PodRomPreview {
     /// Evaluates the POD ROM at `param`. Queries outside `[p_min, p_max]` are clamped
     /// and flagged `"ROM — unverified"` so out-of-hull extrapolation is never hidden.
     pub fn evaluate(&self, param: f64) -> RomEvaluation {
+        // A query that is not a number has no place in the hull: `clamp` would
+        // return NaN, every mode would be scaled by NaN, and the caller would
+        // hold a field of NaNs labelled "unverified". Refuse it and return no
+        // field at all.
+        if !param.is_finite() {
+            return RomEvaluation {
+                field: Vec::new(),
+                verified: false,
+                label: format!(
+                    "ROM - refused: query {param} is not a finite parameter value, so it is                      neither inside nor outside the training hull [{:.2}, {:.2}]",
+                    self.p_min, self.p_max
+                ),
+            };
+        }
         let inside_hull = param >= self.p_min && param <= self.p_max;
         let p_clamped = param.clamp(self.p_min, self.p_max);
 
@@ -504,5 +529,57 @@ mod tests {
         let half = st.cycles_to_failure(125.0e6);
         assert!(half > nf, "a lower stress must give a longer life: {half} vs {nf}");
         assert!(half.is_finite());
+    }
+
+    /// A POD ROM refuses a parameter that is not a number, and says why.
+    ///
+    /// `p_min`/`p_max` were read with `unwrap_or(0.0)` from a list already known
+    /// to be non-empty, so the fallback could only have invented a hull. A NaN
+    /// snapshot parameter sorted to an end under `total_cmp` and put both bounds
+    /// at NaN, and a NaN query was clamped to NaN, scaled every mode by NaN, and
+    /// came back as a field of NaNs labelled "unverified" - a number the model
+    /// never produced.
+    #[test]
+    fn a_rom_refuses_a_parameter_that_is_not_a_number() {
+        let good: Vec<(f64, Vec<f64>)> = (0..4)
+            .map(|i| {
+                let p = i as f64 * 0.5;
+                (p, vec![1.0 + p, 2.0 - p, p * p])
+            })
+            .collect();
+
+        // The ordinary path still interpolates inside the hull.
+        let rom = PodRomPreview::build(&good, 2).expect("a well-formed basis builds");
+        let mid = rom.evaluate(0.75);
+        assert!(mid.verified, "{}", mid.label);
+        assert_eq!(mid.field.len(), 3);
+        assert!(mid.field.iter().all(|v| v.is_finite()));
+
+        // Outside the hull is still answered, and still labelled unverified.
+        let out = rom.evaluate(10.0);
+        assert!(!out.verified);
+        assert!(out.label.contains("unverified"), "{}", out.label);
+
+        // A query that is not a number returns no field at all.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let r = rom.evaluate(bad);
+            assert!(
+                r.field.is_empty(),
+                "a non-finite query must not produce a field: {bad}"
+            );
+            assert!(!r.verified);
+            assert!(
+                r.label.contains("refused") && r.label.contains("not a finite"),
+                "the refusal must name the reason: {}",
+                r.label
+            );
+        }
+
+        // A NaN snapshot parameter is refused at build, by name.
+        let mut bad = good.clone();
+        bad[2].0 = f64::NAN;
+        let err = PodRomPreview::build(&bad, 2).err().expect("NaN parameter refused");
+        let msg = err.to_string();
+        assert!(msg.contains("not a finite value"), "{msg}");
     }
 }
