@@ -578,10 +578,8 @@ fn inset_face(positions: &[V3], face: &Face, inset: &[f64]) -> Vec<V3> {
         // opposite to cross(normal, edge) for a CCW loop viewed from
         // the normal side; test with the face centroid instead.
         let m_ccw = cross(face.normal, e);
-        let test_pt = add(a, mul(m_ccw, 1e-6));
         let to_centre = sub(face_centroid(face, positions), a);
         let inward = if dot(m_ccw, to_centre) >= 0.0 { m_ccw } else { mul(m_ccw, -1.0) };
-        let _ = test_pt;
         lines.push((add(a, mul(inward, inset[i])), e));
     }
     let mut out = Vec::with_capacity(n);
@@ -1086,8 +1084,7 @@ fn offset_vertex(positions: &[V3], faces: &[Face], v: usize, t: f64, centroid: V
 }
 
 fn solve3(a: V3, b: V3, c: V3, rhs: [f64; 3]) -> Option<V3> {
-    // Rows a, b, c.
-    let m = [a, b, c];
+    // Rows a, b, c; Cramer's rule on the three plane normals.
     let det = dot(a, cross(b, c));
     if det.abs() < 1e-10 {
         return None;
@@ -1101,7 +1098,6 @@ fn solve3(a: V3, b: V3, c: V3, rhs: [f64; 3]) -> Option<V3> {
     let z = (
         rhs[0] * cross(b, c)[2] + rhs[1] * cross(c, a)[2] + rhs[2] * cross(a, b)[2]
     ) / det;
-    let _ = m;
     Some([x, y, z])
 }
 
@@ -1126,9 +1122,6 @@ fn shell_mesh(positions: &[V3], triangles: &[[usize; 3]], t: f64) -> Result<(Vec
     let open_idx = open_idx.ok_or_else(|| err("shell found no top face to open"))?;
     // Reject thickness that reaches past the centroid (walls would cross).
     let mut centroid = [0.0; 3];
-    for p in positions.iter().take(1) {
-        let _ = p;
-    }
     for p in positions {
         centroid = add(centroid, *p);
     }
