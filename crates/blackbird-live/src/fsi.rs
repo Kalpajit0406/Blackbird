@@ -416,6 +416,319 @@ pub struct FlutterSweepResult {
     pub analytic_divergence_speed_m_s: f64,
 }
 
+// ---------------------------------------------------------------------------
+// Classical (frequency-domain) Theodorsen flutter boundary
+// ---------------------------------------------------------------------------
+//
+// The time-marching section above answers "does this trace grow". This block
+// answers the same question a second, independent way: it solves the coupled
+// bending/torsion determinant for a complex frequency using Theodorsen's
+// exact `C(k)`, with no time stepping and no history states. If the two
+// answers agree, the time march's Wagner states are doing their job; if they
+// do not, one of the two is wrong and the number is not a flutter speed.
+
+/// A complex number, as `(re, im)`. Kept local so the crate needs no new
+/// dependency for a handful of operations.
+type Cx = (f64, f64);
+
+fn cadd(a: Cx, b: Cx) -> Cx {
+    (a.0 + b.0, a.1 + b.1)
+}
+fn csub(a: Cx, b: Cx) -> Cx {
+    (a.0 - b.0, a.1 - b.1)
+}
+fn cmul(a: Cx, b: Cx) -> Cx {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+fn cscale(a: Cx, s: f64) -> Cx {
+    (a.0 * s, a.1 * s)
+}
+fn cdiv(a: Cx, b: Cx) -> Cx {
+    let d = b.0 * b.0 + b.1 * b.1;
+    ((a.0 * b.0 + a.1 * b.1) / d, (a.1 * b.0 - a.0 * b.1) / d)
+}
+/// Magnitude of a complex number. Only the Theodorsen fidelity test asserts on
+/// `|C(k)|`; the library computes the same quantity inline inside `cln`, so in
+/// the library build this had no caller.
+#[cfg(test)]
+fn cabs(a: Cx) -> f64 {
+    (a.0 * a.0 + a.1 * a.1).sqrt()
+}
+fn cln(a: Cx) -> Cx {
+    (0.5 * (a.0 * a.0 + a.1 * a.1).ln(), a.1.atan2(a.0))
+}
+
+const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+
+fn harmonic_numbers(n: usize) -> Vec<f64> {
+    let mut h = vec![0.0; n + 2];
+    for i in 1..h.len() {
+        h[i] = h[i - 1] + 1.0 / i as f64;
+    }
+    h
+}
+
+/// Bessel `J_n(z)`, `Y_n(z)` for `n = 0, 1` by the ascending series.
+///
+/// The reduced frequency at flutter for this section is of order 0.1-1, where
+/// the ascending series converges to machine precision in about twenty terms.
+/// The series are used for complex arguments, so the frequency-domain solve
+/// needs no real-axis shortcut.
+fn bessel_jy(n: usize, z: Cx) -> (Cx, Cx) {
+    const TERMS: usize = 40;
+    let h = harmonic_numbers(TERMS + 2);
+    let half = cscale(z, 0.5);
+    // (z/2)^(2m) and the factorial factors.
+    let mut p2 = (1.0, 0.0); // (z/2)^(2m)
+    let mut fact_m = 1.0_f64; // m!
+    let mut j = (0.0, 0.0);
+    let mut y_sum = (0.0, 0.0);
+    let mut j1 = (0.0, 0.0);
+    let mut y1_sum = (0.0, 0.0);
+    let mut p_odd = half; // (z/2)^(2m+1)
+    let mut fact_m1 = 1.0_f64; // (m+1)!
+    for m in 0..TERMS {
+        let sign = if m % 2 == 0 { 1.0 } else { -1.0 };
+        let denom = fact_m * fact_m;
+        j = cadd(j, cscale(p2, sign / denom));
+        if n == 0 && m >= 1 {
+            let hm = h[m];
+            y_sum = cadd(y_sum, cscale(p2, -sign * hm / denom));
+        }
+        let denom1 = fact_m * fact_m1;
+        j1 = cadd(j1, cscale(p_odd, sign / denom1));
+        if n == 1 {
+            // psi(m+1) + psi(m+2) = -2*gamma + H_m + H_{m+1}
+            let psi = -2.0 * EULER_GAMMA + h[m] + h[m + 1];
+            y1_sum = cadd(y1_sum, cscale(p_odd, sign * psi / denom1));
+        }
+        p2 = cmul(p2, cmul(half, half));
+        p_odd = cmul(p_odd, cmul(half, half));
+        fact_m *= (m + 1) as f64;
+        fact_m1 *= (m + 2) as f64;
+    }
+    if n == 0 {
+        let logterm = cadd(cln(cscale(z, 0.5)), (EULER_GAMMA, 0.0));
+        let j0 = j;
+        let y0 = cadd(
+            cscale(cmul(logterm, j0), 2.0 / std::f64::consts::PI),
+            cscale(y_sum, 2.0 / std::f64::consts::PI),
+        );
+        (j0, y0)
+    } else {
+        // For n = 1 the `gamma` is already inside the `psi` sum below, so the
+        // logarithm here is the plain `ln(z/2)`. Adding it twice (as the n = 0
+        // branch does, where the sum carries only H_m) gave Y1(1) = -0.6195
+        // instead of -0.7812.
+        let logterm = cln(cscale(z, 0.5));
+        let y1 = cadd(
+            cscale(cmul(logterm, j1), 2.0 / std::f64::consts::PI),
+            (0.0, 0.0),
+        );
+        let y1 = csub(y1, cscale(cdiv((1.0, 0.0), z), 2.0 / std::f64::consts::PI));
+        let y1 = csub(y1, cscale(y1_sum, 1.0 / std::f64::consts::PI));
+        (j1, y1)
+    }
+}
+
+/// Theodorsen's lift-deficiency function `C(k) = H1^(2) / (H1^(2) + i H0^(2))`.
+pub fn theodorsen_c(k: Cx) -> Cx {
+    let (j0, y0) = bessel_jy(0, k);
+    let (j1, y1) = bessel_jy(1, k);
+    // H_n^(2) = J_n - i Y_n, so the imaginary unit multiplies the whole
+    // complex `Y`: (J.re + Y.im, J.im - Y.re). Using only Y's imaginary part
+    // here made C(k) vanish at small k instead of tending to 1.
+    let h0 = (j0.0 + y0.1, j0.1 - y0.0);
+    let h1 = (j1.0 + y1.1, j1.1 - y1.0);
+    cdiv(h1, cadd(h1, cmul((0.0, 1.0), h0)))
+}
+
+/// The classical flutter boundary, from the complex determinant.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ClassicalFlutterResult {
+    /// Speed where the aerodynamic damping changes sign, m/s.
+    pub flutter_speed_m_s: Option<f64>,
+    /// Frequency of the flutter mode at that speed, rad/s.
+    pub flutter_frequency_rad_s: Option<f64>,
+    /// `k = omega * c / (2 U)` at the boundary.
+    pub reduced_frequency: Option<f64>,
+    /// Static divergence speed, m/s, from `divergence_speed_m_s`.
+    pub divergence_speed_m_s: f64,
+    /// What the scan found, in words: flutter, divergence first, or neither.
+    pub verdict: String,
+}
+
+/// Builds the 2x2 determinant of the section at complex frequency `omega`.
+///
+/// Model, matched term for term to [`TwoWayFsiStepper::step`]: the lift is
+/// Theodorsen's circulatory lift applied to the downwash
+/// `w = U alpha + h_dot + (c/4) alpha_dot`; the pitching moment is
+/// `L * e_ac_offset` plus the same quasi-steady pitch-damping term; there is no
+/// aerodynamic added mass in either model. The structural terms are the mass
+/// matrix `[m, S; S, I]`, the springs, and the viscous damping `2` on plunge
+/// and `0.5` on pitch.
+fn section_determinant(omega: Cx, u: f64, cfg: &AeroelasticConfig) -> Cx {
+    let iw = (-omega.1, omega.0);
+    let c = cfg.chord_m;
+    let span = cfg.span_m;
+    let s_ref = c * span;
+    let k = cscale(omega, c / (2.0 * u));
+    let omega2 = cmul(omega, omega);
+    let cn = theodorsen_c(k);
+    let a = cscale(cn, std::f64::consts::PI * cfg.rho_kg_m3 * u * c * span);
+    let q = 0.5 * cfg.rho_kg_m3 * u * u;
+    let d_pitch = 0.1 * q * s_ref * c * c / u;
+
+    // row 1: plunge
+    let r1h = cadd(
+        cadd(cscale(omega2, -cfg.mass_kg), cscale(iw, 2.0)),
+        cadd((cfg.k_h_n_m, 0.0), cmul(iw, a)),
+    );
+    let r1a = cadd(
+        cscale(omega2, -cfg.static_unbalance_s_alpha),
+        cadd((a.0 * u, a.1 * u), cmul(iw, cscale(a, c / 4.0))),
+    );
+    // row 2: pitch
+    // Row 2 carries `-M`, so the lift's plunge part enters with a minus:
+    // `-e * i omega * A`. With a plus here the two boundaries disagreed by 19%.
+    let r2h = cadd(
+        cscale(omega2, -cfg.static_unbalance_s_alpha),
+        cscale(cmul(iw, cscale(a, cfg.e_ac_offset_m)), -1.0),
+    );
+    let lift_alpha = cadd((a.0 * u, a.1 * u), cmul(iw, cscale(a, c / 4.0)));
+    let r2a = cadd(
+        cadd(cscale(omega2, -cfg.inertia_kg_m2), cscale(iw, 0.5)),
+        cadd(
+            (cfg.k_alpha_nm_rad, 0.0),
+            cadd(
+                cscale(cmul(lift_alpha, (cfg.e_ac_offset_m, 0.0)), -1.0),
+                cscale(iw, d_pitch),
+            ),
+        ),
+    );
+    csub(cmul(r1h, r2a), cmul(r1a, r2h))
+}
+
+/// Neutral-stability solve: the real frequency and real airspeed at which the
+/// determinant is zero. Two real equations (`Re det = 0`, `Im det = 0`), two
+/// real unknowns.
+fn neutral_point(seed_w: f64, seed_u: f64, cfg: &AeroelasticConfig) -> Option<(f64, f64)> {
+    let (mut w, mut u) = (seed_w, seed_u);
+    for _ in 0..200 {
+        let f = section_determinant((w, 0.0), u, cfg);
+        if !f.0.is_finite() || !f.1.is_finite() {
+            return None;
+        }
+        if f.0.abs() < 1e-10 && f.1.abs() < 1e-10 {
+            return Some((w, u));
+        }
+        let hw = 1e-7 * (1.0 + w.abs());
+        let hu = 1e-7 * (1.0 + u.abs());
+        let wp = section_determinant((w + hw, 0.0), u, cfg);
+        let wm = section_determinant((w - hw, 0.0), u, cfg);
+        let up = section_determinant((w, 0.0), u + hu, cfg);
+        let um = section_determinant((w, 0.0), u - hu, cfg);
+        let a11 = (wp.0 - wm.0) / (2.0 * hw);
+        let a21 = (wp.1 - wm.1) / (2.0 * hw);
+        let a12 = (up.0 - um.0) / (2.0 * hu);
+        let a22 = (up.1 - um.1) / (2.0 * hu);
+        let det_j = a11 * a22 - a12 * a21;
+        if !det_j.is_finite() || det_j.abs() < 1e-14 {
+            return None;
+        }
+        // Solve J * [dw, du] = -F.
+        let dw = (-f.0 * a22 + a12 * f.1) / det_j;
+        let du = (-a11 * f.1 + a21 * f.0) / det_j;
+        // Damp the step: the determinant is nonlinear in both variables.
+        let scale = (dw.abs() / (1.0 + w)).max(du.abs() / (1.0 + u));
+        let damp = if scale > 0.25 { 0.25 / scale } else { 1.0 };
+        w += dw * damp;
+        u += du * damp;
+        if !(w.is_finite() && u.is_finite()) || u <= 0.0 {
+            return None;
+        }
+        if dw.abs() < 1e-12 * (1.0 + w) && du.abs() < 1e-12 * (1.0 + u) {
+            return Some((w, u));
+        }
+    }
+    None
+}
+
+/// Solves the coupled bending/torsion flutter determinant for complex
+/// frequency at each airspeed and reports where the growth changes sign.
+///
+/// This is the classical frequency-domain boundary: no time stepping, no
+/// history states, only `C(k)` and the determinant. It is the independent
+/// number the time march is checked against.
+pub fn classical_theodorsen_flutter(
+    cfg: &AeroelasticConfig,
+) -> Result<ClassicalFlutterResult, LiveError> {
+    cfg.validate().map_err(LiveError::Solver)?;
+    let u_div = TwoWayFsiStepper::new(cfg.clone(), 0.01).divergence_speed_m_s();
+    if !u_div.is_finite() {
+        return Ok(ClassicalFlutterResult {
+            flutter_speed_m_s: None,
+            flutter_frequency_rad_s: None,
+            reduced_frequency: None,
+            divergence_speed_m_s: f64::INFINITY,
+            verdict: "no divergence: the aerodynamic centre is not ahead of the elastic axis, \
+                      so there is no static boundary to scan toward"
+                .to_string(),
+        });
+    }
+    let w_pitch = (cfg.k_alpha_nm_rad / cfg.inertia_kg_m2).sqrt();
+    let w_plunge = (cfg.k_h_n_m / cfg.mass_kg).sqrt();
+    let u_top = 1.2 * u_div;
+    // Scan seeds across both structural frequencies and the speed range, then
+    // keep the distinct neutral points. The divergence point sits at omega = 0
+    // and is not a flutter root, so only roots with a real oscillation count.
+    let mut found: Vec<(f64, f64)> = Vec::new();
+    for iw in 0..9 {
+        let w0 = 0.25 * w_pitch.min(w_plunge) + iw as f64 * 0.35 * w_pitch.max(w_plunge);
+        for iu in 1..=10 {
+            let u0 = u_top * iu as f64 / 10.0;
+            if let Some((w, u)) = neutral_point(w0, u0, cfg) {
+                if w > 1.0 && u > 0.0 && u < u_top {
+                    let dup = found
+                        .iter()
+                        .any(|(w1, u1)| (w1 - w).abs() < 1e-4 * w.max(1.0) && (u1 - u).abs() < 1e-4 * u);
+                    if !dup {
+                        found.push((w, u));
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let best = found.first().copied().map(|(w, u)| {
+        (u, (w, 0.0))
+    });
+
+    match best {
+        Some((u, w)) => Ok(ClassicalFlutterResult {
+            flutter_speed_m_s: Some(u),
+            flutter_frequency_rad_s: Some(w.0),
+            reduced_frequency: Some(w.0 * cfg.chord_m / (2.0 * u)),
+            divergence_speed_m_s: u_div,
+            verdict: format!(
+                "flutter at {u:.6} m/s, omega {:.6} rad/s (k {:.6}), below divergence {u_div:.6} m/s",
+                w.0,
+                w.0 * cfg.chord_m / (2.0 * u)
+            ),
+        }),
+        None => Ok(ClassicalFlutterResult {
+            flutter_speed_m_s: None,
+            flutter_frequency_rad_s: None,
+            reduced_frequency: None,
+            divergence_speed_m_s: u_div,
+            verdict: format!(
+                "no flutter root below 1.2x divergence ({u_div:.6} m/s); the section diverges \
+                 without a growing oscillation, and no speed is invented for it"
+            ),
+        }),
+    }
+}
+
 /// Sweeps airspeed to locate the aeroelastic flutter / divergence boundary.
 ///
 /// For each speed the 2-DOF section is integrated for 400 steps; the structural
@@ -742,8 +1055,10 @@ mod tests {
     /// Measured over steps 1000..3000, so the impulsive start is not in the
     /// window. Positive means the motion is growing there.
     fn growth_rate(u_m_s: f64, unsteady: bool) -> f64 {
-        let mut c = AeroelasticConfig::default();
-        c.u_inf_m_s = u_m_s;
+        let c = AeroelasticConfig {
+            u_inf_m_s: u_m_s,
+            ..AeroelasticConfig::default()
+        };
         let mut st = TwoWayFsiStepper::new(c, 0.02);
         st.theodorsen = unsteady;
         let mut e1 = 0.0;
@@ -823,8 +1138,10 @@ mod tests {
 
         // 0.8x of the boundary: the half-window peak amplitude must fall in every
         // window, not just between the ends.
-        let mut c = AeroelasticConfig::default();
-        c.u_inf_m_s = 0.8 * u_th;
+        let c = AeroelasticConfig {
+            u_inf_m_s: 0.8 * u_th,
+            ..AeroelasticConfig::default()
+        };
         let mut st = TwoWayFsiStepper::new(c, 0.02);
         let mut peaks = Vec::new();
         for w in 0..6 {
@@ -851,6 +1168,106 @@ mod tests {
             0.8 * u_th,
             peaks[0],
             peaks[peaks.len() - 1]
+        );
+    }
+
+    /// The Bessel series behind `C(k)` must reproduce the published values at
+    /// x = 1 before any flutter number built on it is believable.
+    #[test]
+    fn the_bessel_series_reproduce_the_published_values() {
+        let (j0, y0) = bessel_jy(0, (1.0, 0.0));
+        let (j1, y1) = bessel_jy(1, (1.0, 0.0));
+        println!("J0(1) = {:.10}, Y0(1) = {:.10}", j0.0, y0.0);
+        println!("J1(1) = {:.10}, Y1(1) = {:.10}", j1.0, y1.0);
+        // Abramowitz & Stegun table 9.1.
+        let table: [(f64, f64, &str); 4] = [
+            (j0.0, 0.765_197_686_6, "J0(1)"),
+            (y0.0, 0.088_256_964_3, "Y0(1)"),
+            (j1.0, 0.440_050_585_7, "J1(1)"),
+            (y1.0, -0.781_212_826_3, "Y1(1)"),
+        ];
+        for (got, want, name) in table {
+            // The table values are all O(0.1..1), so a zero denominator cannot
+            // arise here; if one ever did, this assert would say so.
+            assert!(want.abs() > 1e-3_f64);
+            let rel = (got - want).abs() / want.abs();
+            assert!(rel < 1e-8, "{name}: series {got:.10} vs table {want:.10} ({rel:.2e})");
+        }
+        assert!(j0.1.abs() < 1e-15 && j1.1.abs() < 1e-15, "real argument must give a real result");
+
+        // C(0) = 1: at zero reduced frequency the deficiency vanishes.
+        let c0 = theodorsen_c((1.0e-6, 0.0));
+        println!("C(1e-6) = {:.9} {:+.9}i", c0.0, c0.1);
+        // The approach to 1 is logarithmic in k, so 1e-6 already sits about
+        // 1.4e-5 of the way off; the band reflects that, not slack.
+        assert!(
+            (c0.0 - 1.0).abs() < 1e-4 && c0.1.abs() < 1e-4,
+            "C(0) must be 1, got {c0:?}"
+        );
+        // And the magnitude falls off with k, as the published curve does.
+        for k in [0.05, 0.1, 0.3, 0.5, 1.0] {
+            let c = theodorsen_c((k, 0.0));
+            println!("C({k}) = {:.6} {:+.6}i, |C| {:.6}", c.0, c.1, cabs(c));
+            assert!(cabs(c) < 1.0, "|C(k)| must be below 1 for k > 0");
+        }
+    }
+
+    /// Item 10, closing gate: the frequency-domain Theodorsen boundary and the
+    /// time-marching boundary must agree, because they are computed from
+    /// different mathematics on the same section.
+    #[test]
+    fn the_classical_theodorsen_boundary_matches_the_time_march() {
+        let cfg = AeroelasticConfig::default();
+        let classical = classical_theodorsen_flutter(&cfg).unwrap();
+        println!("classical: {}", classical.verdict);
+        let u_c = classical
+            .flutter_speed_m_s
+            .expect("the classical determinant must find a flutter root below divergence");
+        let w_c = classical.flutter_frequency_rad_s.unwrap();
+        let k_c = classical.reduced_frequency.unwrap();
+        println!(
+            "classical boundary: {u_c:.6} m/s, omega {w_c:.6} rad/s, k {k_c:.6}, divergence {:.6} m/s",
+            classical.divergence_speed_m_s
+        );
+
+        let (u_tm, lo, hi) = flutter_speed(true);
+        println!("time march boundary: {u_tm:.6} m/s (bracket {lo:.6}..{hi:.6})");
+
+        let rel = (u_tm - u_c).abs() / u_c;
+        println!("difference: {rel:.6} = {:.3}%", 100.0 * rel);
+        assert!(
+            rel < 0.10,
+            "the two independent boundaries differ by {:.2}%: classical {u_c:.6} m/s, \
+             time march {u_tm:.6} m/s",
+            100.0 * rel
+        );
+        // A flutter speed below divergence is the physically meaningful answer;
+        // if this ever inverts, the note above must say so instead.
+        assert!(
+            u_c < classical.divergence_speed_m_s,
+            "flutter {u_c} m/s is not below divergence {} m/s",
+            classical.divergence_speed_m_s
+        );
+    }
+
+    /// A section with no aerodynamic centre offset has no static divergence and
+    /// no pitch-flutter branch. The frequency-domain solve must say that, not
+    /// return a number. A clamped infinite speed would look like a very safe
+    /// aircraft.
+    #[test]
+    fn a_section_without_a_divergence_says_so_by_name() {
+        let cfg = AeroelasticConfig {
+            e_ac_offset_m: 0.0,
+            ..AeroelasticConfig::default()
+        };
+        let out = classical_theodorsen_flutter(&cfg).unwrap();
+        println!("no-offset section: {}", out.verdict);
+        assert!(out.flutter_speed_m_s.is_none(), "no flutter root exists here");
+        assert!(out.divergence_speed_m_s.is_infinite());
+        assert!(
+            out.verdict.contains("no divergence"),
+            "the verdict must name the missing divergence, got: {}",
+            out.verdict
         );
     }
 }
