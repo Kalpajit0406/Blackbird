@@ -277,7 +277,27 @@ impl LiveHandle {
                             running = false;
                             step_once = true;
                         }
-                        Ok(LiveCommand::SetSpeed(s)) => speed = s.max(0.01),
+                        // A speed is a multiplier on the wall clock, so it must
+                        // be finite and positive. `s.max(0.01)` was a silent
+                        // floor: a zero, a negative or a NaN request ran the
+                        // session at 0.01x with no record of the request ever
+                        // being wrong. (`f64::max` returns the *other* operand
+                        // for a NaN, so a NaN landed on 0.01 as well.) A bad
+                        // request keeps the previous speed and is recorded, the
+                        // same way a rejected `ParameterUpdate` is.
+                        Ok(LiveCommand::SetSpeed(s)) => {
+                            if s.is_finite() && s > 0.0 {
+                                speed = s;
+                            } else {
+                                record(
+                                    &worker_error,
+                                    format!(
+                                        "speed {s} is not a finite positive multiplier; \
+                                         the run keeps {speed}x"
+                                    ),
+                                );
+                            }
+                        }
                         Ok(LiveCommand::UpdateParam(upd)) => {
                             match stepper.apply_parameter_update(&upd) {
                                 Ok(events) => {
@@ -351,6 +371,19 @@ impl LiveHandle {
     /// rejected parameter update). `None` while the run is healthy.
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Clears the recorded error.
+    ///
+    /// The slot holds one message, so a caller that has read and reported a
+    /// rejected input needs a way to say so; otherwise a later, unrelated
+    /// refusal looks like the same one and cannot be told apart. A test that
+    /// sends four bad speeds in a row cannot distinguish "the fourth was
+    /// recorded" from "the first was never cleared" without this.
+    pub fn clear_error(&self) {
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = None;
+        }
     }
 
     pub fn send(&self, cmd: LiveCommand) -> Result<(), LiveError> {
@@ -530,4 +563,57 @@ mod tests {
         );
         drop(handle);
     }
+
+    /// A speed request that is not a positive finite multiplier is refused by
+    /// name, and the session keeps the speed it had.
+    ///
+    /// `speed = s.max(0.01)` was a silent floor. A caller that sent `0.0` or
+    /// `-2.0` got a session running at 0.01x - a hundred times slower than
+    /// anything it asked for - with nothing recorded anywhere, and a NaN came
+    /// out as 0.01 too because `f64::max` returns its other operand. A speed is
+    /// a wall-clock multiplier: zero and negative are not slow speeds, they are
+    /// not speeds.
+    #[test]
+    fn a_speed_that_is_not_a_multiplier_is_refused_and_the_run_keeps_its_rate() {
+        let handle = LiveHandle::spawn(ProbeStepper { fail_step: false, steps: 0 }, false);
+        // A real speed first, so "keeps its rate" has a rate to keep.
+        handle.send(LiveCommand::SetSpeed(2.0)).unwrap();
+        handle.send(LiveCommand::StepOnce).unwrap();
+        assert!(
+            wait_until(|| !handle.poll_monitors().is_empty()),
+            "the session did not start"
+        );
+        assert!(
+            handle.last_error().is_none(),
+            "a valid speed was rejected: {:?}",
+            handle.last_error()
+        );
+
+        for bad in [0.0_f64, -2.0, f64::NAN, f64::INFINITY] {
+            handle.send(LiveCommand::SetSpeed(bad)).unwrap();
+            assert!(
+                wait_until(|| handle.last_error().is_some()),
+                "speed {bad} was accepted silently"
+            );
+            let msg = handle.last_error().unwrap();
+            assert!(
+                msg.contains("not a finite positive multiplier"),
+                "the refusal must name the rule: {msg}"
+            );
+            assert!(
+                msg.contains("keeps 2x"),
+                "the refusal must say what rate it kept: {msg}"
+            );
+            handle.clear_error();
+        }
+
+        // The session is still alive and still stepping after four refusals.
+        handle.send(LiveCommand::StepOnce).unwrap();
+        assert!(
+            wait_until(|| !handle.poll_monitors().is_empty()),
+            "a refused speed stopped the session"
+        );
+        drop(handle);
+    }
+
 }
