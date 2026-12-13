@@ -147,6 +147,15 @@ pub struct DisplaySnapshot {
     /// 240 m terrain differ by 40x — so the two scales travel separately and
     /// this is the only place the scene side is known.
     pub ground_extent_m: f32,
+    /// Bounds of the ground receiver as drawn: the terrain when the case has
+    /// one, otherwise the shadow-catcher quad. `None` when nothing was appended.
+    ///
+    /// The light frustum was fitted to `bbox` plus a quad *derived* from `bbox`,
+    /// which is the model's own height. A 6 m wing at 30 m over a 90 m terrain
+    /// put the real ground far outside that box, so the terrain sampled the
+    /// shadow map outside [0,1] and the relief lost its shadow. Reporting the
+    /// receiver's measured bounds is the one authority for where it actually is.
+    pub ground_bounds: Option<(Vec3, Vec3)>,
     pub pick_positions: Vec<[f32; 3]>,
     pub pick_cp: Vec<f32>,
     pub pick_tris: Vec<[u32; 3]>,
@@ -188,9 +197,70 @@ pub struct DisplaySnapshot {
 }
 
 impl DisplaySnapshot {
+    /// Bounds the camera should frame: the model, plus the ground under it.
+    ///
+    /// `bbox` deliberately excludes the ground, because the ground is a receiver
+    /// and not part of the body. That is right for shading and picking, and it
+    /// was wrong for framing only while the ground was a finite shadow-catcher
+    /// quad: framing the wing then left the quad outside the frame and showed a
+    /// body floating on nothing.
+    ///
+    /// The ground is a terrain mesh now (240 m across in the render cases), and
+    /// it fills the background of any downward view on its own, so the frame is
+    /// the *model* plus a window of `GROUND_WINDOW_APRON` of the model's
+    /// half-diagonal all round. Ground is taken into the box only while it lies
+    /// inside that window: a wing almost touching down brings the terrain (and
+    /// its shadow) into frame, while a wing at 30 m does not drag the whole
+    /// clearance into the box.
+    ///
+    /// The window is a fraction of the *model*, never of the clearance.
+    /// `OrbitCamera::frame_bounds` fits a sphere, so scaling it by the gap
+    /// measured 19 m of radius for a 3 m half-span and drew a 6 m wing at 20 m
+    /// over 240 m of terrain as a 12 %-high speck with its span on the top edge
+    /// (`cases/wing_gust_wind_re1e6`, `cases/wing_over_hills`). A frame that
+    /// grows with altitude cannot have the model as its subject.
+    pub fn framing_bounds(&self) -> (Vec3, Vec3) {
+        let (mut lo, mut hi) = (self.bbox_min, self.bbox_max);
+        let Some((glo, ghi)) = self.ground_bounds else {
+            return (lo, hi);
+        };
+        // Horizontal half-extent of the model, and its half-diagonal, which sets
+        // the window round it in every direction.
+        let half_x = 0.5 * (hi.x - lo.x).abs();
+        let half_z = 0.5 * (hi.z - lo.z).abs();
+        let model_half = (half_x * half_x + half_z * half_z).sqrt().max(0.5);
+        let window = GROUND_WINDOW_APRON * model_half;
+        let reach_x = half_x.max(0.5) + window;
+        let reach_z = half_z.max(0.5) + window;
+        let cx = 0.5 * (lo.x + hi.x);
+        let cz = 0.5 * (lo.z + hi.z);
+        lo.x = lo.x.min(cx - reach_x);
+        hi.x = hi.x.max(cx + reach_x);
+        lo.z = lo.z.min(cz - reach_z);
+        hi.z = hi.z.max(cz + reach_z);
+        // The lowest ground *inside the window* below the model, and the highest
+        // inside it above. `max`/`min` against the window edge is the whole rule:
+        // ground further away than that stays out of the box and is still drawn.
+        lo.y = lo.y.min(glo.y.max(lo.y - window));
+        hi.y = hi.y.max(ghi.y.min(hi.y + window));
+        (lo, hi)
+    }
+
     /// The sentence the view shows when the drawn wing is not the scene's wing.
     pub fn planform_warning(&self) -> Option<&str> {
         self.planform_note.as_deref()
+    }
+
+    /// Appends a sentence to the view's single note channel.
+    ///
+    /// The panel and the log both read `planform_note`; a second channel would
+    /// be a second thing to keep in step. `display_parts` reports the bodies it
+    /// could not draw here, so a picture missing a nacelle says why.
+    pub fn push_view_note(&mut self, note: String) {
+        self.planform_note = Some(match self.planform_note.take() {
+            Some(first) => format!("{first} {note}"),
+            None => note,
+        });
     }
 
     /// The sentence the view shows when the wireframe is incomplete.
@@ -391,20 +461,90 @@ pub fn map_scalar(t_01: f32, cmap: ColorMap) -> [f32; 4] {
     }
 }
 
-/// Builds a subtle ground grid (`y = -0.35`) and an RGB XYZ axes triad at the origin.
+/// Builds a subtle ground grid on `y_plane`, and an RGB XYZ axes triad.
+///
+/// **The triad stands on the ground beside the model, not at the scene origin.**
+/// It used to fire from `(0, y, 0)`, which for every wing in this repo is the root
+/// leading edge - inside the body. The model then covered the two horizontal arms
+/// and the picture showed a single green `+Y` spike standing on the top of the
+/// wing with no explanation (`first_flight_naca0012`, `cases/aircraft_trainer`).
+/// It is a datum marker, so it belongs where it can be read: `AXES_CORNER_FRAC` of
+/// the grid out along `+X` and `-Z`, which is outside the model box because the
+/// grid is `1.5x` the model and the model therefore occupies the middle two
+/// thirds.
+///
+/// It also starts `AXES_CLEARANCE_FRAC` of an arm length above the plane, so the
+/// three arms cannot z-fight with the datum grid it stands on. Both are fractions
+/// of the arm/grid, not of the altitude, so the marker reads the same on a 0.3 m
+/// model and on a 60 m one.
+///
+/// **Where the grid is drawn matters as much as where it is.** The ribbon
+/// pipeline does not write depth, so the grid must be submitted *after* the
+/// opaque geometry; drawn before it, the ground surface painted straight over
+/// every line and the picture showed a blank slab with one green spike on it.
+/// See the draw order in `viewport.rs`.
 pub fn build_ground_grid_and_axes(extent: f32, y_plane: f32) -> Vec<RibbonVertex> {
+    build_ground_grid_and_axes_on(extent, |_, _| y_plane)
+}
+
+/// Samples along one ground-grid line when it has to follow a surface.
+///
+/// A flat grid draws one segment per line because a line on a plane is straight.
+/// Over terrain it is not: a 240 m line sampled twice cuts straight through a
+/// hill and shows as a pencil through the ground. `48` samples across the widest
+/// shipped ground keeps a 5 m-cell hill field followed to under a cell.
+const GRID_LINE_SAMPLES: usize = 48;
+
+/// Builds the ground grid draped over an arbitrary surface, plus the axes triad.
+///
+/// `ground_at(x, z)` returns the *final* `y` for a grid vertex there - the caller
+/// has already added whatever lift it wants above the surface. The flat form
+/// [`build_ground_grid_and_axes`] is this with a constant closure.
+///
+/// **Why this exists.** A terrain scene used to draw the flat datum grid at
+/// `y = 0`, which for `cases/wing_over_hills` is inside 8 m hills: the grid and
+/// two of the triad's arms were invisible, and the picture had no scale aid at
+/// all. The ground is the terrain there, so the grid follows it.
+pub fn build_ground_grid_and_axes_on(
+    extent: f32,
+    ground_at: impl Fn(f32, f32) -> f32,
+) -> Vec<RibbonVertex> {
     let mut verts = Vec::new();
     let step = (extent / 5.0).max(0.1);
     let col = [0.32, 0.35, 0.40, 0.45];
+    // One line, subdivided so it follows the surface it is drawn on.
+    let mut line = |from: (f32, f32), to: (f32, f32)| {
+        let mut prev: Option<Vec3> = None;
+        for i in 0..=GRID_LINE_SAMPLES {
+            let f = i as f32 / GRID_LINE_SAMPLES as f32;
+            let x = from.0 + (to.0 - from.0) * f;
+            let z = from.1 + (to.1 - from.1) * f;
+            let p = Vec3::new(x, ground_at(x, z), z);
+            if let Some(q) = prev {
+                push_segment(&mut verts, q, p, col);
+            }
+            prev = Some(p);
+        }
+    };
     for i in -5..=5 {
         let p = (i as f32) * step;
-        push_segment(&mut verts, Vec3::new(-extent, y_plane, p), Vec3::new(extent, y_plane, p), col);
-        push_segment(&mut verts, Vec3::new(p, y_plane, -extent), Vec3::new(p, y_plane, extent), col);
+        line((-extent, p), (extent, p));
+        line((p, -extent), (p, extent));
     }
-    let ax = (extent * 0.28).max(0.2);
-    push_segment(&mut verts, Vec3::ZERO, Vec3::new(ax, 0.0, 0.0), [0.95, 0.25, 0.25, 1.0]);
-    push_segment(&mut verts, Vec3::ZERO, Vec3::new(0.0, ax, 0.0), [0.25, 0.95, 0.30, 1.0]);
-    push_segment(&mut verts, Vec3::ZERO, Vec3::new(0.0, 0.0, ax), [0.28, 0.55, 0.98, 1.0]);
+    let ax = (extent * AXES_ARM_FRAC).max(0.05);
+    let bx = extent * AXES_CORNER_FRAC;
+    let bz = -extent * AXES_CORNER_FRAC;
+    // The triad stands *on* the ground it marks, whatever shape that is, and
+    // `AXES_CLEARANCE_FRAC` of an arm above it so its two horizontal arms cannot
+    // z-fight the grid line they lie along.
+    let base = Vec3::new(
+        bx,
+        ground_at(bx, bz) + AXES_CLEARANCE_FRAC * ax,
+        bz,
+    );
+    push_segment(&mut verts, base, base + Vec3::new(ax, 0.0, 0.0), [0.95, 0.25, 0.25, 1.0]);
+    push_segment(&mut verts, base, base + Vec3::new(0.0, ax, 0.0), [0.25, 0.95, 0.30, 1.0]);
+    push_segment(&mut verts, base, base + Vec3::new(0.0, 0.0, ax), [0.28, 0.55, 0.98, 1.0]);
     verts
 }
 
@@ -422,6 +562,22 @@ fn ground_span_of(vertices: &[MeshVertex], from: usize) -> f32 {
     }
     let (lo, hi) = bbox_of(g);
     (hi.x - lo.x).max(hi.z - lo.z).max(0.0)
+}
+
+/// Bounds of the vertices appended after `from`, or `None` when there are none.
+fn ground_bounds_of(vertices: &[MeshVertex], from: usize) -> Option<(Vec3, Vec3)> {
+    let g = &vertices[from.min(vertices.len())..];
+    if g.is_empty() {
+        return None;
+    }
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for v in g {
+        let p = Vec3::from_array(v.pos);
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    Some((bmin, bmax))
 }
 
 fn bbox_of(vertices: &[MeshVertex]) -> (Vec3, Vec3) {
@@ -539,6 +695,14 @@ pub struct WingDisplay {
     pub dihedral_deg: f32,
     /// Colour ramp for the surface contour and the wake.
     pub colormap: ColorMap,
+    /// Height of the centreline above the ground plane [m].
+    ///
+    /// Zero is a section run against its own datum. A scene that states a flight
+    /// height is a wing *above* a ground, and it was drawn at y = 0 regardless:
+    /// cases/wing_over_hills says 30 m and the view put the wing inside the
+    /// hills, which is a picture of a case nobody ran. The terrain's mean plane
+    /// is y = 0 (Terrain::analytic is zero-mean), so this is measured from it.
+    pub height_m: f32,
 }
 
 impl WingDisplay {
@@ -555,6 +719,7 @@ impl WingDisplay {
             sweep_deg: 0.0,
             dihedral_deg: 0.0,
             colormap,
+            height_m: 0.0,
         }
     }
 
@@ -578,6 +743,7 @@ impl WingDisplay {
             sweep_deg: 0.0,
             dihedral_deg: 0.0,
             colormap,
+            height_m: 0.0,
         }
     }
 
@@ -591,6 +757,21 @@ impl WingDisplay {
         self
     }
 
+    /// Fly the drawn wing at height_m above the ground plane.
+    ///
+    /// An unusable height is not silently zeroed: [Self::height_is_usable] is
+    /// false and the builder reports it through the planform note while drawing
+    /// at 0, which is the only place left to stand.
+    pub fn at_height(mut self, height_m: f32) -> Self {
+        self.height_m = height_m;
+        self
+    }
+
+    /// Whether the stated height can place a wing.
+    pub fn height_is_usable(&self) -> bool {
+        self.height_m.is_finite() && self.height_m >= 0.0
+    }
+
     /// Whether the chords can scale a section at all.
     pub fn planform_is_usable(&self) -> bool {
         let ok = |c: f32| c.is_finite() && c > 0.0;
@@ -602,6 +783,16 @@ impl WingDisplay {
         self.sweep_deg.is_finite() && self.dihedral_deg.is_finite()
     }
 }
+
+/// How far above the shadow receiver the datum grid and the axes triad sit, as
+/// a fraction of the scene's diagonal.
+///
+/// A depth-bias constant, not a length. The grid has to be in front of the
+/// receiver quad or the quad occludes it (that is exactly what a fixed 0.05 m
+/// drop below the model did, because the quad only drops ~0.2 % of the model
+/// height). Being a fraction of the scene, it is always several depth units and
+/// never a visible step.
+pub const GRID_LIFT_FRAC: f32 = 1.0e-3;
 
 /// Horizontal margin of the shadow-receiving ground ring around the model,
 /// as a multiple of the model's own half-extent.
@@ -637,33 +828,119 @@ pub fn ground_receiver_bounds(bbox_min: Vec3, bbox_max: Vec3) -> (Vec3, Vec3) {
 /// added after the bounds are taken, so it never grows the model's own box or
 /// the camera framing.
 ///
-/// With no terrain this is one quad: the cheapest correct shadow catcher. With a
+/// With no terrain this is a lattice of quads whose outer ring dissolves into
+/// the horizon (`GROUND_RECEIVER_COVERAGE`). A single quad put a hard
+/// rectangular edge against the sky: in `cases/swept_wing_render` the ground
+/// ended in a straight line and the picture read as a tabletop in fog. With a
 /// terrain it is the terrain's own triangles, taken from
 /// `blackbird_core::ground::Terrain::mesh`, and the normals are computed from
 /// the neighbouring heights so a slope shades differently from a flat field.
 /// The old code always emitted four vertices, so a hill looked like a painted
 /// circle on a plane.
+/// Cells per side in the flat shadow-catcher lattice. Twelve keeps the fade
+/// band three cells wide, which is smooth at any framing a 6-40 m model is
+/// viewed at, for 169 vertices.
+const GROUND_RECEIVER_CELLS: u32 = 12;
+
+/// Vertices in the flat shadow-catcher lattice: `(cells + 1)^2`.
+///
+/// The receiver used to be one quad, so every test that wanted "the model,
+/// without the ground" sliced the last four vertices off. It is a lattice now,
+/// and a magic 4 silently kept the ground in the model and made a position test
+/// answer itself with ground vertices. Callers exclude it by this count, or by
+/// `surface.x > 0.5`, never by arithmetic on their own.
+pub const GROUND_RECEIVER_VERTICES: usize =
+    (GROUND_RECEIVER_CELLS as usize + 1) * (GROUND_RECEIVER_CELLS as usize + 1);
+
+/// Fraction of the half-extent where the flat receiver is still fully opaque.
+/// Inside it the ground is ground; between it and the rim the colour converges
+/// on the sky the ray would have shown (`fs_mesh` mixes toward
+/// `sky_env(view_dir)` by `1 - surface.y`).
+///
+/// The rim band is narrow on purpose: it is the *guarantee* that no edge is
+/// drawn, not the effect the eye sees. A ground plane's rim is always seen at a
+/// grazing angle, and grazing incidence compresses world distance by the sine of
+/// the angle, so this band measures a couple of pixels wide however wide it is -
+/// at 0.55 it was still a line, and at 0.30 the whole floor was half dissolved and
+/// the scene lost its ground. The visible dissolve is depth-based instead (see
+/// `output.z`/`output.w` and `dissolve_ground`), which is the space grazing
+/// compression happens in; this band closes the last few percent.
+const GROUND_RECEIVER_OPAQUE_FRAC: f32 = 0.55;
+
+/// How much of the ground at `rho` (0 at the centre, 1 at the rim) is real
+/// ground rather than the horizon substitute. Opaque inside
+/// `GROUND_RECEIVER_OPAQUE_FRAC`, then a cubic ease to zero at the rim.
+fn ground_coverage_at(rho: f32) -> f32 {
+    let span = 1.0 - GROUND_RECEIVER_OPAQUE_FRAC;
+    let x = ((rho - GROUND_RECEIVER_OPAQUE_FRAC) / span).clamp(0.0, 1.0);
+    1.0 - x * x * (3.0 - 2.0 * x)
+}
+
 fn push_ground_receiver(
     mesh_vertices: &mut Vec<MeshVertex>,
     mesh_indices: &mut Vec<u32>,
     bbox_min: Vec3,
     bbox_max: Vec3,
+    // Where the ground *is*, when the case states it. A flight height is
+    // measured from the terrain's mean plane, so a wing at 30 m with no terrain
+    // still has a ground at y = 0. Deriving the quad from the model box put it
+    // 30 m up, which drew the wing flying through its own floor.
+    ground_plane_y: Option<f32>,
     terrain: Option<&blackbird_core::ground::Terrain>,
 ) {
     let Some(terrain) = terrain else {
-        let (lo, hi) = ground_receiver_bounds(bbox_min, bbox_max);
-        let base = mesh_vertices.len() as u32;
-        for (x, z) in [(lo.x, lo.z), (hi.x, lo.z), (hi.x, hi.z), (lo.x, hi.z)] {
-            mesh_vertices.push(MeshVertex {
-                pos: [x, lo.y, z],
-                normal: [0.0, 1.0, 0.0],
-                // Neutral slate, dark enough to read a shadow against it.
-                color: [0.17, 0.18, 0.20, 1.0],
-                surface: [1.0, 0.0],
-                pbr: [0.0, 0.85, 0.35, 0.0],
-            });
+        let (mut lo, mut hi) = ground_receiver_bounds(bbox_min, bbox_max);
+        if let Some(y) = ground_plane_y {
+            lo.y = y;
+            hi.y = y;
         }
-        mesh_indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        let base = mesh_vertices.len() as u32;
+        // A ground plane does not end. The receiver is finite because it is a
+        // shadow catcher, so its rim fades out instead of drawing an edge: each
+        // vertex carries the ground coverage in `surface.y`, 1 where the ground
+        // is solid and 0 at the rim, and `fs_mesh` converges the colour on the
+        // sky the same ray would show. The shadow map still sees the whole
+        // lattice, so a cast shadow is unaffected.
+        let cells = GROUND_RECEIVER_CELLS.max(1);
+        let n = cells + 1;
+        let cx = 0.5 * (lo.x + hi.x);
+        let cz = 0.5 * (lo.z + hi.z);
+        let hx = 0.5 * (hi.x - lo.x);
+        let hz = 0.5 * (hi.z - lo.z);
+        for iz in 0..n {
+            for ix in 0..n {
+                let u = (ix as f32 / cells as f32) * 2.0 - 1.0;
+                let v = (iz as f32 / cells as f32) * 2.0 - 1.0;
+                // Chebyshev distance, because the receiver is a rectangle and
+                // not a disc: the rim is the rectangle's rim everywhere.
+                let rho = u.abs().max(v.abs());
+                mesh_vertices.push(MeshVertex {
+                    pos: [cx + u * hx, lo.y, cz + v * hz],
+                    normal: [0.0, 1.0, 0.0],
+                    // The same dry-grass/soil tone the terrain uses, so the two
+                    // ground paths agree: a neutral slate lit mostly by blue sky
+                    // ambient reads as sheet ice, not ground. Dark enough to
+                    // keep a cast shadow visible on it.
+                    color: [0.20, 0.21, 0.17, 1.0],
+                    surface: [1.0, ground_coverage_at(rho)],
+                    // Matte and slightly dirtier than a machined body, matching
+                    // the terrain's own material so the dissolve cannot show a
+                    // seam where one ground ends and the other would begin.
+                    pbr: [0.0, 0.92, 0.55, 0.0],
+                });
+            }
+        }
+        for iz in 0..cells {
+            for ix in 0..cells {
+                let i0 = base + iz * n + ix;
+                let i1 = i0 + 1;
+                let i2 = i0 + n;
+                let i3 = i2 + 1;
+                // +y facing: `(i0, i2, i1)` has cross(dz, dx) = +y, the same
+                // winding the single quad used.
+                mesh_indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+            }
+        }
         return;
     };
 
@@ -717,7 +994,10 @@ fn push_ground_receiver(
                     1.0,
                 ]
             },
-            surface: [1.0, 0.0],
+            // A terrain is real ground to its own rim, so it is fully opaque:
+            // `surface.y = 1` is no dissolve. `surface.x = 1` is the ground
+            // texel density.
+            surface: [1.0, 1.0],
             // Slightly rougher than the shadow-catcher quad, so the ground reads
             // as soil rather than polished slate.
             pbr: [0.0, 0.92, 0.55, 0.0],
@@ -737,7 +1017,7 @@ fn push_ground_receiver(
 pub fn terrain_surface(terrain: &blackbird_core::ground::Terrain) -> (Vec<MeshVertex>, Vec<u32>) {
     let mut v = Vec::new();
     let mut i = Vec::new();
-    push_ground_receiver(&mut v, &mut i, Vec3::ZERO, Vec3::ZERO, Some(terrain));
+    push_ground_receiver(&mut v, &mut i, Vec3::ZERO, Vec3::ZERO, None, Some(terrain));
     (v, i)
 }
 
@@ -778,6 +1058,77 @@ pub fn colour_bar_ticks(min: f32, max: f32, count: usize) -> Vec<f32> {
 /// 10 m wing has a 39 mm segment, which no monitor resolves.
 pub const MAX_DISPLAY_SPAN_PANELS: usize = 256;
 
+/// A non-lifting body drawn with the wing: a fuselage, a nacelle or an engine
+/// housing.
+///
+/// `positions`/`triangles` are exactly what `blackbird_cad::build_fuselage` and
+/// `build_nacelle` produced and validated - the same bodies `aircraft build`
+/// writes to STL - so the view shows real geometry rather than a stand-in. They
+/// are display-only: a `DisplayPart` never enters picking (a pick would have to
+/// report a pressure coefficient it does not have) and never enters a solve.
+#[derive(Debug, Clone)]
+pub struct DisplayPart {
+    /// Component name from the assembly, for the note.
+    pub name: String,
+    /// Vertices in the view frame: x streamwise, y up, z spanwise.
+    pub positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[usize; 3]>,
+    /// Linear RGB. `None` uses [`NEUTRAL_BODY_COLOUR`].
+    pub tint: Option<[f32; 3]>,
+    /// Whether the part's own frame put it where the picture draws it, or a
+    /// stated position did. Reported, because the contract's part frames differ.
+    pub placement: PartPlacement,
+}
+
+/// Where a [`DisplayPart`]'s coordinates came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartPlacement {
+    /// `ComponentParams::Engine.position` — the one placement the assembly
+    /// contract states, in the assembly frame.
+    Declared,
+    /// The component's own local frame, translated to the model's datum. The
+    /// contract declares no position for a wing/fuselage/nacelle (only engines
+    /// carry `position`), so this is where the builder left it.
+    LocalFrame,
+}
+
+/// Colour of a body drawn with no scalar field, linear RGB.
+///
+/// Matches the triangle-mesh builder's neutral so a wing with no run and a CAD
+/// part with no field look like the same material. Deliberately *not* a colormap
+/// sample: a colormap position is a value, and there is no value.
+pub const NEUTRAL_BODY_COLOUR: [f32; 4] = [0.62, 0.64, 0.67, 1.0];
+
+/// Where the axes triad stands, as a fraction of the grid's half-width along
+/// `+X` and `-Z`.
+///
+/// The grid is `1.5x` the model box, so the model occupies the middle two thirds
+/// and anything past `1/3` of the grid is clear of it. `0.42` leaves a margin.
+pub const AXES_CORNER_FRAC: f32 = 0.42;
+
+/// Length of one axes-triad arm, as a fraction of the grid's half-width.
+pub const AXES_ARM_FRAC: f32 = 0.18;
+
+/// Height the axes triad is drawn at, as a fraction of one arm's length.
+///
+/// A display epsilon, not a length: it keeps the arms off the datum grid's own
+/// plane so the two do not z-fight where they cross. One part in fifty of the arm
+/// is invisible at any scene size and is many depth-buffer steps clear at the
+/// default near/far.
+pub const AXES_CLEARANCE_FRAC: f32 = 0.02;
+
+/// How much room the frame leaves round the model, as a fraction of the model's
+/// own horizontal half-diagonal.
+///
+/// A shape constant, not a length: what matters is the *ratio* between the body
+/// and the frame, so the same value frames a 300 mm model and a 60 m transport.
+/// It sets both the horizontal window and how far past the model the frame will
+/// reach towards the ground. It used to be a fraction of the flight height
+/// instead (`0.5 * gap` in `framing_bounds`), which made the frame scale with the
+/// altitude and drew a 6 m wing at 20 m as a 12 %-high speck. See
+/// `DisplaySnapshot::framing_bounds`.
+pub const GROUND_WINDOW_APRON: f32 = 0.5;
+
 /// Spanwise segment length the display wing aims for, in metres.
 ///
 /// Resolution is chosen from the wing's own size rather than from the solver's
@@ -813,6 +1164,49 @@ pub fn build_display_snapshot_with_terrain(
     wing: WingDisplay,
     terrain: Option<&blackbird_core::ground::Terrain>,
 ) -> (DisplaySnapshot, ScalarRange) {
+    build_wing_snapshot(
+        version, airfoil, cp, alpha_deg, cl, wing, terrain, &[],
+    )
+}
+
+/// Same as [`build_display_snapshot_with_terrain`], plus an assembly's other
+/// bodies. A trainer scene carries a fuselage, two nacelles and two engines, and
+/// drawing only the wing showed a flying plank for an aeroplane. The parts are
+/// the CAD builders' own validated triangles; see [`DisplayPart`].
+///
+/// Eight arguments, one more than clippy's threshold: the seven the panel builder
+/// already takes plus the parts. They are the snapshot's identity (`version`),
+/// the section (`airfoil`, `cp`, `alpha_deg`, `cl`), the planform (`wing`) and the
+/// two environments (`terrain`, `parts`). Grouping them for the sake of the count
+/// would make every call site name all seven fields to pass the same six it
+/// already has.
+#[allow(clippy::too_many_arguments)]
+pub fn build_display_snapshot_with_parts(
+    version: u64,
+    airfoil: &Airfoil,
+    cp: &[(f64, f64)],
+    alpha_deg: f64,
+    cl: f64,
+    wing: WingDisplay,
+    terrain: Option<&blackbird_core::ground::Terrain>,
+    parts: &[DisplayPart],
+) -> (DisplaySnapshot, ScalarRange) {
+    build_wing_snapshot(
+        version, airfoil, cp, alpha_deg, cl, wing, terrain, parts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_wing_snapshot(
+    version: u64,
+    airfoil: &Airfoil,
+    cp: &[(f64, f64)],
+    alpha_deg: f64,
+    cl: f64,
+    wing: WingDisplay,
+    terrain: Option<&blackbird_core::ground::Terrain>,
+    parts: &[DisplayPart],
+) -> (DisplaySnapshot, ScalarRange) {
     let WingDisplay {
         span_m,
         span_panels,
@@ -821,6 +1215,7 @@ pub fn build_display_snapshot_with_terrain(
         mut sweep_deg,
         mut dihedral_deg,
         colormap,
+        height_m,
     } = wing;
     // A chord that cannot scale a section is not a planform. Say so through the
     // returned note rather than drawing a wing from a NaN.
@@ -847,6 +1242,20 @@ pub fn build_display_snapshot_with_terrain(
         });
         sweep_deg = 0.0;
         dihedral_deg = 0.0;
+    }
+    // A height that is not a number cannot place a wing above anything. Zero is
+    // where the section was already drawn, and the note says so.
+    let mut ground_height_m = height_m;
+    if !wing.height_is_usable() {
+        let extra = format!(
+            "Wing height {height_m} m is not a usable height above the ground plane; the view \
+             draws the section on the plane (y = 0)."
+        );
+        planform_note = Some(match planform_note {
+            Some(first) => format!("{first} {extra}"),
+            None => extra,
+        });
+        ground_height_m = 0.0;
     }
     let pts = &airfoil.points;
     let n_sec = pts.len().min(200);
@@ -882,8 +1291,22 @@ pub fn build_display_snapshot_with_terrain(
     } else {
         (field_min as f32, field_max as f32)
     };
-    let shade = |v: f32| scalar_colour(v, cp_min, cp_max, colormap);
-    let range_label = if cp.iter().any(|p| p.1.is_finite()) {
+    let has_cp = cp.iter().any(|p| p.1.is_finite());
+    // No saved field means no data surface. Painting an unsolved section with
+    // `scalar_colour(0)` gave it the colormap's midpoint, so a scene opened with
+    // no run drew a teal wing that read as "Cp = 0 everywhere" while the bar
+    // said "Cp (no saved data)" - a hue that is a data value with no data behind
+    // it. Geometry with no field is a *body*: it gets the neutral machined
+    // aluminium the triangle-mesh builder uses for the same case, and the
+    // colormap is reserved for values that exist.
+    let shade = |v: f32| {
+        if has_cp {
+            scalar_colour(v, cp_min, cp_max, colormap)
+        } else {
+            NEUTRAL_BODY_COLOUR
+        }
+    };
+    let range_label = if has_cp {
         "Cp"
     } else {
         "Cp (no saved data)"
@@ -895,7 +1318,6 @@ pub fn build_display_snapshot_with_terrain(
     // triangle-mesh builder follows. This path used to set the unlit flag
     // unconditionally, so a wing with no run data was shaded flat and read as a
     // decal rather than a body.
-    let has_cp = cp.iter().any(|p| p.1.is_finite());
     let material_w = if has_cp { 1.0_f32 } else { 0.0 };
     let material = [0.0_f32, 0.6, 0.0, material_w];
 
@@ -907,9 +1329,14 @@ pub fn build_display_snapshot_with_terrain(
     // stays at `x = 0` for every station, which is the flat sheet the VLM
     // integrates. When they are not zero this draws the same geometry
     // `stations_from_planform` hands the lattice: leading edge at
-    // `(y*tan(sweep), |y|*tan(dihedral))` and the chord at its own station. The
-    // two must agree, because a viewer showing a swept wing for a solve that
+    // `(|z|*tan(sweep), |z|*tan(dihedral))` and the chord at its own station.
+    // The two must agree, because a viewer showing a swept wing for a solve that
     // ignored the sweep is the display claiming a model nobody solved.
+    //
+    // The sweep term is `|z|`, not `z`: sweep shears the whole span the same way,
+    // so both tips go aft. The signed form moved one tip forward and drew the
+    // wing as a chevron with a kink at the centreline - alt text in
+    // `docs/VALIDATION_GATES.md` §11, and `swept_wing_render` was the picture.
     let chord_at = |z: f32| -> f32 {
         let t = (z.abs() / half_b).clamp(0.0, 1.0);
         root_chord_m + (tip_chord_m - root_chord_m) * t
@@ -931,19 +1358,40 @@ pub fn build_display_snapshot_with_terrain(
     // that case keeps its old vertices exactly.
     let tan_sweep = sweep_deg.to_radians().tan();
     let tan_dihedral = dihedral_deg.to_radians().tan();
-    // Where a section point sits in the scene, metres. A leading-edge offset is
-    // constant across the section, so the drawn planform keeps its chord.
-    let dihedral_at = |z: f32| -> f32 {
+    // `d(|z|)/dz` for each planform angle: `+1` outboard on the right, `-1` on
+    // the left, `0` on the centreline. The shear itself is `|z| * tan(angle)`,
+    // and this is its derivative, so a flat/unswept wing reduces to zero and the
+    // surface normal follows the shear the vertices got.
+    let sign_z = |z: f32| -> f32 {
         if z > 0.0 {
-            tan_dihedral
+            1.0
         } else if z < 0.0 {
-            -tan_dihedral
+            -1.0
         } else {
             0.0
         }
     };
+    let sweep_at = |z: f32| -> f32 { sign_z(z) * tan_sweep };
+    let dihedral_at = |z: f32| -> f32 { sign_z(z) * tan_dihedral };
+    // Where a section point sits in the scene, metres. A leading-edge offset is
+    // constant across the section, so the drawn planform keeps its chord.
+    //
+    // The wing is drawn at the height the case flies it at, not on the datum.
+    // `cases/wing_over_hills` states 30 m over 8 m hills; drawn at y = 0 it sits
+    // inside the relief and shows a case nobody asked for. The terrain is
+    // zero-mean, so y = 0 is its mean plane and a scene height is measured
+    // from there - the same datum the orographic decay uses.
+    //
+    // One definition, deliberately: an earlier edit left a second `place` below
+    // this one, which shadowed it. The shadowed copy carried the chevron sweep
+    // and the live copy carried the height, so a fix to either looked like it had
+    // not taken. There is one `place` and it does both.
     let place = |x: f32, y: f32, c: f32, z: f32| -> [f32; 3] {
-        [x * c + z * tan_sweep, y * c + z * dihedral_at(z), z]
+        [
+            x * c + z * sweep_at(z),
+            y * c + z * dihedral_at(z) + ground_height_m,
+            z,
+        ]
     };
     for j in 0..=n_span {
         let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
@@ -965,7 +1413,7 @@ pub fn build_display_snapshot_with_terrain(
             // The span direction also carries the sweep and dihedral shear, so
             // a swept or raised wing shades as the surface it is.
             let t_span = Vec3::new(
-                x * dc_dz + tan_sweep,
+                x * dc_dz + sweep_at(z),
                 y * dc_dz + dihedral_at(z),
                 1.0,
             );
@@ -1097,6 +1545,100 @@ pub fn build_display_snapshot_with_terrain(
         }
     }
 
+    // The assembly's non-lifting bodies, after the wing so their vertices never
+    // shift a wing index. They are appended to `mesh_vertices`/`mesh_indices`
+    // only: `pick_positions` and `pick_cp` stay the wing's, because a fuselage
+    // has no pressure coefficient and a pick on it must not invent one.
+    let mut parts_note: Option<String> = None;
+    if !parts.is_empty() {
+        let mut drawn = 0usize;
+        let mut local_frame: Vec<&str> = Vec::new();
+        for part in parts {
+            if part.positions.is_empty() || part.triangles.is_empty() {
+                continue;
+            }
+            if part.placement == PartPlacement::LocalFrame {
+                local_frame.push(part.name.as_str());
+            }
+            let base = mesh_vertices.len() as u32;
+            let tint = part.tint.unwrap_or([
+                NEUTRAL_BODY_COLOUR[0],
+                NEUTRAL_BODY_COLOUR[1],
+                NEUTRAL_BODY_COLOUR[2],
+            ]);
+            for p in &part.positions {
+                let v = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                mesh_vertices.push(MeshVertex {
+                    pos: v.to_array(),
+                    // Filled in from the triangles below: a part with no normals
+                    // would shade as one flat patch whatever its curvature.
+                    normal: [0.0, 1.0, 0.0],
+                    color: [tint[0], tint[1], tint[2], 1.0],
+                    surface: [0.0, 0.0],
+                    pbr: [0.15, 0.42, 0.0, 0.0],
+                });
+            }
+            let first_vertex = base as usize;
+            for tri in &part.triangles {
+                if tri[0] >= part.positions.len()
+                    || tri[1] >= part.positions.len()
+                    || tri[2] >= part.positions.len()
+                {
+                    continue;
+                }
+                let (i0, i1, i2) = (
+                    first_vertex + tri[0],
+                    first_vertex + tri[1],
+                    first_vertex + tri[2],
+                );
+                // Area-weighted vertex normals from the part's own triangles, so a
+                // fuselage shades as a body. `normalize_or` keeps a degenerate
+                // triangle from writing NaN into every vertex that shares it.
+                let a = Vec3::from_array(mesh_vertices[i0].pos);
+                let b = Vec3::from_array(mesh_vertices[i1].pos);
+                let c = Vec3::from_array(mesh_vertices[i2].pos);
+                let n = (b - a).cross(c - a);
+                for idx in [i0, i1, i2] {
+                    let acc = Vec3::from_array(mesh_vertices[idx].normal);
+                    mesh_vertices[idx].normal = (acc + n).to_array();
+                }
+                mesh_indices.extend_from_slice(&[i0 as u32, i1 as u32, i2 as u32]);
+                drawn += 1;
+            }
+            // Normalise now that every triangle has contributed.
+            for v in mesh_vertices.iter_mut().skip(first_vertex) {
+                let n = Vec3::from_array(v.normal);
+                if n.length_squared() > 1.0e-20 {
+                    v.normal = n.normalize().to_array();
+                } else {
+                    v.normal = [0.0, 1.0, 0.0];
+                }
+            }
+        }
+        if drawn == 0 {
+            parts_note = Some(
+                "The assembly's non-lifting bodies are not drawn: every part had no \
+vertices or no triangles.".to_string(),
+            );
+        } else if !local_frame.is_empty() {
+            // The contract declares a placement for an engine only, so the rest
+            // are drawn where their builder left them. Saying so is the whole
+            // difference between a view aid and a claim about the aircraft.
+            parts_note = Some(format!(
+                "Non-lifting bodies are drawn from the assembly's validated CAD parts \
+({drawn} triangles). {} have no declared position in the assembly contract (only an engine \
+carries `position`), so they are drawn in their own local frame - this is a view \
+aid, not a laid-out airframe.",
+                local_frame.join(", ")
+            ));
+        } else {
+            parts_note = Some(format!(
+                "Non-lifting bodies are drawn from the assembly's validated CAD parts \
+({drawn} triangles)."
+            ));
+        }
+    }
+
     // Wireframe edges as camera-facing quad ribbons (never LineList)
     let mut wire_vertices = Vec::new();
     let wire_drawn = pick_tris.len().min(MAX_WIRE_TRIS);
@@ -1179,8 +1721,56 @@ pub fn build_display_snapshot_with_terrain(
         }
     }
 
-    let grid_vertices = build_ground_grid_and_axes(1.5, -0.35);
     let (bbox_min, bbox_max) = bbox_of(&mesh_vertices);
+    // `WingDisplay::height_m` is a height above the terrain's mean plane, which
+    // is the coordinate system's ground plane. Only a wing *above* that plane
+    // moves the catcher and the datum grid down to it; at zero the section is on
+    // the datum and the small drop keeps them from z-fighting with the lower
+    // surface.
+    let ground_plane_y = if wing.height_is_usable() && ground_height_m > 0.0 {
+        Some(0.0)
+    } else {
+        None
+    };
+    // The datum grid belongs on the ground plane the case measures its height
+    // from, and it has to span the model: it used to be a fixed 1.5 m square
+    // sitting 0.35 m below the origin, which under a 10 m trainer (or a wing
+    // drawn at 30 m) was a two-pixel speck that read as a stray line.
+    let grid_span = ((bbox_max.x - bbox_min.x).abs())
+        .max((bbox_max.z - bbox_min.z).abs())
+        .max(1.5)
+        * 1.5;
+    // The grid belongs on the *same* plane as the shadow receiver, just above
+    // it. It used to be dropped a flat 0.05 m below the model, while the
+    // receiver quad sits only `0.002 * height` (or 1e-5 m) under it - so the
+    // quad was on top and hid every grid line, and the axes triad standing on
+    // the grid lost its two horizontal arms to the same quad and showed as a
+    // lone green spike (`cases/swept_wing_render`, `first_flight_naca0012`).
+    // The receiver's own plane is the authority; the lift is a fraction of the
+    // scene's extent, so it clears depth precision at any model size and is
+    // invisible to the eye.
+    let receiver_plane_y = ground_plane_y.unwrap_or_else(|| {
+        let (lo, _) = ground_receiver_bounds(bbox_min, bbox_max);
+        lo.y
+    });
+    let scene_extent = (bbox_max - bbox_min).length().max(1.0);
+    let grid_y = receiver_plane_y + GRID_LIFT_FRAC * scene_extent;
+    // A terrain scene's ground is the terrain. A flat datum grid at `y = 0` is
+    // *inside* the hills - `cases/wing_over_hills` has 8 m of relief - so the
+    // grid was drawn and never seen, and the triad's two horizontal arms went
+    // with it. The grid follows the surface there, over the terrain's own
+    // extent, with the lift measured against that extent so it clears the mesh
+    // at any scale.
+    let grid_vertices = match terrain {
+        Some(t) => {
+            let half = 0.5 * t.extent_m as f32;
+            let lift = GRID_LIFT_FRAC * t.extent_m as f32;
+            build_ground_grid_and_axes_on(half, |x, z| {
+                t.height_at(x as f64, z as f64) as f32 + lift
+            })
+        }
+        None => build_ground_grid_and_axes(grid_span, grid_y),
+    };
     // Report the shortfall instead of drawing a wireframe that looks complete
     // while part of the mesh has no edges.
     let wire_truncated =
@@ -1196,33 +1786,47 @@ pub fn build_display_snapshot_with_terrain(
     // A cast shadow needs a surface to land on. The quad is appended after the
     // bounds above, so it neither grows the model box nor enters picking.
     let ground_from = mesh_vertices.len();
-    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bbox_min, bbox_max, terrain);
+    push_ground_receiver(
+        &mut mesh_vertices,
+        &mut mesh_indices,
+        bbox_min,
+        bbox_max,
+        ground_plane_y,
+        terrain,
+    );
     let ground_extent_m = ground_span_of(&mesh_vertices, ground_from);
+    let ground_bounds = ground_bounds_of(&mesh_vertices, ground_from);
 
+    let mut snap = DisplaySnapshot {
+        version,
+        mesh_vertices,
+        mesh_indices,
+        wire_vertices,
+        grid_vertices,
+        stream_vertices,
+        slice_vertices,
+        slice_indices,
+        bbox_min,
+        bbox_max,
+        ground_extent_m,
+        ground_bounds,
+        pick_positions,
+        pick_cp,
+        pick_tris,
+        pick_quantity: PickQuantity::PressureCoefficient,
+        wire_truncated,
+        // The panel path draws one airfoil section; it only reports a shortfall
+        // if the triangle budget kept a cap off, which would leave a hole.
+        surface_truncated,
+        planform_note,
+        flow_note: None,
+    };
+    // The bodies that could not be drawn ride on the view's one note channel.
+    if let Some(note) = parts_note {
+        snap.push_view_note(note);
+    }
     (
-        DisplaySnapshot {
-            version,
-            mesh_vertices,
-            mesh_indices,
-            wire_vertices,
-            grid_vertices,
-            stream_vertices,
-            slice_vertices,
-            slice_indices,
-            bbox_min,
-            bbox_max,
-            ground_extent_m,
-            pick_positions,
-            pick_cp,
-            pick_tris,
-            pick_quantity: PickQuantity::PressureCoefficient,
-            wire_truncated,
-            // The panel path draws one airfoil section; it only reports a shortfall
-            // if the triangle budget kept a cap off, which would leave a hole.
-            surface_truncated,
-            planform_note,
-            flow_note: None,
-        },
+        snap,
         ScalarRange {
             label: range_label.to_string(),
             min_val: cp_min,
@@ -1427,6 +2031,7 @@ pub fn build_live_snapshot(
                 bbox_max,
                 // No ground receiver is emitted on this path.
                 ground_extent_m: 0.0,
+            ground_bounds: None,
                 pick_positions,
                 pick_cp,
                 pick_tris,
@@ -1467,6 +2072,7 @@ pub fn build_live_snapshot(
                 bbox_max: Vec3::new(1.0, 1.0, 1.0),
                 // No ground is emitted for a 2D slice; the field is the subject.
                 ground_extent_m: 0.0,
+            ground_bounds: None,
                 pick_positions: Vec::new(),
                 pick_cp: Vec::new(),
                 pick_tris: Vec::new(),
@@ -1600,6 +2206,7 @@ pub fn build_live_snapshot(
                 bbox_max: Vec3::new(aspect, 0.5, 0.05),
                 // No ground is emitted for an airfoil section view.
                 ground_extent_m: 0.0,
+            ground_bounds: None,
                 pick_positions,
                 pick_cp,
                 pick_tris,
@@ -1695,6 +2302,7 @@ pub fn build_live_snapshot(
                 bbox_max: bmax,
                 // No ground receiver is emitted on this path.
                 ground_extent_m: 0.0,
+            ground_bounds: None,
                 pick_positions,
                 pick_cp,
                 pick_tris,
@@ -1847,6 +2455,7 @@ pub fn build_live_snapshot(
                 bbox_max,
                 // No ground receiver is emitted on this path.
                 ground_extent_m: 0.0,
+            ground_bounds: None,
                 pick_positions,
                 pick_cp,
                 pick_tris,
@@ -1998,7 +2607,7 @@ pub fn build_triangle_mesh_snapshot(
     let surface_truncated =
         (max_tris < triangles.len()).then_some((max_tris, triangles.len()));
     let ground_from = mesh_vertices.len();
-    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bmin, bmax, None);
+    push_ground_receiver(&mut mesh_vertices, &mut mesh_indices, bmin, bmax, None, None);
     let ground_extent_m = ground_span_of(&mesh_vertices, ground_from);
     let snap = DisplaySnapshot {
         version,
@@ -2012,6 +2621,8 @@ pub fn build_triangle_mesh_snapshot(
         bbox_min: bmin,
         bbox_max: bmax,
         ground_extent_m,
+        // A CAD triangle mesh carries no ground receiver.
+        ground_bounds: None,
         pick_positions,
         pick_cp,
         pick_tris,
@@ -2547,7 +3158,13 @@ mod tests {
         // The root chord sets the widest station, and the tip is narrow: the
         // ratio of the widest to the narrowest station is the taper ratio.
         let half_b = 5.0_f32;
-        let body = &snap.mesh_vertices[..snap.mesh_vertices.len() - 4];
+        // The ground lattice carries `surface.x = 1`; the wing is everything
+        // else, whatever order the ground happens to be appended in.
+        let body: Vec<&MeshVertex> = snap
+            .mesh_vertices
+            .iter()
+            .filter(|v| v.surface[0] < 0.5)
+            .collect();
         let root_span = body
             .iter()
             .filter(|v| v.pos[2].abs() < 0.5)
@@ -2635,6 +3252,46 @@ mod tests {
     /// ground. The shader needs it because a body and its ground cannot share a
     /// texel density — a 6 m wing over a 240 m terrain differ by 40x — and a
     /// single scene-wide frequency makes one of them wrong.
+    /// A wing is drawn at the height the case flies it at.
+    ///
+    /// `cases/wing_over_hills` states 30 m over 8 m hills and `terrain_glide_render`
+    /// 35 m, and both used to be drawn on the datum: the wing sat inside the
+    /// relief, which is a picture of a case that was never solved. The height is
+    /// also the datum the orographic decay is evaluated at, so a view that drops
+    /// it is showing a different clearance from the one the solver used.
+    #[test]
+    fn a_stated_height_lifts_the_drawn_wing_and_its_ground_plane() {
+        let foil = Airfoil::naca4("0012", 32).unwrap();
+        let flat = WingDisplay::tapered(6.0, 24, 1.0, 0.6, ColorMap::Viridis);
+        let (low, _) = build_display_snapshot(1, &foil, &[], 4.0, 0.0, flat);
+        let (high, _) = build_display_snapshot(2, &foil, &[], 4.0, 0.0, flat.at_height(30.0));
+
+        // The section is the same shape, so the difference is exactly the height.
+        let lift = high.bbox_max.y - low.bbox_max.y;
+        assert!(
+            (lift - 30.0).abs() < 1.0e-4,
+            "a 30 m flight height moved the wing {lift} m"
+        );
+        // The ground plane is the datum the height is measured from, not the
+        // model box: the shadow catcher must move down to it.
+        let (_, hi) = high.ground_bounds.expect("a receiver is still emitted");
+        assert!(
+            hi.y.abs() < 1.0e-5,
+            "the ground plane under a 30 m wing is at y = {}, not 0",
+            hi.y
+        );
+        // At zero the section is on the datum, so the catcher keeps its small
+        // drop rather than z-fighting with the lower surface.
+        let (_, low_hi) = low.ground_bounds.expect("a receiver is still emitted");
+        assert!(low_hi.y < 0.0, "the datum catcher should sit just under the wing");
+        // A height that is not a number is refused through the note, and the
+        // wing falls back to the datum rather than being sheared by NaN.
+        let (bad, _) = build_display_snapshot(3, &foil, &[], 4.0, 0.0, flat.at_height(f32::NAN));
+        assert!(bad.planform_note.is_some(), "a NaN height must be reported");
+        assert!(bad.bbox_max.y.is_finite());
+        assert!((bad.bbox_max.y - low.bbox_max.y).abs() < 1.0e-4);
+    }
+
     /// A terrain normal must be the height field's own gradient.
     ///
     /// The normal is built from a *central* difference over two cells, so the
@@ -2752,7 +3409,10 @@ mod tests {
             .iter()
             .filter(|v| v.surface[0] > 0.5)
             .count();
-        assert_eq!(env_count, 4, "the flat ground is exactly one quad");
+        assert_eq!(
+            env_count, GROUND_RECEIVER_VERTICES,
+            "the flat ground is the whole receiver lattice"
+        );
     }
 
     /// The ground used to be four vertices no matter what the case was measured
@@ -2840,11 +3500,15 @@ mod tests {
             WingDisplay::new(2.0, 8, ColorMap::Viridis),
         );
 
-        // Four receiver corners, drawn with the lit PBR path (pbr.w = 0) so the
-        // shader's shadow lookup runs on them.
+        // The receiver lattice, drawn with the lit PBR path (pbr.w = 0) so the
+        // shader's shadow lookup runs on it.
         let receiver: Vec<&MeshVertex> =
             snap.mesh_vertices.iter().filter(|v| v.pbr[3] == 0.0).collect();
-        assert_eq!(receiver.len(), 4, "ground receiver must be exactly one quad");
+        assert_eq!(
+            receiver.len(),
+            GROUND_RECEIVER_VERTICES,
+            "ground receiver must be the whole lattice, not one quad and not more"
+        );
         for v in &receiver {
             assert!((v.normal[1] - 1.0).abs() < 1.0e-6, "receiver must face up");
         }
@@ -3077,9 +3741,9 @@ mod tests {
             0.5,
             WingDisplay::new(2.0, 16, ColorMap::Viridis),
         );
-        // The ground receiver is appended last as four vertices; it is a quad, not
-        // part of the wing, so it is excluded from the closed-body test.
-        let ground_base = snap.mesh_vertices.len() as u32 - 4;
+        // The ground receiver is appended last as a lattice; it is not part of
+        // the wing, so it is excluded from the closed-body test.
+        let ground_base = (snap.mesh_vertices.len() - GROUND_RECEIVER_VERTICES) as u32;
         assert_eq!(
             open_edges(&snap, Some(ground_base)),
             0,
@@ -3113,7 +3777,7 @@ mod tests {
         );
         // The ground receiver is appended last and reaches further in z than
         // either wing tip, so the tip z values come from the wing vertices only.
-        let wing_top = snap.mesh_vertices.len() - 4;
+        let wing_top = snap.mesh_vertices.len() - GROUND_RECEIVER_VERTICES;
         let z_tip = snap.mesh_vertices[..wing_top]
             .iter()
             .map(|v| v.pos[2])
@@ -3167,9 +3831,11 @@ mod tests {
             0.2,
             WingDisplay::new(1.0, 8, ColorMap::Viridis),
         );
-        // The trailing four vertices are the ground receiver, which is always lit.
-        let wing_top = contour.mesh_vertices.len() - 4;
-        for v in &contour.mesh_vertices[..wing_top] {
+        // The ground receiver is always lit, so it is not part of this check.
+        for v in &contour.mesh_vertices {
+            if v.surface[0] > 0.5 {
+                continue;
+            }
             assert_eq!(v.pbr[3], 1.0, "a Cp contour must not be lit or weathered");
         }
     }
@@ -3210,6 +3876,298 @@ mod tests {
         assert!(small.truncation_notes().is_empty());
     }
 
+    /// The axes triad must stand clear of the model, on the ground, with all
+    /// three arms.
+    ///
+    /// It used to fire from the scene origin - the root leading edge of every
+    /// wing in the repo - so the body covered the two horizontal arms and the
+    /// picture showed one unexplained green spike. It also sat on the same plane
+    /// as the shadow-catcher quad, which depth-tested the horizontal arms away
+    /// for the same reason. Both are geometry, so both are asserted here.
+    #[test]
+    fn the_axes_triad_stands_clear_of_the_model_and_on_the_ground() {
+        let verts = build_ground_grid_and_axes(9.0, -0.05);
+        // 11 + 11 grid lines, each `GRID_LINE_SAMPLES` segments of six vertices,
+        // plus three triad arms of one segment each.
+        let grid = 22 * GRID_LINE_SAMPLES * 6;
+        assert_eq!(verts.len(), grid + 3 * 6, "the triad must contribute three arms");
+        let arms = &verts[grid..];
+        let start = glam::Vec3::from_array(arms[0].pos);
+        let arm = (9.0 * AXES_ARM_FRAC).max(0.05);
+        // The three arms must be one per axis and each one `arm` long.
+        let mut seen = [false; 3];
+        for a in arms.chunks(6) {
+            let p0 = glam::Vec3::from_array(a[0].pos);
+            let p1 = glam::Vec3::from_array(a[2].pos);
+            let d = p1 - p0;
+            assert!((d.length() - arm).abs() < 1e-4, "arm {d:?} is not {arm} long");
+            let axis = (0..3)
+                .max_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs()))
+                .unwrap();
+            assert!(d[axis] > 0.0, "each arm must point along +{axis}: {d:?}");
+            let nonzero = [d.x, d.y, d.z].iter().filter(|v| v.abs() > 1e-6).count();
+            assert_eq!(nonzero, 1, "arm {d:?} is not axis-aligned");
+            assert!(!seen[axis], "two arms on axis {axis}");
+            seen[axis] = true;
+        }
+        assert_eq!(seen, [true, true, true], "one arm per axis");
+        // Clear of a 9 m grid's centre third: the model box is the middle two
+        // thirds of the grid, so a marker past a third of it cannot be inside.
+        assert!(
+            start.x.abs() > 3.0 && start.z.abs() > 3.0,
+            "the triad is inside the model box: {start:?}"
+        );
+        // On the ground, not under it.
+        assert!(
+            (start.y - (-0.05)).abs() < 0.05,
+            "the triad must stand on the ground, not at {start:?}"
+        );
+    }
+
+    /// The datum grid must be *in front of* the shadow receiver, never behind it.
+    ///
+    /// The grid was dropped a flat 0.05 m under the model while the receiver sat
+    /// 0.002 * height below it, so the quad covered every grid line and the
+    /// triad's horizontal arms: `cases/swept_wing_render` drew a wing on a blank
+    /// slab with one green spike on it.
+    #[test]
+    fn the_grid_is_drawn_in_front_of_the_shadow_receiver() {
+        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+        let wing = WingDisplay::tapered(6.0, 8, 1.0, 0.6, ColorMap::Viridis);
+        let (snap, _) = build_display_snapshot(1, &foil, &[], 4.0, 0.0, wing);
+        let receiver_y = snap.ground_bounds.expect("a receiver is emitted").0.y;
+        // Every grid vertex the view draws, at its own height.
+        let lowest = snap
+            .grid_vertices
+            .iter()
+            .map(|v| v.pos[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            lowest > receiver_y,
+            "the grid at {lowest:.6} is behind the receiver at {receiver_y:.6}"
+        );
+    }
+
+    /// The flat shadow catcher must dissolve at its rim, not end on a line.
+    ///
+    /// It was a single quad, so `cases/swept_wing_render` showed the ground cut
+    /// off in a straight edge against the sky: a tabletop in fog. A ground plane
+    /// has no edge, so the lattice now carries a per-vertex ground coverage in
+    /// `surface.y` (1 solid, 0 sky) that `fs_mesh` mixes toward `sky_env` with.
+    /// A coverage value that never reaches 0 leaves the edge; one that never
+    /// reaches 1 puts the sky through the middle of the ground; and the shadow
+    /// map must still see the same measured box, or the unioned light frustum
+    /// shrinks and the ground samples outside the map.
+    #[test]
+    fn the_shadow_catcher_dissolves_at_its_rim() {
+        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+        let wing = WingDisplay::tapered(6.0, 8, 1.0, 0.6, ColorMap::Viridis).at_height(20.0);
+        let (snap, _) = build_display_snapshot(1, &foil, &[], 4.0, 0.0, wing);
+
+        let ground_from = snap.mesh_vertices.len() - (GROUND_RECEIVER_CELLS as usize + 1).pow(2);
+        let ground = &snap.mesh_vertices[ground_from..];
+        assert_eq!(
+            ground.len(),
+            (GROUND_RECEIVER_CELLS as usize + 1).pow(2),
+            "the flat receiver must be the subdivided lattice, not one quad"
+        );
+
+        let solid = ground.iter().filter(|v| v.surface[1] >= 1.0).count();
+        let sky = ground.iter().filter(|v| v.surface[1] <= 0.0).count();
+        assert!(solid > 0, "no vertex is solid ground: the whole floor dissolves");
+        assert!(sky > 0, "the rim is still opaque: the edge is still drawn");
+
+        // The rim is exactly the vertices on the lattice border, and only those.
+        let n = GROUND_RECEIVER_CELLS as usize + 1;
+        for iz in 0..n {
+            for ix in 0..n {
+                let coverage = ground[iz * n + ix].surface[1];
+                let on_rim = ix == 0 || iz == 0 || ix == n - 1 || iz == n - 1;
+                if on_rim {
+                    assert_eq!(coverage, 0.0, "rim vertex ({ix},{iz}) is not dissolved");
+                }
+                assert!((0.0..=1.0).contains(&coverage), "coverage out of range");
+            }
+        }
+
+        // The lattice still measures the same ground the quad did, so the light
+        // frustum union and the shadow map coverage are unchanged.
+        let (lo, hi) = ground_receiver_bounds(snap.bbox_min, snap.bbox_max);
+        let (glo, ghi) = snap.ground_bounds.expect("a receiver is emitted");
+        assert!((glo.x - lo.x).abs() < 1e-4 && (ghi.x - hi.x).abs() < 1e-4);
+        assert!((glo.z - lo.z).abs() < 1e-4 && (ghi.z - hi.z).abs() < 1e-4);
+
+        // A terrain is real ground all the way to its rim: no dissolve there, or
+        // the hills would turn into sky at their edges.
+        use blackbird_core::scene::CaseScene;
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"hills","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0},"flight_height_m":30.0,"terrain":{"extent_m":90.0,"nx":24,"ny":24,"hill_amplitude_m":6.0,"hill_wavelength_m":40.0,"seed":3}}"#,
+        )
+        .expect("valid scene");
+        let terrain = scene
+            .terrain
+            .expect("the scene names a ground")
+            .to_terrain()
+            .expect("a valid terrain");
+        let (hilly, _) = build_display_snapshot_with_terrain(
+            1,
+            &foil,
+            &[],
+            5.0,
+            0.0,
+            WingDisplay::tapered(6.0, 8, 1.0, 0.6, ColorMap::Viridis).at_height(30.0),
+            Some(&terrain),
+        );
+        let from = hilly.mesh_vertices.len() - (terrain.nx * terrain.ny);
+        assert!(
+            hilly.mesh_vertices[from..].iter().all(|v| v.surface[1] >= 1.0),
+            "terrain vertices must be opaque ground, not a horizon substitute"
+        );
+    }
+
+    /// Over terrain the datum grid must follow the ground, not sink into it.
+    ///
+    /// A flat grid was drawn at the datum plane, which for a hill case is
+    /// *inside* the hills: `cases/wing_over_hills` has 8 m of relief and a wing
+    /// at 30 m, so the whole grid and two of the triad's three arms were under
+    /// the surface. The picture had no scale aid at all and the defect was
+    /// invisible in code because the buffer was full of vertices. Asserting the
+    /// buffer is non-empty is exactly the check that missed it, so this gate
+    /// asserts the geometry: every grid vertex stands above the ground it marks,
+    /// and the grid spans the relief instead of being flat.
+    #[test]
+    fn the_ground_grid_follows_the_terrain_instead_of_sinking_into_it() {
+        use blackbird_core::scene::CaseScene;
+
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"hills","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},"terrain":{"extent_m":240.0,"nx":48,"ny":48,"hill_amplitude_m":8.0,"hill_wavelength_m":90.0,"seed":0}}"#,
+        )
+        .expect("valid scene");
+        let terrain = scene
+            .terrain
+            .expect("the scene names a ground")
+            .to_terrain()
+            .expect("a valid terrain");
+        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+        let wing = WingDisplay::tapered(6.0, 8, 1.0, 0.6, ColorMap::Viridis)
+            .at_height(30.0);
+
+        let (snap, _) =
+            build_display_snapshot_with_terrain(1, &foil, &[], 5.0, 0.0, wing, Some(&terrain));
+
+        // 22 grid lines, each `GRID_LINE_SAMPLES` segments of 2 triangles of 3
+        // vertices, plus the triad's three arms.
+        let grid_tris = 22 * GRID_LINE_SAMPLES * 6;
+        assert_eq!(
+            snap.grid_vertices.len(),
+            grid_tris + 3 * 6,
+            "the grid must be subdivided to follow the surface"
+        );
+
+        let mut lowest_margin = f32::INFINITY;
+        let mut top = f32::NEG_INFINITY;
+        let mut bottom = f32::INFINITY;
+        for v in &snap.grid_vertices[..grid_tris] {
+            let h = terrain.height_at(v.pos[0] as f64, v.pos[2] as f64) as f32;
+            // Every vertex is above its own ground point, never inside it.
+            lowest_margin = lowest_margin.min(v.pos[1] - h);
+            top = top.max(v.pos[1]);
+            bottom = bottom.min(v.pos[1]);
+        }
+        assert!(
+            lowest_margin > 0.0,
+            "a grid vertex sits {lowest_margin:.4} m below the ground it marks"
+        );
+        // And it is not a flat plane lifted up: it spans the relief.
+        assert!(
+            top - bottom > 4.0,
+            "the grid is flat over 8 m hills: it spans {:.2} m",
+            top - bottom
+        );
+
+        // The triad stands on the hill it marks, clear of it.
+        let arms = &snap.grid_vertices[grid_tris..];
+        let base = glam::Vec3::from_array(arms[0].pos);
+        let ground = terrain.height_at(base.x as f64, base.z as f64) as f32;
+        assert!(
+            base.y > ground,
+            "the triad at {base:?} is under its own ground ({ground:.3})"
+        );
+        let arm = (0.5 * terrain.extent_m as f32 * AXES_ARM_FRAC).max(0.05);
+        assert!(
+            (base.y - ground) < 0.05 * arm,
+            "the triad floats {:.3} m above the ground on a {arm:.1} m arm",
+            base.y - ground
+        );
+    }
+
+    /// The frame is sized by the model, not by the flight height.
+    ///
+    /// `framing_bounds` used to reach `0.5 * gap` sideways and take the terrain's
+    /// lowest point as the bottom, so a 6 m wing at 20 m over 240 m of terrain
+    /// got a framed sphere of radius 18.9 m: the wing's span was 12 % of the
+    /// frame height and sat on the top edge, and the same wing at 30 m over 8 m
+    /// hills was clipped by the picture edge (`cases/wing_over_hills`). Two
+    /// properties make the picture readable, and both are asserted here: the
+    /// model holds a real share of the framed sphere, and the frame does not
+    /// change size when the same wing flies higher.
+    #[test]
+    fn the_frame_is_sized_by_the_model_not_by_the_flight_height() {
+        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+        let terrain =
+            blackbird_core::ground::Terrain::analytic(240.0, 64, 64, 2.0, 300.0, 0)
+                .expect("a 240 m hill field");
+        let frame_at = |height_m: f32| {
+            let wing = WingDisplay::tapered(6.0, 8, 1.0, 0.6, ColorMap::Viridis)
+                .at_height(height_m);
+            let (snap, _) = build_display_snapshot_with_terrain(
+                1,
+                &foil,
+                &[],
+                4.0,
+                0.0,
+                wing,
+                Some(&terrain),
+            );
+            let (lo, hi) = snap.framing_bounds();
+            (lo, hi, 0.5 * (hi - lo).length())
+        };
+        let (lo20, hi20, radius20) = frame_at(20.0);
+        let (_, _, radius30) = frame_at(30.0);
+        // Half-span is 3 m. A framed radius of more than twice that puts the
+        // span under half the frame height; 18.9 m put it at 12 %.
+        assert!(
+            radius20 < 2.0 * 3.0,
+            "the 20 m frame has radius {radius20:.2} m for a 3 m half-span"
+        );
+        // Altitude is not a frame size. The old rule made the frame grow with the
+        // gap, which is what drew the speck; a fixed model keeps the wing the
+        // same size on screen however high the case flies it.
+        assert!(
+            (radius20 - radius30).abs() < 1e-4,
+            "the frame grew with altitude: {radius20:.3} m at 20 m, {radius30:.3} m at 30 m"
+        );
+        // The model is inside the box it frames - both tips and the chord.
+        assert!(lo20.y <= 20.0 && hi20.y >= 20.0, "{lo20:?}..{hi20:?}");
+        assert!(
+            hi20.z >= 2.95 && lo20.z <= -2.95,
+            "the tips are outside the frame: {lo20:?}..{hi20:?}"
+        );
+        // 20 m up, the ground is outside the window and stays out of the box (it
+        // is still drawn: the terrain is 240 m across).
+        assert!(
+            lo20.y > 0.0,
+            "the 20 m frame dragged the ground in: {lo20:?}"
+        );
+        // A metre off the ground, the terrain - and the shadow on it - is inside
+        // the window, so it is inside the box.
+        let (lo_low, _, _) = frame_at(1.0);
+        assert!(
+            lo_low.y < 0.6,
+            "a wing 1 m up must frame the hills: {lo_low:?}"
+        );
+    }
+
     /// Sweep and dihedral are geometry, not labels: a swept, raised sheet moves
     /// its tip aft and up, and each span station keeps its own chord.
     #[test]
@@ -3224,6 +4182,12 @@ mod tests {
             let mut lo = f32::INFINITY;
             let mut hi = f32::NEG_INFINITY;
             for v in &snap.mesh_vertices {
+                // The ground lattice is level at the datum, so its vertices are
+                // `y = 0` too: without the class test a chord measured through
+                // the wing would be a chord of the entire floor.
+                if v.surface[0] > 0.5 {
+                    continue;
+                }
                 if (v.pos[2] - z_want).abs() < 1.0e-4 && v.pos[1].abs() < 1.0 {
                     lo = lo.min(v.pos[0]);
                     hi = hi.max(v.pos[0]);
@@ -3252,14 +4216,38 @@ mod tests {
             (tip_le - root_le - tip_shift).abs() < 0.01,
             "swept tip leading edge is at {tip_le}, root at {root_le}, shift {tip_shift}"
         );
+        // Both tips go the same way. This drew a chevron before the fix: the
+        // left tip used `-half_b * tan(sweep)`, one tip forward and one aft, and
+        // the screenshot of `cases/swept_wing_render` showed the kink at the
+        // centreline. A straight leading edge is the whole point of sweep, so the
+        // left tip must be aft by the same amount, not forward by it.
+        let left_le = chord_in_slice(-half_b).0;
+        assert!(
+            (left_le - root_le - tip_shift).abs() < 0.01,
+            "the left tip is at {left_le}, root at {root_le}: it must also be aft by \
+             {tip_shift} m, not forward"
+        );
+        // A swept wing must not lean: the two tips sit at the same streamwise
+        // station. A chevron is symmetric about the root but not about the
+        // freestream, so this catches a sign flip that the single-tip test misses.
+        assert!(
+            (left_le - tip_le).abs() < 0.01,
+            "tips are at x {left_le} and {tip_le}; a swept wing's tips are level"
+        );
         // At the tip the leading edge sits on the section's y = 0 line, so its
         // height above the centreline is the dihedral rise alone (the section's
-        // own thickness would otherwise be read as part of the rise).
+        // own thickness would otherwise be read as part of the rise). The left
+        // tip rises too: `place` uses `z * dihedral_at(z)`, i.e. `|z|` for the
+        // yardstick, not `z`.
         let tip_le_y = snap
             .mesh_vertices
             .iter()
             .filter(|v| {
-                (v.pos[2] - half_b).abs() < 1.0e-4 && v.pos[0] < tip_le + 1.0e-3
+                // A ground vertex at the same z is not the tip: it sits on the
+                // datum, which would read as a tip that does not rise.
+                v.surface[0] < 0.5
+                    && (v.pos[2] - half_b).abs() < 1.0e-4
+                    && v.pos[0] < tip_le + 1.0e-3
             })
             .map(|v| v.pos[1])
             .fold(f32::INFINITY, f32::min);
@@ -3279,4 +4267,182 @@ mod tests {
             .iter()
             .all(|v| v.pos.iter().all(|c| c.is_finite())));
     }
+
+    /// A cube as a [`DisplayPart`]: eight corners, twelve triangles, outward
+    /// winding, so the normal test has something with a known answer.
+    fn cube_part(name: &str, offset: [f64; 3], placement: PartPlacement) -> DisplayPart {
+        let mut positions = Vec::new();
+        for &(x, y, z) in &[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (1.0, 1.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, 1.0),
+            (0.0, 1.0, 1.0),
+        ] {
+            positions.push([x + offset[0], y + offset[1], z + offset[2]]);
+        }
+        DisplayPart {
+            name: name.to_string(),
+            positions,
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+            tint: None,
+            placement,
+        }
+    }
+
+    /// An assembly's other bodies are drawn, and drawing them disturbs nothing.
+    ///
+    /// A trainer scene carries a fuselage and two engine housings beside the
+    /// wing, and the view drew only the wing - the screenshot in
+    /// `docs/VALIDATION_GATES.md` §11 is a flying plank. These bodies are now
+    /// appended to the surface buffers, and the invariants are:
+    ///
+    /// - an empty part list is the old builder, buffer for buffer;
+    /// - a part never enters `pick_positions`/`pick_cp`/`pick_tris`, so a pick
+    ///   on a fuselage cannot report a pressure coefficient it does not have;
+    /// - a part's indices address its own vertices, never the wing's;
+    /// - every part normal is unit length and points away from its centre, so a
+    ///   body shades as a solid rather than as a flat patch;
+    /// - the part is inside the framing box, or the camera would frame a wing
+    ///   and leave the fuselage off screen;
+    /// - the view note says where the bodies came from.
+    #[test]
+    fn assembly_parts_are_drawn_and_touch_nothing_else() {
+        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+        let wing = || WingDisplay::new(6.0, 8, ColorMap::Turbo);
+        let (old, _) = build_display_snapshot_with_terrain(1, &foil, &[], 4.0, 0.0, wing(), None);
+        let (empty, _) =
+            build_display_snapshot_with_parts(1, &foil, &[], 4.0, 0.0, wing(), None, &[]);
+        assert_eq!(
+            old.mesh_vertices.len(),
+            empty.mesh_vertices.len(),
+            "an empty part list must be the old builder"
+        );
+        assert_eq!(old.mesh_indices, empty.mesh_indices);
+        assert_eq!(old.pick_positions, empty.pick_positions);
+        assert_eq!(old.planform_note, empty.planform_note);
+
+        // Offset clear of the wing and the ground quad, so a position test
+        // cannot be answered by a vertex that was already there.
+        let parts = vec![cube_part("fuselage", [20.0, 5.0, 0.0], PartPlacement::LocalFrame)];
+        let (snap, _) =
+            build_display_snapshot_with_parts(2, &foil, &[], 4.0, 0.0, wing(), None, &parts);
+
+        // The cube's 8 vertices and 12 triangles are added, nothing removed.
+        assert_eq!(
+            snap.mesh_vertices.len(),
+            old.mesh_vertices.len() + 8,
+            "each part vertex must be appended once"
+        );
+        assert_eq!(
+            snap.mesh_indices.len(),
+            old.mesh_indices.len() + 36,
+            "each part triangle must be appended once"
+        );
+        // Picking still sees exactly the wing: a fuselage has no Cp.
+        assert_eq!(snap.pick_positions, old.pick_positions);
+        assert_eq!(snap.pick_cp, old.pick_cp);
+        assert_eq!(snap.pick_tris, old.pick_tris);
+
+        // The part's own vertices, found by position, and the indices that
+        // address them: 8 corners, 12 triangles, and not one index escapes the
+        // part's own vertex range.
+        // The receiver lattice spans twice the model's footprint, so it now
+        // reaches the fuselage's own x as well; a part vertex is one that is
+        // also not ground.
+        let in_part = |v: &MeshVertex| {
+            v.surface[0] < 0.5 && v.pos[0] >= 19.999 && v.pos[0] <= 21.001
+        };
+        let slots: Vec<usize> = snap
+            .mesh_vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| in_part(v))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(slots.len(), 8, "the part must contribute its 8 corners");
+        let lo_slot = *slots.iter().min().unwrap();
+        let hi_slot = *slots.iter().max().unwrap();
+        assert_eq!(
+            hi_slot - lo_slot,
+            7,
+            "the part's vertices must be contiguous, or its own indices are wrong"
+        );
+        let part_slots: std::collections::HashSet<usize> = slots.iter().copied().collect();
+        let mut used = 0usize;
+        for &i in &snap.mesh_indices {
+            if part_slots.contains(&(i as usize)) {
+                used += 1;
+            }
+        }
+        assert_eq!(used, 36, "the part's 12 triangles must address its own vertices");
+
+        let centre = Vec3::new(20.5, 5.5, 0.5);
+        for v in snap.mesh_vertices.iter().filter(|v| in_part(v)) {
+            let n = Vec3::from_array(v.normal);
+            assert!(
+                (n.length() - 1.0).abs() < 1.0e-4,
+                "a part normal is not unit: {n:?}"
+            );
+            let outward = Vec3::from_array(v.pos) - centre;
+            assert!(
+                n.dot(outward) > 0.0,
+                "a part normal points into the body: n={n:?} p={:?}",
+                v.pos
+            );
+        }
+
+        // The framing box contains the part, so a camera that frames the view
+        // has the fuselage in shot.
+        let (_, hi) = snap.framing_bounds();
+        assert!(hi.x >= 21.0 && hi.y >= 6.0, "part outside framing: {hi:?}");
+
+        let note = snap
+            .planform_warning()
+            .expect("the view says where these bodies came from");
+        assert!(note.contains("validated CAD parts"), "{note}");
+        assert!(note.contains("local frame"), "the position caveat is stated: {note}");
+    }
+
+    /// A part whose placement was not declared must not claim one.
+    #[test]
+    fn a_declared_engine_position_says_so_in_the_note() {
+        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
+        let parts = vec![cube_part("engine", [3.0, 0.0, 2.5], PartPlacement::Declared)];
+        let (snap, _) = build_display_snapshot_with_parts(
+            1,
+            &foil,
+            &[],
+            0.0,
+            0.0,
+            WingDisplay::new(6.0, 8, ColorMap::Turbo),
+            None,
+            &parts,
+        );
+        // The engine is at x 3..4, z 2.5..3.5, so the framing box must reach it.
+        let (_, hi) = snap.framing_bounds();
+        assert!(hi.x >= 4.0 && hi.z >= 3.5, "declared position not framed");
+        let note = snap.planform_warning().expect("a note exists");
+        assert!(
+            !note.contains("local frame"),
+            "a declared position must not be reported as a local frame: {note}"
+        );
+    }
+
 }
