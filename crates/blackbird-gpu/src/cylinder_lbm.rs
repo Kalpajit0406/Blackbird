@@ -59,6 +59,30 @@ pub struct CylinderStepData {
     pub max_speed: f64,
 }
 
+/// The whole solved velocity field, every cell, all three components.
+///
+/// [`CylinderStepData`] carries only the `z = 0` slice, which is all the live
+/// view needs. A Q-criterion from the full 3x3 velocity-gradient tensor needs
+/// `u_z` and the `z` derivative too, so it is read from the whole field here.
+/// Index order is `(z * ny + y) * nx + x`; a solid cell reports zero velocity.
+#[derive(Debug, Clone)]
+pub struct VelocityField3d {
+    /// Cells along the streamwise axis.
+    pub nx: usize,
+    /// Cells across the stream.
+    pub ny: usize,
+    /// Cells along the extruded span.
+    pub nz: usize,
+    /// Streamwise lattice velocity, per cell.
+    pub ux: Vec<f64>,
+    /// Cross-stream lattice velocity, per cell.
+    pub uy: Vec<f64>,
+    /// Spanwise lattice velocity, per cell. The cylinder is extruded along `z`,
+    /// so this is the component that measures whether the field really is
+    /// spanwise invariant rather than merely assumed to be.
+    pub uz: Vec<f64>,
+}
+
 const CX: [i32; 19] = [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0];
 const CY: [i32; 19] = [0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1];
 const CZ: [i32; 19] = [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1];
@@ -149,6 +173,42 @@ impl CylinderLbmStepper {
         re: f64,
         u_inlet: f64,
     ) -> Result<Self, GpuError> {
+        Self::build(nx, ny, nz, cyl_cx, cyl_cy, cyl_radius, re, u_inlet, false)
+    }
+
+    /// The same stepper on the CPU kernel only, with `u_z` readable.
+    ///
+    /// The GPU readback buffer carries `(u_x, u_y, f_x, f_y)` per cell, so the
+    /// spanwise velocity is not on it: a full 3x3 Q-criterion cannot be formed
+    /// from a GPU run without a second buffer and a shader change. The CPU
+    /// kernel keeps the whole macroscopic state on the host, so this
+    /// constructor exists for the callers that need a whole 3-D field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_cpu_only(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        cyl_cx: f64,
+        cyl_cy: f64,
+        cyl_radius: f64,
+        re: f64,
+        u_inlet: f64,
+    ) -> Result<Self, GpuError> {
+        Self::build(nx, ny, nz, cyl_cx, cyl_cy, cyl_radius, re, u_inlet, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        cyl_cx: f64,
+        cyl_cy: f64,
+        cyl_radius: f64,
+        re: f64,
+        u_inlet: f64,
+        cpu_only: bool,
+    ) -> Result<Self, GpuError> {
         if nx == 0 || ny == 0 || nz == 0 {
             return Err(GpuError::BadInput {
                 field: "grid",
@@ -220,25 +280,33 @@ impl CylinderLbmStepper {
             }
         }
 
-        let backend = match Self::try_init_gpu(
-            nx,
-            ny,
-            nz,
-            omega as f32,
-            u_inlet as f32,
-            cyl_cx as f32,
-            cyl_cy as f32,
-            cyl_radius as f32,
-            &f_init,
-            &flags,
-        ) {
-            Ok(gpu) => gpu,
-            Err(GpuError::NoAdapter) => CylinderBackend::Cpu {
+        let backend = if cpu_only {
+            CylinderBackend::Cpu {
                 f_in: f_init.clone(),
                 f_out: f_init,
                 next_vals: vec![([0.0_f32; 19], [0.0_f32; 6]); n_cells],
-            },
-            Err(e) => return Err(e),
+            }
+        } else {
+            match Self::try_init_gpu(
+                nx,
+                ny,
+                nz,
+                omega as f32,
+                u_inlet as f32,
+                cyl_cx as f32,
+                cyl_cy as f32,
+                cyl_radius as f32,
+                &f_init,
+                &flags,
+            ) {
+                Ok(gpu) => gpu,
+                Err(GpuError::NoAdapter) => CylinderBackend::Cpu {
+                    f_in: f_init.clone(),
+                    f_out: f_init,
+                    next_vals: vec![([0.0_f32; 19], [0.0_f32; 6]); n_cells],
+                },
+                Err(e) => return Err(e),
+            }
         };
 
         Ok(Self {
@@ -254,6 +322,48 @@ impl CylinderLbmStepper {
             flags,
             backend,
         })
+    }
+
+    /// Read every cell's velocity, all three components.
+    ///
+    /// The CPU kernel keeps the macroscopic state of the last substep in
+    /// `next_vals`, so this is the field the solver just produced - not a
+    /// reconstruction. The GPU path is refused by name rather than returning a
+    /// field with a zero `u_z` that looks like a measurement: its readback
+    /// buffer has no `u_z` slot.
+    pub fn velocity_field_3d(&self) -> Result<VelocityField3d, GpuError> {
+        match &self.backend {
+            CylinderBackend::Cpu { next_vals, .. } => {
+                let n = next_vals.len();
+                let mut ux = Vec::with_capacity(n);
+                let mut uy = Vec::with_capacity(n);
+                let mut uz = Vec::with_capacity(n);
+                for mac in next_vals.iter().map(|(_, m)| m) {
+                    ux.push(mac[0] as f64);
+                    uy.push(mac[1] as f64);
+                    // Slot 5 is `u_z` (see the `*mac = [ux, uy, fx_c, fy_c, rho, uz]`
+                    // assignment in the CPU kernel); 2 and 3 are the
+                    // momentum-exchange force accumulators.
+                    uz.push(mac[5] as f64);
+                }
+                Ok(VelocityField3d {
+                    nx: self.nx,
+                    ny: self.ny,
+                    nz: self.nz,
+                    ux,
+                    uy,
+                    uz,
+                })
+            }
+            CylinderBackend::Gpu { adapter_name, .. } => Err(GpuError::BadInput {
+                field: "backend",
+                message: format!(
+                    "the GPU readback buffer on {adapter_name} carries (u_x, u_y, f_x, f_y) \
+                     per cell and no u_z, so a full 3-D velocity field cannot be read \
+                     from it; use `new_cpu_only` for the 3-D Q-criterion"
+                ),
+            }),
+        }
     }
 
     pub fn backend_label(&self) -> String {
