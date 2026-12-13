@@ -5,7 +5,8 @@ struct Uniforms {
     sun_dir: vec4<f32>,
     light_vp: mat4x4<f32>,
     pbr_mode: vec4<f32>, // x = pbr on (0/1), y = sun intensity, z = env intensity, w = shadow strength
-    // x = apply the sRGB OETF (1) or not (0), y = environment fine frequency
+    // x = apply the sRGB OETF (1) or not (0), y = environment fine frequency,
+    // z = horizon dissolve near distance (m), w = far distance (m).
     output: vec4<f32>,
     tex: vec4<f32>, // x = model coarse freq (cycles/m), y = model fine freq, z = model extent (m), w = env coarse freq
     // x = cloud cover (0..1), y = advection m/s, z = wavelength m, w = time s
@@ -29,6 +30,9 @@ struct MeshIn {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     // x: surface class (0 = modelled body, 1 = ground/terrain).
+    // y: ground coverage, 1 = solid ground, 0 = the horizon substitute. `fs_mesh`
+    //    converges on the sky the ray would show as coverage falls, so a finite
+    //    shadow catcher has no visible rim.
     @location(3) surface: vec2<f32>,
     @location(4) pbr: vec4<f32>,
 };
@@ -227,6 +231,53 @@ fn present(linear: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     return clamp(encoded + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+/// Converge a ground fragment on the sky the same ray would show.
+///
+/// A shadow catcher is finite because it is a map, not a planet, but the ground
+/// it stands in for has no edge. Its rim therefore carries `coverage < 1` in
+/// `surface.y`, and here the shaded ground is mixed toward the background the
+/// ray would have hit (`sky_env(view_dir)`, through the same transfer function
+/// `fs_sky` uses). At `coverage = 1` this is the identity; at 0 the fragment is
+/// exactly the sky. Without it the ground ended on a straight line against the
+/// horizon - `cases/swept_wing_render` read as a tabletop floating in fog.
+fn dissolve_ground(
+    display_col: vec3<f32>,
+    coverage: f32,
+    is_ground: bool,
+    to_eye: vec3<f32>,
+    px: vec2<f32>,
+) -> vec3<f32> {
+    // Only a *ground* fragment dissolves. `surface.y` is 0 on a body, and
+    // reading that as `coverage = 0` replaced every model with the sky it was
+    // silhouetted against: a wing rendered as its own inverted reflection.
+    if !is_ground {
+        return display_col;
+    }
+    // Two drivers, and the larger wins.
+    //
+    // * the per-vertex coverage, which is exactly 0 on the receiver's rim, so
+    //   the geometry is always the guarantee that no edge is drawn;
+    // * distance from the eye, because a flat ground's rim is always seen at a
+    //   grazing angle, where a world-space band compresses to a line. A 45 %
+    //   band measured as a two-pixel transition on `cases/swept_wing_render`.
+    //   The depth band spans the same outer part of the receiver in distance,
+    //   which is the space the compression happens in.
+    let d = length(to_eye);
+    let span = max(u.output.w - u.output.z, 1.0e-6);
+    let by_distance = clamp((d - u.output.z) / span, 0.0, 1.0);
+    let fade = clamp(max(1.0 - coverage, by_distance), 0.0, 1.0);
+    if fade <= 0.0 {
+        return display_col;
+    }
+    // `fs_sky` draws `sky_env(ray)` through `present`, so the colour that has to
+    // appear at the rim is the same expression, not a matching constant. The ray
+    // *leaves* the eye, so it is `-to_eye`: passing the surface-to-eye vector
+    // sampled the zenith sky, and every ground plane converged on pale blue
+    // overhead light instead of the horizon it meets.
+    let horizon = present(sky_env(-to_eye), px);
+    return mix(display_col, horizon, fade);
+}
+
 /// Rayleigh-ish single-scattering sky for a uniform atmosphere.
 ///
 /// The old version mixed three hand-picked colours by height and added a sun
@@ -282,14 +333,66 @@ fn sky_env(r: vec3<f32>) -> vec3<f32> {
     // average albedo of dry soil and grass (~0.2) lit by the same beam, so it
     // darkens when the sun goes down without a second authored constant.
     let ground_albedo = vec3<f32>(0.22, 0.20, 0.15);
-    let ground = ground_albedo * sun_trans * 0.42 + vec3<f32>(0.06, 0.07, 0.09);
-    let above = smoothstep(-0.02, 0.06, mu);
-    var c = mix(ground, scatter * 0.62 + vec3<f32>(0.035, 0.048, 0.075), above);
+    let ground_lit = ground_albedo * sun_trans * 0.42 + vec3<f32>(0.06, 0.07, 0.09);
+    let air_above = scatter * 0.62 + vec3<f32>(0.035, 0.048, 0.075);
+    // Below the horizon this is the air **over** the rest of the planet's
+    // ground, not a void. The air path to what is down there lengthens as the
+    // ray flattens, so it washes out to the horizon air colour and only the
+    // ground's own albedo survives well below it. A single constant here (the
+    // old `ground`) painted the whole lower hemisphere one flat grey: every
+    // picture's background was the same 105,103,98 that the finite terrain
+    // simply ended in, and a landscape has no such edge.
+    //
+    // `downward` is 0 at the horizon and 1 at `mu = -0.55` (about -33 deg),
+    // which is steeper than any framed view looks, so the sky above the
+    // horizon is unchanged and only the region beyond the terrain is graded.
+    let downward = 1.0 - smoothstep(-0.55, 0.0, mu);
+    var c = mix(air_above, ground_lit, downward);
 
     // Mie forward-scatter glow around the sun: a real aureole, not a point.
     // An aerosol phase lobe this broad is what makes a sun look bright in a
     // hazy sky while the disc itself stays out of the way.
     let mie = pow(max(cos_theta, 0.0), 8.0) * 0.12 + pow(max(cos_theta, 0.0), 900.0) * 4.0;
+
+    // --- the cloud deck ---------------------------------------------------
+    //
+    // The scene states a cloud cover, an advection speed and a spacing, and
+    // until now those only darkened the ground: the sky overhead was always
+    // clear, so `cases/sun_cloud_render` solved under 0.9 cover and showed a
+    // cloudless blue sky. The deck below is the *same field* the shadow is
+    // taken from (`cloud_density`), intersected at a stated height, so what is
+    // overhead and what is dark on the ground are one object.
+    //
+    // The height is a named modelling substitute: a scene carries no cloud
+    // base, and drawing the deck at the pattern's own wavelength (400 m by
+    // default) would put clouds a few body-lengths up. `CLOUD_DECK_HEIGHT_M`
+    // is a cumulus base.
+    let cover = clamp(u.cloud.x, 0.0, 1.0);
+    if cover > 0.0 && dir.y > 0.0 {
+        let deck_y = max(u.eye_pos.y + CLOUD_DECK_HEIGHT_M, CLOUD_DECK_HEIGHT_M);
+        let t_hit = (deck_y - u.eye_pos.y) / max(dir.y, 1.0e-3);
+        let hit = u.eye_pos.xz + dir.xz * t_hit;
+        let d = cloud_density(hit, cloud_deck_spacing_m()) * cover;
+        // A flat deck seen at a grazing angle is a kilometre of cloud in a few
+        // pixels; the noise aliases into speckle there. The fade hands that band
+        // back to the clear-sky colour, which is also what haze does to a
+        // distant deck.
+        let fade = smoothstep(0.010, 0.11, dir.y);
+        // alpha from the density: clear sky has no cloud, a thick cell is opaque.
+        let alpha = clamp(smoothstep(0.42, 0.88, d) * fade, 0.0, 1.0);
+        // Lit from above, shaded underneath. A thick cell is deeper, so its
+        // underside is darker; the beam is the same depleted sun as the ground's,
+        // which is why a sunset deck is amber and not white.
+        let lit = sun_radiance() * sun_trans * 0.92 + air_above * 0.55;
+        let underside = lit * (0.62 - 0.22 * clamp(d, 0.0, 1.0));
+        let cloud_col = mix(lit, underside, smoothstep(0.35, 0.95, d));
+        c = mix(c, cloud_col, alpha);
+        // A cloud in front of the sun has to hide it, or the aureole burns
+        // through a solid deck.
+        let glow = 1.0 - 0.92 * alpha;
+        c += sun_radiance() * mie * sun_trans * glow;
+        return c;
+    }
     c += sun_radiance() * mie * sun_trans;
     return c;
 }
@@ -328,16 +431,94 @@ fn shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
 // discrete masses, so this is a light field, not a projected cloud: projecting
 // one would need a cloud height and a sun-elevation displacement the scene does
 // not carry.
+/// Smallest cloud spacing a deck may be built from, as a fraction of its own
+/// height.
+///
+/// A scene states `cloud_wavelength_m` as a spacing on the **ground** - how far
+/// apart the shadow crests are - and that number is right for the ground: a
+/// 10 m wing at 40 m flies under a pattern of tens of metres. It is the wrong
+/// number for a deck seen at 3 km. Sampling value noise at a 40 m spacing from
+/// 3 km gives cells a few pixels wide, billions of lattice points away, and the
+/// field averages to a flat grey: measured on `cases/sun_cloud_render` (40 m
+/// spacing, 0.7 cover) the first deck drew a uniform haze and no cloud at all.
+///
+/// A real fair-weather cumulus is a few hundred metres across at a kilometre,
+/// so the deck's spacing has a named minimum of this fraction of its height.
+/// The shadow is taken at that same spacing, because the shadow and the deck
+/// are one object - the alternative was a ground pattern finer than the cloud
+/// that casts it, which is a lie visible in one picture.
+const CLOUD_DECK_CELL_MIN_FRAC: f32 = 0.18;
+
+/// Cloud-base height used to draw the deck, metres above the eye.
+///
+/// A stated modelling substitute, not a measurement: a scene states a cover, a
+/// speed and a spacing, and no cloud base, so the deck has to be placed
+/// somewhere. 1200 m is a fair-weather cumulus base. It is deliberately **not**
+/// derived from `u.cloud.z` (the shadow pattern's spacing): drawing the deck at
+/// the pattern's own wavelength would put clouds a few body-lengths overhead,
+/// and a spacing on the ground is not a height.
+const CLOUD_DECK_HEIGHT_M: f32 = 1200.0;
+
 fn cloud_shadow_at(p: vec3<f32>) -> f32 {
     let cover = clamp(u.cloud.x, 0.0, 1.0);
     if cover <= 0.0 {
         return 1.0;
     }
-    let k = 6.28318530718 / max(u.cloud.z, 1.0);
-    let omega = k * u.cloud.y;
-    let phase = k * p.x + 0.5 * k * p.z - omega * u.cloud.w;
-    let raw = 1.0 - cover * (0.5 + 0.5 * sin(phase));
+    let raw = 1.0 - cover * cloud_density(p.xz, u.cloud.z);
     return raw / (1.0 - 0.5 * cover);
+}
+
+/// Cloud density at a ground-plane position, 0 = clear sky, 1 = thick cloud.
+///
+/// **One field for both uses.** The shadow a cloud casts and the cloud that
+/// casts it are the same object, so the ground shading and the deck drawn in
+/// `sky_env` evaluate this one function. They used to be unrelated: the shadow
+/// was a travelling sine and there was no deck at all, so a case stating 0.9
+/// cloud cover (cases/sun_cloud_render) was solved under a broken sky and
+/// pictured under a clear one.
+///
+/// The travelling sine is the deck's fundamental mode - the front that moves
+/// across the ground at `u.cloud.y` m/s with `u.cloud.z` m between crests - and
+/// the fbm detail breaks it into cloud-shaped cells. The mix keeps the mean at
+/// about 0.5, which is what `cloud_shadow_at` divides by `(1 - 0.5*cover)`, so
+/// the average illumination of the ground is unchanged by the detail.
+///
+/// The noise is sampled in wavelength units, so the deck's structure is a
+/// physical size: it does not get finer as the camera moves, and a 400 m scene
+/// and a 40 m one show cloud cells of their own scale.
+/// The deck's own cell spacing: the scene's pattern spacing, floored to a
+/// fraction of the deck's height.
+///
+/// Only the **deck** uses this. The ground's transmittance keeps the scene's
+/// stated `cloud_wavelength_m` exactly, because that is the number the case
+/// chose for its own ground and overriding it would make a stated parameter
+/// stop mattering. The deck needs the floor for a different reason: a 40 m cell
+/// seen at 1.2 km is a few pixels wide and ten thousand noise cells away, so it
+/// aliases into flat grey. Measured on `cases/sun_cloud_render` (40 m spacing,
+/// 0.7 cover): the deck drew no cloud at all until the floor was applied.
+fn cloud_deck_spacing_m() -> f32 {
+    return max(u.cloud.z, CLOUD_DECK_CELL_MIN_FRAC * CLOUD_DECK_HEIGHT_M);
+}
+
+/// `spacing_m` is the distance between pattern crests. The ground passes the
+/// scene's own number; the deck passes `cloud_deck_spacing_m()`.
+fn cloud_density(ground_xz: vec2<f32>, spacing_m: f32) -> f32 {
+    let k = 6.28318530718 / max(spacing_m, 1.0);
+    let omega = k * u.cloud.y;
+    // The same heading as `cloud_shadow_at` always had: a front travelling on a
+    // fixed diagonal, which is why the view note says the shadow does not follow
+    // the scene's wind bearing.
+    let phase = k * ground_xz.x + 0.5 * k * ground_xz.y - omega * u.cloud.w;
+    let base = 0.5 + 0.5 * sin(phase);
+    // 1.4 cells per wavelength, so the detail reads as structure inside the
+    // front rather than as a second, unrelated pattern.
+    let detail = fbm(vec3<f32>(ground_xz.x * k * 1.4, ground_xz.y * k * 1.4, 0.0));
+    // Noise-dominant, so the field is cloud-shaped rather than a plane wave.
+    // A pure travelling sine projects in perspective as a set of parallel
+    // streaks across the sky - measured on the first deck, which read as a
+    // corrugated roof. The sine stays in the mix as the front that carries the
+    // cells along.
+    return clamp(0.75 * detail + 0.40 * base - 0.10, 0.0, 1.0);
 }
 
 @fragment
@@ -386,7 +567,9 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         let spec = pow(max(dot(n, half_vec), 0.0), 28.0) * 0.22;
         let shade = 0.28 + 0.58 * diff_key + 0.16 * diff_fill;
         let rgb = clamp(albedo0 * shade + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(rgb, alpha);
+        let dissolve =
+            dissolve_ground(rgb, in.surface.y, in.surface.x > 0.5, view_dir, in.clip_pos.xy);
+        return vec4<f32>(dissolve, alpha);
     }
     let metallic = clamp(in.pbr.x, 0.0, 1.0);
     let roughness = clamp(in.pbr.y, 0.04, 1.0);
@@ -446,7 +629,12 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     col = col / (col + vec3<f32>(0.85));
     // `col` is now display-referred but still *linear*: it must go through the
     // target's transfer function before it is stored. See `srgb_oetf`.
-    return vec4<f32>(present(col, in.clip_pos.xy), alpha);
+    let shaded = present(col, in.clip_pos.xy);
+    // The finite ground receiver dissolves into the horizon. A body always has
+    // `surface.y = 0` except the ground lattice, so this is the identity for
+    // every modelled surface.
+    let dissolve = dissolve_ground(shaded, in.surface.y, is_env, view_dir, in.clip_pos.xy);
+    return vec4<f32>(dissolve, alpha);
 }
 
 struct RibbonIn {
