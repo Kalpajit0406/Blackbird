@@ -2,6 +2,29 @@
 
 use glam::{Mat4, Vec3, Vec4};
 
+/// Closest the eye may come to its target, metres.
+///
+/// A stated floor: `frame_bounds` divides a radius by `tan(fov/2)`, and a target
+/// the camera sits on would make the view direction degenerate. It is not a
+/// physical length.
+pub const CAMERA_MIN_DISTANCE_M: f32 = 0.25;
+
+/// How much room past the framed sphere the far plane leaves, as a multiple of
+/// that sphere's radius.
+///
+/// The camera frames a *window* of ground, not all of it, so a scene that is
+/// mostly terrain has geometry outside the framed sphere (a 240 m terrain under
+/// a 6 m wing). If the far plane only just held the framed sphere, the terrain
+/// beyond the window would be clipped away and the horizon would end in a hard
+/// edge that is not in the scene.
+pub const CAMERA_FAR_REACH_M: f32 = 8.0;
+
+/// Far plane the camera falls back to for a small model, metres.
+///
+/// The default 200 m is kept as a *floor* so a bracket-sized model does not get
+/// a 3 m far plane and lose the grid it is standing on.
+pub const CAMERA_FAR_FLOOR_M: f32 = 200.0;
+
 #[derive(Debug, Clone, Copy)]
 pub struct OrbitCamera {
     pub target: Vec3,
@@ -89,15 +112,33 @@ impl OrbitCamera {
         self.target += (-right * delta_x_px + up * delta_y_px) * scale;
     }
 
+    /// Dolly toward or away from the target.
+    ///
+    /// The upper limit is the camera's own far plane, not a fixed 80 m. The 80 m
+    /// clamp could not frame a wing at 40 m over a 120 m terrain - `frame_bounds`
+    /// asked for a 130 m eye distance and got 80, so the framed sphere overfilled
+    /// the 45 deg vertical FOV by 17% and the wing was cut off at the top of the
+    /// picture (`cases/sun_cloud_render`). It also meant a 240 m terrain could
+    /// never be seen whole. Clamping to the far plane keeps the camera inside the
+    /// world it is drawing instead of inside a number that fitted one model size.
     pub fn dolly(&mut self, scroll_delta: f32) {
         let factor = (-scroll_delta * 0.0025).exp();
-        self.distance = (self.distance * factor).clamp(0.25, 80.0);
+        self.distance =
+            (self.distance * factor).clamp(CAMERA_MIN_DISTANCE_M, 0.9 * self.far);
     }
 
+    /// Frames `min..max`, and grows the depth range to hold the scene.
+    ///
+    /// The far plane used to be a fixed 200 m while the eye distance was capped
+    /// at 80 m, so a scene wider than that was both under-framed and clipped. The
+    /// far plane now follows the framed sphere: `distance + CAMERA_FAR_REACH_M *
+    /// radius`, so terrain outside the framing window is still drawn.
     pub fn frame_bounds(&mut self, min: Vec3, max: Vec3) {
         self.target = 0.5 * (min + max);
         let radius = (0.5 * (max - min)).length().max(0.2);
-        self.distance = (radius / (0.5 * self.fov_y_rad).tan() * 1.35).clamp(0.4, 80.0);
+        let framed = radius / (0.5 * self.fov_y_rad).tan() * 1.35;
+        self.distance = framed.max(CAMERA_MIN_DISTANCE_M);
+        self.far = (self.distance + CAMERA_FAR_REACH_M * radius).max(CAMERA_FAR_FLOOR_M);
     }
 
     /// Unprojects normalized screen coordinates `[0..1, 0..1]` into a world-space ray `(origin, dir)`.
@@ -173,4 +214,95 @@ mod tests {
             cam.distance
         );
     }
+
+    /// A framed sphere must fit inside the vertical FOV, and terrain past the
+    /// frame must not be clipped away.
+    ///
+    /// `frame_bounds` used to clamp the eye distance to 80 m whatever it was
+    /// asked for, and the far plane was a fixed 200 m. Any box whose sphere
+    /// needed a 130 m eye to fit a 45 deg vertical FOV got the clamp instead,
+    /// put the eye too close and cut the top of the picture; a 240 m terrain
+    /// could not be zoomed out to at all.
+    #[test]
+    fn a_framed_sphere_fits_the_fov_and_the_far_plane_holds_the_terrain() {
+        // The real `cases/sun_cloud_render` box now that `framing_bounds` is
+        // sized by the model (10 m wing at 40 m): it spans the wing's 10 m plus
+        // `GROUND_WINDOW_APRON`, not half the flight height, which is what makes
+        // the wing the subject of its own picture.
+        let mut cam = OrbitCamera::default();
+        let (sun_lo, sun_hi) = (
+            Vec3::new(-4.0, 37.4, -7.6),
+            Vec3::new(4.0, 40.3, 7.6),
+        );
+        cam.frame_bounds(sun_lo, sun_hi);
+        let framed_height = 2.0 * cam.distance * (0.5 * cam.fov_y_rad).tan();
+        println!(
+            "sun_cloud box: eye {:.1} m, framed height {:.1} m, far {:.0} m",
+            cam.distance, framed_height, cam.far
+        );
+        // A 10 m wing in a frame 23 m high is a subject, not a speck.
+        assert!(
+            framed_height < 3.0 * 10.0,
+            "the 10 m wing is framed in {framed_height:.1} m: {:.0} % of the frame",
+            100.0 * 10.0 / framed_height
+        );
+
+        // The framed sphere must sit inside the vertical FOV: the half-angle it
+        // subtends at the eye is asin(radius / distance). This is the invariant
+        // that the 80 m clamp broke; a 40 m tall box still exercises it.
+        let mut tall = OrbitCamera::default();
+        let (tall_lo, tall_hi) = (Vec3::new(-22.7, 0.0, -25.0), Vec3::new(22.7, 40.5, 25.0));
+        tall.frame_bounds(tall_lo, tall_hi);
+        let radius = (0.5 * (tall_hi - tall_lo)).length();
+        let half_angle = (radius / tall.distance).asin();
+        println!(
+            "40 m tall box: radius {radius:.1} m, eye {:.1} m, sphere subtends {:.1} deg",
+            tall.distance,
+            half_angle.to_degrees()
+        );
+        assert!(
+            half_angle < 0.5 * tall.fov_y_rad,
+            "the framed sphere subtends {:.2} deg, the half-FOV is {:.2} deg at \
+             distance {:.1} m",
+            half_angle.to_degrees(),
+            0.5 * tall.fov_y_rad.to_degrees(),
+            tall.distance
+        );
+        // The eye distance follows the sphere: no constant clamp can frame this.
+        assert!(
+            tall.distance > 80.0,
+            "a 40 m tall box needs an eye past 80 m, not {:.1} m",
+            tall.distance
+        );
+        // A 240 m terrain reaches 170 m from the target; the far plane must hold
+        // it, or the horizon ends in an edge that is not in the scene.
+        let terrain_corner = Vec3::new(120.0, 0.0, 120.0);
+        assert!(
+            cam.far > (terrain_corner - cam.target).length(),
+            "far plane {} m clips a 240 m terrain at {:.0} m",
+            cam.far,
+            (terrain_corner - cam.target).length()
+        );
+
+        // Dollied out as far as it will go, the camera must still be inside its
+        // own far plane - otherwise geometry is clipped by the depth range
+        // rather than by the frame.
+        let mut far_out = OrbitCamera::default();
+        far_out.frame_bounds(Vec3::new(-60.0, 0.0, -60.0), Vec3::new(60.0, 30.0, 60.0));
+        far_out.dolly(-100_000.0);
+        assert!(
+            far_out.distance <= far_out.far,
+            "the eye is at {} m, past its own {} m far plane",
+            far_out.distance,
+            far_out.far
+        );
+
+        // A small model keeps the 200 m floor, so its grid and shadow are not
+        // cut off to a few metres.
+        let mut small = OrbitCamera::default();
+        small.frame_bounds(Vec3::new(-0.05, 0.0, -0.05), Vec3::new(0.05, 0.02, 0.05));
+        assert!(small.far >= CAMERA_FAR_FLOOR_M);
+        assert!(small.distance >= CAMERA_MIN_DISTANCE_M);
+    }
+
 }
