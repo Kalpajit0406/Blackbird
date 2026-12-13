@@ -1496,9 +1496,24 @@ impl WorkbenchState {
         self.lbm_job_report = self.lbm_job10_report.clone();
     }
 
-    /// Row 29: Q-criterion window. Pushes the iso mesh to the 3D view.
+    /// Row 29: Q-criterion window from the live 2-D slice. Fast, and the label
+    /// says the surface is a slice.
     pub fn run_q_window(&mut self) {
         let (report, mesh) = crate::q_window::run_q_window();
+        self.q_report = report;
+        self.pending_snapshot = mesh;
+    }
+
+    /// Row 29, full field: Q from the 3x3 velocity-gradient tensor of a 3-D
+    /// lattice run.
+    ///
+    /// The slice window above cannot form `du/dz`, `dw/dz` or `dv/dz` - a 2-D
+    /// field has none. This runs the cylinder on a `nz = 24` lattice on the CPU
+    /// kernel (whose readback carries `u_z`), so the tensor is complete. It
+    /// costs seconds rather than milliseconds, which is why it is its own
+    /// button.
+    pub fn run_q_window_3d(&mut self) {
+        let (report, mesh) = crate::q_window::run_q_window_3d(&crate::q_window::Q3dConfig::shipped());
         self.q_report = report;
         self.pending_snapshot = mesh;
     }
@@ -1814,10 +1829,29 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                     }
                 }
                 WorkbenchTab::QWindow => {
-                    ui.label("Row 29: Q-criterion isosurface from a shear field (shown in 3D view).");
-                    if ui.button("Run Q Window").clicked() {
-                        state.run_q_window();
-                    }
+                    ui.label(
+                        "Row 29: Q-criterion isosurface of the solved cylinder field (shown in 3D view).",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Run Q Window (2-D slice)")
+                            .on_hover_text(
+                                "One lattice plane; Q from the 2-D reduction. Fast.",
+                            )
+                            .clicked()
+                        {
+                            state.run_q_window();
+                        }
+                        if ui
+                            .button("Run Q Window (3-D field)")
+                            .on_hover_text(
+                                "nz = 24 lattice, full 3x3 velocity-gradient tensor on the CPU                                  kernel. Takes a few seconds.",
+                            )
+                            .clicked()
+                        {
+                            state.run_q_window_3d();
+                        }
+                    });
                     if !state.q_report.is_empty() {
                         ui.monospace(&state.q_report);
                     }
