@@ -1153,6 +1153,15 @@ const OMEGA_CEILING: f64 = 1e9;
 /// Upper bound on any closure's eddy-viscosity ratio, a numerical stability cap.
 const MAX_EDDY_VISCOSITY_RATIO: f64 = 1e5;
 
+/// Relative stopping tolerance of the pressure-correction conjugate gradient.
+///
+/// It is relative to `||b||`, and `||b||` can be **exactly zero**: a continuity
+/// right-hand side with no defect is a converged correction. The tolerance then
+/// is zero too, and the CG's own guard (`rz <= 0` breaks) stops it on the first
+/// pass, leaving the correction at its warm start. Nothing divides by this norm,
+/// so there is no `0/0` to floor - the old `.max(1e-300)` only hid that.
+const PCG_REL_TOL: f64 = 1e-9;
+
 /// Gauge pressure the outlet face is held at. Only differences of pressure enter
 /// the momentum equation, so this sets the level, not the physics.
 pub const OUTLET_PRESSURE_PA: f64 = 0.0;
@@ -1162,6 +1171,10 @@ pub const OUTLET_PRESSURE_PA: f64 = 0.0;
 struct WallDiag {
     active: usize,
     max_y_plus: f64,
+    /// Largest friction velocity the law produced on any wall face, m/s. Zero
+    /// when the sublayer diffusion answered every face (there is no friction
+    /// velocity there).
+    max_u_tau: f64,
     bins: [usize; 5],
     outside_band: usize,
     measured: usize,
@@ -1170,10 +1183,13 @@ struct WallDiag {
 impl WallDiag {
     /// Bin one wall face by first-cell `y+`. Called for every wall face, so the
     /// histogram describes the mesh and not only the faces the function used.
-    fn bin(&mut self, y_plus: f64) {
+    fn bin(&mut self, y_plus: f64, u_tau: f64) {
         self.measured += 1;
         if y_plus > self.max_y_plus {
             self.max_y_plus = y_plus;
+        }
+        if u_tau > self.max_u_tau {
+            self.max_u_tau = u_tau;
         }
         let idx = if y_plus < 1.0 {
             0
@@ -1215,9 +1231,77 @@ impl WallDiag {
 
 const WALL_KAPPA: f64 = 0.41;
 const WALL_E: f64 = 9.0;
-/// The wall function applies only where the first cell centre is outside the
-/// viscous sublayer, `y+ > 30`.
+/// The classic wall function applies only where the first cell centre is
+/// outside the viscous sublayer, `y+ > 30`.
 const WALL_FUNCTION_MIN_Y_PLUS: f64 = 30.0;
+
+/// `y+` at which the log law meets the linear sublayer law, `u+ = y+`.
+///
+/// The root of `y+ = (1/kappa) ln(E y+)` for `kappa = 0.41`, `E = 9.0` is
+/// 11.06; below it the log law has no business being evaluated. The scalable
+/// wall function evaluates it at this value instead of at the cell's own `y+`,
+/// which is what keeps the law bounded when the first cell sits in the buffer
+/// layer (Grotjans & Menter, 1998).
+const WALL_Y_PLUS_LIMIT: f64 = 11.06;
+
+/// Lowest first-cell `y+` the scalable wall function is applied at.
+///
+/// Below it the cell centre is inside the viscous sublayer, where the diffusion
+/// term is the right closure and the limited log law is not. Between this and
+/// `WALL_FUNCTION_MIN_Y_PLUS` is the buffer layer, which the classic form leaves
+/// untreated (`buffer_layer` in the report) and the scalable form covers.
+const WALL_SCALABLE_MIN_Y_PLUS: f64 = 5.0;
+
+/// Which wall law a run applies at its no-slip walls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WallLaw {
+    /// No wall function: the tangential wall force is the sublayer diffusion,
+    /// `mu_eff A u_t / d`, on every wall face.
+    Diffuse,
+    /// The log law where the first cell is in the log layer (`y+ > 30`), and
+    /// the sublayer diffusion below that. The buffer layer is left untreated,
+    /// which the wall histogram reports as `buffer_layer`.
+    Log,
+    /// The log law with the `WALL_Y_PLUS_LIMIT` clamp, applied from
+    /// `y+ > 5` upward: the buffer layer is covered instead of skipped.
+    Scalable,
+}
+
+impl WallLaw {
+    /// The law a config asks for. `scalable` implies `use_wall_function`; the
+    /// config validation refuses the contradictory combination rather than
+    /// silently turning the wall function on.
+    fn of(use_wall_function: bool, scalable: bool) -> Self {
+        match (use_wall_function, scalable) {
+            (_, true) => WallLaw::Scalable,
+            (true, false) => WallLaw::Log,
+            (false, false) => WallLaw::Diffuse,
+        }
+    }
+
+    /// Lowest first-cell `y+` at which this law replaces the sublayer
+    /// diffusion.
+    fn min_y_plus(self) -> f64 {
+        match self {
+            WallLaw::Diffuse => f64::INFINITY,
+            WallLaw::Log => WALL_FUNCTION_MIN_Y_PLUS,
+            WallLaw::Scalable => WALL_SCALABLE_MIN_Y_PLUS,
+        }
+    }
+
+    fn is_scalable(self) -> bool {
+        matches!(self, WallLaw::Scalable)
+    }
+
+    /// The one spelling a report uses.
+    fn name(self) -> &'static str {
+        match self {
+            WallLaw::Diffuse => "off",
+            WallLaw::Log => "log",
+            WallLaw::Scalable => "scalable",
+        }
+    }
+}
 
 /// Menter's lower bound on the SST cross-diffusion term `CD_kw`, in
 /// `k omega / m^2`-consistent units. See `sst_f1`.
@@ -1238,7 +1322,7 @@ const WALL_FRICTION_UTAU_MIN_M_S: f64 = 1.0e-12;
 /// speed `u_t` at wall distance `d` with effective viscosity `nu_eff`.
 /// Returns `(u_tau, y_plus)`; `(0, 0)` for a degenerate input. Newton
 /// iteration on `u_tau/kappa * ln(E u_tau d / nu) - u_t = 0`.
-fn wall_friction_velocity(u_t: f64, d: f64, nu_eff: f64) -> (f64, f64) {
+fn wall_friction_velocity(u_t: f64, d: f64, nu_eff: f64, scalable: bool) -> (f64, f64) {
     if !(u_t > 0.0 && d > 0.0 && nu_eff > 0.0) {
         return (0.0, 0.0);
     }
@@ -1250,8 +1334,16 @@ fn wall_friction_velocity(u_t: f64, d: f64, nu_eff: f64) -> (f64, f64) {
         // hidden a `u_tau` of zero, which is the one value the log law cannot
         // evaluate.
         let y = WALL_E * u_tau * d / nu_eff;
-        let f = u_tau / WALL_KAPPA * y.ln() - u_t;
-        let fp = (y.ln() + 1.0) / WALL_KAPPA;
+        // The scalable form freezes the logarithm's argument at the limit when
+        // the cell sits below it, so `ln(y_eff)` stops depending on `u_tau`
+        // there and the derivative loses its `+1`.
+        let (y_eff, dln_dutau) = if scalable && y < WALL_Y_PLUS_LIMIT {
+            (WALL_Y_PLUS_LIMIT, 0.0)
+        } else {
+            (y, 1.0 / u_tau)
+        };
+        let f = u_tau / WALL_KAPPA * y_eff.ln() - u_t;
+        let fp = (y_eff.ln() + dln_dutau * u_tau) / WALL_KAPPA;
         if fp <= 0.0 {
             break;
         }
@@ -1344,21 +1436,87 @@ fn sst_f1(nu: f64, k: f64, omega: f64, d: f64, grad_k_dot_grad_w: f64) -> f64 {
     (arg1.powi(4)).min(30.0).tanh()
 }
 
-/// Velocity at a face: averaged across an interior face, prescribed by the
-/// boundary condition on a boundary face.
+/// What one wall face's shear coefficient is, and the numbers behind it.
+#[derive(Debug, Clone, Copy)]
+struct WallShear {
+    /// `c` such that the tangential wall force is `c * u_tang`.
+    coefficient: f64,
+    /// Friction velocity the coefficient came from, m/s. Zero when the law was
+    /// the sublayer diffusion (no friction velocity is defined there).
+    u_tau: f64,
+    /// The cell's own `y+ = u_tau d / nu`, from the *unclamped* law. This is
+    /// where the first cell centre sits, which is what a report has to show.
+    y_plus: f64,
+    /// Whether the log law (as opposed to the sublayer diffusion) produced the
+    /// coefficient.
+    from_wall_function: bool,
+}
+
+/// The tangential shear coefficient at a no-slip wall face.
+///
+/// `c = mu_eff A / d` for the sublayer diffusion and `c = A u_tau^2 / |u_t|` for
+/// the log law, so that `c |u_t| = tau_w A` balances the cell's momentum.
+///
+/// One function for both users - the body-force integral and the implicit
+/// momentum diagonal. Two copies of the formula let the two routes drift apart,
+/// which is exactly what the momentum balance is meant to detect, and it is how
+/// the diagonal once ended up with `A u_tau / u_t` (a factor `1/u_tau` too
+/// large).
+fn wall_shear_coefficient(
+    u_tang: [f64; 3],
+    area: f64,
+    dist: f64,
+    mu_eff: f64,
+    nu: f64,
+    law: WallLaw,
+) -> WallShear {
+    let u_t_mag = dot(u_tang, u_tang).sqrt();
+    let diffuse = mu_eff / dist * area;
+    // The friction velocity is measured for **every** wall face, whatever law is
+    // applied: it is what `y+` is made of, and the histogram has to describe the
+    // mesh rather than only the faces the law happened to use. With the wall
+    // function off this is the only thing that reports where the first cells
+    // sit. The scalable clamp is the law's own choice of `y+`, so the
+    // *measurement* keeps the unclamped value for `Diffuse` and `Log`.
+    let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu, law.is_scalable());
+    if law == WallLaw::Diffuse {
+        return WallShear {
+            coefficient: diffuse,
+            u_tau,
+            y_plus,
+            from_wall_function: false,
+        };
+    }
+    // A zero tangential speed has no log-law solution: `u_tau` enters as
+    // `u_tau ln(u_tau)`, whose only root would be zero, and dividing by
+    // `u_t_mag` to build `c` would be a `0/0`. The diffusion term is what the
+    // sublayer gives, and it is the right answer at a not-yet-started flow.
+    if y_plus > law.min_y_plus() && u_t_mag > 1e-12 && u_tau > 0.0 {
+        WallShear {
+            coefficient: area * u_tau * u_tau / u_t_mag,
+            u_tau,
+            y_plus,
+            from_wall_function: true,
+        }
+    } else {
+        WallShear {
+            coefficient: diffuse,
+            u_tau,
+            y_plus,
+            from_wall_function: false,
+        }
+    }
+}
+
 /// Tangential wall traction on one boundary face, in newtons: the force the
 /// fluid exerts on the wall.
-///
-/// One function for both users: the body force integral and the control-volume
-/// momentum balance. Two copies of this formula would let the two routes drift
-/// apart, which is exactly what the balance is meant to detect.
 fn wall_traction(
     face: &FvmFace,
     u_own: [f64; 3],
     mu_eff: f64,
     dist: f64,
     nu: f64,
-    use_wall_function: bool,
+    law: WallLaw,
 ) -> [f64; 3] {
     let n_area = face.normal_area;
     let n2 = dot(n_area, n_area);
@@ -1368,22 +1526,8 @@ fn wall_traction(
         u_own[1] - u_normal * n_area[1],
         u_own[2] - u_normal * n_area[2],
     ];
-    let diffuse = [
-        mu_eff * u_tang[0] / dist * face.area,
-        mu_eff * u_tang[1] / dist * face.area,
-        mu_eff * u_tang[2] / dist * face.area,
-    ];
-    if !use_wall_function {
-        return diffuse;
-    }
-    let u_t_mag = dot(u_tang, u_tang).sqrt();
-    let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu);
-    if y_plus > WALL_FUNCTION_MIN_Y_PLUS && u_t_mag > 1e-12 {
-        let c = u_tau * u_tau * face.area / u_t_mag;
-        [c * u_tang[0], c * u_tang[1], c * u_tang[2]]
-    } else {
-        diffuse
-    }
+    let c = wall_shear_coefficient(u_tang, face.area, dist, mu_eff, nu, law).coefficient;
+    [c * u_tang[0], c * u_tang[1], c * u_tang[2]]
 }
 
 fn face_velocity(face: &FvmFace, u: &[f64], v: &[f64], w: &[f64], freestream: f64) -> [f64; 3] {
@@ -1486,7 +1630,11 @@ fn compute_wall_distances(mesh: &UnstructuredFluidMesh) -> Result<Vec<f64>, Unst
                     off[1] - s * f.normal_area[1],
                     off[2] - s * f.normal_area[2],
                 ];
-                let face_radius = (f.area / std::f64::consts::PI).sqrt().max(1e-12); // floor: a degenerate face has radius 0; the limit check above refuses a zero-area face on import
+                // `n2 > 0` means the face has a non-zero normal, and the
+                // importer sets `area` to that normal's magnitude and refuses
+                // `area <= 0` (`ZeroAreaFace`), so the radius here is a real
+                // positive length. The old `.max(1e-12)` could not be reached.
+                let face_radius = (f.area / std::f64::consts::PI).sqrt();
                 if dot(proj, proj).sqrt() <= 0.75 * face_radius + 0.25 * d_centre {
                     d = s.abs().min(d_centre);
                 }
@@ -1501,6 +1649,21 @@ fn compute_wall_distances(mesh: &UnstructuredFluidMesh) -> Result<Vec<f64>, Unst
         out.push(nearest.max(0.02 * cell_length_scale(mesh, i)));
     }
     Ok(out)
+}
+
+/// Relative gap `|value - reference| / |reference|`, or `NaN` when the
+/// reference is zero or not finite.
+///
+/// This used to be written inline as `... / reference.abs().max(1e-6)`, which
+/// turned an undefined fraction into a small number that read like a good
+/// agreement. A zero reference has no relative gap to report: the caller prints
+/// "undefined" (and a gate that needs the gap fails), rather than quoting a
+/// ratio the numbers do not support.
+fn relative_gap(value: f64, reference: f64) -> f64 {
+    if reference == 0.0 || !reference.is_finite() || !value.is_finite() {
+        return f64::NAN;
+    }
+    (value - reference).abs() / reference.abs()
 }
 
 /// Green–Gauss gradient of a cell-centred scalar field.
@@ -1823,6 +1986,22 @@ pub struct UnstructuredRansConfig {
     /// standard no-slip diffusion is kept.
     #[serde(default)]
     pub use_wall_function: bool,
+    /// Use the **scalable** wall function instead: the same log law with its
+    /// `y+` argument held at [`WALL_Y_PLUS_LIMIT`], applied from `y+ > 5`
+    /// upward.
+    ///
+    /// The classic form above is only applied where the first cell is in the
+    /// log layer, so a mesh whose first cell lands in the buffer layer
+    /// (`5 <= y+ < 30`) gets no wall model at all - the report says
+    /// `buffer_layer`. The scalable form keeps the law bounded across that
+    /// band, which is what makes the answer insensitive to where the first
+    /// cell happens to sit. It implies [`Self::use_wall_function`]; asking for
+    /// it with the wall function off is refused by name rather than silently
+    /// enabling it.
+    ///
+    /// Default `false`, so every existing scene keeps its measured numbers.
+    #[serde(default)]
+    pub scalable_wall_function: bool,
     /// Second-order (limited gradient) convection for momentum. Off keeps
     /// the original first-order upwind scheme and its measured numbers.
     #[serde(default)]
@@ -1866,6 +2045,12 @@ impl UnstructuredRansConfig {
         }
         if let Some(q) = self.target_mass_flow {
             positive("target_mass_flow", q)?;
+        }
+        if self.scalable_wall_function && !self.use_wall_function {
+            return Err(UnstructuredRansError::BadConfigField {
+                field: "scalable_wall_function",
+                value: 1.0,
+            });
         }
         if !(self.momentum_residual_tol.is_finite() && self.momentum_residual_tol >= 0.0) {
             return Err(UnstructuredRansError::BadConfigField {
@@ -1969,6 +2154,15 @@ pub struct UnstructuredRansResult {
     /// when any face sits in `5 <= y+ < 30`. Measured, not asserted.
     #[serde(default)]
     pub wall_y_plus_verdict: String,
+    /// Which wall law the run applied: `"off"`, `"log"` or `"scalable"`.
+    /// Measured from the same switch the momentum diagonal and the force
+    /// integral use, so the report cannot disagree with the solve.
+    #[serde(default)]
+    pub wall_law: String,
+    /// Largest friction velocity the wall law produced on any wall face, m/s.
+    /// Zero when the sublayer diffusion answered every face.
+    #[serde(default)]
+    pub max_wall_friction_velocity_m_s: f64,
     pub vtk_legacy: String,
     pub receipt_note: String,
 }
@@ -2046,6 +2240,7 @@ pub fn solve_unstructured_rans(
     }
     let wall_dist = compute_wall_distances(mesh)?;
     let face_dist = face_distances(mesh)?;
+    let wall_law = WallLaw::of(cfg.use_wall_function, cfg.scalable_wall_function);
 
     let mut u = vec![freestream; n];
     let mut v = vec![0.0_f64; n];
@@ -2217,11 +2412,10 @@ pub fn solve_unstructured_rans(
                         rhs_w[own] += p_term[2];
                     }
                     FluidBcKind::Wall => {
-                        // No-slip: the wall velocity is zero, so only the diagonal gains.
-                        // With the wall function on and the first cell outside the
-                        // viscous sublayer, the diagonal carries the log-law shear
-                        // instead of the sublayer diffusion.
-                        let mut diag = diff_c;
+                        // No-slip: the wall velocity is zero, so only the diagonal
+                        // gains. The coefficient is the same one the force integral
+                        // uses, so the solved diagonal and the reported drag cannot
+                        // disagree about which law ran.
                         let u_own = [u[own], v[own], w[own]];
                         let n_area = face.normal_area;
                         let n2 = dot(n_area, n_area);
@@ -2231,7 +2425,6 @@ pub fn solve_unstructured_rans(
                             u_own[1] - un * n_area[1],
                             u_own[2] - un * n_area[2],
                         ];
-                        let u_t_mag = dot(u_tang, u_tang).sqrt();
                         // y+ in a wall function is defined with the *molecular*
                         // viscosity: the whole point is to bridge over the
                         // near-wall layer the mesh does not resolve, and using
@@ -2242,26 +2435,26 @@ pub fn solve_unstructured_rans(
                         // and measured worse: on the 288x120 Ladson mesh Cd rose
                         // from 0.01544 to 0.02063 and the residual grew 10x, so
                         // the face-centre distance stays.
-                        let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu);
+                        let shear = wall_shear_coefficient(
+                            u_tang,
+                            face.area,
+                            dist,
+                            // `nu_eff` is the kinematic diffusion, `nu +
+                            // nu_t`, which is what `diff_c` above used.
+                            nu_eff,
+                            nu,
+                            wall_law,
+                        );
                         // Every wall face is binned whether the function fired or
                         // not: a caller needs to know where the first cells are,
                         // which a wall-function-on flag does not answer.
-                        if y_plus.is_finite() {
-                            wall_diag_stats.bin(y_plus);
+                        if shear.y_plus.is_finite() && shear.y_plus > 0.0 {
+                            wall_diag_stats.bin(shear.y_plus, shear.u_tau);
                         }
-                        if cfg.use_wall_function
-                            && y_plus > WALL_FUNCTION_MIN_Y_PLUS
-                            && u_t_mag > 1e-12
-                        {
-                            // Wall shear tau_w = u_tau^2 must appear as a
-                            // diagonal A*u_tau^2/u_t (so that diag*u_t = tau_w*A
-                            // balances the cell momentum). The previous form
-                            // A*u_tau/u_t was too large by 1/u_tau (~x25) and
-                            // over-damped the first cell.
-                            diag = face.area * u_tau * u_tau / u_t_mag;
+                        if shear.from_wall_function {
                             wall_diag_stats.active += 1;
                         }
-                        ap_diag[own] += diag;
+                        ap_diag[own] += shear.coefficient;
                         rhs_u[own] += p_term[0];
                         rhs_v[own] += p_term[1];
                         rhs_w[own] += p_term[2];
@@ -2440,8 +2633,11 @@ pub fn solve_unstructured_rans(
             z_p[i] = if diag_p[i] > 0.0 { r_p[i] / diag_p[i] } else { 0.0 };
             dir_p[i] = z_p[i];
         }
-        let rhs_norm = b_p.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
-        let pcg_tol = 1e-9 * rhs_norm;
+        // A zero norm is a zero tolerance, not a floored one: `rz_old <= 0.0`
+        // ends the loop immediately, which is the right answer for a continuity
+        // equation that already closes.
+        let rhs_norm = b_p.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let pcg_tol = PCG_REL_TOL * rhs_norm;
         let mut ap_p = vec![0.0_f64; n];
         for _ in 0..(n + 10) {
             let rz_old: f64 = (0..n).map(|i| r_p[i] * z_p[i]).sum();
@@ -2618,7 +2814,7 @@ pub fn solve_unstructured_rans(
             mu_eff,
             dist,
             nu,
-            cfg.use_wall_function,
+            wall_law,
         );
         for k in 0..3 {
             f_pressure[k] += p_force[k];
@@ -2771,7 +2967,7 @@ pub fn solve_unstructured_rans(
                 mu_eff,
                 face_dist[fid],
                 nu,
-                cfg.use_wall_function,
+                wall_law,
             );
             // `tau` is the force the fluid exerts on the wall. The balance needs
             // the traction the wall exerts on the fluid, which is its negative.
@@ -2848,7 +3044,9 @@ pub fn solve_unstructured_rans(
         );
     }
     let cd_momentum = -momentum_x / q_dyn;
-    let momentum_balance_error = (cd - cd_momentum).abs() / cd.abs().max(1.0e-12); // floor: the relative gap is undefined at cd == 0; reported as a huge finite number, never 0
+    // Undefined when the wall-face drag is zero: `NaN` says so, where the old
+    // `.max(1e-12)` printed a huge finite ratio that looked like a measurement.
+    let momentum_balance_error = relative_gap(cd_momentum, cd);
 
     let max_eddy_viscosity_ratio = turb.nu_t.iter().cloned().fold(0.0_f64, f64::max) / nu;
     let turbulence_closure = turbulence_closure_name(cfg.model).to_string();
@@ -2889,6 +3087,8 @@ pub fn solve_unstructured_rans(
         wall_cells_outside_band: wall_diag_stats.outside_band,
         wall_cells_measured: wall_diag_stats.measured,
         wall_y_plus_verdict: wall_diag_stats.verdict(),
+        wall_law: wall_law.name().to_string(),
+        max_wall_friction_velocity_m_s: wall_diag_stats.max_u_tau,
         vtk_legacy,
         receipt_note,
     })
@@ -2962,8 +3162,8 @@ pub fn run_rans_grid_study(
         counts[idx] = res.cell_count;
         cds[idx] = res.cd;
     }
-    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6); // floor: grid-study relative change; a zero cd is refused before this line
-    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6); // floor: grid-study normaliser as c1
+    let c1 = relative_gap(cds[0], cds[1]);
+    let c2 = relative_gap(cds[1], cds[2]);
     // Refinement ratio in each direction between the mid and fine grids.
     let r: f64 = 16.0 / 12.0;
     let observed_order = if c1 > 0.0 && c2 > 0.0 {
@@ -3023,13 +3223,17 @@ pub fn run_block_grid_study(
         cdps[idx] = res.cd_pressure;
         cls[idx] = res.cl;
     }
-    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6); // floor: grid-study relative change; a zero cd is refused before this line
-    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6); // floor: grid-study normaliser as c1
+    let c1 = relative_gap(cds[0], cds[1]);
+    let c2 = relative_gap(cds[1], cds[2]);
     let counts_grow = counts[0] < counts[1] && counts[1] < counts[2];
+    // Lift near zero relative to the drag: a zero drag makes the ratio
+    // undefined, and an undefined comparison is not a pass. `passed` already
+    // requires a positive `cd`, so this is a statement about the *ratio*, not a
+    // floor on the drag.
     let symmetric = cls
         .iter()
         .zip(cds.iter())
-        .all(|(cl, cd)| cl.abs() <= 0.05 * cd.abs().max(1e-9));
+        .all(|(cl, cd)| *cd > 0.0 && cl.abs() <= 0.05 * cd.abs());
     Ok(BlockGridStudyResult {
         cell_counts: counts,
         cd_values: cds,
@@ -3116,8 +3320,8 @@ pub fn run_ladson_grid_study(
         yps[idx] = res.max_wall_y_plus;
         wact[idx] = res.wall_function_active_cells;
     }
-    let c1 = (cds[1] - cds[0]).abs() / cds[1].abs().max(1e-6); // floor: grid-study relative change; a zero cd is refused before this line
-    let c2 = (cds[2] - cds[1]).abs() / cds[2].abs().max(1e-6); // floor: grid-study normaliser as c1
+    let c1 = relative_gap(cds[0], cds[1]);
+    let c2 = relative_gap(cds[1], cds[2]);
     let delta_counts = (cds[2] - LADSON_CD_ALPHA0) * 1.0e4;
     Ok(LadsonStudyResult {
         cell_counts: counts,
@@ -3151,10 +3355,37 @@ mod tests {
             inlet_pressure_pa: None,
             target_mass_flow: None,
             use_wall_function: false,
+            scalable_wall_function: false,
             use_second_order_convection: false,
             momentum_residual_tol: 0.0,
             max_iterations: 0,
         }
+    }
+
+    /// A relative gap with a zero reference is `NaN`, not a small number.
+    ///
+    /// Every grid study and the momentum-balance report divided by a measured
+    /// coefficient with `.max(1e-6)` in front of it, which turned an undefined
+    /// ratio into something that read like agreement. The gate below pins the
+    /// honest behaviour: an exact match is 0 %, a known ratio is that ratio, and
+    /// a zero (or non-finite) reference has no answer at all.
+    #[test]
+    fn a_relative_gap_with_no_reference_is_reported_undefined() {
+        assert_eq!(relative_gap(0.5, 0.5), 0.0);
+        assert!((relative_gap(0.75, 0.5) - 0.5).abs() < 1e-15);
+        assert!((relative_gap(0.5, 0.75) - 1.0 / 3.0).abs() < 1e-15);
+        // Both directions are positive: the gap is signed by nothing, it is a
+        // distance between two measurements.
+        assert!((relative_gap(0.25, 0.5) - relative_gap(0.75, 0.5)).abs() < 1e-15);
+
+        assert!(
+            relative_gap(0.0, 0.0).is_nan(),
+            "a zero reference has no relative gap"
+        );
+        assert!(relative_gap(1.0, 0.0).is_nan());
+        assert!(relative_gap(-1.0, 0.0).is_nan());
+        assert!(relative_gap(f64::INFINITY, 1.0).is_nan());
+        assert!(relative_gap(1.0, f64::NAN).is_nan());
     }
 
     #[test]
@@ -3450,14 +3681,22 @@ mod tests {
     fn wall_function_helper_satisfies_the_log_law() {
         // u_t = 10 m/s at d = 1 cm, nu = 1e-5: the solved u_tau must put the
         // point back on u+ = (1/kappa) ln(E y+) and report y+ > 30.
-        let (u_tau, y_plus) = wall_friction_velocity(10.0, 0.01, 1.0e-5);
+        let (u_tau, y_plus) = wall_friction_velocity(10.0, 0.01, 1.0e-5, false);
         assert!(u_tau > 0.0 && y_plus > WALL_FUNCTION_MIN_Y_PLUS, "u_tau={u_tau} y+={y_plus}");
         let u_plus = 10.0 / u_tau;
         let law = (WALL_E * y_plus).ln() / WALL_KAPPA;
         assert!((u_plus - law).abs() / law < 1e-6, "u+ {u_plus} vs log law {law}");
         // Degenerate inputs give zeros, never NaN.
-        assert_eq!(wall_friction_velocity(0.0, 0.01, 1e-5), (0.0, 0.0));
-        assert_eq!(wall_friction_velocity(10.0, 0.0, 1e-5), (0.0, 0.0));
+        assert_eq!(wall_friction_velocity(0.0, 0.01, 1e-5, false), (0.0, 0.0));
+        assert_eq!(wall_friction_velocity(10.0, 0.0, 1e-5, false), (0.0, 0.0));
+        // The scalable form clamps the logarithm's argument, so a buffer-layer
+        // point returns a finite pair instead of the classic form's `(0,0)`.
+        let (u_tau_s, y_plus_s) = wall_friction_velocity(0.1, 0.01, 1e-5, true);
+        assert!(u_tau_s > 0.0, "scalable u_tau {u_tau_s}");
+        assert!(
+            y_plus_s > WALL_SCALABLE_MIN_Y_PLUS && y_plus_s < WALL_FUNCTION_MIN_Y_PLUS,
+            "the scalable fixture must be in the buffer layer, y+ = {y_plus_s}"
+        );
     }
 
     /// A pressure inlet with no configured pressure used to run as a second
@@ -3688,4 +3927,179 @@ mod tests {
         assert!(study.cl_values.iter().all(|v| v.is_finite() && v.abs() < 0.05));
     }
 
+
+    /// The three wall laws answer differently on the same buffer-layer cell.
+    ///
+    /// The classic log law is only applied where the first cell is in the log
+    /// layer (`y+ > 30`); at `y+ ~ 9` it has no answer and the sublayer
+    /// diffusion runs instead. The scalable law holds the log law at its `y+`
+    /// limit, so it fires there. `Diffuse` is the pure sublayer coefficient on
+    /// every face, which is what a run with the wall function off has always
+    /// used.
+    #[test]
+    fn the_three_wall_laws_answer_differently_on_one_buffer_layer_cell() {
+        let nu = 1.0e-5;
+        let mu_eff = nu;
+        let dist = 0.01;
+        let area = 1.0;
+        let u_tang = [0.1, 0.0, 0.0];
+        let diffuse_expected = mu_eff / dist * area;
+
+        // Diffuse: the sublayer coefficient, with no friction velocity to report.
+        let d = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Diffuse);
+        assert!((d.coefficient - diffuse_expected).abs() < 1e-18);
+        assert!(!d.from_wall_function);
+        // It still *measures*: the histogram has to describe the mesh even when
+        // no wall model is applied.
+        assert!(d.u_tau > 0.0, "the friction velocity is a measurement");
+        assert!(
+            d.y_plus > WALL_SCALABLE_MIN_Y_PLUS && d.y_plus < WALL_FUNCTION_MIN_Y_PLUS,
+            "the unclamped y+ is the cell's own, got {}",
+            d.y_plus
+        );
+
+        // Log: this cell is in the buffer layer, so the classic law declines it.
+        let l = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Log);
+        assert!(
+            l.y_plus > WALL_SCALABLE_MIN_Y_PLUS && l.y_plus < WALL_FUNCTION_MIN_Y_PLUS,
+            "the fixture must sit in the buffer layer, y+ = {}",
+            l.y_plus
+        );
+        assert!(
+            !l.from_wall_function,
+            "the classic log law has no business in the buffer layer"
+        );
+        assert!((l.coefficient - diffuse_expected).abs() < 1e-18);
+        assert!(l.u_tau > 0.0, "the friction velocity is still measured and reported");
+
+        // Scalable: the same cell is covered.
+        let s = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Scalable);
+        assert_eq!(s.y_plus, l.y_plus, "the reported y+ is the cell's own");
+        assert!(s.from_wall_function, "the scalable law must cover the buffer layer");
+        assert!(s.u_tau > 0.0);
+        let expected = area * s.u_tau * s.u_tau / 0.1;
+        assert!((s.coefficient - expected).abs() < 1e-18);
+        assert!(
+            (s.coefficient - l.coefficient).abs() > 1e-6,
+            "the scalable and classic laws must not give the same shear here: {} vs {}",
+            s.coefficient,
+            l.coefficient
+        );
+
+        // In the log layer all three agree with the log law (diffuse excepted
+        // only in that it is a different closure).
+        let far = wall_shear_coefficient(u_tang, area, 0.2, mu_eff, nu, WallLaw::Log);
+        assert!(far.y_plus > WALL_FUNCTION_MIN_Y_PLUS, "y+ = {}", far.y_plus);
+        assert!(far.from_wall_function);
+        let far_s = wall_shear_coefficient(u_tang, area, 0.2, mu_eff, nu, WallLaw::Scalable);
+        assert!(far_s.from_wall_function);
+        assert!(
+            (far.coefficient - far_s.coefficient).abs() < 1e-15,
+            "above the limit the two forms are the same law"
+        );
+    }
+
+    /// A scalable run on a buffer-layer mesh says so, and the classic run on
+    /// the same mesh says it left the buffer layer untreated.
+    #[test]
+    fn a_scalable_wall_function_covers_the_buffer_layer_a_classic_one_skips() {
+        let msh2 = UnstructuredFluidMesh::generate_airfoil_msh2(24, 20, 0.0, 15.0, 5.0e-3)
+            .expect("airfoil mesh text");
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh2).expect("airfoil mesh");
+        let mut cfg = UnstructuredRansConfig {
+            model: RansModel::KOmegaSst,
+            reynolds: 1.0e5,
+            freestream_u: 1.0,
+            ref_area: 1.0,
+            ref_chord: 1.0,
+            iterations: 40,
+            moment_ref_m: [0.25, 0.0, 0.0],
+            inlet_pressure_pa: None,
+            target_mass_flow: None,
+            use_wall_function: false,
+            scalable_wall_function: false,
+            use_second_order_convection: false,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
+        };
+
+        let off = solve_unstructured_rans(&mesh, &cfg).expect("wall function off");
+        println!(
+            "wall law: off y+ bins {:?} verdict {} active {} max y+ {:.2} max u_tau {:.4} m/s cd {:.5}",
+            off.wall_y_plus_bins,
+            off.wall_y_plus_verdict,
+            off.wall_function_active_cells,
+            off.max_wall_y_plus,
+            off.max_wall_friction_velocity_m_s,
+            off.cd
+        );
+        assert_eq!(off.wall_law, "off");
+        assert_eq!(off.wall_function_active_cells, 0);
+        // Measurement is unconditional: with no law applied the run still says
+        // where the first cells are.
+        assert!(off.max_wall_friction_velocity_m_s > 0.0);
+        assert!(off.wall_cells_measured > 0);
+        assert_eq!(
+            off.wall_y_plus_verdict, "buffer_layer",
+            "the fixture sits in the buffer layer even with the law off: bins {:?}",
+            off.wall_y_plus_bins
+        );
+
+        cfg.use_wall_function = true;
+        let classic = solve_unstructured_rans(&mesh, &cfg).expect("classic log law");
+        println!(
+            "wall law: classic y+ bins {:?} verdict {} active {} max y+ {:.2} max u_tau {:.4} m/s cd {:.5}",
+            classic.wall_y_plus_bins,
+            classic.wall_y_plus_verdict,
+            classic.wall_function_active_cells,
+            classic.max_wall_y_plus,
+            classic.max_wall_friction_velocity_m_s,
+            classic.cd
+        );
+        assert_eq!(classic.wall_law, "log");
+        assert_eq!(
+            classic.wall_y_plus_verdict, "buffer_layer",
+            "the fixture's first cells must sit in the buffer layer: bins {:?}",
+            classic.wall_y_plus_bins
+        );
+        assert_eq!(
+            classic.wall_function_active_cells, 0,
+            "the classic law does not fire in the buffer layer"
+        );
+        assert!(classic.max_wall_friction_velocity_m_s > 0.0);
+
+        cfg.scalable_wall_function = true;
+        let scalable = solve_unstructured_rans(&mesh, &cfg).expect("scalable wall function");
+        println!(
+            "wall law: scalable y+ bins {:?} verdict {} active {} max y+ {:.2} max u_tau {:.4} m/s cd {:.5}",
+            scalable.wall_y_plus_bins,
+            scalable.wall_y_plus_verdict,
+            scalable.wall_function_active_cells,
+            scalable.max_wall_y_plus,
+            scalable.max_wall_friction_velocity_m_s,
+            scalable.cd
+        );
+        assert_eq!(scalable.wall_law, "scalable");
+        assert!(
+            scalable.wall_function_active_cells > 0,
+            "the scalable law must cover the faces the classic one skipped"
+        );
+        assert!(scalable.max_wall_friction_velocity_m_s > 0.0);
+        assert!(
+            (scalable.cd - classic.cd).abs() > 1e-9,
+            "covering the buffer layer is a different closure, not a relabel: {} vs {}",
+            scalable.cd,
+            classic.cd
+        );
+
+        // Asking for the scalable law with the wall function off is refused by
+        // name, never silently enabled.
+        cfg.use_wall_function = false;
+        match cfg.validate() {
+            Err(UnstructuredRansError::BadConfigField { field, .. }) => {
+                assert_eq!(field, "scalable_wall_function")
+            }
+            other => panic!("expected BadConfigField for the contradictory switch: {other:?}"),
+        }
+    }
 }
