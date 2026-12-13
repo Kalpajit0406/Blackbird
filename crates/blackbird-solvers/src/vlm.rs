@@ -394,6 +394,12 @@ const PLANFORM_STATIONS: usize = 3;
 /// centreline, tips at `+-b/2`; each tip is aft by `(b/2)*tan(sweep)` (aft is
 /// `+x`) and up by `(b/2)*tan(dihedral)` (up is `+z`), which is the same
 /// placement the display uses.
+///
+/// Both tips move the *same* way. Sweep is a shear of the whole span: the
+/// leading edge is `x = |y| * tan(sweep)`, not `y * tan(sweep)`. The signed
+/// form put one tip forward and one aft, i.e. a chevron, and it was what both
+/// this function and the view computed until the swept-wing render showed a
+/// kinked plank.
 pub fn stations_from_planform(
     span_m: f64,
     root_chord_m: f64,
@@ -412,7 +418,7 @@ pub fn stations_from_planform(
             VlmStation {
                 y_m: y,
                 chord_m: chord,
-                x_le_m: y * tan_sweep,
+                x_le_m: y.abs() * tan_sweep,
                 z_le_m: y.abs() * tan_dihedral,
                 ainc_deg: 0.0,
             }
@@ -1241,7 +1247,7 @@ mod tests {
 
     /// The stations a scene's angles produce are the geometry the display draws.
     ///
-    /// `main::display_wing` places `(u*c + z*tan(sweep), v*c + z*tan(dihedral), z)`
+    /// `main::display_wing` places `(u*c + |z|*tan(sweep), v*c + |z|*tan(dihedral), z)`
     /// and `stations_from_planform` must agree, or the view is a rendering of a
     /// wing the lattice did not solve. Three stations cover a linear taper and a
     /// linear sweep; the tip is at `+-b/2`.
@@ -1266,8 +1272,12 @@ mod tests {
         assert!((stations[2].chord_m - tip).abs() < 1e-12);
 
         for s in &stations {
+            // Both semispans shear the same way: a swept wing is one straight
+            // leading edge, not a chevron. `y * tan_sweep` would put the left
+            // tip forward by as much as the right tip is aft, which is a
+            // diamond the display drew too until this gate caught it.
             assert!(
-                (s.x_le_m - s.y_m * tan_sweep).abs() < 1e-12,
+                (s.x_le_m - s.y_m.abs() * tan_sweep).abs() < 1e-12,
                 "sweep: {s:?}"
             );
             assert!(
@@ -1276,10 +1286,12 @@ mod tests {
             );
             assert_eq!(s.ainc_deg, 0.0, "a straight wing has no twist");
         }
-        // The tip is aft by half-span * tan(sweep) and up by half-span *
+        // Both tips are aft by half-span * tan(sweep) and up by half-span *
         // tan(dihedral), the same offsets the display's test asserts.
         assert!((stations[2].x_le_m - half_b * tan_sweep).abs() < 1e-12);
+        assert!((stations[0].x_le_m - half_b * tan_sweep).abs() < 1e-12);
         assert!((stations[2].z_le_m - half_b * tan_dihedral).abs() < 1e-12);
+        assert!((stations[0].z_le_m - half_b * tan_dihedral).abs() < 1e-12);
     }
 
     /// The preflight bands are the solver's bands.
@@ -1318,14 +1330,14 @@ mod tests {
         let sweep_rad = 30.0_f64.to_radians();
         let half_b = 0.5 * cfg.span_m;
         // A sheared rectangular wing: every station's leading edge sits aft by
-        // y * tan(30 deg), the chord is unchanged.
+        // |y| * tan(30 deg), the chord is unchanged.
         let stations: Vec<VlmStation> = (0..=8)
             .map(|k| {
                 let y = -half_b + cfg.span_m * k as f64 / 8.0;
                 VlmStation {
                     y_m: y,
                     chord_m: 1.0,
-                    x_le_m: y * sweep_rad.tan(),
+                    x_le_m: y.abs() * sweep_rad.tan(),
                     z_le_m: 0.0,
                     ainc_deg: 0.0,
                 }
@@ -1345,6 +1357,82 @@ mod tests {
         assert!(
             slope_swept < slope_unswept * 0.95,
             "30 deg sweep must measurably cut lift slope: {slope_swept} vs {slope_unswept}"
+        );
+    }
+
+    /// The sweep the lattice solves is the sweep swept-wing theory predicts.
+    ///
+    /// "A swept wing loses some lift" is too weak a gate: it passes for a wing
+    /// with half the sweep it claims, which is what the chevron did - the signed
+    /// shear put one tip forward, so each semispan only carried half the
+    /// intended sweep and the loss came out at 9.8 % where a high-aspect-ratio
+    /// 30 deg wing should lose about `1 - cos(30) = 13.4 %`.
+    ///
+    /// The classic result is an infinite-span strip-theory limit, so the gate
+    /// refines aspect ratio toward it and asks the measured loss to *converge*
+    /// upward, not to equal 13.4 % at some chosen AR. `RANS`-style grid studies
+    /// in this repo converge the other way (h to zero); here it is AR to
+    /// infinity, and a swept-wing lattice that ignores sweep cannot show the
+    /// trend at all.
+    #[test]
+    fn a_swept_wing_converges_on_the_strip_theory_lift_loss() {
+        let sweep_deg = 30.0_f64;
+        let expected = 1.0 - sweep_deg.to_radians().cos();
+        let mut measured: Vec<(f64, f64)> = Vec::new();
+        for (span, chord, n_span) in [(6.0, 1.0, 24), (12.0, 1.0, 40), (40.0, 1.0, 80)] {
+            let cfg = VlmWingConfig {
+                span_m: span,
+                root_chord_m: chord,
+                tip_chord_m: chord,
+                n_span,
+                n_chord: 4,
+                alpha_deg: 4.0,
+                mach: 0.0,
+                ground_height_m: None,
+            };
+            let unswept = solve_vlm_wing(&cfg).unwrap();
+            let stations = stations_from_planform(span, chord, chord, sweep_deg, 0.0);
+            let swept = solve_vlm_wing_with_stations(&cfg, &stations, None).unwrap();
+            let ar = span * span / (span * chord);
+            let loss = 1.0 - swept.cl / unswept.cl;
+            measured.push((ar, loss));
+            println!(
+                "AR {ar:5.1} (n_span {n_span:2}): cl {:.5} -> {:.5}, loss {:5.2} %",
+                unswept.cl,
+                swept.cl,
+                100.0 * loss
+            );
+        }
+        // Every aspect ratio loses lift: a sweep that does nothing is not solved.
+        for (ar, loss) in &measured {
+            assert!(
+                *loss > 0.03,
+                "AR {ar} lost only {:.2} % of its lift to 30 deg of sweep",
+                100.0 * loss
+            );
+        }
+        // Monotone toward the strip-theory limit, and the high-AR case is close
+        // to it. A model with half the sweep would sit near half the limit at
+        // every AR and fail the last assertion.
+        assert!(
+            measured[0].1 < measured[1].1 && measured[1].1 < measured[2].1,
+            "the lift loss must grow with aspect ratio: {measured:?}"
+        );
+        let (ar_hi, loss_hi) = measured[2];
+        assert!(
+            (loss_hi - expected).abs() < 0.02,
+            "at AR {ar_hi} the loss is {:.2} %, strip theory says {:.2} %",
+            100.0 * loss_hi,
+            100.0 * expected
+        );
+        // ...and the finite wing loses less than the infinite one, which is why
+        // a trainer's sweep is worth less than `1 - cos(Lambda)` suggests.
+        assert!(
+            measured[0].1 < expected,
+            "the AR {} case lost {:.2} %, more than the strip limit {:.2} %",
+            measured[0].0,
+            100.0 * measured[0].1,
+            100.0 * expected
         );
     }
 
