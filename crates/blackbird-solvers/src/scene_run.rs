@@ -114,20 +114,25 @@ pub struct SceneRunOutput {
 /// `Ok(None)` covers both "the case names no terrain" and "the terrain is flat",
 /// so a flat ground takes the no-terrain solve and lands on the same bits.
 ///
-/// The model is the linearised potential-flow solution over a sinusoidal ridge:
-/// ground that rises ahead of the wing pushes air up, and the induced vertical
-/// velocity decays with height as `exp(-2*pi*z/L)`. So the station incidence is
-/// `atan((dh/dx) * exp(-2*pi*z/L))`, with `dh/dx` a central difference over one
-/// terrain cell at the wing's quarter chord and `L` the hill wavelength. The
-/// *velocity* attenuates with height, which is why the decay sits inside the
-/// `atan` rather than multiplying the finished angle.
+/// The model is the linearised potential-flow solution for the ground the case
+/// actually states: the boundary slope convolved with the half-space Poisson
+/// kernel, `Terrain::orographic_incidence_rad`. Ground that rises ahead of the
+/// wing pushes air up, and each Fourier component of the surface decays as
+/// `exp(-|k| z)` at height `z`, so a single scalar `exp(-2*pi*z/L)` is only the
+/// answer for a ground with one ripple in it. `Terrain::analytic` sums three, and
+/// applying the fundamental's factor to all of them kept 57 % / 204 % / 554 % of
+/// the field's peak upwash too much at 10 / 30 / 60 m (`ground` gates).
 ///
-/// It used to be `atan(dh/dx)` alone - the `z = 0` (contact) limit of that same
-/// solution - and then fly the wing there. On a 43 degree hillside that asked
-/// the lattice for 45.8 degrees of upwash at `alpha = 5` and the run answered
-/// `cl 3.60` as if it described a wing. The height is a stated number, never a
-/// default: a hill case that does not say how high it flies is refused, because
-/// the surface slope is not the airspeed a wing at altitude sees.
+/// It used to be `atan(dh/dx)` alone - the `z = 0` (contact) limit - and then
+/// fly the wing there. On a 43 degree hillside that asked the lattice for 45.8
+/// degrees of upwash at `alpha = 5` and the run answered `cl 3.60` as if it
+/// described a wing. The height is a stated number, never a default: a hill case
+/// that does not say how high it flies is refused, because the surface slope is
+/// not the airspeed a wing at altitude sees.
+///
+/// The station is probed at the quarter chord, where the lattice puts its moment
+/// reference. That is a point sample of a field the wing spans across, and the
+/// chord is short against a hill wavelength, so it is stated rather than hidden.
 ///
 /// `z` is measured from the terrain's mean plane, which is what the linear
 /// solution is linearised about, so the height stated is a height above mean
@@ -163,12 +168,14 @@ fn terrain_station_incidence(
             hill_wavelength_m: wavelength_m,
         });
     };
+    // The one-ripple factor, kept as a reported reference: it is what the
+    // `exp(-2*pi*z/L)` statement in older notes means, and it is the right
+    // number for a ground with a single sinusoidal ridge.
     let slope_decay =
         blackbird_core::orographic_slope_decay(flight_height_m, wavelength_m);
-    let cell = terrain.extent_m / (terrain.nx - 1) as f64;
     let mean_chord = 0.5 * (cfg.root_chord_m + cfg.tip_chord_m);
     // The lattice puts each station's leading edge at x = 0 and the moment
-    // reference at the quarter chord, so the slope is sampled there.
+    // reference at the quarter chord, so the field is sampled there.
     let x_probe = 0.25 * mean_chord;
     let half_b = 0.5 * cfg.span_m;
     let dy = cfg.span_m / cfg.n_span as f64;
@@ -176,19 +183,14 @@ fn terrain_station_incidence(
     let mut any = false;
     for j in 0..cfg.n_span {
         let y_mid = -half_b + (j as f64 + 0.5) * dy;
-        let ahead = terrain.height_at(x_probe + cell, y_mid);
-        let behind = terrain.height_at(x_probe - cell, y_mid);
-        let slope = (ahead - behind) / (2.0 * cell);
-        if slope.abs() > 0.0 {
+        // One authority for the model: `core::ground` also gives preflight its
+        // peak and the view the number it prints, so a warning cannot describe a
+        // scene the solve answers differently.
+        let rad = terrain.orographic_incidence_rad(x_probe, y_mid, flight_height_m);
+        if rad != 0.0 || terrain.height_at(x_probe, y_mid) != 0.0 {
             any = true;
         }
-        // One authority for the decay: `core::ground` also gives preflight its
-        // prediction and the view the number it prints.
-        inc.push(blackbird_core::orographic_incidence_rad(
-            slope,
-            flight_height_m,
-            wavelength_m,
-        ));
+        inc.push(rad);
     }
     Ok(any.then_some(TerrainUpwash {
         station_incidence_rad: inc,
@@ -730,7 +732,7 @@ where
                 "sweep_deg": reported_sweep,
                 "dihedral_deg": reported_dihedral,
                 "consumed_by": if planform.is_some() { "vlm station lattice" } else { "vlm flat sheet" },
-                "model": "leading edge placed per station: x_le = y*tan(sweep), \
+                "model": "leading edge placed per station: x_le = |y|*tan(sweep), \
                           z_le = |y|*tan(dihedral); lift integrated along the span, \
                           induced downwash in a straight-aft Trefftz plane",
                 "limits": "lift is projected onto the span and stays vertical; a real \
@@ -772,16 +774,19 @@ where
                 let peak = deg.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
                 r["terrain"] = json!({
                     "consumed_by": "vlm",
-                    "model": "orographic upwash: linearised potential flow over a sinusoidal \
-                              ridge, incidence increment = atan((dh/dx) * exp(-2*pi*z/L)) at \
-                              each span station, sampled at the quarter chord",
+                    "model": "orographic upwash: the boundary slope of this ground convolved \
+                              with the half-space Poisson kernel, z / (2 pi (u^2 + v^2 + z^2)^(3/2)), \
+                              whose transform is exp(-|k| z) per Fourier component; evaluated \
+                              at each span station at the quarter chord",
                     "flight_height_m": terrain_upwash.flight_height_m,
-                    "slope_decay": terrain_upwash.slope_decay,
+                    "single_ridge_decay": terrain_upwash.slope_decay,
                     "station_incidence_deg": deg,
                     "peak_incidence_deg": peak,
-                    "note": "the surface slope is the z = 0 limit; the decay factor is what the \
-                             stated height leaves of it, and a case that states hills without a \
-                             height is refused rather than flown at ground level",
+                    "note": "the surface slope is the z = 0 limit; the height-decayed slope is \
+                             the general solution, not one exp(-2*pi*z/L) factor on the composed \
+                             slope (which is only right for a single ridge, and is reported as \
+                             single_ridge_decay); a case that states hills without a height is \
+                             refused rather than flown at ground level",
                 });
             }
             (r, headline, 0.0)
@@ -1846,12 +1851,46 @@ mod tests {
             assert!(inc.is_finite());
         }
         // The decay is the model's own statement of height: 30 m over a 90 m
-        // wavelength leaves exp(-2*pi/3) = 0.1225 of the surface slope.
+        // wavelength leaves exp(-2*pi/3) = 0.1225 of the surface slope. It is
+        // reported as the single-ridge limit, not applied to the field.
         assert_eq!(upwash.flight_height_m, 30.0);
         assert!(
             (upwash.slope_decay - (-std::f64::consts::TAU / 3.0).exp()).abs() < 1e-12,
             "decay {} vs exp(-2*pi*z/L)",
             upwash.slope_decay
+        );
+
+        // And the *applied* field is the general one, not that single factor.
+        // This ground sums three ripples, so the two models cannot coincide;
+        // asserting they differ is what stops the wiring from reverting to the
+        // one-ripple answer and still passing the sign/magnitude checks above.
+        // Compare at one station, not a peak of the whole field against a peak
+        // of the span: the field's steepest point is 33 deg of contact slope
+        // somewhere off the span line, so a peak-to-peak comparison would differ
+        // for the wrong reason. Same point, same ground slope, two models.
+        let field = hills.terrain.as_ref().unwrap().to_terrain().unwrap();
+        let cell = field.extent_m / (field.nx.max(2) - 1) as f64;
+        let x_probe = 0.25 * 0.5 * (1.0 + 1.0);
+        let y_mid = 0.0;
+        let surface = (field.height_at(x_probe + cell, y_mid)
+            - field.height_at(x_probe - cell, y_mid))
+            / (2.0 * cell);
+        let one_factor_rad = (surface * upwash.slope_decay).atan();
+        let applied_rad = upwash.station_incidence_rad[upwash.station_incidence_rad.len() / 2];
+        // The comparison is relative, so its premise has to be checked rather
+        // than floored: a one-ripple answer of 0 rad would make any relative
+        // test true, and a `max(1e-9)` divisor would hide that.
+        assert!(
+            one_factor_rad.abs() > 1.0e-6,
+            "the one-ripple answer collapsed to {one_factor_rad} rad, so a \
+             relative comparison would be vacuous"
+        );
+        assert!(
+            (applied_rad - one_factor_rad).abs() / one_factor_rad.abs() > 0.10,
+            "the solve applied the one-ripple factor on a three-ripple field: \
+             {:.4} deg vs {:.4} deg",
+            applied_rad.to_degrees(),
+            one_factor_rad.to_degrees()
         );
     }
 
@@ -1977,7 +2016,8 @@ mod tests {
         let terrain = rising.terrain.unwrap().to_terrain().unwrap();
         let cell = terrain.extent_m / (terrain.nx - 1) as f64;
         let x_probe = 0.25;
-        let y = 0.0;
+        // The mid span station of a 4 m span with 8 panels sits at y = 0.25.
+        let y = 0.25;
         let slope = (terrain.height_at(x_probe + cell, y) - terrain.height_at(x_probe - cell, y))
             / (2.0 * cell);
         assert!(slope.abs() > 1.0e-6, "test needs a real slope, got {slope}");
@@ -1996,5 +2036,16 @@ mod tests {
         }
         let mid = inc[cfg.n_span / 2];
         assert_eq!(mid.signum(), expected.signum(), "upwash sign must follow the slope");
+        // And the solve must be the general kernel, not one scalar factor: this
+        // ground sums three ripples and its 40 m extent is only two wavelengths,
+        // so the two models cannot agree by accident.
+        assert!(
+            (mid - expected).abs() > 1.0e-3,
+            "the solve applied the one-ripple factor: {mid} vs {expected}"
+        );
+        assert!(
+            mid.abs() < slope.atan().abs(),
+            "a wing aloft must see less upwash than the contact slope"
+        );
     }
 }
