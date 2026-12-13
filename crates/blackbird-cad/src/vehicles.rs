@@ -2117,19 +2117,27 @@ mod tests {
     fn rotated_z_updates_center_of_mass() {
         let mesh = wing_panel(0.0, 2.0, 4, &|_s| 1.0, 0.0, 0.0, 0.12, 0.0).unwrap();
         let c0 = mesh.report.center_of_mass_m;
+        let (b0, b1) = (mesh.report.bbox_min_m, mesh.report.bbox_max_m);
         let rot = rotated_z(mesh, 90.0);
         let c1 = rot.report.center_of_mass_m;
         // (x, y) -> (-y, x): new x = -old y, new y = old x.
         assert!((c1[0] + c0[1]).abs() < 1e-9, "com x: {c1:?} vs {c0:?}");
         assert!((c1[1] - c0[0]).abs() < 1e-9, "com y: {c1:?} vs {c0:?}");
         assert!((c1[2] - c0[2]).abs() < 1e-12, "com z changed");
-        // Also matches the vertex cloud.
-        let (mut sx, mut sy) = (0.0_f64, 0.0_f64);
-        for v in &rot.vertices_m {
-            sx += v[0];
-            sy += v[1];
-        }
-        let _ = (sx, sy);
+        // Every vertex carries the rotation, so the measured box must be the
+        // swap too: (x, y) -> (-y, x) maps [x0, x1] x [y0, y1] to
+        // [-y1, -y0] x [x0, x1]. This used to sum the vertices into `sx`/`sy`
+        // and then discard them, so the test said "also matches the vertex
+        // cloud" and checked nothing about any vertex.
+        let (r0, r1) = (rot.report.bbox_min_m, rot.report.bbox_max_m);
+        assert!((r0[0] + b1[1]).abs() < 1e-9, "min x: {r0:?} vs {b0:?}/{b1:?}");
+        assert!((r1[0] + b0[1]).abs() < 1e-9, "max x: {r1:?} vs {b0:?}/{b1:?}");
+        assert!((r0[1] - b0[0]).abs() < 1e-9, "min y: {r0:?} vs {b0:?}/{b1:?}");
+        assert!((r1[1] - b1[0]).abs() < 1e-9, "max y: {r1:?} vs {b0:?}/{b1:?}");
+        assert!(
+            (r0[2] - b0[2]).abs() < 1e-12 && (r1[2] - b1[2]).abs() < 1e-12,
+            "the z extent must not move"
+        );
         assert!(rot.report.volume_m3 > 0.0);
     }
 
