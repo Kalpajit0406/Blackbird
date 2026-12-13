@@ -224,8 +224,28 @@ Measured on Dell G15 5530 (`i5-13450HX`, `NVIDIA GeForce RTX 3050 6GB Laptop GPU
 - **Fatigue**: a compressive mean stress is treated conservatively as
   fully reversed (documented in the module, not silent).
 - **Composites**: the doc no longer claims Puck; `implemented_criteria`
-  lists what actually runs, `dominant` includes max-strain and Tsai-Wu,
-  and `delamination_risk` is labelled a matrix-mode proxy.
+  lists what actually runs, `dominant` includes max-strain and Tsai-Wu.
+  The `delamination_risk: bool` is **gone**. It was `hashin_matrix_fi >= 1.0`
+  wearing a delamination name, and nothing in CLT computes an interlaminar
+  stress — the signature takes in-plane resultants `N` and moments `M` only, so
+  a consumer reading `delamination_risk: true` was told a delamination analysis
+  had run and failed. `hashin_matrix_fi` already reports that number.
+  `LaminateResult::assumptions` now carries the gaps on the wire, in words:
+  `interlaminar_delamination` (needs transverse shear `Qx`/`Qz` and a free-edge
+  model) and `puck_iff` (the plane-stress Mode B/C inclination parameters are
+  not in the material file). The Hashin compressive matrix branch uses
+  `S23 = S12` because the material file carries no `S23`; that substitution
+  moves the index, so it is named where it is used and reported in
+  `assumptions` rather than buried.
+  Gate `reported_criteria_have_a_field_and_no_verdict_is_faked`: every entry in
+  `implemented_criteria` maps to a finite per-ply field (an unknown entry
+  panics), the serialised result contains neither `delamination_risk` nor
+  `puck_iff_fi`, and `assumptions` names `delamination`, `puck_iff` and `S23`.
+  Puck was **not** implemented: the published plane-stress Mode B and Mode C
+  surfaces do not intersect for this material (`2*p_perp_parallel_neg*Yc/S12 =
+  2.37 > 1`), so the recommended parameter set cannot be applied consistently.
+  Implementing it from a guessed parameterisation would have moved the
+  first-ply failure load factor silently.
 
 ### Structures — gates that were scoring nothing (fixed this cycle)
 - **`fatigue_sn_life`** compared a life against a hard-coded `1.0e5` cycles
@@ -1516,6 +1536,54 @@ error that names the field, never substitute a plausible zero.
   refused; a 0 V source is the legal short and a 0 F capacitor the legal open; a
   sane op-amp still validates) and `a_negative_sweep_frequency_is_refused`.
 
+- **Circuit: a PNP stamped as an NPN, and an op-amp with no output row**
+  (`blackbird-circuit`). Two devices were dead code that looked alive; both
+  were found by writing the gate before touching the model.
+
+  - **The PNP.** `device_currents` returned the NPN stamp
+    `(c, +ic), (b, +ib), (e, -(ib+ic))` for both polarities, so a PNP carried
+    its magnitude on the wrong terminals. Emitter on +5 V, base at 4.4 V,
+    collector through 1 k: the model put the collector at **-2.402 V**
+    instead of **+2.402 V** - magnitude exact, sign inverted. `bjt_currents`
+    took a `sign` argument and immediately discarded it (`let _ = sign;`),
+    and no test had ever built a PNP. The stamp is now
+    `(e, ib+ic), (b, -ib), (c, -ic)` and `sign` is gone from the signature:
+    the polarity lives in the stamp, where it decides which terminal carries
+    which current. Gates `a_pnp_conducts_from_its_emitter_not_into_its_collector`
+    and, for the same class on the MOS side,
+    `a_pmos_sources_current_from_its_source_not_its_drain` (the PMOS branch
+    turned out correct; the gate now holds it there).
+
+  - **The op-amp.** Its row carried `gain*(vp - vn)` on the left and
+    `clamp(gain*(vp* - vn*))` on the right, with **no `v_out` coefficient**.
+    The equation it actually enforced was `vp = vn`: a nullor with an
+    infinite-gain virtual short. The clamp was then divided by `gain` on the
+    way through the solve, so it never engaged. Measured: a non-inverting
+    stage (gain 10) asking for 20 V from a +-15 V supply returned **20 V**,
+    with its feedback node still tracking the input - the two things a
+    saturated amplifier cannot do. The row is now
+    `v_out - a_eff*(vp - vn) = c_eff` from `opamp_output_law`: `(gain, 0)`
+    inside the band, `(0, rail)` outside it. Inside the band the gain is
+    finite - measured 9.0909 V at an open-loop gain of 100 (100/11), not the
+    10.0 an infinite-gain row gives - and outside it the output sits on the
+    rail with the inputs free (feedback node 1.5 V at a 2 V input). The AC
+    sweep linearises the same law at the DC operating point, so a saturated
+    stage has **zero** small-signal gain rather than the closed-loop number
+    it cannot deliver. Gates
+    `an_opamp_that_cannot_reach_its_target_sits_on_its_rail`,
+    `an_opamp_closed_loop_gain_follows_its_open_loop_gain` and
+    `an_opamp_ac_sweep_uses_the_gain_it_actually_has`.
+
+  - `MODEL_LIMITS` at the top of the module now states what the level-1
+    devices do not do, so a result cannot be excused with one of them later:
+    no diode reverse breakdown, series resistance or capacitance; no BJT
+    reverse-active, base-collector junction or stored charge (so no switching
+    time and no `f_T`); no MOSFET subthreshold conduction, gate charge or body
+    diode; an op-amp with zero output impedance, infinite bandwidth and no
+    slew rate; ideal mutual coupling; fixed-step integration with no
+    truncation control; and undamped Newton with no `gmin` or source stepping
+    (a circuit that needs them is refused by name, not given a wrong bias).
+
 
 - **A chart that fought its own panel** (`ui/styled_plot.rs`,
   `ui/main.rs`). The stress-strain chart produced **seven legend rows** for
@@ -2484,16 +2552,52 @@ Measured (release CLI, `cases/swept_wing_vlm_re1e6/scene.json`, 6 m wing,
 | case | CL | CDi | lattice |
 |---|---|---|---|
 | `sweep_deg` / `dihedral_deg` absent | 0.32904 | 0.0044332 | flat sheet |
-| `sweep_deg 30`, `dihedral_deg 5` | 0.29691 | 0.0036711 | station lattice |
+| `sweep_deg 30`, `dihedral_deg 5` | 0.30556 | 0.0039279 | station lattice |
 
-Lift slope falls **9.8 %** and induced drag **17.2 %** at 30 deg. The classic
-sweep estimate for a high-aspect-ratio wing is `cos(Lambda)` on the lift slope,
-i.e. 13.4 % at 30 deg; the measured 9.8 % is the same direction and order. There
-is no stored reference for this configuration, so these numbers are **measured,
-not validated**.
+Lift slope falls **7.1 %** and induced drag **11.4 %** at 30 deg on this AR 7.5
+tapered wing. (Before the sweep-sign defect below these read `0.29691` /
+`0.0036711`, a 9.8 % / 17.2 % loss; that was the chevron's answer, not a swept
+wing's.)
+
+The classic sweep estimate is `cos(Lambda)` on the lift slope, i.e. 13.4 % at
+30 deg, but that is a **strip-theory (infinite-span) limit** - a finite wing
+loses less, and a tapered one less again. Rather than compare one AR against a
+limit that does not apply to it, the gate
+`a_swept_wing_converges_on_the_strip_theory_lift_loss` refines aspect ratio
+toward the limit at a fixed 30 deg sweep:
+
+| AR | n_span | CL unswept -> swept | lift loss |
+|---|---|---|---|
+| 6 | 24 | 0.30166 -> 0.27563 | 8.63 % |
+| 12 | 40 | 0.35517 -> 0.31622 | 10.97 % |
+| 40 | 80 | 0.40695 -> 0.35569 | **12.60 %** |
+
+Converging on 13.4 % from below, which is the right direction and the right
+order. A model carrying half the declared sweep (the defect below) sits near
+half the limit at every AR and fails the last assertion. There is still no
+stored reference for this configuration, so these numbers are **measured, not
+validated**.
+
+**Sweep is a shear of the whole span, and it was applied half backwards.** The
+leading edge is `x = |y| * tan(sweep)`. The code computed `x = y * tan(sweep)`
+in three places - `stations_from_planform`, the display's `place` closure, and
+the station-lattice test's own reference list - so the left tip swept *forward*
+by as much as the right tip swept aft. The lattice solved a diamond planform of
+half the stated sweep on each semispan and the view drew a chevron with a visible
+kink at the centreline (`cases/swept_wing_render`). The single-tip test passed,
+because a chevron's right tip is exactly where a swept wing's is: only the left
+tip test and the "tips are level" assertion catch it. Fixed in all three places,
+and the solver test that had encoded the wrong formula now states the right one.
 
 Gates:
 
+- **`the_planform_stations_are_the_drawn_planform`** (`vlm`): both tips sit aft
+  by `(b/2)*tan(sweep)` at the same streamwise station. This is the gate the
+  chevron failed.
+- **`a_swept_wing_converges_on_the_strip_theory_lift_loss`** (`vlm`): the lift
+  loss at 30 deg grows with aspect ratio (8.63 / 10.97 / 12.60 % at AR 6 / 12 /
+  40) and lands within 2 points of the `1 - cos(30) = 13.4 %` strip limit at
+  AR 40, from below.
 - **`a_scene_wing_with_sweep_is_solved_on_the_station_lattice`** (`scene_run`) —
   a stated `0.0` sweep gives the identical `cl` to no sweep and reports the flat
   sheet; 30 deg reports the station lattice and cuts lift by more than 2 %; 6 deg
@@ -2548,50 +2652,158 @@ by `|z| tan(dihedral)`), and the tip cap follows the tip chord.
   gives a note naming the numbers.
 - **Not verified:** no screenshot of the tapered trainer wing was taken.
 
-## 2. Terrain reaches the VLM — pass, after a measured defect
+## 2. Terrain reaches the VLM - pass, after two measured defects
 
-`terrain_station_incidence` measures the terrain's slope `dh/dx` at each station
-from a central difference over one terrain cell at the wing's quarter chord, and
-flies the lattice through the upwash it implies.
+`terrain_station_incidence` evaluates the height-decayed terrain slope at each
+span station, at the wing's quarter chord, and flies the lattice through the
+upwash it implies.
 
-- **Measured defect (before this fix):** the increment was `atan(dh/dx)` alone,
-  the `z = 0` contact limit of the model below, and the wing was then flown
-  there. `cases/wing_over_hills` (8 m hills, 90 m wavelength) asked for **36.40
-  deg** of station incidence; the 6 m / 40 m case first used for the wind
-  example asked for **45.75 deg**, i.e. **50.75 deg** total at `alpha = 5`. The
-  lattice answered **cl 3.5976, cd 0.5290** and the headline said
-  `attached_flow: true`, with no warning anywhere.
-- **Model now:** the linearised potential-flow solution over a sinusoidal ridge,
-  whose induced vertical velocity decays as `exp(-2*pi*z/L)` with height `z` and
-  hill wavelength `L`. The station increment is
-  `atan((dh/dx) * exp(-2*pi*z/L))` - the *velocity* attenuates with height, so
-  the decay sits inside the `atan`, not in front of the finished angle.
-- **Height contract:** the height is a stated number, never a default.
-  `CaseScene::flight_height_agl_m()` reads `flight_height_m`, else the inline
-  wing's `ground_height_m` (the height the lattice already places its
-  ground-effect mirror at), else `wind.flight_height_m`. A case that names none
-  of them has not said how high it flies.
+### What the increment is
+
+The model is the linearised potential-flow solution over the ground the case
+actually states: the boundary slope convolved with the half-space Poisson kernel
+
+```text
+dh/dx(x, y, z) = integral dh/dx(x', y') * P(x - x', y - y', z) dx' dy',
+  P = z / (2 pi (u^2 + v^2 + z^2)^(3/2)),
+```
+
+whose 2-D Fourier transform is exactly `exp(-|k| z)`. So a Fourier component of
+the terrain decays by its **own** wavenumber, not by one number chosen for the
+fundamental. The increment is `atan` of that slope. It is a `Terrain` method
+(`orographic_slope_at_height` / `orographic_incidence_rad`), so the solver,
+preflight and the view all call the same code.
+
+### Defect 1 - the contact slope was flown at ground level
+
+The increment was `atan(dh/dx)` alone and the wing was then flown there.
+`cases/wing_over_hills` (8 m hills, 90 m wavelength) asked for **36.40 deg** of
+station incidence; the 6 m / 40 m case first used for the wind example asked for
+**45.75 deg**, i.e. **50.75 deg** total at `alpha = 5`. The lattice answered
+**cl 3.5976, cd 0.5290** and the headline said `attached_flow: true`, with no
+warning anywhere.
+
+### Defect 2 - one scalar factor for a three-ripple field
+
+The first repair applied `atan((dh/dx) * exp(-2*pi*z/L))` with `L` the stated
+hill wavelength. That is the right answer for a ground with **one** sine in it.
+`Terrain::analytic` sums three (`k`, `1.7k`, `2.9k`, plus cross terms in `y`), so
+the factor decays the short ripples as if they were the fundamental.
+
+Measured against the exact closed-form solution of the same field
+(`the_general_decay_matches_the_exact_fourier_solution_and_the_scalar_one_does_not`,
+8 m / 90 m, seed 0), the one-factor model is off by:
+
+| z | quadrature vs exact | one factor | shipped 48x48 grid |
+|---|---|---|---|
+| 10 m | 1.03 % of peak | **56.8 %** | 11.3 % |
+| 30 m | 0.76 % of peak | **204.3 %** | 9.5 % |
+| 60 m | 0.93 % of peak | **553.5 %** | 20.7 % |
+
+The error **grows with height** - the wrong way round - and on a station where
+the fundamental happened to cancel it came out **4.50x** the true upwash.
+
+A second thinner model, an `x`-only kernel (`exp(-|k_x| z)` instead of
+`exp(-|k| z)`), was also measured and removed: it propagates a ridge that also
+tilts across the flow too high, measured **15 %** of the peak at 30 m, growing
+with height (`the_general_decay_reproduces_the_closed_form_for_one_mode` - one
+2-D mode must come out at `exp(-|k| z)` with `|k|` the **full** wavenumber).
+
+The third approximation removed was a truncated integration window: the Poisson
+kernel has a long tail (2.8 % of its mass lies beyond six heights a side) and
+clipping it is a low bias that grows as `z` falls - a six-height window measured
+**4.0 %** low on a single ridge and flipped the sign of the composed-field
+comparison. The integral now runs over the whole defined grid. Sampling *past*
+the grid edge is equally wrong: `height_at` clamps, so a window that runs out
+integrates a repeated boundary value and invents relief (measured 0.47 where the
+truth was 4.5x).
+
+### Scenes, not kernels, are the remaining limit
+
+The shipped 48x48 over 240 m samples the 53 m ripple at ten cells a wavelength
+and comes out 9-21 % off its own analytic slope (table above). And a 240 m
+domain is smaller than the kernel's footprint at 60 m of flight height. Both are
+scene limits, and both are stated: a scene with short relief has to give a finer
+`terrain.nx`/`ny`, and one flown high has to give a larger `extent_m`. The gate
+asserts this limit is visible (`< 25 %`) rather than hiding it in a tolerance.
+
+`orographic_slope_decay` / `orographic_incidence_rad` (the free functions) survive
+as the **single-ridge limit**; the results report them as
+`terrain.single_ridge_decay` next to the solved per-station values, so the
+difference between the two models is visible in every hill run rather than only
+in a doc.
+
+### Height contract
+
+The height is a stated number, never a default. `CaseScene::flight_height_agl_m()`
+reads `flight_height_m`, else the inline wing's `ground_height_m` (the height the
+lattice already places its ground-effect mirror at), else `wind.flight_height_m`.
+A case that names none of them has not said how high it flies.
+
 - **Refusals:** `terrain_without_flight_height` (preflight blocker) and
   `SceneRunError::TerrainNeedsFlightHeight` for a hill case with no height - the
   old code flew it at ground level. `bad_flight_height` refuses a negative or
   non-finite `flight_height_m`.
-- **Measured after:** `cases/wing_over_hills`, 30 m over 90 m hills: decay
-  **0.12314**, peak orographic incidence **0.7123 deg**, total **5.7123 deg**,
-  cl **0.41899**, cd **0.0090911**, `attached_flow: true`.
-  `cases/wing_gust_wind_re1e6`, 20 m over 300 m hills (height taken from
-  `wind.flight_height_m`): decay **0.65778**, peak orographic **1.9242 deg**,
-  total **6.1270 deg**, cl **0.48532**.
-- `a_rising_slope_adds_incidence_and_a_falling_one_removes_it` asserts the sign
-  follows the slope and the magnitude is strictly smaller than the surface
-  slope. `terrain_reaches_the_vlm_or_says_it_cannot` asserts the decay equals
-  `exp(-2*pi*z/L)` for the stated 30 m / 90 m and that flat terrain is the
-  no-terrain answer bit for bit.
-- `terrain_not_consumed` and `terrain_partially_consumed` are different codes
-  for different facts: the first is a solver that cannot see the ground at all,
-  the second is the VLM/propwash slope read, which now states the decoded peak
-  in degrees at the stated height. The old single warning fired at every VLM
-  scene over hills and read "but solver 'vlm' the vortex lattice method reads…".
-- **Not verified:** no screenshot.
+
+### One number for preflight and the view
+
+Preflight cannot warn about a scene the solve answers differently, so it asks
+the field itself: `Terrain::peak_orographic_incidence_rad(height, 256)` probes a
+lattice over the whole ground with the solver's own method and reports the count
+it used (`OROGRAPHIC_PEAK_PROBES`). It replaced `2*pi*A/L * exp(-2*pi*z/L)`,
+which is the one-ripple answer and a different number on any real field. It is a
+**lower** bound when the probe lattice is coarser than the grid, which is the
+conservative direction for a warning about the attached-flow band.
+
+### Measured after
+
+`cases/wing_over_hills`, 30 m over 8 m / 90 m hills:
+
+- peak orographic incidence **0.7306 deg** over the span (24 stations from
+  -0.549 deg to -0.731 deg), `single_ridge_decay` **0.12314**;
+- cl **0.32830**, cdi **0.0055824**, `attached_flow: true`;
+- preflight warning `terrain_partially_consumed` reports **up to 2.02 deg** at
+  the steepest point of the ground - a different, larger number than the span's
+  0.73 deg because the peak is elsewhere on a 240 m field, and the message says
+  so ("the span itself may see less").
+
+`cases/wing_gust_wind_re1e6`, 20 m over 2 m / 300 m hills (height taken from
+`wind.flight_height_m`):
+
+- peak orographic incidence **1.4576 deg**, `single_ridge_decay` **0.65778**;
+- cl **0.44708**, cdi **0.0081928**;
+- wind block: `peak_gust_w_m_s` 0.0661, `peak_incidence_deg` 0.2076,
+  `relative_speed_m_s` 12.2558.
+
+Both runs are `attached_flow: true` and neither crosses the attached-flow band.
+
+### Gates
+
+- `the_general_decay_reproduces_the_closed_form_for_one_mode` - a single 2-D mode
+  must come out at `exp(-|k| z)` with the full wavenumber (0.39 % at 10/30/60 m).
+- `the_general_decay_matches_the_exact_fourier_solution_and_the_scalar_one_does_not`
+  - quadrature within 2 % of the exact three-mode sum, the one-factor model
+  materially wrong and worse with height, the coarse grid's own error visible.
+- `the_general_decay_is_clean_at_its_limits` - level ground, zero height, and a
+  height below one cell all fall back to the surface slope.
+- `orographic_decay_is_the_linear_ridge_solution` - the single-ridge limit is
+  still the closed-form `exp(-2*pi*z/L)` (kept, reported, not used as the model
+  for a multi-mode field).
+- `a_rising_slope_adds_incidence_and_a_falling_one_removes_it` - the sign follows
+  the slope, the magnitude is smaller than the contact slope, and the applied
+  value **differs** from the one-factor value on a 40 m extent (so it cannot pass
+  by applying the wrong model).
+- `terrain_reaches_the_vlm_or_says_it_cannot` - flat ground is the no-terrain
+  answer bit for bit, hills change the solve, `consumed_by` is `vlm`, one
+  incidence per span station, and `single_ridge_decay` is the stated
+  `exp(-2*pi*z/L)`.
+- `terrain_not_consumed` and `terrain_partially_consumed` are different codes for
+  different facts: the first is a solver that cannot see the ground at all, the
+  second is the VLM/propwash slope read, which states the decoded peak in degrees
+  at the stated height. The old single warning fired at every VLM scene over
+  hills and read "but solver 'vlm' the vortex lattice method reads...".
+- **Not verified:** no screenshot of a hill case was taken against a reference;
+  the render was checked only for the grid/triad defect (Section 5).
 
 ## 3. AVL sweep and dihedral — sweep pass; dihedral roll expectation corrected to the measured result
 
@@ -2865,18 +3077,310 @@ the wrong geometry. `BlackbirdApp::open_scene_file` now loads the scene at
 startup. It draws NACA 0012 when an assembly names no section, and says so in
 the log rather than refusing a wing the scene does describe.
 
-Four PNGs were taken with `--screenshot-out` and looked at:
+Five PNGs were taken with `--screenshot-out` on the debug build and read back:
 
 | file | scene | what the picture shows |
 |---|---|---|
-| `/tmp/p1.png` | `cases/swept_wing_render/scene.json` | Swept, tapered, raised wing: 10 m span, 1.6/0.8 m chords, 25 deg sweep, 7 deg dihedral. Side panel reads `swept_wing_render (solver vlm)`, alpha 4.00. The wing is visibly swept back and the tip is higher than the root. |
-| `/tmp/p2.png` | `cases/terrain_glide_render/scene.json` | The hilly ground with relief and hill shading, the wing above it. Log: `Terrain 48x48 over 90 m: peak abs(dh/dx) 0.7372 = 36.40 deg of VLM station incidence`. |
-| `/tmp/p3.png` | `cases/sun_cloud_render/scene.json` (08:00 UTC, London, 21 June) | Low sun from the east: the ground is dark and the wing's shadow lies to the **right** of the wing. |
-| `/tmp/p4.png` | `cases/sun_cloud_render/scene_pm.json` (16:00 UTC, same day, cloud 0.9, t = 2 s) | Sun in the west: the shadow is now to the **left** of the wing, the ground is brighter, and dark cloud bands cross the ground. |
+| `shot_swept.png` | `cases/swept_wing_render/scene.json` | Swept, tapered, raised wing over the flat shadow-catcher: 10 m span, 1.6/0.8 m chords, 25 deg sweep, 7 deg dihedral. Side panel reads `swept_wing_render (solver vlm)`, alpha 4.00. The wing is visibly swept back, the tip is higher than the root, and its shadow lies to the lower left. |
+| `shot_wing_over_hills.png` | `cases/wing_over_hills/scene.json` | Hills with relief and hill shading, and the 6 m wing drawn **at its stated 30 m**, with a separate shadow line on the hillside below it. Log: `Terrain 48x48 over 240 m, wavelength 90 m: steepest surface slope |dh/dx| 0.5945 = 30.73 deg; at the stated 30 m height exp(-2*pi*z/L) = 0.1231 of it, so the steepest upwash this field can present is 4.19 deg`. |
+| `shot_terrain_glide_render.png` | `cases/terrain_glide_render/scene.json` | One 6 m hill over 90 m of ground, the wing at 35 m. Log: slope 36.40 deg, decay 0.0256, peak upwash 1.08 deg. |
+| `shot_sun_cloud.png` | `cases/sun_cloud_render/scene.json` (08:00 UTC, London, 21 June) | Low sun from the east: the ground is dark, the wing is at 40 m, and its shadow stands on the hillside to the right of it. |
+| `shot_scene_pm.png` | `cases/sun_cloud_render/scene_pm.json` (16:00 UTC, same day, cloud 0.9) | Sun in the west: the ground is brighter and the shadow has moved, so the sun direction comes from the place and hour; the cloud field shifts with it. |
 
-So the sun direction comes from the place and hour (p3 against p4 differ only in
-the hour and the cloud time), and the cloud pattern puts visible bands on the
-ground.
+Two measured defects this cycle changed what those pictures show, and both were
+found by reading the PNGs rather than by a test:
+
+1. **The wing was drawn on the datum.** `cases/wing_over_hills` states a 30 m
+   flight height and `terrain_glide_render` 35 m, and both were drawn at
+   `y = 0`: inside the relief, a picture of a case nobody ran. `WingDisplay`
+   now carries `height_m` (`at_height`, `height_is_usable`), the section is
+   placed at `y*c + z*dihedral + height`, and `display_wing` reads the one
+   precedence authority `CaseScene::flight_height_agl_m()`. A height that is
+   not a number is reported through the planform note and drawn at the datum,
+   never sheared by NaN (gate `a_stated_height_lifts_the_drawn_wing_and_its_ground_plane`).
+2. **The datum grid and the shadow catcher were sized from the model box.**
+   The grid was a fixed 1.5 m square 0.35 m below the origin - a two-pixel speck
+   under a 10 m wing - and with a stated height the catcher stayed up at the
+   model's box instead of on the ground the height is measured from. Both are
+   now placed on `ground_plane_y` (0.0 when the case states a height) and the
+   grid spans the model. `DisplaySnapshot::ground_bounds` records the receiver's
+   measured box, and the viewport unions **that** into the shadow frustum
+   instead of re-deriving a quad from `bbox`: a 35 m wing over 90 m of terrain
+   had its ground outside the light frustum, so the hills sampled the shadow map
+   outside [0,1].
+3. **The camera framed only the body.** With the wing at 30 m, framing `bbox`
+   alone put the ground out of shot and the wing floating on grey.
+   `DisplaySnapshot::framing_bounds` unions the model with a window of ground
+   under it, whose horizontal reach grows with half the clearance - a 6 m wing
+   over 240 m of terrain must not be framed at terrain scale (it became a
+   speck) but must show that it is flying.
+
+Two more renders were read back this cycle, after the trainer picture showed
+what an assembly with more than a wing actually looked like:
+
+| file | scene | what the picture showed | what it shows now |
+|---|---|---|---|
+| `shot_trainer_before.png` | `cases/aircraft_trainer/scene.json` | A **single flat teal sheet**: the 10 m wing, with no fuselage and no engine housings, painted with the colormap even though no run was open (Cp = 0 at the ramp's midpoint). The log already said the case had a 6 m fuselage and two engines. | `shot_trainer.png`: the fuselage and both engine housings drawn, the wing in neutral metal, and the log saying which declared bodies were not drawn and why. |
+| `shot_trainer.png` | same | — | The 6 m fuselage runs along the model axis; the two engine rings sit at `z = +/-2.5 m` from their declared positions; the wing is unchanged. |
+
+The defects behind those two pictures:
+
+1. **A body with no scalar field was painted with the colormap.** `shade` called
+   `scalar_colour(0.0)` for a section with no saved Cp, which is the ramp's
+   midpoint - a hue that *is* a data value, with no data behind it, while the
+   colour bar said "Cp (no saved data)". Geometry with no field is a body now:
+   `NEUTRAL_BODY_COLOUR` (the same neutral the triangle-mesh builder uses for a
+   CAD part with no field), and the colormap is reserved for values that exist.
+2. **An assembly drew only its wing.** `build_display_snapshot_with_parts` takes
+   `DisplayPart`s built by `main::display_parts` from `blackbird_cad::build_fuselage`
+   and `build_nacelle` - the same functions `aircraft build` runs, on the same
+   numbers, so every body is validated before it is drawn. The parts append to
+   `mesh_vertices`/`mesh_indices` only; they never enter `pick_positions`, because
+   a fuselage has no pressure coefficient and a pick on one must not invent it.
+   Normals are area-weighted from the part's own triangles, so a body shades as a
+   solid. The assembly contract states a position for an **engine** only, so an
+   engine is drawn at its declared `position` (mapped `[x, z, y]` from the
+   contract's aircraft frame into the view frame) and a **nacelle declaration with
+   no position is not drawn** - two of them would sit coincident on the
+   centreline. The view says so by name rather than omitting it silently.
+
+Gates: `assembly_parts_are_drawn_and_touch_nothing_else` (an empty part list is
+byte-identical to the old builder; a part never enters picking; a part's indices
+address its own vertices; every part normal is unit and points outward; the part
+is inside `framing_bounds`; the note names the provenance),
+`a_declared_engine_position_says_so_in_the_note`, and
+`an_assemblys_bodies_are_drawn_where_the_contract_places_them` (the fuselage is
+built and 6 m long; the left engine's declared `y = -2.5` lands at view
+`z = -2.5` and not 2.5 m up; the floating nacelle is named as not drawn; a scene
+with no assembly yields no parts and no note).
+
+3. **The camera could not frame a tall scene, and clipped what it could not
+   frame.** `OrbitCamera::frame_bounds` clamped the eye distance to
+   `(0.4, 80.0)` m whatever radius it was asked to fit, and the far plane was a
+   fixed 200 m. `cases/sun_cloud_render` (wing at 40 m over a 120 m terrain)
+   produces a framing box about 45 x 40 x 50 m, whose sphere needs a **130 m**
+   eye for a 45 deg vertical FOV; the clamp put the eye at 80 m, so the sphere
+   subtended 52.8 deg and the wing was cut off at the top of the picture. A
+   240 m terrain could not be zoomed out to at all.
+
+   `frame_bounds` now sets `distance = radius / tan(fov/2) * 1.35` with only
+   [`CAMERA_MIN_DISTANCE_M`] as a floor (a stated number: it keeps the view
+   direction from degenerating when a target is a point), and grows the far
+   plane to `distance + CAMERA_FAR_REACH_M * radius` (8 radii, with the old
+   200 m as a floor). `dolly` clamps to `0.9 * far` instead of 80 m, so the eye
+   can never leave its own depth range. Measured after the change, on a 40 m
+   tall box (45.4 x 40.5 x 50 m): radius 39.4 m, eye 128.3 m, the framed sphere
+   subtends 17.9 deg per side inside the 22.5 deg half-FOV, and the 200 m far
+   floor holds a 240 m terrain's corner at 170 m.
+
+   Gate `a_framed_sphere_fits_the_fov_and_the_far_plane_holds_the_terrain`:
+   `asin(radius / distance)` is inside the half-FOV, the eye distance is past
+   the old 80 m clamp for a box that needs it, `far` clears the terrain corner,
+   a full dolly-out stays inside `far`, and a 10 cm model keeps the 200 m far
+   floor.
+
+4. **The frame was sized by the flight height, so the model was a speck.**
+   `framing_bounds` added `0.5 * gap` to each horizontal half-extent and took
+   the terrain's lowest point as the box floor. For `cases/wing_gust_wind_re1e6`
+   (6 m wing, 20 m over 240 m of terrain) that made a framed sphere of radius
+   18.9 m: the wing's span was **12 % of the frame height** and sat on the top
+   edge of the picture. `cases/wing_over_hills` (6 m wing at 30 m over 8 m
+   hills) was worse - the box was 38 m tall, the wing was cut by the top of the
+   viewport, and the picture read as a terrain shot with a sliver in it.
+
+   The window is now a fraction of the **model** (`GROUND_WINDOW_APRON = 0.5` of
+   the model's horizontal half-diagonal) in every direction, and the ground is
+   taken into the box only while it lies inside that window. Measured on the
+   same scenes: the `sun_cloud_render` box (10 m wing at 40 m) now needs a 28.4 m
+   eye with a 23.5 m framed height, so the wing is **43 % of the frame height**;
+   the gust scene's box radius is 5.0 m for a 3 m half-span, so the same wing is
+   **44 % of the frame height**. The terrain is a real 240 m mesh and fills the
+   background of any downward view on its own, which is why the frame no longer
+   has to reach for it: the earlier "framing the body puts the ground out of
+   shot" note was true of the finite shadow-catcher quad that preceded the
+   terrain mesh, not of the terrain.
+
+   Gate `the_frame_is_sized_by_the_model_not_by_the_flight_height`
+   (`mesh_field`): the framed radius at 20 m is under twice the half-span, the
+   radius at 20 m equals the radius at 30 m (altitude is not a frame size), both
+   tips are inside the box, 20 m of clearance does *not* drag the ground into
+   the box, and a wing 1 m off the ground *does* take the terrain into it.
+
+5. **The datum grid and the axes triad were painted over by the ground.** The
+   ribbon pipeline does not write depth (`depth_ro`: `LessEqual`, write off), and
+   the grid was submitted *before* the opaque geometry. Against a freshly cleared
+   depth buffer every line passed, wrote no depth, and the ground surface - drawn
+   next, with `Less` and depth writes on - then painted straight over all of them.
+   `cases/swept_wing_render` showed a blank slab with a single green spike on it:
+   the grid was invisible wherever the ground receiver covered it, and of the
+   triad's three arms only `+Y` survived, because it stood clear of the ground's
+   silhouette. `first_flight_naca0012` and `cases/aircraft_trainer` showed the
+   same spike.
+
+   Two faults combined. The triad also fired from `(0, y, 0)`, which is the root
+   leading edge of every wing in this repo, so the body covered the horizontal
+   arms even where the ground did not. Both are fixed:
+
+   - The grid is submitted **after** the mesh pass, so its `LessEqual` test hides
+     the parts behind the ground and keeps the parts in front of it.
+   - The triad stands at `AXES_CORNER_FRAC = 0.42` of the grid's half-width along
+     `+X` / `-Z`, with arms of `AXES_ARM_FRAC = 0.18`. The grid spans `1.5x` the
+     model box, so the model occupies the middle two thirds and `0.42` is clear
+     of it for any model.
+   - The grid sits `GRID_LIFT_FRAC = 1e-3` of the scene diagonal **above** the
+     shadow receiver's own plane (`ground_receiver_bounds` is the authority), not
+     a flat 0.05 m under the model, which put it behind the receiver. Arms start
+     `AXES_CLEARANCE_FRAC = 0.02` of an arm above that, so they cannot z-fight
+     with the grid they stand on.
+
+   Gates (`mesh_field`): `the_axes_triad_stands_clear_of_the_model_and_on_the_ground`
+   (three arms, one per axis, each exactly one arm long and axis-aligned, standing
+   past a third of the grid, at the ground plane) and
+   `the_grid_is_drawn_in_front_of_the_shadow_receiver` (every grid vertex is above
+   the measured receiver plane). Verified by screenshot on `swept_wing_render`,
+   `aircraft_trainer`, `terrain_glide_render` and the bundled first flight: the
+   grid reads across the ground and all three arms are drawn.
+
+   **Over terrain the grid follows the ground** (`build_ground_grid_and_axes_on`).
+   A flat grid at the datum plane was *inside* the hills: `cases/wing_over_hills`
+   has 8 m of relief and a wing at 30 m, so the whole grid and two of the triad's
+   three arms were under the surface, and the picture had no scale aid at all.
+   Asserting the vertex buffer was non-empty is exactly the check that missed it,
+   so the gate asserts the geometry:
+   `the_ground_grid_follows_the_terrain_instead_of_sinking_into_it` requires every
+   grid vertex to stand above `Terrain::height_at` at its own `(x, z)`, the grid to
+   span more than 4 m of the 8 m relief (it is not a lifted flat plane), and the
+   triad to stand on the hill it marks. Each grid line is subdivided into
+   `GRID_LINE_SAMPLES = 48` segments on a surface, because one straight segment
+   across 240 m cuts through the hills.
+
+6. **The Materials window was unusable and the stress-strain chart was cut in
+   half.** Each material row carried the record's whole weakness sentence inline in
+   an `ui.horizontal`, so the window grew wider than the screen and the plot ran
+   off the right edge; the detail (a paragraph, the chart, a second inset chart and
+   a readout) was laid out with no scroll, so the chart's x-axis and the readout
+   fell below the window bottom and could not be reached. `--open-materials` and
+   `--select-material <name>` were added to the binary so `--screenshot-out` can
+   capture the window at all - it had no CLI route before, which is why this
+   survived.
+
+   Fixed: the list rows are `horizontal_wrapped` and carry no prose (the weakness
+   is a full-width line in the detail, where it wraps); the window defaults to
+   760x620 with `max_width`; the detail pane scrolls to whatever height is left;
+   the chart sits directly under the yield/ultimate line it plots, above the prose;
+   and the chart is 200 px inside a 150 px list so the whole curve, both axes and
+   the legend key are visible without scrolling. Verified by screenshot on
+   `Al 7075-T6` (`shots/mat4.png`): 0..600 MPa, 0..14 % strain, yield 503 and
+   ultimate 572 reference lines, the 0.2 % offset construction, the shaded
+   envelope and the readout all on screen.
+
+7. **The flat shadow catcher ended on a straight edge against the sky.**
+   It was a single quad sized `GROUND_RECEIVER_MARGIN` times the model's
+   half-extent. Against a terrain that was invisible, because the terrain's own
+   triangles cover it; on a scene with no terrain it was the ground, and
+   `cases/swept_wing_render` showed a hard rectangular line where the world
+   ended - a tabletop in fog. A ground plane has no edge, so the receiver is a
+   lattice whose rim converges on the sky the same ray would show.
+
+   Three separate faults were found by reading the PNGs back, and the first two
+   only after fixing the one before:
+
+   - **The dissolve ray pointed the wrong way.** `view_dir` is the
+     surface-to-eye vector; `sky_env(view_dir)` sampled the *zenith*, so every
+     ground plane faded to pale overhead blue instead of the horizon it meets.
+     The ray has to leave the eye: `sky_env(-to_eye)`.
+   - **`surface.y` is 0 on a body, and reading that as `coverage = 0` deleted
+     the models.** The first dissolve ghosted every wing into the sky it was
+     silhouetted against. The fade is now gated on `surface.x > 0.5`, and a
+     terrain sets `surface.y = 1.0` (real ground to its own rim).
+   - **A world-space band cannot be seen at grazing incidence.** The rim of a
+     flat ground is always viewed at a few degrees, where world distance
+     compresses by the sine of the angle - about 60:1 at 1 deg. A 45 % band
+     measured as a two-pixel transition; widening it to 70 % dissolved half the
+     floor and the scene lost its ground. The visible fade is depth-based
+     (`GROUND_HAZE_NEAR_FRAC = 0.35` to `GROUND_HAZE_FAR_FRAC = 0.98` of the
+     receiver's furthest point from the eye, in `Uniforms.output.z/w`), which
+     is the space the compression happens in, and the per-vertex coverage is
+     the guarantee that closes the last few percent.
+
+   Measured after, on `cases/swept_wing_render` (no terrain, so the receiver is
+   the whole floor): the viewport column runs `(219,213,193)` at the top of the
+   sky through `(189,183,167)` where the ground meets it at `y = 200`, to
+   `(106,104,100)` in the near ground - a gradient, with no row where the
+   ground stops. `cases/wing_over_hills`, `aircraft_trainer`,
+   `sun_cloud_render` and `wing_vlm_re1e6` were re-shot on the same build: the
+   terrain scenes are unchanged (a terrain never dissolved), and the flat
+   scenes lose the slab edge.
+
+   Gate `the_shadow_catcher_dissolves_at_its_rim`: the flat receiver is
+   `(GROUND_RECEIVER_CELLS + 1)^2` vertices, at least one vertex is solid and
+   at least one is sky, **only** the lattice border is zero, every coverage is
+   in 0..=1, `ground_bounds` still equals `ground_receiver_bounds` (so the
+   light-frustum union and the shadow map are unchanged), and every terrain
+   vertex is opaque. `the_sky_is_drawn_behind_the_grid_and_the_geometry` adds
+   that `dissolve_ground` samples `present(sky_env(-to_eye), px)` and that the
+   `view_dir` form is gone. Six existing gates that sliced the last four
+   vertices off the buffer as "the ground" now exclude it by
+   `surface.x > 0.5` or by `GROUND_RECEIVER_VERTICES`: a position-based lookup
+   was answering itself with ground vertices once the receiver grew to twice
+   the model's footprint.
+
+8. **A case that states 70 % cloud cover was drawn under a cloudless sky.**
+   `lighting.cloud_cover` reached exactly one place: `cloud_shadow_at`, which
+   darkens the ground. `sky_env` never read it, so `cases/sun_cloud_render`
+   (0.7 cover, a 40 m spacing, 10 m/s of drift, London 08:00) solved under a
+   broken sky and was pictured under a clear one. The drifting shade on the
+   ground was the only sign of weather, and the sky above it looked the same at
+   every cover.
+
+   There is a deck now, and it is the **same field**: `cloud_density(xz,
+   spacing_m)` is called twice - once by `cloud_shadow_at` for the ground's
+   transmittance and once by `sky_env` for the deck, which is the ray's
+   intersection with a plane at `CLOUD_DECK_HEIGHT_M`. The sun's aureole is
+   occluded by the deck in front of it, so cover reads as cover.
+
+   Three measured faults while building it, all fixed and all pinned in the
+   gate:
+
+   - **A 40 m spacing sampled at 1.2 km is noise.** The first deck intersected
+     the plane but sampled the noise in metres, which at 3 km is ten thousand
+     lattice cells away: the field averaged to flat grey and the picture showed
+     no cloud at all. The deck's cell size has a named floor,
+     `CLOUD_DECK_CELL_MIN_FRAC = 0.18` of its own height (216 m here), because
+     nothing a few body-lengths across can be seen from a kilometre.
+   - **Folding that floor into the field itself overrode the scene's number.**
+     The first version applied the floor to `cloud_wavelength_m` for the ground
+     as well, and the ground's cloud shade went from a 40 m pattern to a 216 m
+     one: the whole 120 m terrain sat inside a single cell. The spacing is a
+     parameter now, the ground passes `u.cloud.z`, and the floor is applied at
+     the deck's call site only.
+   - **A plane wave projects as streaks.** The pattern's sine, used as the
+     deck's visible density, read as a corrugated roof. The field is
+     noise-dominant (`0.75 * detail + 0.40 * base - 0.10`) with the sine
+     carrying the front that moves the cells along.
+
+   The sky was not reachable from a screenshot at all before this, which is why
+   the defect survived: the default camera elevation is 24 deg with a 22.5 deg
+   half-FOV, so **every** shipped picture was below the horizon, and the "sky"
+   in it was the below-horizon air blend. `--camera-elevation <deg>` and
+   `--camera-azimuth <deg>` are flags now (a non-number exits 2 by name), and
+   `cases/sun_cloud_render --camera-elevation 2` is the reference picture: deep
+   blue overhead, broken cloud with open blue between the cells, the deck fading
+   into the horizon haze, and the wing silhouetted at 40 m.
+
+   Gate `the_scene_cloud_cover_is_drawn_in_the_sky_it_shades`: one density
+   function taking its spacing, exactly two call sites, the ground passing
+   `u.cloud.z`, the deck passing `cloud_deck_spacing_m()`, the deck height and
+   the cell floor as named constants, the plane intersection, and the aureole
+   occlusion.
+
+The view also stopped drawing a flow field it had no data for:
+`DisplaySnapshot::drop_schematic_flow` empties the streamline and slice buffers
+when the caller has no solved `cl` (a scene opened without a run, or a CAD
+triangle mesh) and records `flow_note`; the two toggles are disabled with the
+reason printed under them. The streamlines are a bound-vortex model of strength
+`cl/2`, so a zero `cl` was a uniform freestream passing through a wing at
+5 deg - the one flow a lifting wing cannot have (`no_solved_cl_means_no_drawn_flow_field`).
 
 Scene support added for this: an optional `lighting` block
 (`cases/sun_cloud_render/scene.json`) with `sun` (place and time), `cloud_cover`,
@@ -2913,6 +3417,31 @@ constant.
   air equals no wind bit for bit; the seeded gust is reproducible and varies
   across the span; a 90 deg crosswind leaves `cl` unchanged and says so.
 
+### The drawn weather is the solved weather (this cycle)
+
+The solver read `CaseScene.wind`; the viewport's clouds did not. The shadow
+overhead moved at `lighting.cloud_advection_m_s` — default 10 m/s, or nothing —
+so a scene could be solved in a 30 m/s gale and pictured under drifting cloud it
+never stated. `main::lighting_from_scene` now returns the light **and** the
+sentence naming what drove the drift:
+
+- a scene that states `wind` drifts its clouds at that wind's `advection_m_s`
+  when stated, otherwise `WindConfig::mean_speed_at` the flight height, built
+  through `WindSpec::to_wind_config` so the shear law is the solver's own;
+- a stated `lighting.cloud_advection_m_s` still wins, because a render override
+  is a decision the case made on purpose, and the log says which number won;
+- the wind's `length_scale_m` is **not** used as a cloud wavelength. It is the
+  Dryden integral scale of the turbulence; reusing it would invent a cloud
+  spacing out of a gust statistic;
+- the pattern **heading** is still the shader's fixed diagonal, so the log says
+  the shadow does not follow `direction_deg` rather than implying it does.
+
+Gate `the_clouds_drift_at_the_wind_the_solve_used`: a 10 m/s reference wind at
+30 m with `alpha = 0.14` gives `10*(30/10)^0.14 = 11.607 m/s` of drift, the note
+names the source and the heading limit, the override case keeps 2.5 m/s, the
+no-wind case keeps the built-in light and makes no claim, and the wavelength is
+asserted different from `length_scale_m`.
+
 ## 13. Attached-flow band, one authority — pass
 
 `blackbird_core::ATTACHED_FLOW_BAND_DEG = 12.5`. It lives in `core` because two
@@ -2944,7 +3473,7 @@ before the solve.
 | crate | result |
 |---|---|
 | `blackbird-core` | 143 passed, 0 failed (+2 no-silent-floors) |
-| `blackbird-circuit` | 28 passed, 0 failed |
+| `blackbird-circuit` | 33 passed, 0 failed |
 | `blackbird-solvers` | 142 passed, 0 failed, 3 ignored |
 | `blackbird-live` | 29 passed, 0 failed |
 | `blackbird-cli` | 7 passed, 0 failed |
@@ -3000,7 +3529,7 @@ written instead of widened.
 | 7 propwash on sweep | 0 deg bit-identical; 20 deg changes CDi and slope | shaft 0 deg: cl 0.314227610 / cdi 0.004495779, both bit-identical to `solve_vlm_wing`; shaft 20 deg: cl 0.749126, cdi 0.037579, slope 4.395372 vs clean 4.490922 (immersed 37.5% of the span, station incidence up to 18.72 deg on the axis). The station slice carries incidence only: the jet's dynamic-pressure rise is not a lattice input | pass |
 | 8 BEMT J map | J=0 equals hover; peak eta in band; negative J refused | J=0 T 670.895686883 N / P 17804.806873322 W, bit-identical to the hover solve at V=0; peak eta 0.8083 at J = 0.70; negative J refused naming the field; closure has a convergence hole at J = 0.40 (J = 0.35 and 0.45 converge) which the map now reports with its J | pass, with a measured hole at J = 0.40 |
 | 9 acoustic arc | 1/r^2 fall, null at 90 deg, directivity within 2% | p_rms ratio 2.000000 between r = 5 m and 10 m; 90 deg point 2.518e-17 Pa; every other angle matches cos(theta) within 2% | pass |
-| 10 Theodorsen flutter | classical boundary within 10% | quasi-steady 2*pi lift replaced by Theodorsen, carried in the time domain by two Wagner deficiency states (0.165/0.0455, 0.335/0.3) with an exact step per dt. Held-section steady limit: lift 28.863383 N vs 2*pi*alpha 28.863383 N, rel 2.462e-16. Boundary (zero crossing of measured growth, bisected 24 times): Theodorsen **33.776 m/s**, quasi-steady 18.413 m/s, analytic divergence 71.713 m/s. 0.8x of the boundary decays monotonically over 6 windows: peak 3.013e-3 -> 2.550e-4 m | **partial**: implementation and the decay/limit gates pass; the plan's 'classical boundary within 10%' was **not** checked against a published Theodorsen table this pass, so that comparison is recorded as a miss, not claimed. The measured boundary sits between the quasi-steady value and divergence (ratio 0.47) |
+| 10 Theodorsen flutter | classical boundary within 10% | Independent frequency-domain boundary: exact `C(k)` from the complex Bessel series (`J0(1)`, `Y0(1)`, `J1(1)`, `Y1(1)` match A&S to 1e-8; `C(0.1) = 0.831924 - 0.172302i`, `C(0.3) = 0.664971 - 0.179319i`), then the 2x2 bending/torsion determinant solved for real neutral frequency and speed (`Re det = Im det = 0`). Classical boundary **34.377779 m/s** at omega 27.633060 rad/s (k 0.160761), divergence 71.713052 m/s. Time-marching boundary (Wagner states, growth zero crossing) **33.775914 m/s**. Difference **1.751%**. Section parameters, reduced-frequency definition and structural model are the same in both. | **pass** (target 10%) |
 | 11 log axes | ticks at 1, 10, 100; S-N slope -1/b | not done | **not done** |
 | 12 VTK file | reader parses header, cell count, extrema | not done | **not done** |
 | 13 ESRI ASCII grid | 3x3 round trip; nodata and bad cell size refused | not done | **not done** |
