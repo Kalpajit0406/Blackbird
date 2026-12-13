@@ -397,6 +397,22 @@ fn display_wing(
                 // unswept flat wing for a swept, raised one.
                 .with_angles(*sweep_deg as f32, *dihedral_deg as f32)
                 .at_height(height_m);
+                // A VLM or propwash assembly wing is drawn as its validated CAD
+                // body (display_parts), which is the surface the solver's
+                // station list describes. The zero-thickness sheet would then be
+                // a second, hidden description of the same wing, so it is
+                // suppressed. A section run (panel_2d) keeps the sheet: its Cp
+                // lives on it.
+                let solved_as_body = matches!(
+                    scene.solver,
+                    blackbird_core::SolverChoice::Vlm { .. }
+                        | blackbird_core::SolverChoice::Propwash { .. }
+                );
+                let display = if solved_as_body {
+                    display.without_sheet()
+                } else {
+                    display
+                };
                 if display.planform_is_usable() {
                     return (display, None);
                 }
@@ -502,10 +518,49 @@ fn display_parts(scene: &CaseScene) -> (Vec<DisplayPart>, Option<String>) {
         blackbird_cad::build_nacelle(&params).map_err(|e| e.to_string())
     }
 
+    // The height the case flies at, the same precedence authority the section
+    // uses. A CAD wing is built in its own datum, so it is lifted into the
+    // flight height its solver station list is placed at.
+    let height_m = scene.flight_height_agl_m().unwrap_or(0.0);
+
     for component in &assembly.components {
         match &component.params {
-            // The lifting surface is `display_wing`'s job, with its planform.
-            ComponentParams::Wing { .. } => {}
+            ComponentParams::Wing {
+                span_m,
+                root_chord_m,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                sweep_deg,
+                dihedral_deg,
+            } => {
+                // The lifting surface is drawn from `blackbird_cad::build_wing`:
+                // the same validated 12 %-thick body `aircraft build` writes to
+                // STL, with the same planform the VLM station list solves. A
+                // zero-thickness `WingDisplay` sheet showed a plank while the
+                // solver integrated a tapered, twisted wing, and the two were
+                // never the same surface. `display_wing` suppresses the sheet
+                // when this body is drawn (see `without_sheet`).
+                let params = blackbird_cad::WingParams {
+                    span_m: *span_m,
+                    root_chord_m: *root_chord_m,
+                    tip_chord_m: *tip_chord_m,
+                    thickness_ratio: *thickness_ratio,
+                    span_stations: (*span_stations).max(2),
+                    chord_points: (*chord_points).max(4),
+                    sweep_deg: *sweep_deg,
+                    dihedral_deg: *dihedral_deg,
+                };
+                match blackbird_cad::build_wing(&params) {
+                    Ok(mesh) => parts.push(part_from_aircraft_frame(
+                        component.name.clone(),
+                        &mesh,
+                        [0.0, height_m, 0.0],
+                    )),
+                    Err(e) => failed.push(format!("{} ({e})", component.name)),
+                }
+            }
             ComponentParams::Fuselage {
                 length_m,
                 max_radius_m,
@@ -558,11 +613,43 @@ fn display_parts(scene: &CaseScene) -> (Vec<DisplayPart>, Option<String>) {
                 inner_radius_m,
                 axial_stations,
                 radial_points,
+                position,
             } => {
-                // A nacelle declaration carries no position, so the only honest
-                // place to draw it is nowhere; the note says so by name.
-                let _ = (length_m, outer_radius_m, inner_radius_m, axial_stations, radial_points);
-                undrawn.push(component.name.clone());
+                // A nacelle with a stated position is the same body an engine
+                // housing is, drawn where the assembly puts it. One without a
+                // position still cannot be placed: two of them on the centreline
+                // would coincide, so it is named rather than guessed at.
+                let Some(position) = position else {
+                    undrawn.push(format!("{} (no position stated)", component.name));
+                    continue;
+                };
+                let numbers = NacelleNumbers {
+                    length_m: *length_m,
+                    outer_radius_m: *outer_radius_m,
+                    inner_radius_m: *inner_radius_m,
+                    axial_stations: *axial_stations,
+                    radial_points: *radial_points,
+                };
+                // The housing is axisymmetric about its own x, so only the
+                // translation is observable and the mesh itself is not swapped
+                // (swapping two axes mirrors it and flips every normal).
+                let at = [position[0], position[2], position[1]];
+                if !at.iter().all(|c| c.is_finite()) {
+                    failed.push(format!(
+                        "{} (nacelle position {position:?} is not a finite point)",
+                        component.name
+                    ));
+                    continue;
+                }
+                match housing(&numbers) {
+                    Ok(mesh) => parts.push(part_from_mesh(
+                        component.name.clone(),
+                        &mesh,
+                        at,
+                        PartPlacement::Declared,
+                    )),
+                    Err(e) => failed.push(format!("{} ({e})", component.name)),
+                }
             }
         }
     }
@@ -570,7 +657,10 @@ fn display_parts(scene: &CaseScene) -> (Vec<DisplayPart>, Option<String>) {
     let mut notes: Vec<String> = Vec::new();
     if !undrawn.is_empty() {
         notes.push(format!(
-            "Not drawn: {}. A nacelle declaration carries no position in the assembly              contract (only an engine does), so two of them would draw coincident on the              centreline. An engine housing is the same body with a stated position.",
+            "Not drawn: {}. A nacelle with no position stated cannot be placed - two of \
+             them on the centreline would draw coincident. Give it a `position` in \
+             aircraft coordinates (x forward, y span, z up) and it is drawn as the \
+             same body an engine housing is.",
             undrawn.join(", ")
         ));
     }
@@ -578,6 +668,38 @@ fn display_parts(scene: &CaseScene) -> (Vec<DisplayPart>, Option<String>) {
         notes.push(format!("Could not build: {}.", failed.join("; ")));
     }
     (parts, if notes.is_empty() { None } else { Some(notes.join(" ")) })
+}
+
+/// A CAD body built in the assembly's own aircraft frame, into the view frame.
+///
+/// The assembly contract's aircraft frame is `(x forward, y span, z up)`; the
+/// view's is `(x streamwise, y up, z spanwise)`. The wing and fuselage builders
+/// both build in the aircraft frame (`x` chord/forward, `y` span, `z`
+/// thickness/up), so a vertex maps `[x, z, y]` - the same swap an engine's
+/// declared `position` gets. The offset is added in the view frame, so a
+/// flight height lands on the view's own up axis.
+fn part_from_aircraft_frame(
+    name: String,
+    mesh: &blackbird_cad::ValidatedMesh,
+    offset_m: [f64; 3],
+) -> DisplayPart {
+    DisplayPart {
+        name,
+        positions: mesh
+            .vertices_m
+            .iter()
+            .map(|v| {
+                [
+                    v[0] + offset_m[0],
+                    v[2] + offset_m[1],
+                    v[1] + offset_m[2],
+                ]
+            })
+            .collect(),
+        triangles: mesh.triangles.clone(),
+        tint: None,
+        placement: PartPlacement::LocalFrame,
+    }
 }
 
 /// One validated CAD body as a [`DisplayPart`], translated by `offset_m`.
@@ -4331,8 +4453,8 @@ mod aircraft_geometry_tests {
         let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
-            ["fuselage", "engine_left"],
-            "the wing is the lifting surface and a floating nacelle has no placement"
+            ["main_wing", "fuselage", "engine_left"],
+            "the wing is a validated CAD body now; a floating nacelle still has no placement"
         );
         for part in &parts {
             assert!(
@@ -4406,6 +4528,169 @@ mod aircraft_geometry_tests {
         let (none, note) = display_parts(&bare);
         assert!(none.is_empty());
         assert!(note.is_none());
+    }
+
+    /// A nacelle that states a position is drawn exactly where it says.
+    ///
+    /// The declaration carried no position at all, so the view drew neither of a
+    /// pair and the picture showed an airliner with no engine nacelles while
+    /// `aircraft build` wrote both to STL. A stated position now places the same
+    /// validated housing an engine gets, and the coordinates are read in the
+    /// contract's aircraft frame (x forward, y span, z up), so the span offset
+    /// lands on the view's span axis and the vertical offset on its up axis.
+    #[test]
+    fn a_nacelle_that_states_a_position_is_drawn_there() {
+        let scene = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"placed_nacelles",
+"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},
+"aircraft":{"name":"twin","components":[
+ {"kind":"wing","name":"main_wing","params":{"kind":"wing","span_m":10.0,
+   "root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,
+   "span_stations":9,"chord_points":24}},
+ {"kind":"nacelle","name":"nacelle_left","params":{"kind":"nacelle","length_m":2.0,
+   "outer_radius_m":0.6,"inner_radius_m":0.45,"axial_stations":6,"radial_points":24,
+   "position":[0.5,-2.5,0.25]}},
+ {"kind":"nacelle","name":"nacelle_right","params":{"kind":"nacelle","length_m":2.0,
+   "outer_radius_m":0.6,"inner_radius_m":0.45,"axial_stations":6,"radial_points":24,
+   "position":[0.5,2.5,0.25]}}]}}"#,
+        );
+        let (parts, note) = display_parts(&scene);
+        assert!(note.is_none(), "nothing is missing, so nothing is refused: {note:?}");
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["main_wing", "nacelle_left", "nacelle_right"]);
+
+        let span_centre = |p: &DisplayPart| {
+            let lo = p.positions.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+            let hi = p.positions.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+            0.5 * (lo + hi)
+        };
+        let up_centre = |p: &DisplayPart| {
+            let lo = p.positions.iter().map(|v| v[1]).fold(f64::INFINITY, f64::min);
+            let hi = p.positions.iter().map(|v| v[1]).fold(f64::NEG_INFINITY, f64::max);
+            0.5 * (lo + hi)
+        };
+        for (name, want_span, want_up) in [
+            ("nacelle_left", -2.5, 0.25),
+            ("nacelle_right", 2.5, 0.25),
+        ] {
+            let part = parts.iter().find(|p| p.name == name).expect(name);
+            assert_eq!(part.placement, PartPlacement::Declared);
+            assert!(
+                (span_centre(part) - want_span).abs() < 1.0e-9,
+                "{name} span centre is {}, expected {want_span}",
+                span_centre(part)
+            );
+            assert!(
+                (up_centre(part) - want_up).abs() < 1.0e-9,
+                "{name} up centre is {}, expected {want_up}",
+                up_centre(part)
+            );
+        }
+        // The two nacelles are distinct bodies, not one drawn twice.
+        let left = parts.iter().find(|p| p.name == "nacelle_left").unwrap();
+        let right = parts.iter().find(|p| p.name == "nacelle_right").unwrap();
+        assert_ne!(left.positions, right.positions);
+    }
+
+    /// The assembly wing is drawn as the body the CAD builder validates.
+    ///
+    /// This is the gap the plan calls the biggest visible one: the viewport drew
+    /// a zero-thickness `WingDisplay` sheet while `blackbird_cad::build_wing`
+    /// produced a 12 %-thick validated body - two different wings on one scene,
+    /// and the sheet was what a screenshot showed. The gate holds the drawn part
+    /// to `build_wing`'s own vertices, and holds the sheet off when the body is
+    /// drawn.
+    #[test]
+    fn an_assembly_wing_is_drawn_as_the_body_the_cad_builder_validates() {
+        // The shipped trainer, read from disk rather than re-typed, so the case
+        // the docs point at is the case this gate measures.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("cases")
+            .join("aircraft_trainer")
+            .join("scene.json");
+        let json = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let scene = CaseScene::from_json_str(&json).expect("the trainer scene parses");
+        let height_m = scene.flight_height_agl_m().unwrap_or(0.0);
+        assert_eq!(height_m, 0.0, "the trainer states no flight height");
+
+        let (parts, _note) = display_parts(&scene);
+        let wing = parts
+            .iter()
+            .find(|p| p.name == "main_wing")
+            .expect("the trainer's wing is drawn as a CAD body");
+
+        // Rebuild the same params and assert the drawn vertices are that mesh,
+        // mapped into the view frame (aircraft [x, y, z] -> view [x, z, y]).
+        let params = blackbird_cad::WingParams {
+            span_m: 10.0,
+            root_chord_m: 1.5,
+            tip_chord_m: 1.0,
+            thickness_ratio: 0.12,
+            span_stations: 9,
+            chord_points: 24,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
+        };
+        let built = blackbird_cad::build_wing(&params).expect("the trainer wing validates");
+        assert_eq!(
+            wing.positions.len(),
+            built.vertices_m.len(),
+            "the drawn wing is not the validated mesh"
+        );
+        for (drawn, src) in wing.positions.iter().zip(built.vertices_m.iter()) {
+            assert!((drawn[0] - src[0]).abs() < 1e-12, "x: {drawn:?} vs {src:?}");
+            assert!((drawn[1] - src[2]).abs() < 1e-12, "up: {drawn:?} vs {src:?}");
+            assert!((drawn[2] - src[1]).abs() < 1e-12, "span: {drawn:?} vs {src:?}");
+        }
+        assert_eq!(wing.triangles, built.triangles);
+
+        // The body has real thickness: the 12 % section is not a sheet.
+        let y_span = |p: &DisplayPart| {
+            let lo = p.positions.iter().map(|v| v[1]).fold(f64::INFINITY, f64::min);
+            let hi = p.positions.iter().map(|v| v[1]).fold(f64::NEG_INFINITY, f64::max);
+            (lo, hi)
+        };
+        let (ylo, yhi) = y_span(wing);
+        assert!(
+            yhi - ylo > 0.05,
+            "a 12 %-thick 1.5 m chord section must be thicker than a sheet, got {} m",
+            yhi - ylo
+        );
+        // The trainer's span reaches both tips at +-5 m in the view's span axis.
+        let z_span = |p: &DisplayPart| {
+            let lo = p.positions.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+            let hi = p.positions.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max);
+            (lo, hi)
+        };
+        let (zl, zh) = z_span(wing);
+        assert!((zl + 5.0).abs() < 1e-6 && (zh - 5.0).abs() < 1e-6, "span {zl}..{zh}");
+
+        // And the zero-thickness sheet is not drawn over it for a VLM case.
+        let (display, _) = display_wing(&scene, ColorMap::Viridis);
+        assert!(
+            display.suppress_sheet,
+            "a VLM assembly wing is drawn as its CAD body; the sheet must be off"
+        );
+
+        // A panel section run keeps its sheet: the Cp lives on it.
+        let panel = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"panel_with_assembly",
+                "airfoil":{"kind":"naca4","code":"0012"},
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1e6},
+                "solver":{"kind":"panel2d"},
+                "aircraft":{"name":"trainer","components":[
+                  {"name":"main_wing","kind":"wing","params":{
+                     "kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,
+                     "thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]}}"#,
+        );
+        let (sheet, _) = display_wing(&panel, ColorMap::Viridis);
+        assert!(
+            !sheet.suppress_sheet,
+            "a panel run's Cp is drawn on the section sheet, so it stays"
+        );
     }
 
     #[test]
