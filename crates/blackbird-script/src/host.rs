@@ -469,13 +469,51 @@ impl ScriptHostState {
             if let Ok(entries) = std::fs::read_dir(&data_dir) {
                 for entry in entries.flatten() {
                     if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
-                        if let Ok(frozen) = blackbird_data::load_frozen_weather(&entry.path()) {
-                            if (frozen.latitude - lat).abs() < 0.05 && (frozen.longitude - lon).abs() < 0.05 {
-                                let mut val = serde_json::to_value(&frozen).map_err(|e| e.to_string())?;
-                                // The frozen record carries its own fetch time; the caller's
+                        let path = entry.path();
+                        let near = |lat_c: f64, lon_c: f64| {
+                            (lat_c - lat).abs() < 0.05 && (lon_c - lon).abs() < 0.05
+                        };
+                        match blackbird_data::load_frozen_weather(&path) {
+                            Ok((frozen, integrity)) => {
+                                if !near(frozen.latitude, frozen.longitude) {
+                                    continue;
+                                }
+                                let mut val =
+                                    serde_json::to_value(&frozen).map_err(|e| e.to_string())?;
+                                // The frozen record carries its own sample time; the caller's
                                 // requested time is echoed back so it is never silently ignored.
-                                val["requested_time_iso"] = serde_json::Value::String(time_iso.to_string());
+                                val["requested_time_iso"] =
+                                    serde_json::Value::String(time_iso.to_string());
+                                // Say whether the file's values were checked against its own
+                                // record hash, or whether the file predates that hash.
+                                val["frozen_integrity"] = serde_json::Value::String(
+                                    match integrity {
+                                        blackbird_data::RecordIntegrity::Verified => {
+                                            "verified against the file's own record hash"
+                                        }
+                                        blackbird_data::RecordIntegrity::Unrecorded => {
+                                            "unverified: the file predates the record hash"
+                                        }
+                                    }
+                                    .to_string(),
+                                );
                                 return Ok(val);
+                            }
+                            Err(e) => {
+                                // A file for *this* request that fails its own hash is a
+                                // refusal, not a candidate to skip quietly: falling through to
+                                // the next file (or to the network) would answer the request
+                                // with different numbers under the same name.
+                                let candidate = blackbird_data::load_frozen_weather_unchecked(&path);
+                                if let Ok(c) = candidate {
+                                    if near(c.latitude, c.longitude) {
+                                        return Err(format!(
+                                            "frozen weather {} covers this location but failed \
+                                             its integrity check: {e}",
+                                            path.display()
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
