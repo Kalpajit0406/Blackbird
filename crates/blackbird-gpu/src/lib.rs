@@ -17,7 +17,7 @@ pub mod job6_scale;
 pub mod job7_geometry;
 pub mod lbm;
 pub mod verify;
-pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData};
+pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData, VelocityField3d};
 pub use lbm::{
     LbmCase, LbmCheckpoint, LbmCollision, LbmFieldResult, LbmGpuBenchResult, TRT_MAGIC_LAMBDA,
     run_lbm_case, run_lbm_case_checkpointed, run_lbm_case_from_checkpoint, run_lbm_gpu_bench,
@@ -28,7 +28,7 @@ pub use job4_mesh::sphere_mesh;
 pub use job7_geometry::{
     marching_cubes_mesh, mesh_signed_volume, mesh_total_area, voxelize_mesh_gpu,
 };
-pub use job5_particles::{q_criterion_2d, q_isosurface_cells};
+pub use job5_particles::{q_criterion_2d, q_criterion_3d, q_isosurface_cells};
 pub use verify::verify_tier;
 
 use std::future::Future;
