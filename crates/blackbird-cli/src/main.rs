@@ -324,6 +324,16 @@ enum CfdCommands {
         re: f64,
         #[arg(long, default_value_t = 25)]
         iters: usize,
+        /// Wall treatment. `off` is sublayer diffusion on every wall face;
+        /// `log` is the log law only where the first cell is in the log layer
+        /// (`y+ > 30`); `scalable` keeps the log law bounded by its `y+` limit,
+        /// so it also covers the buffer layer (`y+ ~ 5` and up).
+        #[arg(long, value_enum, default_value_t = WallFunctionArg::Off)]
+        wall_function: WallFunctionArg,
+        /// Second-order limited-gradient convection instead of first-order
+        /// upwind (momentum and the turbulence scalars).
+        #[arg(long)]
+        second_order: bool,
         #[arg(long)]
         vtk_out: Option<PathBuf>,
     },
@@ -2017,9 +2027,27 @@ fn main() -> Result<()> {
     }
 }
 
+/// Wall treatment for `cfd rans-unstructured`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum WallFunctionArg {
+    /// No wall function: the sublayer diffusion on every wall face.
+    Off,
+    /// The log law only where the first cell is in the log layer (`y+ > 30`).
+    Log,
+    /// The log law held at its `y+` limit, so it covers the buffer layer too.
+    Scalable,
+}
+
 fn cmd_cfd(action: CfdCommands) -> Result<()> {
     match action {
-        CfdCommands::RansUnstructured { msh, re, iters, vtk_out } => {
+        CfdCommands::RansUnstructured {
+            msh,
+            re,
+            iters,
+            wall_function: wall_fn,
+            second_order,
+            vtk_out,
+        } => {
             use blackbird_solvers::rans::RansModel;
             use blackbird_solvers::unstructured_rans::{
                 UnstructuredFluidMesh, UnstructuredRansConfig, solve_unstructured_rans,
@@ -2043,10 +2071,11 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     moment_ref_m: [0.0; 3],
                     inlet_pressure_pa: None,
                     target_mass_flow: None,
-                    use_wall_function: false,
-            use_second_order_convection: false,
-            momentum_residual_tol: 0.0,
-            max_iterations: 0,
+                    use_wall_function: wall_fn != WallFunctionArg::Off,
+                    scalable_wall_function: wall_fn == WallFunctionArg::Scalable,
+                    use_second_order_convection: second_order,
+                    momentum_residual_tol: 0.0,
+                    max_iterations: 0,
                 },
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -3686,9 +3715,10 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         inlet_pressure_pa: None,
         target_mass_flow: None,
         use_wall_function: false,
-            use_second_order_convection: false,
-            momentum_residual_tol: 0.0,
-            max_iterations: 0,
+        scalable_wall_function: false,
+        use_second_order_convection: false,
+        momentum_residual_tol: 0.0,
+        max_iterations: 0,
     })
     .map(|r| r.passed)
     .unwrap_or(false);
@@ -3705,9 +3735,10 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         inlet_pressure_pa: None,
         target_mass_flow: None,
         use_wall_function: false,
-            use_second_order_convection: false,
-            momentum_residual_tol: 0.0,
-            max_iterations: 0,
+        scalable_wall_function: false,
+        use_second_order_convection: false,
+        momentum_residual_tol: 0.0,
+        max_iterations: 0,
     });
     let block_ok = block_study.as_ref().map(|r| r.passed).unwrap_or(false);
     if let Ok(study) = &block_study {
