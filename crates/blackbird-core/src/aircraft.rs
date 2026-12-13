@@ -162,6 +162,18 @@ pub enum ComponentParams {
         axial_stations: usize,
         /// Number of radial points.
         radial_points: usize,
+        /// Where the nacelle sits, metres, aircraft coords (x fwd, y span, z up).
+        ///
+        /// A nacelle declaration used to carry no position at all, so two of them
+        /// would have been drawn coincident on the centreline and the view drew
+        /// neither. It is optional so an old scene still parses; an assembly that
+        /// states a position gets a nacelle drawn there, and one that states none
+        /// is named in the view note instead of being silently omitted.
+        ///
+        /// Not written when absent, so an assembly that never stated one keeps
+        /// its hash and its build output byte for byte.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
     },
     /// Engine parameters.
     Engine {
@@ -207,6 +219,13 @@ pub enum AircraftError {
     /// A jet engine does not carry exactly jet numbers.
     #[error("jet engine '{0}' must carry jet numbers and no propeller numbers")]
     BadJetEngine(String),
+    /// A component states a placement with a non-finite coordinate.
+    ///
+    /// A NaN position is not "somewhere on the airframe": it puts every vertex
+    /// at NaN, the view vanishes, and the build report still says the component
+    /// was placed. Refused by name, never floored to the datum.
+    #[error("component '{0}' states a placement that is not a finite point: {1:?}")]
+    BadPlacement(String, [f64; 3]),
 }
 
 fn params_variant_name(params: &ComponentParams) -> &'static str {
@@ -259,6 +278,19 @@ impl AircraftAssembly {
                     component.kind,
                     params_variant_name(&component.params),
                 ));
+            }
+        }
+        // A stated placement is a point in metres, and a non-finite one is not.
+        for component in &self.components {
+            let placement = match &component.params {
+                ComponentParams::Engine { position, .. } => Some(*position),
+                ComponentParams::Nacelle { position, .. } => *position,
+                _ => None,
+            };
+            if let Some(at) = placement {
+                if !at.iter().all(|c| c.is_finite()) {
+                    return Err(AircraftError::BadPlacement(component.name.clone(), at));
+                }
             }
         }
         for component in &self.components {
@@ -567,6 +599,75 @@ mod tests {
             jet_with_propeller.validate(),
             Err(AircraftError::BadJetEngine(name)) if name == "engine_left"
         ));
+    }
+
+    /// A placement that is not a point is refused by name.
+    ///
+    /// Nothing checked the engine's `position`, so a NaN there put every housing
+    /// vertex at NaN: the view went empty and the build report still claimed the
+    /// component had been placed. A nacelle now states one too, so both are held
+    /// to the same rule - a coordinate that is not finite is an error, never a
+    /// silent fall back to the datum.
+    #[test]
+    fn a_non_finite_placement_is_refused_by_name() {
+        let mut engine = engine_component("engine_left", EngineKind::Propeller, Some(propeller_numbers()), None);
+        if let ComponentParams::Engine { position, .. } = &mut engine.params {
+            *position = [0.0, f64::NAN, 0.0];
+        }
+        let assembly = AircraftAssembly {
+            name: "trainer".to_string(),
+            components: vec![engine],
+        };
+        match assembly.validate() {
+            Err(AircraftError::BadPlacement(name, at)) => {
+                assert_eq!(name, "engine_left");
+                assert!(at[1].is_nan());
+            }
+            other => panic!("expected BadPlacement, got {other:?}"),
+        }
+
+        let nacelle = AircraftComponent {
+            name: "nacelle_left".to_string(),
+            kind: ComponentKind::Nacelle,
+            params: ComponentParams::Nacelle {
+                length_m: 2.0,
+                outer_radius_m: 0.6,
+                inner_radius_m: 0.45,
+                axial_stations: 6,
+                radial_points: 24,
+                position: Some([f64::INFINITY, 0.0, 0.0]),
+            },
+            material: None,
+        };
+        let assembly = AircraftAssembly {
+            name: "twin".to_string(),
+            components: vec![nacelle],
+        };
+        assert!(matches!(
+            assembly.validate(),
+            Err(AircraftError::BadPlacement(name, _)) if name == "nacelle_left"
+        ));
+
+        // A nacelle with no position is valid: the field is optional so an old
+        // assembly still parses and validates.
+        let bare = AircraftComponent {
+            name: "nacelle_left".to_string(),
+            kind: ComponentKind::Nacelle,
+            params: ComponentParams::Nacelle {
+                length_m: 2.0,
+                outer_radius_m: 0.6,
+                inner_radius_m: 0.45,
+                axial_stations: 6,
+                radial_points: 24,
+                position: None,
+            },
+            material: None,
+        };
+        let assembly = AircraftAssembly {
+            name: "twin".to_string(),
+            components: vec![bare],
+        };
+        assert!(assembly.validate().is_ok());
     }
 
     #[test]
