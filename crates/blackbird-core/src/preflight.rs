@@ -99,17 +99,27 @@ fn check_wing_planform(
     }
 }
 
+/// Probe lattice preflight evaluates the orographic field on.
+///
+/// The solver samples one point per span station, so a 16x16 lattice over the
+/// whole ground is already finer than any span line through it. It is a cap on
+/// work, not a physics constant: the count actually used is reported.
+const OROGRAPHIC_PEAK_PROBES: usize = 256;
+
 /// Peak orographic upwash a hill field presents at a stated height, degrees.
 ///
-/// Flow over a sinusoidal ridge induces a vertical velocity that decays as
-/// `exp(-2*pi*z/L)` with height `z`, so the steepest surface slope
-/// `2*pi*A/L` is the `z = 0` (contact) limit, not what a flying wing sees. The
-/// decay and the `atan` come from [`crate::ground::orographic_incidence_rad`],
-/// which the VLM also uses per station, so preflight cannot warn about a scene
-/// the solver answers differently.
-fn orographic_peak_deg(amplitude_m: f64, wavelength_m: f64, height_m: f64) -> f64 {
-    let slope = std::f64::consts::TAU * amplitude_m / wavelength_m;
-    crate::ground::orographic_incidence_rad(slope, height_m, wavelength_m).to_degrees()
+/// The height-decayed slope is the general Poisson solution, not one scalar
+/// factor: `Terrain::analytic` sums ripples of different wavelengths, and each
+/// decays as `exp(-|k| z)` with its own `|k|`. So this asks the field itself -
+/// [`crate::ground::Terrain::peak_orographic_incidence_rad`], the same method the
+/// VLM evaluates per station - and cannot disagree with the solve about a scene
+/// it is warning about. It used to take the analytic peak slope `2*pi*A/L` and
+/// multiply by `exp(-2*pi*z/L)`, which is the one-ripple answer.
+fn orographic_peak_deg(terrain: &crate::ground::Terrain, height_m: f64) -> f64 {
+    terrain
+        .peak_orographic_incidence_rad(height_m, OROGRAPHIC_PEAK_PROBES)
+        .0
+        .to_degrees()
 }
 
 /// Inspect a parsed scene and report blockers, warnings, and a plain-words summary.
@@ -442,7 +452,7 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
             // That warning fired for every VLM scene over hills and read
             // "but solver 'vlm' the vortex lattice method reads...", a sentence
             // that contradicts its own code and its own grammar.
-            Ok(_) if spec.hill_amplitude_m.abs() > 0.0 => match &scene.solver {
+            Ok(terrain) if spec.hill_amplitude_m.abs() > 0.0 => match &scene.solver {
                 SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {
                     // The upwash decays with height, so a hill case has to say how
                     // high it flies before a number exists at all. The solver
@@ -450,19 +460,16 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
                     // `scene validate` says so instead of the run failing later.
                     match scene.flight_height_agl_m() {
                         Some(height_m) => {
-                            let peak = orographic_peak_deg(
-                                spec.hill_amplitude_m,
-                                spec.hill_wavelength_m,
-                                height_m,
-                            );
+                            let peak = orographic_peak_deg(&terrain, height_m);
                             warnings.push(PreflightIssue {
                                 code: "terrain_partially_consumed".to_string(),
                                 message: format!(
                                     "the case names a terrain with {:.3} m hills; solver '{}' reads \
-                                     its slope as a per-station upwash at the quarter chord and at \
-                                     the stated {height_m:.1} m height that is up to {peak:.2} deg, \
-                                     but the ground surface itself is not solved and the flow \
-                                     near it is not computed",
+                                     its slope as a per-station upwash at the quarter chord, and at \
+                                     the stated {height_m:.1} m height the steepest point of the \
+                                     ground presents up to {peak:.2} deg (the span itself may see \
+                                     less), but the ground surface itself is not solved and the \
+                                     flow near it is not computed",
                                     spec.hill_amplitude_m,
                                     scene.solver.name()
                                 ),
@@ -524,7 +531,11 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
             (Some(t), Some(height_m))
                 if t.hill_amplitude_m.abs() > 0.0 && t.hill_wavelength_m > 0.0 =>
             {
-                orographic_peak_deg(t.hill_amplitude_m, t.hill_wavelength_m, height_m)
+                match t.to_terrain() {
+                    Ok(terrain) => orographic_peak_deg(&terrain, height_m),
+                    // A ground that cannot be built is a blocker of its own above.
+                    Err(_) => 0.0,
+                }
             }
             _ => 0.0,
         };
