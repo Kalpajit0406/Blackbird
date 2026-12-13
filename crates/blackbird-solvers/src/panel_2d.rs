@@ -752,6 +752,11 @@ struct SideBlResult {
     separated: bool,
 }
 
+// Eight inputs of one boundary-layer march. Grouping them would add a struct
+// the march immediately destructures, and the slices are the caller's own; the
+// one pair that could be transposed (`reynolds`, `n_crit`) sits next to a `nu`
+// that is computed from `reynolds` on the first line.
+#[allow(clippy::too_many_arguments)]
 fn march_one_side(
     pts: &[[f64; 2]],
     s_arc: &[f64],
@@ -1123,7 +1128,7 @@ mod tests {
         let tripped_same = Panel2dConfig {
             trip_x_upper: Some(free.x_tr_upper),
             trip_x_lower: Some(free.x_tr_lower),
-            ..free_cfg.clone()
+            ..free_cfg
         };
         let same = solve_airfoil_2d(&foil, 1.0, &tripped_same).unwrap();
         println!(
@@ -1139,7 +1144,7 @@ mod tests {
         let early = Panel2dConfig {
             trip_x_upper: Some(0.05),
             trip_x_lower: Some(0.05),
-            ..free_cfg.clone()
+            ..free_cfg
         };
         let mut free_best = (f64::INFINITY, 0.0_f64);
         let mut trip_best = (f64::INFINITY, 0.0_f64);
@@ -1159,7 +1164,7 @@ mod tests {
                 trip_best = (tr.cd, a);
             }
             let gain = tr.cd - f.cd;
-            if clear_gain.map_or(true, |(g, _, _)| gain > g) {
+            if clear_gain.is_none_or(|(g, _, _)| gain > g) {
                 clear_gain = Some((gain, a, f.cd));
             }
         }
