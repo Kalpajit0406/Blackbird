@@ -97,6 +97,81 @@ pub fn q_criterion_2d(nx: usize, ny: usize, ux: &[f64], uy: &[f64]) -> Vec<f64> 
     q
 }
 
+/// Q-criterion of a 3-D velocity field (Hunt, Wray & Moin 1988):
+/// `Q = 0.5 * (|Omega|^2 - |S|^2)` over the full 3x3 velocity-gradient tensor.
+///
+/// [`q_criterion_2d`] hard-codes the two-dimensional reduction (`w = 0`,
+/// `d/dz = 0`), so it cannot answer what a 3-D field's Q is: it never forms
+/// `du/dz` or `dw/dz`. This one takes all nine components.
+///
+/// Differences are central in the interior; the `x` and `y` edge planes are
+/// left at zero because one-sided differences there straddle an inlet, an
+/// outlet or a no-slip wall and are not the gradient of the interior flow.
+/// `z` is **periodic**, which is the lattice's own spanwise boundary
+/// condition, so the difference wraps instead of clamping.
+///
+/// Index order is `(z * ny + y) * nx + x`, matching the solver's own field.
+pub fn q_criterion_3d(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    ux: &[f64],
+    uy: &[f64],
+    uz: &[f64],
+) -> Vec<f64> {
+    let mut q = vec![0.0_f64; nx * ny * nz];
+    if nx < 3 || ny < 3 || nz < 2 {
+        return q;
+    }
+    let at = |z: usize, y: usize, x: usize| (z * ny + y) * nx + x;
+    for z in 0..nz {
+        let zp = (z + 1) % nz;
+        let zm = (z + nz - 1) % nz;
+        for y in 1..ny - 1 {
+            for x in 1..nx - 1 {
+                let i = at(z, y, x);
+                let (xp, xm) = (at(z, y, x + 1), at(z, y, x - 1));
+                let (yp, ym) = (at(z, y + 1, x), at(z, y - 1, x));
+                let (zp_i, zm_i) = (at(zp, y, x), at(zm, y, x));
+
+                // The nine velocity-gradient components.
+                let dudx = 0.5 * (ux[xp] - ux[xm]);
+                let dudy = 0.5 * (ux[yp] - ux[ym]);
+                let dudz = 0.5 * (ux[zp_i] - ux[zm_i]);
+                let dvdx = 0.5 * (uy[xp] - uy[xm]);
+                let dvdy = 0.5 * (uy[yp] - uy[ym]);
+                let dvdz = 0.5 * (uy[zp_i] - uy[zm_i]);
+                let dwdx = 0.5 * (uz[xp] - uz[xm]);
+                let dwdy = 0.5 * (uz[yp] - uz[ym]);
+                let dwdz = 0.5 * (uz[zp_i] - uz[zm_i]);
+
+                // |S|^2 = S_ij S_ij over the symmetric part, |Omega|^2 over the
+                // antisymmetric part. Both are summed over all nine entries.
+                let s_xx = dudx;
+                let s_yy = dvdy;
+                let s_zz = dwdz;
+                let s_xy = 0.5 * (dudy + dvdx);
+                let s_xz = 0.5 * (dudz + dwdx);
+                let s_yz = 0.5 * (dvdz + dwdy);
+                let norm_s2 = s_xx * s_xx
+                    + s_yy * s_yy
+                    + s_zz * s_zz
+                    + 2.0 * (s_xy * s_xy + s_xz * s_xz + s_yz * s_yz);
+
+                let w_xy = 0.5 * (dudy - dvdx);
+                let w_xz = 0.5 * (dudz - dwdx);
+                let w_yz = 0.5 * (dvdz - dwdy);
+                // |Omega|^2 = 2 * (Omega_xy^2 + Omega_xz^2 + Omega_yz^2): each
+                // skew pair contributes its square twice.
+                let norm_w2 = 2.0 * (w_xy * w_xy + w_xz * w_xz + w_yz * w_yz);
+
+                q[i] = 0.5 * (norm_w2 - norm_s2);
+            }
+        }
+    }
+    q
+}
+
 /// Q-criterion isosurface data product: cells with Q above `threshold`,
 /// returned as flat cell indices plus the peak Q. This is data for a
 /// renderer, not a rendered surface; that gap is stated in the parity doc.
