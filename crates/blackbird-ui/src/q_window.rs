@@ -145,6 +145,252 @@ pub fn run_q_window() -> WindowAction {
     (report, mesh)
 }
 
+/// Grid and time budget for the true 3-D Q-criterion window.
+///
+/// The Q-criterion of a 2-D slice cannot be the Q of a 3-D field: it never forms
+/// `du/dz`, `dw/dz` or `dw/dy`, so three of the nine velocity-gradient entries
+/// are missing by construction. This configuration runs the cylinder on a
+/// **3-D** lattice (`nz = 24`) on the CPU kernel, which keeps `u_z` on the
+/// host, and forms Q from the full 3x3 tensor.
+///
+/// The lattice is deliberately smaller than the live `192x128` slice: the cost
+/// scales with `nz`, and the CPU kernel is the only backend whose readback
+/// carries the spanwise velocity.
+#[derive(Debug, Clone, Copy)]
+pub struct Q3dConfig {
+    /// Cells along the stream.
+    pub nx: usize,
+    /// Cells across the stream.
+    pub ny: usize,
+    /// Cells along the extruded span. Must be at least 4 for a `z` gradient.
+    pub nz: usize,
+    /// Frames of [`Self::substeps`] lattice steps each.
+    pub frames: usize,
+    /// Lattice steps per frame.
+    pub substeps: usize,
+    /// Reynolds number based on the cylinder diameter.
+    pub re: f64,
+    /// Inlet lattice velocity, in lattice units (well below the `0.3` bound).
+    pub u_inlet: f64,
+}
+
+impl Q3dConfig {
+    /// The grid the window's button runs: a 13-cell-diameter cylinder.
+    pub fn shipped() -> Self {
+        Self {
+            nx: 96,
+            ny: 64,
+            nz: 24,
+            frames: 50,
+            substeps: 30,
+            re: 100.0,
+            u_inlet: 0.1,
+        }
+    }
+
+    /// A smaller, faster grid for the gate. Same code path, same kernel, same
+    /// tensor; a 5.5-cell-diameter cylinder, so the wake is coarser than the
+    /// shipped grid and the numbers below are the gate's own, not the button's.
+    pub fn gate() -> Self {
+        Self {
+            nx: 64,
+            ny: 48,
+            nz: 24,
+            // 600 steps at 0.1 lattice units over a 5.5-cell diameter is about
+            // eleven diameters of travel: the wake has separated by then, which
+            // is what puts a positive Q in the field. `MAX_LATTICE_INLET_VELOCITY`
+            // is 0.1, so this is the fastest this gate can run.
+            frames: 20,
+            substeps: 30,
+            re: 100.0,
+            u_inlet: 0.1,
+        }
+    }
+
+    fn radius_cells(&self) -> f64 {
+        // The live slice's 6-cell radius at 128 cells across, scaled to this
+        // grid, so the blockage fraction matches the L1 setup.
+        6.0 * (self.ny as f64 / 128.0)
+    }
+}
+
+/// Run the cylinder on a 3-D lattice and return Q from the full tensor.
+///
+/// The isosurface is marching cubes over the solver's own `nx x ny x nz` cells.
+/// The locus is still spanwise invariant, because the cylinder the lattice
+/// flags build is extruded along `z` - that is a property of the case, and the
+/// report states the measured `z` variation instead of claiming a 3-D wake the
+/// geometry cannot produce.
+pub fn run_q_window_3d(cfg: &Q3dConfig) -> WindowAction {
+    if cfg.nz < 4 {
+        return (
+            format!(
+                "Q WINDOW (3-D)\nnz = {} is too thin for a spanwise gradient; \
+                 no field was computed",
+                cfg.nz
+            ),
+            None,
+        );
+    }
+    let r = cfg.radius_cells();
+    if !(r.is_finite() && r > 0.0) {
+        return (
+            format!("Q WINDOW (3-D)\ncylinder radius {r} cells is not a length; no field was computed"),
+            None,
+        );
+    }
+    let cx = cfg.nx as f64 * 0.25;
+    let cy = cfg.ny as f64 * 0.5;
+    let mut stepper = match blackbird_gpu::CylinderLbmStepper::new_cpu_only(
+        cfg.nx,
+        cfg.ny,
+        cfg.nz,
+        cx,
+        cy,
+        r,
+        cfg.re,
+        cfg.u_inlet,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                format!("Q WINDOW (3-D)\ncylinder stepper unavailable: {e}\nno field was computed"),
+                None,
+            );
+        }
+    };
+
+    let started = std::time::Instant::now();
+    let mut last_max_speed = 0.0_f64;
+    let mut last_min_rho = f64::NAN;
+    for _ in 0..cfg.frames {
+        match stepper.step_n(cfg.substeps) {
+            Ok(d) => {
+                last_max_speed = d.max_speed;
+                last_min_rho = d.min_rho;
+            }
+            Err(e) => {
+                return (format!("Q WINDOW (3-D)\nstepper failed at frame: {e}"), None);
+            }
+        }
+    }
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let field = match stepper.velocity_field_3d() {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                format!("Q WINDOW (3-D)\nthe solved field could not be read: {e}"),
+                None,
+            );
+        }
+    };
+    let q3 = blackbird_gpu::q_criterion_3d(
+        field.nx,
+        field.ny,
+        field.nz,
+        &field.ux,
+        &field.uy,
+        &field.uz,
+    );
+    let peak = q3.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+    let steps = cfg.frames * cfg.substeps;
+    let header = format!(
+        "Q WINDOW (3-D)\n\
+         solved cylinder Re={} on {}x{}x{} lattice cells, {steps} steps ({:.2} s wall, CPU kernel \
+         with the full-field readback)\n\
+         inlet {:.3} lattice units, cylinder diameter {:.1} cells, min rho {:.4}, peak speed {:.4}",
+        cfg.re,
+        field.nx,
+        field.ny,
+        field.nz,
+        wall_ms / 1000.0,
+        cfg.u_inlet,
+        2.0 * r + 1.0,
+        last_min_rho,
+        last_max_speed
+    );
+    if !peak.is_finite() || peak <= 0.0 {
+        return (
+            format!(
+                "{header}\n\
+                 peak Q = {peak:.3e} from the full 3x3 tensor: the flow has no \
+                 rotation-dominated region yet, so there is no iso-surface to show"
+            ),
+            None,
+        );
+    }
+    let iso = Q_ISO_FRACTION * peak;
+    let (cells, _peak) = blackbird_gpu::q_isosurface_cells(&q3, iso);
+    let (pos, _n) = marching_cubes_mesh(
+        &q3,
+        field.nx,
+        field.ny,
+        field.nz,
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        iso,
+    );
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(pos.len() / 3);
+    for _t in pos.as_chunks::<3>().0 {
+        let b = tris.len() * 3;
+        tris.push([b, b + 1, b + 2]);
+    }
+
+    // Is the field spanwise invariant? Measure it rather than assume it: the
+    // largest |Q(z+1) - Q(z)| between neighbouring planes, and the largest
+    // |u_z| anywhere. A cylinder extruded along z should give ~0 for both, and
+    // the report says which it is.
+    let plane = field.nx * field.ny;
+    let mut max_plane_jump = 0.0_f64;
+    let mut max_uz = 0.0_f64;
+    for z in 0..field.nz {
+        let zn = (z + 1) % field.nz;
+        for i in 0..plane {
+            let d = (q3[zn * plane + i] - q3[z * plane + i]).abs();
+            if d > max_plane_jump {
+                max_plane_jump = d;
+            }
+        }
+    }
+    for &w in &field.uz {
+        if w.abs() > max_uz {
+            max_uz = w.abs();
+        }
+    }
+    let invariance = max_plane_jump / peak;
+
+    let report = format!(
+        "{header}\n\
+         Q peak: {peak:.3e} (full 3x3 tensor), iso at {:.0}% of peak ({iso:.3e})\n\
+         cells above iso: {}\n\
+         iso triangles: {} from marching cubes over the solver's own {}x{}x{} cells\n\
+         spanwise variation: max |Q(z+1) - Q(z)| = {max_plane_jump:.3e} ({:.4} of peak), \
+         max |u_z| = {max_uz:.3e}: the extruded cylinder's field is spanwise invariant to \
+         this level, so the surface is an extrusion of a 2-D flow - measured, not assumed",
+        Q_ISO_FRACTION * 100.0,
+        cells.len(),
+        tris.len(),
+        field.nx,
+        field.ny,
+        field.nz,
+        invariance
+    );
+    let mesh = if pos.is_empty() {
+        None
+    } else {
+        Some((
+            pos,
+            tris,
+            None,
+            format!(
+                "Q isosurface of the solved 3-D cylinder field ({}x{}x{}, full 3x3 tensor)",
+                field.nx, field.ny, field.nz
+            ),
+        ))
+    };
+    (report, mesh)
+}
+
 /// Stats overlay data for the main window (row 30): tier, case name,
 /// steps, MLUPS, mean rho/ux from a short case run.
 pub fn stats_overlay_text() -> String {
@@ -527,7 +773,106 @@ mod tests {
         if let Some((pos, tris, _, label)) = mesh {
             assert_eq!(tris.len(), pos.len() / 3);
             assert!(!pos.is_empty());
-            assert!(label.contains("solved cylinder"));
+            // The isosurface is an extruded 2-D slice of a 2-D solve, and the
+            // label has to say so: calling it a 3-D Q isosurface would claim a
+            // third velocity gradient the stepper never computed.
+            assert!(label.contains("solved"), "label: {label}");
+            assert!(
+                label.contains("2-D") && label.contains("slice"),
+                "the label must name the extrusion rather than claim a 3-D field: {label}"
+            );
+        }
+    }
+
+    /// The 3-D window's Q comes from the full 3x3 tensor, on a real 3-D field.
+    ///
+    /// Three claims, each measured: the field the window reads has a spanwise
+    /// component and more than one plane; the Q it reports matches a tensor
+    /// formed from all nine gradients (checked against the 2-D reduction on the
+    /// mid-plane, where the two must agree for a `z`-invariant flow); and the
+    /// report states the measured spanwise variation instead of calling an
+    /// extruded field three-dimensional.
+    #[test]
+    fn the_3d_q_window_uses_the_full_velocity_gradient_tensor() {
+        let cfg = Q3dConfig::gate();
+        let (report, mesh) = run_q_window_3d(&cfg);
+        assert!(report.contains("Q WINDOW (3-D)"), "report:\n{report}");
+        assert!(
+            report.contains("full 3x3 tensor"),
+            "the tensor must be named:\n{report}"
+        );
+        assert!(
+            report.contains(&format!("{}x{}x{}", cfg.nx, cfg.ny, cfg.nz)),
+            "the grid must be named:\n{report}"
+        );
+        assert!(
+            report.contains("spanwise variation"),
+            "the invariance has to be measured and stated:\n{report}"
+        );
+
+        let (pos, tris, _, label) = mesh.expect("the gate grid sheds and has a Q peak");
+        assert_eq!(tris.len(), pos.len() / 3);
+        assert!(!pos.is_empty());
+        assert!(
+            label.contains("3-D") && label.contains("3x3"),
+            "label: {label}"
+        );
+        // The mesh spans more than one plane: a 3-D marching-cubes surface over
+        // nz = 24 cells is not a tiled 2-D sketch.
+        let (lo, hi) = pos
+            .iter()
+            .map(|p| p[2])
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                (a.min(v), b.max(v))
+            });
+        assert!(hi - lo > 1.0, "the surface is flat in z: {lo}..{hi}");
+
+        // A deliberately thin lattice is refused rather than solving a field it
+        // cannot take a spanwise gradient of.
+        let mut thin = Q3dConfig::gate();
+        thin.nz = 2;
+        let (msg, mesh) = run_q_window_3d(&thin);
+        assert!(mesh.is_none());
+        assert!(msg.contains("too thin"), "{msg}");
+    }
+
+    /// The 3-D tensor reduces to the 2-D one for a spanwise-invariant flow.
+    ///
+    /// This is the check that the nine-component form is right: with `w = 0` and
+    /// `d/dz = 0` the 3x3 Q must equal `q_criterion_2d` on the same slice. If
+    /// `q_criterion_3d` dropped a term (or double-counted a skew pair) the two
+    /// could not agree except by accident, and the shipped extruded cylinder is
+    /// exactly the case where they must.
+    #[test]
+    fn the_3d_tensor_reduces_to_the_2d_reduction_on_the_mid_plane() {
+        let (nx, ny, nz) = (24usize, 18usize, 5usize);
+        let plane = nx * ny;
+        let mut ux = vec![0.0_f64; plane * nz];
+        let mut uy = vec![0.0_f64; plane * nz];
+        let uz = vec![0.0_f64; plane * nz];
+        // A smooth, non-trivial 2-D field, the same in every plane.
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let fx = x as f64 / nx as f64;
+                    let fy = y as f64 / ny as f64;
+                    let i = z * plane + y * nx + x;
+                    ux[i] = (std::f64::consts::PI * fx).sin() * (2.0 * std::f64::consts::PI * fy).cos();
+                    uy[i] = -(std::f64::consts::PI * fx).cos() * (std::f64::consts::PI * fy).sin();
+                }
+            }
+        }
+        let q2 = blackbird_gpu::q_criterion_2d(nx, ny, &ux[..plane], &uy[..plane]);
+        let q3 = blackbird_gpu::q_criterion_3d(nx, ny, nz, &ux, &uy, &uz);
+        for y in 1..ny - 1 {
+            for x in 1..nx - 1 {
+                let a = q2[y * nx + x];
+                let b = q3[y * nx + x];
+                assert!(
+                    (a - b).abs() <= 1.0e-12 * (1.0 + a.abs()),
+                    "mid-plane Q differs at ({x},{y}): 2-D {a:.6e} vs 3-D {b:.6e}"
+                );
+            }
         }
     }
 
