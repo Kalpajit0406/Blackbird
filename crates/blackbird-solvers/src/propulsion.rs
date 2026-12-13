@@ -701,7 +701,7 @@ pub fn solve_bemt_map(
                 format!("J = {j} is not physical: the map covers J >= 0"),
             ));
         }
-        let mut c = cfg.clone();
+        let mut c = *cfg;
         c.freestream_m_s = j * n * d;
         // Name the advance ratio on a failure: "the map did not converge" is
         // not actionable, "J = 0.55 did not converge" is.
@@ -891,13 +891,13 @@ pub fn solve_propwash_sweep(
     let solved = solve_vlm_wing_with_station_incidence(wing, &incidence)
         .map_err(|e| PropulsionError::invalid("station incidence", e.to_string()))?;
     // The slope at the same station slice: one degree of extra pitch, same jet.
-    let mut alpha_plus = wing.clone();
+    let mut alpha_plus = *wing;
     alpha_plus.alpha_deg += 1.0;
     let solved_plus = solve_vlm_wing_with_station_incidence(&alpha_plus, &incidence)
         .map_err(|e| PropulsionError::invalid("station incidence", e.to_string()))?;
     let slope = (solved_plus.cl - solved.cl) / 1.0_f64.to_radians().sin();
 
-    let mut clean_plus = wing.clone();
+    let mut clean_plus = *wing;
     clean_plus.alpha_deg += 1.0;
     let clean_slope = (solve_vlm_wing(&clean_plus).unwrap().cl - clean.cl)
         / 1.0_f64.to_radians().sin();
@@ -1189,7 +1189,7 @@ mod tests {
         let mut refused = Vec::new();
         for i in 0..=14 {
             let j = i as f64 * 0.05;
-            let mut c = cfg.clone();
+            let mut c = cfg;
             c.freestream_m_s = j * (cfg.rpm / 60.0) * 2.0 * cfg.radius_m;
             match solve_bemt_actuator_disk(&c) {
                 Ok(_) => ok_js.push(j),
@@ -1206,7 +1206,7 @@ mod tests {
         // The hover branch carries the climb speed in `freestream_m_s`, so the
         // comparison point is the hover solve of a zero-inflow config: that is
         // what `J = 0` means, and it must be the same number, bit for bit.
-        let mut zero = cfg.clone();
+        let mut zero = cfg;
         zero.freestream_m_s = 0.0;
         let hover = solve_hover_bemt(&zero).unwrap();
         println!(
