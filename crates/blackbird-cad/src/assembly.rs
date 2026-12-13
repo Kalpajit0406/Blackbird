@@ -901,6 +901,8 @@ mod tests {
             thickness_ratio: 0.12,
             span_stations: 9,
             chord_points: 24,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
         });
         let expected = 10.0 / ASSEMBLY_SPAN_SEGMENT_M;
         let expected = expected.ceil();
@@ -922,6 +924,8 @@ mod tests {
             thickness_ratio: 0.12,
             span_stations: 9,
             chord_points: 64,
+            sweep_deg: 0.0,
+            dihedral_deg: 0.0,
         });
         assert_eq!(out.span_stations, ASSEMBLY_MAX_STATIONS, "{note}");
         assert!(note.contains("capped at 400 stations"), "{note}");
