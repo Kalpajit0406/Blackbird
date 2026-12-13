@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use blackbird_core::{
     load_xfoil_ref, selection_target_problem, validate_reference_library, xfoil_point_at_alpha,
@@ -37,8 +37,8 @@ use blackbird_ui::gizmo::{
     projected_axis_ends,
 };
 use blackbird_ui::mesh_field::{
-    ColorMap, DisplaySnapshot, PickHit, PickQuantity, ScalarRange,
-    build_display_snapshot_with_terrain,
+    ColorMap, DisplayPart, DisplaySnapshot, PartPlacement, PickHit, PickQuantity, ScalarRange,
+    build_display_snapshot_with_parts,
     DEFAULT_DISPLACEMENT_EXAGGERATION, build_live_snapshot, build_triangle_mesh_snapshot,
     colour_bar_ticks, map_scalar, pick_mesh,
 };
@@ -368,6 +368,12 @@ fn display_wing(
         let n = (span_m / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round();
         (n.max(4.0) as usize).clamp(4, blackbird_ui::mesh_field::MAX_DISPLAY_SPAN_PANELS)
     }
+    // The height the case is flown at, from the one precedence authority
+    // (`CaseScene::flight_height_agl_m`: scene field, then the inline wing's
+    // ground clearance, then the wind's evaluation height). The terrain is
+    // zero-mean, so this is a height above its mean plane - the same datum the
+    // orographic decay uses. A case that states none is drawn on the plane.
+    let height_m = scene.flight_height_agl_m().unwrap_or(0.0) as f32;
     if let Some(ac) = &scene.aircraft {
         if let Some(wing) = ac.first_wing() {
             if let blackbird_core::aircraft::ComponentParams::Wing {
@@ -389,7 +395,8 @@ fn display_wing(
                 // Sweep and dihedral are part of the planform the assembly
                 // names. Drawing them keeps the view from showing an
                 // unswept flat wing for a swept, raised one.
-                .with_angles(*sweep_deg as f32, *dihedral_deg as f32);
+                .with_angles(*sweep_deg as f32, *dihedral_deg as f32)
+                .at_height(height_m);
                 if display.planform_is_usable() {
                     return (display, None);
                 }
@@ -397,7 +404,8 @@ fn display_wing(
                 // are not, the run itself will refuse them; say the view is a
                 // stand-in so the drawing is not mistaken for the model.
                 return (
-                    blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap),
+                    blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap)
+                        .at_height(height_m),
                     Some(format!(
                         "Wing planform is not usable (span {span_m} m, root chord \
                          {root_chord_m} m, tip chord {tip_chord_m} m); the view shows a 2 m \
@@ -424,12 +432,14 @@ fn display_wing(
             w.tip_chord_m as f32,
             colormap,
         )
-        .with_angles(w.sweep_deg as f32, w.dihedral_deg as f32);
+        .with_angles(w.sweep_deg as f32, w.dihedral_deg as f32)
+        .at_height(height_m);
         if display.planform_is_usable() {
             return (display, None);
         }
         return (
-            blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap),
+            blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap)
+                .at_height(height_m),
             Some(format!(
                 "Wing planform is not usable (span {} m, root chord {} m, tip chord {} m); \
                  the view shows a 2 m rectangular section instead.",
@@ -439,9 +449,166 @@ fn display_wing(
     }
     // No wing anywhere: a 2 m section is a display aid, labelled as one below.
     (
-        blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap),
+        blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap)
+            .at_height(height_m),
         None,
     )
+}
+
+/// The assembly's other bodies, drawn from the CAD builders' own triangles.
+///
+/// A trainer scene carries a wing, a fuselage, two nacelles and two engines.
+/// Drawing only the wing showed a flying plank, and the screenshot that exposed
+/// it is `docs/VALIDATION_GATES.md` §11. The parts come from
+/// `blackbird_cad::build_fuselage` / `build_nacelle` - the same functions
+/// `aircraft build` runs, on the same numbers, so each body is validated before it
+/// is drawn and the view cannot show geometry the CAD side refused.
+///
+/// The assembly contract states a position for an **engine** only. So:
+///
+/// - an engine is drawn at its declared `position`, mapped from the contract's
+///   aircraft frame (x forward, y span, z up) into the view frame (x streamwise,
+///   y up, z spanwise) - the mapping is `[x, z, y]`;
+/// - a fuselage is the one body the builders place on the aircraft axis itself
+///   (nose at the component datum, section centred on it), so its own frame is
+///   drawn as-is;
+/// - a **nacelle** with no declared position has nowhere to go. Two of them in
+///   one assembly would draw coincident on the centreline, which is a picture of
+///   nothing, so it is not drawn and the note names it. (An engine housing is the
+///   same body with a position, and engines are what a nacelle declaration
+///   duplicates in practice.)
+///
+/// Every refusal is reported: a body whose numbers the CAD builder rejects is
+/// named in the note with the reason, never silently skipped.
+fn display_parts(scene: &CaseScene) -> (Vec<DisplayPart>, Option<String>) {
+    use blackbird_core::aircraft::{ComponentParams, NacelleNumbers};
+
+    let Some(assembly) = scene.aircraft.as_ref() else {
+        return (Vec::new(), None);
+    };
+    let mut parts: Vec<DisplayPart> = Vec::new();
+    let mut undrawn: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    // A nacelle body as the CAD crate builds it, in metres.
+    fn housing(numbers: &NacelleNumbers) -> Result<blackbird_cad::ValidatedMesh, String> {
+        let params = blackbird_cad::NacelleParams {
+            length_m: numbers.length_m,
+            outer_radius_m: numbers.outer_radius_m,
+            inner_radius_m: numbers.inner_radius_m,
+            axial_stations: numbers.axial_stations,
+            radial_points: numbers.radial_points,
+        };
+        blackbird_cad::build_nacelle(&params).map_err(|e| e.to_string())
+    }
+
+    for component in &assembly.components {
+        match &component.params {
+            // The lifting surface is `display_wing`'s job, with its planform.
+            ComponentParams::Wing { .. } => {}
+            ComponentParams::Fuselage {
+                length_m,
+                max_radius_m,
+                axial_stations,
+                radial_points,
+            } => {
+                let params = blackbird_cad::FuselageParams {
+                    length_m: *length_m,
+                    max_radius_m: *max_radius_m,
+                    axial_stations: *axial_stations,
+                    radial_points: *radial_points,
+                };
+                match blackbird_cad::build_fuselage(&params) {
+                    Ok(mesh) => parts.push(part_from_mesh(
+                        component.name.clone(),
+                        &mesh,
+                        [0.0; 3],
+                        PartPlacement::LocalFrame,
+                    )),
+                    Err(e) => failed.push(format!("{} ({e})", component.name)),
+                }
+            }
+            ComponentParams::Engine { housing: numbers, position, .. } => {
+                // The contract's aircraft frame is (x forward, y span, z up);
+                // the view's is (x streamwise, y up, z spanwise). The housing is
+                // axisymmetric about its own x, so only the translation is
+                // observable and no axis swap is applied to the mesh itself
+                // (swapping two axes mirrors it and would flip every normal).
+                let at = [position[0], position[2], position[1]];
+                if !at.iter().all(|c| c.is_finite()) {
+                    failed.push(format!(
+                        "{} (engine position {position:?} is not a finite point)",
+                        component.name
+                    ));
+                    continue;
+                }
+                match housing(numbers) {
+                    Ok(mesh) => parts.push(part_from_mesh(
+                        component.name.clone(),
+                        &mesh,
+                        at,
+                        PartPlacement::Declared,
+                    )),
+                    Err(e) => failed.push(format!("{} ({e})", component.name)),
+                }
+            }
+            ComponentParams::Nacelle {
+                length_m,
+                outer_radius_m,
+                inner_radius_m,
+                axial_stations,
+                radial_points,
+            } => {
+                // A nacelle declaration carries no position, so the only honest
+                // place to draw it is nowhere; the note says so by name.
+                let _ = (length_m, outer_radius_m, inner_radius_m, axial_stations, radial_points);
+                undrawn.push(component.name.clone());
+            }
+        }
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    if !undrawn.is_empty() {
+        notes.push(format!(
+            "Not drawn: {}. A nacelle declaration carries no position in the assembly              contract (only an engine does), so two of them would draw coincident on the              centreline. An engine housing is the same body with a stated position.",
+            undrawn.join(", ")
+        ));
+    }
+    if !failed.is_empty() {
+        notes.push(format!("Could not build: {}.", failed.join("; ")));
+    }
+    (parts, if notes.is_empty() { None } else { Some(notes.join(" ")) })
+}
+
+/// One validated CAD body as a [`DisplayPart`], translated by `offset_m`.
+///
+/// `offset_m` is in the view frame (x streamwise, y up, z spanwise).
+fn part_from_mesh(
+    name: String,
+    mesh: &blackbird_cad::ValidatedMesh,
+    offset_m: [f64; 3],
+    placement: PartPlacement,
+) -> DisplayPart {
+    DisplayPart {
+        name,
+        positions: mesh
+            .vertices_m
+            .iter()
+            .map(|v| {
+                [
+                    v[0] + offset_m[0],
+                    v[1] + offset_m[1],
+                    v[2] + offset_m[2],
+                ]
+            })
+            .collect(),
+        triangles: mesh.triangles.clone(),
+        // The material's display tint is a convention, not a measured finish;
+        // `None` takes the neutral body colour so every non-lifting body reads
+        // as the same machined metal.
+        tint: None,
+        placement,
+    }
 }
 
 /// The view draws the numbers the solver integrates.
@@ -518,17 +685,71 @@ mod display_wing_tests {
     }
 }
 
-/// The viewport light a scene asks for.
+/// The viewport light a scene asks for, and what drove the cloud drift.
 ///
 /// A scene with no `lighting` block keeps the built-in light, so old scenes look
 /// the same. A block that states a cloud advection or wavelength of zero means
 /// what it says: the fields are optional, so "still air" and "not mentioned"
 /// are different, and a stated zero is used as zero instead of being read as
 /// "unset" and replaced with the default.
-fn lighting_from_scene(scene: &CaseScene) -> Lighting {
+///
+/// A scene that states `wind` moves its clouds at that wind's speed. The two used
+/// to be unrelated: `scene_run` solved the turbulence the scene declared, and the
+/// shadow overhead drifted at whatever `lighting.cloud_advection_m_s` happened to
+/// be — default 10 m/s, or nothing at all — so the view showed weather the solve
+/// was not using. The stated `lighting.cloud_advection_m_s` still wins, because a
+/// render override is a decision the case made on purpose; with no override the
+/// mean wind at the flight height is used, which is the number
+/// `scene_run::wind_effects` evaluates the shear and the gust scale at.
+///
+/// The wind's `length_scale_m` is deliberately *not* used as the cloud
+/// wavelength. It is the Dryden integral length scale of the turbulence, not the
+/// spacing of a cloud pattern, and equating the two would invent a cloud size out
+/// of a gust statistic. The heading is also not the wind's bearing: the shader's
+/// pattern travels on a fixed diagonal, so the note says so rather than implying
+/// the clouds move downwind.
+fn lighting_from_scene(scene: &CaseScene) -> (Lighting, Option<String>) {
     let mut light = Lighting::default();
+    let mut note: Option<String> = None;
+
+    // Cloud drift from the case's own wind, when it declares one.
+    if let Some(wind) = scene.wind.as_ref() {
+        match wind.to_wind_config(1.0) {
+            Ok(cfg) => {
+                let z = scene.flight_height_agl_m().unwrap_or(wind.flight_height_m);
+                let mean = cfg.mean_speed_at(z);
+                // A stated transport speed is the air's own speed past the model;
+                // the shear law's value is the mean wind at the height the case
+                // flies. Either is a real wind speed; a non-finite one is not, and
+                // is left out rather than drawn.
+                let drift = wind.advection_m_s.unwrap_or(mean);
+                if drift.is_finite() && drift >= 0.0 {
+                    light.cloud_advection_m_s = drift as f32;
+                    note = Some(format!(
+                        "Cloud drift {drift:.3} m/s from the scene's wind ({} at\
+                         {z:.1} m); the pattern heading is a display diagonal, not\
+                         the wind bearing ({:.1} deg, which the shadow does not\
+                         follow).",
+                        if wind.advection_m_s.is_some() {
+                            "stated advection"
+                        } else {
+                            "mean speed"
+                        },
+                        wind.direction_deg
+                    ));
+                }
+            }
+            Err(e) => {
+                note = Some(format!(
+                    "Cloud drift is not taken from the scene's wind ({e}); the\
+                     default is drawn instead."
+                ));
+            }
+        }
+    }
+
     let Some(spec) = scene.lighting else {
-        return light;
+        return (light, note);
     };
     if let Some(sun) = spec.sun {
         light.sun_from_place = Some(sun);
@@ -542,12 +763,16 @@ fn lighting_from_scene(scene: &CaseScene) -> Lighting {
     light.cloud_cover = spec.cloud_cover as f32;
     if let Some(v) = spec.cloud_advection_m_s {
         light.cloud_advection_m_s = v as f32;
+        note = Some(format!(
+            "Cloud drift {v:.3} m/s is stated by the case's lighting block and overrides the \
+scene's wind."
+        ));
     }
     if let Some(v) = spec.cloud_wavelength_m {
         light.cloud_wavelength_m = v as f32;
     }
     light.time_s = spec.time_s as f32;
-    light
+    (light, note)
 }
 
 /// Resolve a scene's ground description into a display terrain.
@@ -588,7 +813,8 @@ fn first_flight_snapshot(colormap: ColorMap) -> (Arc<DisplaySnapshot>, CaseScene
     let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
     let (wing, _planform_note) = display_wing(&scene, colormap);
     let (terrain, _note) = scene_terrain(&scene);
-    let (snap, range) = build_display_snapshot_with_terrain(
+    let (parts, parts_note) = display_parts(&scene);
+    let (snap, range) = build_display_snapshot_with_parts(
         1,
         &foil,
         &[],
@@ -596,10 +822,14 @@ fn first_flight_snapshot(colormap: ColorMap) -> (Arc<DisplaySnapshot>, CaseScene
         0.0,
         wing,
         terrain.as_ref(),
+        &parts,
     );
     // No solve has run, so there is no `cl` to seed the schematic flow field
     // with. Drawing it anyway would put uniform air through a wing at incidence.
     let mut snap = snap;
+    if let Some(note) = parts_note {
+        snap.push_view_note(note);
+    }
     snap.drop_schematic_flow(
         "Streamlines and the mid-span slice are built from a bound-vortex model seeded by a \
          solved cl, and no solve has run; open a saved run file to see a flow field.",
@@ -1025,14 +1255,42 @@ struct BlackbirdApp {
     tests_status: String,
 }
 
+/// What the binary was asked to start with.
+///
+/// These are verification and inspection routes, not simulation inputs: they
+/// choose what the window opens and what `--screenshot-out` captures. Grouped
+/// because they travel together from `main` through `BlackbirdApp::new` and
+/// nowhere else.
+#[derive(Debug, Clone, Default)]
+struct StartArgs {
+    screenshot_out: Option<PathBuf>,
+    run_path: Option<PathBuf>,
+    scene_path: Option<PathBuf>,
+    mode_probe: Option<PathBuf>,
+    open_materials: bool,
+    select_material: Option<String>,
+    /// `(azimuth_deg, elevation_deg)` for the starting camera.
+    ///
+    /// Every shipped view looks *down* at the model: the default elevation is
+    /// 24 deg and the half-FOV is 22.5 deg, so the horizon never enters a
+    /// screenshot. That meant no picture could verify the sky at all — the
+    /// cloud deck, the below-horizon gradient and the sun's aureole were
+    /// unreachable from `--screenshot-out`. An angle is a stated number, so it
+    /// is parsed and refused by name rather than nudged.
+    camera_deg: Option<(f32, f32)>,
+}
+
 impl BlackbirdApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        screenshot_out: Option<PathBuf>,
-        run_path: Option<PathBuf>,
-        scene_path: Option<PathBuf>,
-        mode_probe: Option<PathBuf>,
-    ) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, start: StartArgs) -> Self {
+        let StartArgs {
+            screenshot_out,
+            run_path,
+            scene_path,
+            mode_probe,
+            open_materials,
+            select_material,
+            camera_deg,
+        } = start;
         if mode_probe.is_some() {
             cc.egui_ctx.add_plugin(ProbePlugin {
                 state: Arc::new(std::sync::Mutex::new(ProbePluginState::default())),
@@ -1072,7 +1330,17 @@ impl BlackbirdApp {
             snapshot_version: 1,
             scene_path: scene_path.clone(),
             demo_scene,
-            camera: OrbitCamera::default(),
+            camera: {
+                let mut cam = OrbitCamera::default();
+                // `frame_bounds` sets the target and the distance but never the
+                // viewing direction, so an angle stated here survives the scene
+                // and run loads that follow.
+                if let Some((az, el)) = camera_deg {
+                    cam.azimuth_rad = az.to_radians();
+                    cam.elevation_rad = el.to_radians();
+                }
+                cam
+            },
             show_streamlines: true,
             show_slice: true,
             show_wireframe: false,
@@ -1158,6 +1426,18 @@ impl BlackbirdApp {
                 app.open_scene_file(path);
             }
         }
+        // A screenshot needs a way to open a window: `--open-materials` plus
+        // `--select-material` is what puts a stress-strain chart on screen for
+        // `--screenshot-out` to capture. Without it the only way to look at that
+        // plot was to click through the menu by hand, which is why its layout
+        // problems survived so long.
+        if open_materials {
+            app.materials_dialog = true;
+            app.load_materials();
+            if let Some(name) = select_material {
+                app.materials_selected = Some(name);
+            }
+        }
         app
     }
 
@@ -1203,12 +1483,17 @@ impl BlackbirdApp {
         self.matched_scene = None;
         self.run_xfoil_ref = None;
         self.demo_scene = scene.clone();
-        self.lighting = lighting_from_scene(&scene);
+        let (light, cloud_note) = lighting_from_scene(&scene);
+        self.lighting = light;
+        if let Some(note) = cloud_note {
+            self.logs.push(note);
+        }
         self.snapshot_version += 1;
         let alpha = scene.operating_point.angle_of_attack_deg;
         let (wing, planform_note) = display_wing(&scene, self.colormap);
         let (terrain, terrain_note) = scene_terrain(&scene);
-        let (snap, range) = build_display_snapshot_with_terrain(
+        let (parts, parts_note) = display_parts(&scene);
+        let (snap, range) = build_display_snapshot_with_parts(
             self.snapshot_version,
             &foil,
             &[],
@@ -1216,6 +1501,7 @@ impl BlackbirdApp {
             0.0,
             wing,
             terrain.as_ref(),
+            &parts,
         );
         // Opening a scene is not a solve, so there is no `cl` to seed the
         // schematic flow field with. Draw the geometry and say the flow needs a
@@ -1227,11 +1513,19 @@ impl BlackbirdApp {
              flow field.",
         );
         let snap = Arc::new(snap);
-        self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+        {
+            let (lo, hi) = snap.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
         self.snapshot = snap;
         self.scalar_range = range;
         self.geometry_is_demo = false;
-        for note in planform_note.into_iter().chain(terrain_note).chain(foil_note) {
+        for note in planform_note
+            .into_iter()
+            .chain(terrain_note)
+            .chain(parts_note)
+            .chain(foil_note)
+        {
             self.logs.push(note);
         }
         // Item 2: the ground under the wing is not decoration. Print the upwash
@@ -1266,24 +1560,33 @@ impl BlackbirdApp {
                 .unwrap_or(0.0);
             match scene.flight_height_agl_m() {
                 Some(height) => {
-                    let decay = blackbird_core::orographic_slope_decay(height, wavelength);
-                    let peak_deg = blackbird_core::orographic_incidence_rad(
-                        peak_slope,
-                        height,
-                        wavelength,
-                    )
-                    .to_degrees();
+                    // The height-decayed field is the Poisson solution over this
+                    // ground, not one `exp(-2*pi*z/L)` factor: the terrain sums
+                    // ripples of three wavelengths and each dies at its own rate.
+                    // Same method the solver evaluates per station, so the log
+                    // and the run cannot quote different physics.
+                    let (peak_rad, probes) = t.peak_orographic_incidence_rad(height, 256);
+                    let peak_deg = peak_rad.to_degrees();
+                    let contact_deg = peak_slope.atan().to_degrees();
+                    // A comparison, not a floor in front of the division: a level
+                    // ground has no contact angle and no ratio to report, and a
+                    // field that decays to zero incidence at this height has none
+                    // either.
+                    let ratio = if contact_deg > 0.0 && peak_deg > 0.0 {
+                        contact_deg / peak_deg
+                    } else {
+                        1.0
+                    };
                     self.logs.push(format!(
                         "Terrain {}x{} over {:.0} m, wavelength {wavelength:.0} m: steepest surface \
-                         slope |dh/dx| {peak_slope:.4} = {:.2} deg; at the stated {height:.0} m \
-                         height exp(-2*pi*z/L) = {decay:.4} of it, so the steepest upwash this \
-                         field can present is {peak_deg:.2} deg. The solve samples the slope \
-                         along the span stations, and the peak it actually applied is in the \
-                         run's `terrain.peak_incidence_deg`.",
+                         slope |dh/dx| {peak_slope:.4} = {contact_deg:.2} deg (the z = 0 contact \
+                         limit). At the stated {height:.0} m the height-decayed field peaks at \
+                         {peak_deg:.2} deg over {probes} probe points, {ratio:.0}x less. The solve \
+                         samples it along the span stations, and the peak it actually applied is \
+                         in the run's `terrain.peak_incidence_deg`.",
                         t.nx,
                         t.ny,
                         t.extent_m,
-                        peak_slope.atan().to_degrees()
                     ));
                 }
                 None => self.logs.push(format!(
@@ -1382,7 +1685,8 @@ impl BlackbirdApp {
                     let alpha = scene.operating_point.angle_of_attack_deg;
                     let (wing, planform_note) = display_wing(&scene, self.colormap);
                     let (terrain, terrain_note) = scene_terrain(&scene);
-                    let (snap, range) = build_display_snapshot_with_terrain(
+                    let (parts, parts_note) = display_parts(&scene);
+                    let (snap, range) = build_display_snapshot_with_parts(
                         self.snapshot_version,
                         &foil,
                         &[],
@@ -1390,9 +1694,13 @@ impl BlackbirdApp {
                         0.0,
                         wing,
                         terrain.as_ref(),
+                        &parts,
                     );
                     let snap = Arc::new(snap);
-                    self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                    {
+            let (lo, hi) = snap.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
                     self.snapshot = snap;
                     self.scalar_range = range;
                     self.geometry_is_demo = false;
@@ -1400,6 +1708,9 @@ impl BlackbirdApp {
                         self.logs.push(note);
                     }
                     if let Some(note) = terrain_note {
+                        self.logs.push(note);
+                    }
+                    if let Some(note) = parts_note {
                         self.logs.push(note);
                     }
                 }
@@ -1495,10 +1806,18 @@ impl BlackbirdApp {
     /// colour swatch); clicking a row shows the full record below
     /// the list. Display only.
     fn show_materials_window(&mut self, ui: &mut egui::Ui) {
+        // The window is sized so the whole chart, including its y-axis title and
+        // the x-axis, is on screen at the default window size. It used to be
+        // 560 px wide with auto-width content: the equipment list rows carried a
+        // full sentence of "weakness" text, so the window grew past the screen,
+        // the plot ran off the right edge and its bottom fell below the window.
         egui::Window::new("Materials")
-            .default_width(560.0)
+            .default_width(760.0)
+            .default_height(620.0)
+            .max_width(980.0)
             .resizable(true)
             .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label("Materials directory:");
                 ui.text_edit_singleline(&mut self.materials_dir_text);
@@ -1517,10 +1836,16 @@ impl BlackbirdApp {
             }
             let mut clicked: Option<String> = None;
             egui::ScrollArea::vertical()
-                .max_height(220.0)
+                // 150 px: six materials at a glance, and the chart below still
+                // lands inside a 620 px window instead of half off the bottom.
+                .max_height(150.0)
                 .show(ui, |ui| {
                     for rec in &self.materials {
-                        ui.horizontal(|ui| {
+                        // Wrapping, one row per material, and **no** weakness
+                        // sentence: it is prose, and inline it made every row
+                        // wider than the screen. It has a full-width line in the
+                        // detail pane below, where it wraps instead of clipping.
+                        ui.horizontal_wrapped(|ui| {
                             color_swatch(ui, material_swatch_color(rec));
                             let selected = self
                                 .materials_selected
@@ -1533,9 +1858,6 @@ impl BlackbirdApp {
                             ui.label(format!("{:.0} kg/m³", rec.rho_kg_m3));
                             ui.label(material_stiffness_line(rec));
                             ui.label(material_strength_line(rec));
-                            if let Some(weakness) = &rec.weakness {
-                                ui.label(weakness);
-                            }
                         });
                         ui.separator();
                     }
@@ -1546,40 +1868,25 @@ impl BlackbirdApp {
             if let Some(selected) = &self.materials_selected {
                 if let Some(rec) = self.materials.iter().find(|r| &r.name == selected) {
                     ui.separator();
+                    // The detail carries a paragraph, two plots and a readout -
+                    // taller than a 620 px window. It used to be laid out with
+                    // no scroll, so the chart's x-axis and the readout simply
+                    // fell off the bottom of the window and could not be reached.
+                    let detail_height = ui.available_height().max(160.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("materials_detail")
+                        .max_height(detail_height)
+                        .show(ui, |ui| {
                     ui.heading(&rec.name);
                     ui.label(format!("Category: {}", rec.category));
                     ui.label(format!("Source: {}", rec.source));
                     ui.label(format!("Density: {:.0} kg/m³", rec.rho_kg_m3));
                     ui.label(material_stiffness_line(rec));
                     ui.label(material_strength_line(rec));
-                    if let Some(weakness) = &rec.weakness {
-                        ui.label(format!("Weakness: {weakness}"));
-                    }
-                    if let Some(appearance) = rec.appearance {
-                        ui.horizontal(|ui| {
-                            color_swatch(ui, material_swatch_color(rec));
-                            ui.label(format!("Appearance: roughness {:.2}", appearance.roughness));
-                        });
-                    }
-                    match rec.thermal {
-                        Some(t) => {
-                            ui.label(format!(
-                                "Thermal: alpha {:.2e} /K, k {:.1} W/mK, cp {:.0} J/kgK",
-                                t.alpha_per_k, t.k_w_mk, t.cp_j_kgk
-                            ));
-                        }
-                        None => {
-                            ui.label("Thermal: no thermal data");
-                        }
-                    }
-                    match &rec.sn_curve {
-                        Some(pts) => {
-                            ui.label(format!("S-N curve: {} points", pts.len()));
-                        }
-                        None => {
-                            ui.label("S-N curve: none");
-                        }
-                    }
+                    // The chart goes directly under the two numbers it plots, and
+                    // *above* the prose. Below it, the weakness paragraph pushed
+                    // the plot's own axes past the bottom of the window, so a
+                    // screenshot of the default state showed half a chart.
                     ui.separator();
                     // The engineering stress-strain curve, fitted with
                     // Ramberg-Osgood from this record's own E, yield and
@@ -1589,7 +1896,7 @@ impl BlackbirdApp {
                     match StressStrainCurve::from_material(rec, 160) {
                         Ok(curve) => {
                             let cfg = blackbird_ui::styled_plot::StyledPlotConfig {
-                                height: 260.0,
+                                height: 200.0,
                                 ..Default::default()
                             };
                             blackbird_ui::styled_plot::stress_strain_plot(
@@ -1618,6 +1925,35 @@ impl BlackbirdApp {
                             );
                         }
                     }
+                    if let Some(weakness) = &rec.weakness {
+                        ui.label(format!("Weakness: {weakness}"));
+                    }
+                    if let Some(appearance) = rec.appearance {
+                        ui.horizontal(|ui| {
+                            color_swatch(ui, material_swatch_color(rec));
+                            ui.label(format!("Appearance: roughness {:.2}", appearance.roughness));
+                        });
+                    }
+                    match rec.thermal {
+                        Some(t) => {
+                            ui.label(format!(
+                                "Thermal: alpha {:.2e} /K, k {:.1} W/mK, cp {:.0} J/kgK",
+                                t.alpha_per_k, t.k_w_mk, t.cp_j_kgk
+                            ));
+                        }
+                        None => {
+                            ui.label("Thermal: no thermal data");
+                        }
+                    }
+                    match &rec.sn_curve {
+                        Some(pts) => {
+                            ui.label(format!("S-N curve: {} points", pts.len()));
+                        }
+                        None => {
+                            ui.label("S-N curve: none");
+                        }
+                    }
+                        });
                 }
             }
         });
@@ -1802,7 +2138,8 @@ impl BlackbirdApp {
                         let cl = run.receipt.headline_coefficients.cl;
                         let (wing, planform_note) = display_wing(&scene, self.colormap);
                         let (terrain, terrain_note) = scene_terrain(&scene);
-                        let (snap, range) = build_display_snapshot_with_terrain(
+                        let (parts, parts_note) = display_parts(&scene);
+                        let (snap, range) = build_display_snapshot_with_parts(
                             self.snapshot_version,
                             &foil,
                             &cp_pairs,
@@ -1810,10 +2147,14 @@ impl BlackbirdApp {
                             cl,
                             wing,
                             terrain.as_ref(),
+                            &parts,
                         );
                         let snap = Arc::new(snap);
                         let n = run.cp_surface.len();
-                        self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                        {
+            let (lo, hi) = snap.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
                         self.snapshot = snap;
                         self.scalar_range = range;
                         built_run_geometry = true;
@@ -1836,6 +2177,10 @@ impl BlackbirdApp {
                             note.push(' ');
                             note.push_str(&ground);
                         }
+                        if let Some(bodies) = parts_note {
+                            note.push(' ');
+                            note.push_str(&bodies);
+                        }
                         note
                     }
                     Err(reason) => format!("Could not load case geometry: {reason}"),
@@ -1852,7 +2197,10 @@ impl BlackbirdApp {
             if let Some(s) = Arc::get_mut(&mut snap) {
                 s.version = self.snapshot_version;
             }
-            self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+            {
+            let (lo, hi) = snap.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
             self.snapshot = snap;
             self.scalar_range = range;
         }
@@ -2248,6 +2596,14 @@ impl eframe::App for BlackbirdApp {
         // means the shadow really is still.
         if self.lighting.cloud_cover > 0.0 {
             self.lighting.time_s += (self.last_frame_ms / 1000.0).min(0.1);
+            // ...and the clock only advances when a frame is drawn. egui redraws
+            // on input, so without this the weather advanced exactly as often as
+            // the user moved the mouse: the deck and its shadow sat still between
+            // clicks, which is the same defect as animating a still frame. The
+            // interval is deliberately coarse - a pattern 400 m wide drifting at
+            // 10 m/s completes a cycle in 40 s, so 16 fps of weather is far more
+            // than the motion needs and leaves the GPU most of its time.
+            ui.ctx().request_repaint_after(Duration::from_millis(WEATHER_FRAME_MS));
         }
         let ctx = ui.ctx().clone();
 
@@ -2462,7 +2818,10 @@ impl eframe::App for BlackbirdApp {
                 &label,
                 self.colormap,
             );
-            self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+            {
+            let (lo, hi) = snap.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
             self.snapshot = Arc::new(snap);
             self.scalar_range = range;
             self.geometry_is_demo = false;
@@ -2492,7 +2851,10 @@ impl eframe::App for BlackbirdApp {
                     self.displacement_exaggeration,
                 );
                 if self.live_frame_needs_camera {
-                    self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+                    {
+            let (lo, hi) = snap.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
                     self.live_frame_needs_camera = false;
                 }
                 self.snapshot = Arc::new(snap);
@@ -2910,7 +3272,10 @@ impl eframe::App for BlackbirdApp {
             colour_bar(ui, self.colormap, &self.scalar_range);
             ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
             if ui.button("Frame Model (F)").clicked() {
-                self.camera.frame_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
+                {
+            let (lo, hi) = self.snapshot.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
             }
             ui.label(format!("Frame: {:.1} ms (scale {:.2}x)", self.last_frame_ms, self.render_scale));
             if let Some(hit) = &self.hover_hit {
@@ -3051,7 +3416,10 @@ impl eframe::App for BlackbirdApp {
                 }
             }
             if ui.input(|i| i.key_pressed(egui::Key::F)) {
-                self.camera.frame_bounds(self.snapshot.bbox_min, self.snapshot.bbox_max);
+                {
+            let (lo, hi) = self.snapshot.framing_bounds();
+            self.camera.frame_bounds(lo, hi);
+        }
                 ctx.request_repaint();
             }
 
@@ -3294,10 +3662,44 @@ fn main() -> eframe::Result<()> {
     let mut run_path = None;
     let mut scene_path = None;
     let mut mode_probe: Option<PathBuf> = None;
+    let mut open_materials = false;
+    let mut select_material: Option<String> = None;
+    let mut camera_deg: Option<(f32, f32)> = None;
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--screenshot-out") {
         if let Some(p) = args.get(pos + 1) {
             screenshot_out = Some(PathBuf::from(p));
+        }
+    }
+    // A camera angle that cannot be a number cannot be a view, and silently
+    // starting at the default is how a screenshot ends up showing a picture
+    // nobody asked for. Refuse by name, like the probe/screenshot pair below.
+    for (flag, slot) in [
+        ("--camera-elevation", 1usize),
+        ("--camera-azimuth", 0usize),
+    ] {
+        if let Some(pos) = args.iter().position(|a| a == flag) {
+            let Some(text) = args.get(pos + 1) else {
+                eprintln!("blackbird-ui: {flag} needs an angle in degrees");
+                std::process::exit(2);
+            };
+            let Ok(deg) = text.parse::<f32>() else {
+                eprintln!(
+                    "blackbird-ui: {flag} takes an angle in degrees, not {text:?}"
+                );
+                std::process::exit(2);
+            };
+            if !deg.is_finite() {
+                eprintln!("blackbird-ui: {flag} takes a finite angle, not {text:?}");
+                std::process::exit(2);
+            }
+            let mut pair = camera_deg.unwrap_or((0.65_f32.to_degrees(), 0.42_f32.to_degrees()));
+            if slot == 0 {
+                pair.0 = deg;
+            } else {
+                pair.1 = deg;
+            }
+            camera_deg = Some(pair);
         }
     }
     if let Some(pos) = args.iter().position(|a| a == "--run") {
@@ -3316,6 +3718,28 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // The two verification paths cannot both run. `--screenshot-out` closes the
+    // app at frame 4; the probe does not start until frame 20, so it never
+    // wrote a line and the run still exited 0 — a harness that silently does
+    // nothing is worse than one that is missing. It writes its own pictures
+    // (`ui_live.png`, `ui_after-live.png`) and a `probe.done` marker.
+    if mode_probe.is_some() && screenshot_out.is_some() {
+        eprintln!(
+            "blackbird-ui: --screenshot-out closes the window at frame 4, and --mode-probe \
+             does not start until frame 20, so the probe would never run. Give one or the \
+             other; the probe writes its own pictures beside the probe file."
+        );
+        std::process::exit(2);
+    }
+
+    // Verification path: open a window so `--screenshot-out` can capture it.
+    if args.iter().any(|a| a == "--open-materials") {
+        open_materials = true;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--select-material") {
+        select_material = args.get(pos + 1).cloned();
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 650.0]),
         ..Default::default()
@@ -3323,9 +3747,30 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Project Blackbird — 3D Aerodynamics Viewport",
         options,
-        Box::new(move |cc| Ok(Box::new(BlackbirdApp::new(cc, screenshot_out, run_path, scene_path, mode_probe)))),
+        Box::new(move |cc| {
+            Ok(Box::new(BlackbirdApp::new(
+                cc,
+                StartArgs {
+                    screenshot_out: screenshot_out.clone(),
+                    run_path: run_path.clone(),
+                    scene_path: scene_path.clone(),
+                    mode_probe: mode_probe.clone(),
+                    open_materials,
+                    select_material: select_material.clone(),
+                    camera_deg,
+                },
+            )))
+        }),
     )
 }
+
+/// Minimum interval between redraws while the scene has cloud cover.
+///
+/// A drifting cloud field is the only thing in a static view that changes on
+/// its own, and egui only redraws on input. 60 ms (about 16 fps) is enough for
+/// a pattern that takes 40 s to advance one wavelength, and it keeps a GPU that
+/// is otherwise idle from being asked for a frame every 4 ms.
+const WEATHER_FRAME_MS: u64 = 60;
 
 /// Marker for tests that draw the window: the first frame has no
 /// GPU surface yet, so the app runs in a later frame. See the
@@ -3758,7 +4203,7 @@ mod aircraft_geometry_tests {
             r#"{"schema_version":"0.1.0","case_name":"calm","operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},
                "lighting":{"cloud_cover":0.6,"cloud_advection_m_s":0.0,"cloud_wavelength_m":250.0}}"#,
         );
-        let light = lighting_from_scene(&calm);
+        let (light, _note) = lighting_from_scene(&calm);
         assert_eq!(light.cloud_advection_m_s, 0.0, "stated 0 must stay 0");
         assert_eq!(light.cloud_wavelength_m, 250.0);
         assert_eq!(light.cloud_cover, 0.6);
@@ -3774,12 +4219,193 @@ mod aircraft_geometry_tests {
             r#"{"schema_version":"0.1.0","case_name":"silent","operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},
                "lighting":{"cloud_cover":0.6}}"#,
         );
-        let light = lighting_from_scene(&silent);
+        let (light, _note) = lighting_from_scene(&silent);
         assert_eq!(
             light.cloud_advection_m_s,
             blackbird_ui::viewport::Lighting::default().cloud_advection_m_s
         );
         assert_eq!(light.cloud_cover, 0.6);
+    }
+
+    /// The clouds must drift at the wind the solve used.
+    ///
+    /// These were unrelated: `scene_run` solved the turbulence a scene declared
+    /// while the shadow overhead moved at `lighting.cloud_advection_m_s` or the
+    /// built-in 10 m/s, so the view showed weather the solve was not using. A
+    /// scene that states `wind` now drifts its clouds at that wind's mean speed
+    /// at the flight height, an explicit `lighting.cloud_advection_m_s` still
+    /// overrides it, and the wind's `length_scale_m` is never read as a cloud
+    /// wavelength.
+    #[test]
+    fn the_clouds_drift_at_the_wind_the_solve_used() {
+        // 10 m/s at 10 m, power law alpha 0.14, no lighting block at all. The
+        // scene states 30 m, so (30/10)^0.14 = 1.1607 puts the wind at 11.607.
+        let windy = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"windy",
+"operating_point":{"angle_of_attack_deg":3.0,"reynolds_number":1000000.0},
+"flight_height_m":30.0,
+"wind":{"mean_speed_m_s":10.0,"direction_deg":200.0,"flight_height_m":30.0}}"#,
+        );
+        let (light, note) = lighting_from_scene(&windy);
+        let expect = 10.0 * (30.0_f64 / 10.0).powf(0.14);
+        assert!(
+            (light.cloud_advection_m_s as f64 - expect).abs() < 1e-3,
+            "cloud drift {} m/s, the wind at 30 m is {expect:.3} m/s",
+            light.cloud_advection_m_s
+        );
+        let note = note.expect("the drift source is stated");
+        assert!(note.contains("scene's wind"), "{note}");
+        assert!(note.contains("not"), "the heading limit must be stated: {note}");
+
+        // The Dryden length scale is a gust statistic, not a cloud size.
+        assert_ne!(
+            light.cloud_wavelength_m,
+            windy.wind.as_ref().unwrap().length_scale_m as f32,
+            "the turbulence length scale must not become the cloud wavelength"
+        );
+
+        // A stated lighting advection wins over the wind: a render override is a
+        // decision the case made on purpose.
+        let both = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"both",
+"operating_point":{"angle_of_attack_deg":3.0,"reynolds_number":1000000.0},
+"flight_height_m":30.0,
+"wind":{"mean_speed_m_s":10.0,"direction_deg":200.0,"flight_height_m":30.0},
+"lighting":{"cloud_cover":0.5,"cloud_advection_m_s":2.5}}"#,
+        );
+        let (light, note) = lighting_from_scene(&both);
+        assert_eq!(light.cloud_advection_m_s, 2.5, "the override must win");
+        assert!(
+            note.expect("the override is reported").contains("overrides"),
+            "the log must say which number was used"
+        );
+
+        // A scene with no wind keeps the built-in drift, and says nothing.
+        let still = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"still",
+"operating_point":{"angle_of_attack_deg":3.0,"reynolds_number":1000000.0},
+"lighting":{"cloud_cover":0.5}}"#,
+        );
+        let (light, note) = lighting_from_scene(&still);
+        assert_eq!(
+            light.cloud_advection_m_s,
+            blackbird_ui::viewport::Lighting::default().cloud_advection_m_s
+        );
+        assert!(note.is_none(), "no wind, no claim: {note:?}");
+    }
+
+    /// An assembly's non-lifting bodies are drawn, where the contract puts them.
+    ///
+    /// The trainer scene carries a fuselage and two engine housings beside the
+    /// wing, and the view drew the wing alone - a flying plank, captured as
+    /// `docs/VALIDATION_GATES.md` §11. The bodies now come from the CAD
+    /// builders. What this gate holds:
+    ///
+    /// - the wing is not duplicated as a body (it is `display_wing`'s job);
+    /// - a fuselage is built and drawn;
+    /// - an engine's declared `position` is mapped from the contract's aircraft
+    ///   frame (x forward, y span, z up) into the view frame, so a nacelle
+    ///   declared at `y = -2.5` (left) is drawn at `z = -2.5`, not at 2.5 m up;
+    /// - a nacelle with no declared position is not drawn (two would coincide)
+    ///   and is named in the note instead of vanishing.
+    #[test]
+    fn an_assemblys_bodies_are_drawn_where_the_contract_places_them() {
+        let scene = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"trainer_parts",
+"operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},
+"aircraft":{"name":"trainer","components":[
+ {"kind":"wing","name":"main_wing","params":{"kind":"wing","span_m":10.0,
+   "root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,
+   "span_stations":9,"chord_points":24}},
+ {"kind":"fuselage","name":"fuselage","params":{"kind":"fuselage","length_m":6.0,
+   "max_radius_m":0.8,"axial_stations":13,"radial_points":24}},
+ {"kind":"nacelle","name":"nacelle_left","params":{"kind":"nacelle","length_m":2.0,
+   "outer_radius_m":0.6,"inner_radius_m":0.45,"axial_stations":6,"radial_points":24}},
+ {"kind":"engine","name":"engine_left","params":{"kind":"engine",
+   "engine_kind":"propeller","position":[0.5,-2.5,0.0],
+   "housing":{"length_m":2.0,"outer_radius_m":0.6,"inner_radius_m":0.45,
+     "axial_stations":6,"radial_points":24},
+   "propeller":{"radius_m":0.45,"num_blades":2,"rpm":4500.0}}}]}}"#,
+        );
+        let (parts, note) = display_parts(&scene);
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["fuselage", "engine_left"],
+            "the wing is the lifting surface and a floating nacelle has no placement"
+        );
+        for part in &parts {
+            assert!(
+                !part.positions.is_empty() && !part.triangles.is_empty(),
+                "{} was built with no geometry",
+                part.name
+            );
+            assert!(
+                part.positions
+                    .iter()
+                    .flatten()
+                    .all(|c| c.is_finite()),
+                "{} carries a non-finite coordinate",
+                part.name
+            );
+        }
+
+        let fuselage = parts.iter().find(|p| p.name == "fuselage").unwrap();
+        assert_eq!(fuselage.placement, PartPlacement::LocalFrame);
+        let x_span = |p: &DisplayPart, axis: usize| {
+            let lo = p.positions.iter().map(|v| v[axis]).fold(f64::INFINITY, f64::min);
+            let hi = p
+                .positions
+                .iter()
+                .map(|v| v[axis])
+                .fold(f64::NEG_INFINITY, f64::max);
+            (lo, hi)
+        };
+        let (fx0, fx1) = x_span(fuselage, 0);
+        assert!(
+            fx0 < 0.0 && fx1 > 5.5,
+            "the 6 m fuselage must run the length of its own x, got {fx0}..{fx1}"
+        );
+
+        let engine = parts.iter().find(|p| p.name == "engine_left").unwrap();
+        assert_eq!(engine.placement, PartPlacement::Declared);
+        let (ex0, ex1) = x_span(engine, 0);
+        let (ey0, ey1) = x_span(engine, 1);
+        let (ez0, ez1) = x_span(engine, 2);
+        // x: the housing starts at the declared 0.5 m, less the rounded lip,
+        // which reaches half the 0.15 m wall gap ahead of its own nose; y (up):
+        // the contract's z_up = 0, so the ring is centred on the datum; z
+        // (span): the contract's y span = -2.5, so it is centred at -2.5.
+        assert!(
+            (ex0 - 0.425).abs() < 1.0e-6 && (ex1 - 2.5).abs() < 1.0e-9,
+            "engine x is {ex0}..{ex1}, expected 0.425..2.5 (0.5 less the lip)"
+        );
+        assert!(
+            (ey0 + ey1).abs() < 1.0e-6,
+            "engine must be centred on the up axis, got {ey0}..{ey1}"
+        );
+        assert!(
+            (0.5 * (ez0 + ez1) + 2.5).abs() < 1.0e-6,
+            "engine span centre is {}, expected -2.5 (a sign flip puts it on the \
+             wrong side)",
+            0.5 * (ez0 + ez1)
+        );
+
+        let note = note.expect("the bodies that were not drawn are named");
+        assert!(note.contains("nacelle_left"), "{note}");
+        assert!(
+            note.contains("no position"),
+            "the reason must be stated, not just the omission: {note}"
+        );
+
+        // A scene with no assembly has no parts and says nothing.
+        let bare = scene_with(
+            r#"{"schema_version":"0.1.0","case_name":"bare",
+                "operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1e6}}"#,
+        );
+        let (none, note) = display_parts(&bare);
+        assert!(none.is_empty());
+        assert!(note.is_none());
     }
 
     #[test]
