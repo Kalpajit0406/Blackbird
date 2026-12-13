@@ -199,11 +199,14 @@ pub fn run_checkpoint_gate() -> PanelAction {
     (report, None)
 }
 
-/// Job 9 action: run the slab report and build an analytic field as VTK
+/// Job 9 action: run the slab report and build a **solved** field as VTK
 /// text. Pure: the caller decides where (or whether) to write it.
 ///
-/// The field is a synthetic `sin` density, not a solved flow field; the
-/// report labels it so.
+/// The field is a real 3D LBM Poiseuille channel from
+/// [`crate::lbm_panel::real_slab_field`] (velocity, density and pressure after
+/// 300 steps), not an analytic sketch. The slab *report* is separate and comes
+/// from `blackbird-cluster::run_job9_report`; it is reported as a partition /
+/// halo measurement, never as a solved field.
 pub fn build_slab_and_export() -> Result<(String, String), String> {
     let report = run_job9_report().map_err(|e| e.to_string())?;
     let slab = &report.slab;
@@ -241,8 +244,9 @@ pub fn build_slab_and_export() -> Result<(String, String), String> {
     let n_values = field.velocity.len() * 3 + field.density.len() + field.pressure.len();
     Ok((
         format!(
-            "{text}
-field: solved LBM Poiseuille channel, {tx}x{ty}x{tz} cells, {n_values}              values in .vtu (velocity, density, pressure)"
+            "{text}\n\
+             field: solved LBM Poiseuille channel, {tx}x{ty}x{tz} cells, \
+             {n_values} values in .vtu (velocity, density, pressure)"
         ),
         vtu,
     ))
