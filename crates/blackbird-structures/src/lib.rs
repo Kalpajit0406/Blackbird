@@ -23,7 +23,10 @@ pub mod solve;
 pub mod thermal;
 pub mod verify;
 
-pub use material::{Appearance, MaterialError, MaterialRecord, list_materials, load_material};
+pub use material::{
+    Appearance, MATERIAL_SHIFT_MAX_ABS_K, MaterialError, MaterialRecord, TemperatureShift,
+    list_materials, load_material,
+};
 pub use constitutive::{CurveBranch, StressStrainCurve, StressStrainPoint};
 pub use mesh::{
     ElementKind, ElementRecord, MeshError, MeshReceipt, MeshValidationReport, StructMesh,
