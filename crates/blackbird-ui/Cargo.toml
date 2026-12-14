@@ -8,11 +8,21 @@ license.workspace = true
 name = "blackbird-ui"
 path = "src/main.rs"
 
+[features]
+# `all-builtins` ships the first-party slot table the Extensions Manager
+# lists; `core-only` boots the loader with none, which is the microkernel
+# view: your mods, no first-party capabilities to wrap.
+default = ["all-builtins"]
+all-builtins = ["blackbird-ext-host/builtins"]
+core-only = []
+
 [dependencies]
 blackbird-cad = { path = "../blackbird-cad" }
 blackbird-cluster = { path = "../blackbird-cluster" }
 blackbird-core = { path = "../blackbird-core" }
 blackbird-emag = { path = "../blackbird-emag" }
+blackbird-ext-abi = { path = "../blackbird-ext-abi" }
+blackbird-ext-host = { path = "../blackbird-ext-host", default-features = false, features = ["wasm-wasmi", "native-dll"] }
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-live = { path = "../blackbird-live" }
 blackbird-opt = { path = "../blackbird-opt" }
