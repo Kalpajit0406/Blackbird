@@ -34,13 +34,15 @@ pub mod step_brep;
 pub mod vehicles;
 pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
 pub use step_brep::{
-    BrepEditOp, StepConverter, build_brep_edit_script, edit_brep_external, import_step_external,
-    validate_step_header,
+    BrepEditOp, StepConverter, build_brep_edit_script, build_step_export_script, edit_brep_external,
+    export_step_external, import_step_external, validate_step_header,
 };
 pub use vehicles::{
-    AirplaneParams, DroneParams, RotorParams, VehiclePart, build_airplane, build_drone,
-    build_rotor_blades, mass_by_material, vehicle_report, write_parts_stl_and_reload,
-    write_vehicle_glb, write_vehicle_output, PartMassRow, VehicleReport, BboxRow,
+    AirplaneParams, BlueprintCanopy, BlueprintParams, ControlRange, DroneParams, EngineParams,
+    FuselageStation, RotorParams, SurfaceStation, VehiclePart, blueprint_expected_bbox,
+    build_airplane, build_blueprint_airplane, build_drone, build_rotor_blades, mass_by_material,
+    station_table_wing_area, vehicle_report, write_parts_stl_and_reload, write_vehicle_glb,
+    write_vehicle_output, PartMassRow, VehicleReport, BboxRow,
 };
 
 #[derive(Debug, Error)]
@@ -53,7 +55,7 @@ pub enum CadError {
     },
     #[error("units must be explicitly specified (m, mm, or in); never guessed")]
     MissingUnits,
-    #[error("unknown mesh units '{0}'; use m, mm, or in (units are never guessed)")]
+    #[error("unknown mesh units '{0}'; use m, mm, cm, in, or ft (units are never guessed)")]
     UnknownUnits(String),
     #[error("unsupported mesh format '{0}'; supported extensions: stl, ply, obj, 3mf")]
     UnsupportedFormat(String),
@@ -68,7 +70,9 @@ pub enum CadError {
 pub enum CadUnits {
     Meters,
     Millimeters,
+    Centimeters,
     Inches,
+    Feet,
 }
 
 impl CadUnits {
@@ -76,7 +80,9 @@ impl CadUnits {
         match s.trim().to_ascii_lowercase().as_str() {
             "m" | "meter" | "meters" => Ok(Self::Meters),
             "mm" | "millimeter" | "millimeters" => Ok(Self::Millimeters),
+            "cm" | "centimeter" | "centimeters" => Ok(Self::Centimeters),
             "in" | "inch" | "inches" => Ok(Self::Inches),
+            "ft" | "foot" | "feet" => Ok(Self::Feet),
             other => Err(CadError::UnknownUnits(other.to_string())),
         }
     }
@@ -85,7 +91,9 @@ impl CadUnits {
         match self {
             Self::Meters => 1.0,
             Self::Millimeters => 0.001,
+            Self::Centimeters => 0.01,
             Self::Inches => 0.0254,
+            Self::Feet => 0.3048,
         }
     }
 }
@@ -3233,7 +3241,7 @@ mod tests {
         let err = CadUnits::from_flag("furlongs").expect_err("unknown units must refuse");
         let msg = err.to_string();
         assert!(
-            msg.contains("furlongs") && msg.contains("m, mm, or in"),
+            msg.contains("furlongs") && msg.contains("m, mm, cm, in, or ft"),
             "{msg}"
         );
     }
