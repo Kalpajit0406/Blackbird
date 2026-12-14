@@ -9,6 +9,7 @@ pub mod avl;
 pub mod cht;
 pub mod d2q9_mrt;
 pub mod demo;
+pub mod extension;
 pub mod gust;
 pub mod lbm;
 pub mod mrt_run;
@@ -51,9 +52,12 @@ pub use propulsion::{
     BemtResult, MIN_FREESTREAM_M_S, PropellerConfig, PropulsionError, PropwashWingResult,
     solve_bemt_actuator_disk, solve_propwash_vlm,
 };
+pub use extension::{
+    builtin_solver_address, parse_solver_answer, ExtensionSolverOutcome, SceneExtensionHost,
+};
 pub use scene_run::{
     ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
-    run_scene, run_scene_cancellable, run_scene_with_events,
+    run_scene, run_scene_cancellable, run_scene_with_events, run_scene_with_host,
 };
 pub use verify::{
     run_airfoil_gates, run_canonical_verification, run_canonical_verification_cases,
