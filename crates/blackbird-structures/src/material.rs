@@ -43,12 +43,14 @@ pub enum MaterialError {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct IsotropicElastic {
     pub e_pa: f64,
     pub nu: f64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct OrthotropicElastic {
     pub e1_pa: f64,
     pub e2_pa: f64,
@@ -56,7 +58,8 @@ pub struct OrthotropicElastic {
     pub nu12: f64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct IsotropicStrength {
     pub yield_pa: f64,
     pub ultimate_pa: f64,
@@ -67,9 +70,16 @@ pub struct IsotropicStrength {
     /// there rather than inventing a fracture strain.
     #[serde(default)]
     pub elongation: Option<f64>,
+    /// Provenance for `elongation` as recorded in the shipped material
+    /// files. It used to be silently dropped on load (and from
+    /// `materials show` output); it is a real field now, so a typo beside
+    /// it is refused instead of vanishing with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elongation_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct OrthotropicStrength {
     pub xt_pa: f64,
     pub xc_pa: f64,
@@ -79,6 +89,7 @@ pub struct OrthotropicStrength {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ThermalProperties {
     pub alpha_per_k: f64,
     pub k_w_mk: f64,
@@ -86,6 +97,7 @@ pub struct ThermalProperties {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SnPoint {
     pub cycles: f64,
     pub stress_amplitude_pa: f64,
@@ -94,6 +106,7 @@ pub struct SnPoint {
 /// Viewport display appearance for a material. A display convention
 /// (typical bare / finished look), NOT a measured property.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Appearance {
     /// sRGB base colour, each channel in 0.0..=1.0.
     pub base_color_rgb: [f32; 3],
@@ -102,6 +115,7 @@ pub struct Appearance {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MaterialRecord {
     pub schema_version: String,
     pub name: String,
@@ -190,7 +204,7 @@ impl MaterialRecord {
     }
 
     pub fn require_strength(&self) -> Result<IsotropicStrength, MaterialError> {
-        let st = self.strength.ok_or_else(|| MaterialError::MissingProperty {
+        let st = self.strength.clone().ok_or_else(|| MaterialError::MissingProperty {
             name: self.name.clone(),
             property: "strength",
         })?;
@@ -604,5 +618,129 @@ mod tests {
                 mat.require_sn_curve().expect("S-N curve");
             }
         }
+    }
+    /// Cycle 7 nested deny-unknown: a typo'd field inside a nested scene
+    /// or material block used to parse and solve as if never written
+    /// (thermal BCs, ConstraintPreset variants, material property
+    /// blocks). Every refusal must name the typo'd field; the material
+    /// refusal must also name the file label it was parsed from.
+    #[test]
+    fn nested_typo_fields_are_refused_by_name_not_dropped() {
+        use crate::assemble::ConstraintPreset;
+        use crate::composites::PlySpec;
+        use crate::fatigue::FatigueScene;
+        use crate::fracture::FractureScene;
+        use crate::particles::DemParticle;
+        use crate::thermal::ThermalScene;
+
+        let mesh = r#""mesh":{"nodes":[[0,0,0],[0.1,0,0]],
+            "elements":[{"id":0,"kind":"bar2","nodes":[0,1]}]}"#;
+        for (extra, typo) in [
+            (
+                r#""fixed_temperatures":[{"node":0,"temperature_k":400.0,"temperatur_k":401.0}]"#,
+                "temperatur_k",
+            ),
+            (
+                r#""convection_bcs":[{"node":0,"h_w_m2k":10.0,"area_m2":0.01,"t_inf_k":300.0,"h_w_m2kk":11.0}]"#,
+                "h_w_m2kk",
+            ),
+            (
+                r#""radiation_bcs":[{"node":0,"emissivity":0.9,"area_m2":0.01,"t_inf_k":300.0,"emissivty":0.8}]"#,
+                "emissivty",
+            ),
+        ] {
+            let raw = format!(r#"{{"case_name":"x","material":"Steel 4340",{mesh},{extra}}}"#);
+            let err = serde_json::from_str::<ThermalScene>(&raw)
+                .expect_err("nested thermal typo must refuse");
+            assert!(err.to_string().contains(typo), "{typo}: {err}");
+        }
+        let raw = format!(
+            r#"{{"case_name":"x","material":"Steel 4340",{mesh},
+                "fixed_temperatures":[{{"node":0,"temperature_k":400.0}}]}}"#
+        );
+        serde_json::from_str::<ThermalScene>(&raw).expect("valid thermal scene");
+
+        for (raw, typo) in [
+            (r#"{"kind":"fixed","nodes":[0],"nodez":[1]}"#, "nodez"),
+            (r#"{"kind":"pinned","nodes":[0],"axis":1}"#, "axis"),
+            (r#"{"kind":"symmetry","nodes":[0],"axis":1,"axsi":2}"#, "axsi"),
+        ] {
+            let err = serde_json::from_str::<ConstraintPreset>(raw)
+                .expect_err("preset typo must refuse");
+            assert!(err.to_string().contains(typo), "{typo}: {err}");
+        }
+        serde_json::from_str::<ConstraintPreset>(r#"{"kind":"symmetry","nodes":[0],"axis":1}"#)
+            .expect("valid preset");
+
+        // Fatigue/fracture scenes have no nested input structs (history is
+        // a number list; the model is an enum): pin that an unknown model
+        // spelling and a typo beside the correct field refuse by name.
+        let err = serde_json::from_str::<FatigueScene>(
+            r#"{"case_name":"x","material":"Steel 4340","mean_stress_model":"goodmann","stress_history_pa":[0,1,0]}"#,
+        )
+        .expect_err("unknown mean-stress model must refuse");
+        assert!(err.to_string().contains("goodmann"), "{err}");
+        let err = serde_json::from_str::<FractureScene>(
+            r#"{"case_name":"x","material":"Steel 4340","remote_stress_pa":1e8,"half_crack_m":0.005,"half_width_m":0.05,"paris_cc":1e-11}"#,
+        )
+        .expect_err("fracture typo must refuse");
+        assert!(err.to_string().contains("paris_cc"), "{err}");
+
+        for (extra, typo) in [
+            (r#""elastic":{"e_pa":2e11,"nu":0.3,"e_paa":2e11}"#, "e_paa"),
+            (
+                r#""strength":{"yield_pa":1e9,"ultimate_pa":1.2e9,"elongation":0.1,"elongation_source":"test","yield_paa":1e9}"#,
+                "yield_paa",
+            ),
+            (
+                r#""thermal":{"alpha_per_k":1e-5,"k_w_mk":50.0,"cp_j_kgk":500.0,"k_w_mkk":51.0}"#,
+                "k_w_mkk",
+            ),
+            (
+                r#""sn_curve":[{"cycles":1e5,"stress_amplitude_pa":1e8,"cyclez":1e5}]"#,
+                "cyclez",
+            ),
+            (
+                r#""appearance":{"base_color_rgb":[0.5,0.5,0.5],"roughness":0.4,"roughnes":0.5}"#,
+                "roughnes",
+            ),
+            (
+                r#""orthotropic_elastic":{"e1_pa":1e11,"e2_pa":1e10,"g12_pa":5e9,"nu12":0.3,"e3_pa":1e10}"#,
+                "e3_pa",
+            ),
+            (r#""rho_kg_m33":1000.0"#, "rho_kg_m33"),
+        ] {
+            let raw = format!(
+                r#"{{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,{extra}}}"#
+            );
+            let err = MaterialRecord::from_json_str(&raw, "materials/typo.json")
+                .expect_err("nested material typo must refuse");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(typo) && msg.contains("materials/typo.json"),
+                "{typo}: {msg}"
+            );
+        }
+        let rec = inline(
+            r#""strength":{"yield_pa":1e9,"ultimate_pa":1.2e9,"elongation":0.1,"elongation_source":"handbook table 1"}"#,
+        );
+        assert_eq!(
+            rec.strength
+                .as_ref()
+                .and_then(|s| s.elongation_source.as_deref()),
+            Some("handbook table 1"),
+            "elongation provenance must be retained"
+        );
+
+        let err = serde_json::from_str::<PlySpec>(
+            r#"{"angle_deg":45.0,"thickness_m":0.001,"angle_degg":46.0}"#,
+        )
+        .expect_err("ply typo must refuse");
+        assert!(err.to_string().contains("angle_degg"), "{err}");
+        let err = serde_json::from_str::<DemParticle>(
+            r#"{"pos_m":[0,0,0],"vel_mps":[0,0,0],"radius_m":0.01,"mass_kg":0.1,"mass_kgs":0.2}"#,
+        )
+        .expect_err("particle typo must refuse");
+        assert!(err.to_string().contains("mass_kgs"), "{err}");
     }
 }

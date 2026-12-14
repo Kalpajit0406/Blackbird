@@ -93,6 +93,12 @@ const OC_BISECTION_RTOL: f64 = 1e-4;
 
 /// Runs 2D SIMP topology optimization on the classic MBB half-beam
 /// (left edge symmetry `ux=0`, bottom-right roller `uy=0`, top-left downward load).
+/// Dense-stiffness DOF budget for the SIMP MBB solver (adversarial
+/// cycle 8): the analysis assembles a dense `n_dof x n_dof` matrix, so
+/// the grid is capped where that matrix is 32 MiB instead of aborting
+/// on allocation for absurd grids.
+pub const MAX_SIMP_DENSE_DOF: usize = 2048;
+
 pub fn run_simp_mbb_2d(
     nx: usize,
     ny: usize,
@@ -115,6 +121,25 @@ pub fn run_simp_mbb_2d(
         return Err(OptimizeError::InvalidParam(
             "require a finite r_min > 0 (the sensitivity filter radius, in elements)".into(),
         ));
+    }
+    // Dense-stiffness budget (adversarial cycle 8): `analyze` builds a
+    // dense n_dof x n_dof matrix and LU-factorizes it, so nx=ny=100000
+    // allocated ~1e20 bytes and aborted the process (rc -6) instead of
+    // erroring. Cap the DOF count where the dense matrix is 2048^2 f64
+    // = 32 MiB; the shipped default is 18x6 (266 dof).
+    let n_dof_cap = nx
+        .checked_add(1)
+        .and_then(|x| ny.checked_add(1).and_then(|y| x.checked_mul(y)))
+        .and_then(|n| n.checked_mul(2));
+    match n_dof_cap {
+        Some(n_dof) if n_dof <= MAX_SIMP_DENSE_DOF => {}
+        _ => {
+            return Err(OptimizeError::InvalidParam(format!(
+                "nx={nx} ny={ny} exceeds the dense-stiffness budget \
+                 (MAX_SIMP_DENSE_DOF = {MAX_SIMP_DENSE_DOF} dof; the solver \
+                 builds a dense dof x dof matrix): reduce nx or ny"
+            )));
+        }
     }
     if max_iter == 0 {
         return Err(OptimizeError::InvalidParam(
