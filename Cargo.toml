@@ -18,6 +18,8 @@ members = [
     "crates/blackbird-ui",
     "crates/blackbird-cli",
     "crates/blackbird-rigid",
+    "crates/blackbird-ext-abi",
+    "crates/blackbird-ext-host",
 ]
 
 [workspace.package]
@@ -59,3 +61,31 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wgpu = "31.0.1"
+
+# --- Extension ("mod") system ------------------------------------------- #
+# `libloading` binds native `.dll`/`.so` extension modules. `wasmi` is the
+# default WASM interpreter (pure Rust: no C++ toolchain, no JIT page
+# permissions, deterministic across hosts); `wasmtime` is the opt-in
+# Cranelift JIT behind `blackbird-ext-host/wasmtime-jit` and is *not* in
+# any default feature set, so an ordinary build never compiles it. Both
+# spellings of the WASM ABI share `blackbird-ext-abi`'s table. None of
+# these four are on the `AGENTS.md` §4 do-not-take list.
+libloading = "0.8.9"
+wasmi = { version = "2.0.6", default-features = false, features = [
+    "std",
+    "stable",
+    "wat",
+    "validate",
+    "memory64",
+    "auto-dispatch",
+] }
+# wasmtime's default feature set pulls in the component model, async
+# fibres and the GC proposal; an extension host needs none of them.
+# `wat` is listed explicitly because turning defaults off drops it.
+wasmtime = { version = "51.0.1", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "wat",
+] }
+wat = "1.264.0"
