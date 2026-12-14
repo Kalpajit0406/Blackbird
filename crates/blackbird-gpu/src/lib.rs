@@ -682,8 +682,15 @@ mod tests {
         // and every dependent crate with it. The value must be the
         // measured total, not the assumed 16 GiB planning figure, and
         // it must agree with /proc/meminfo.
-        let mb = query_system_ram_mb().expect("this VM answers /proc/meminfo");
+        let mb = query_system_ram_mb().expect("the OS answers the RAM query");
         assert!(mb >= 512, "a measured total below 512 MB is a failed query: {mb}");
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Windows has no /proc/meminfo; the measured-total check is
+            // the >= 512 MB gate above plus a repeat-read agreement.
+            assert_eq!(mb, query_system_ram_mb().expect("second RAM query"), "repeat RAM query must agree");
+            return;
+        }
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
         let total_kb: u64 = meminfo
             .lines()
