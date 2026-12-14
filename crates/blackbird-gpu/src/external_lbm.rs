@@ -115,6 +115,18 @@ pub struct ExternalLbmResult {
     /// still transient and `cd` must not be quoted as a steady result.
     #[serde(default)]
     pub cd_window_drift: f64,
+    /// `Some` when the run is shorter than one domain flow-through
+    /// (`steps * u_inlet < nx`): the inlet flow has not crossed the domain,
+    /// so the wake has not developed and `cd` is a start-up transient, not
+    /// a steady coefficient. One flow-through is necessary, not sufficient:
+    /// a run past it still reports `cd_window_drift`, and the S4 cylinder
+    /// gate is not met on this host. The default 15-step demo call is 0.6%
+    /// of a flow-through and used to return `cd = 30.06` with a
+    /// `cd_window_drift` of 0.25 — a drift that reads as settled while the
+    /// drag is 25x its developed value — because both halves of the
+    /// averaging window sit inside the same transient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settling_note: Option<String>,
     /// Why the GPU kernel did not produce this result, when an adapter existed
     /// but the GPU run failed. `None` means no fallback happened. Never silent:
     /// a CPURayon answer that came from a failed GPU attempt says so here.
@@ -371,6 +383,24 @@ pub fn validate_voxel_inputs(
             });
         }
     }
+    // Cell budget before any allocation (adversarial cycle 6):
+    // nx*ny*nz sized the flags/wall arrays directly, so an absurd
+    // grid aborted the process allocating (or overflowed usize).
+    // 64M cells is 512 MB of voxel arrays and already past what
+    // the solver's 172 bytes/cell governor admits on the 6 GB
+    // reference card (~35M cells), so no admissible solve is
+    // refused here.
+    const MAX_VOXEL_CELLS: usize = 64_000_000;
+    let cells = nx.checked_mul(ny).and_then(|v| v.checked_mul(nz));
+    if cells.is_none_or(|cells| cells > MAX_VOXEL_CELLS) {
+        return Err(GpuError::BadInput {
+            field: "nx/ny/nz",
+            message: format!(
+                "voxel grid {nx}x{ny}x{nz} is past the {MAX_VOXEL_CELLS} cell budget \
+                 the voxel arrays allocate from; lower the resolution"
+            ),
+        });
+    }
     if triangles.is_empty() {
         return Err(GpuError::BadInput {
             field: "triangles",
@@ -538,6 +568,30 @@ pub fn solve_external_lbm_3d(
     ref_area_cells: f64,
     steps: usize,
 ) -> Result<ExternalLbmResult, GpuError> {
+    solve_external_lbm_3d_cancellable(
+        grid, u_inlet, reynolds, ref_len_cells, ref_area_cells, steps,
+        &blackbird_core::CancelToken::never(),
+    )
+}
+
+/// [`solve_external_lbm_3d`] with cooperative cancellation. The CPU
+/// kernel polls the token before every lattice step. The GPU path
+/// submits every phase (warmup, each averaging half) in bounded
+/// chunks (see `crate::lbm::GpuChunkPlanner`: ~100 ms of steps per
+/// submission, awaited before the next chunk), polling the token
+/// between chunks, so cancel latency is bounded by about one chunk
+/// instead of by a whole phase. Force accumulation lives in the
+/// force buffer across chunks of an averaging half, so chunking
+/// changes only wall time, not the averaged forces.
+pub fn solve_external_lbm_3d_cancellable(
+    grid: &VoxelGrid,
+    u_inlet: f64,
+    reynolds: f64,
+    ref_len_cells: f64,
+    ref_area_cells: f64,
+    steps: usize,
+    cancel: &blackbird_core::CancelToken,
+) -> Result<ExternalLbmResult, GpuError> {
     let nx = grid.nx;
     let ny = grid.ny;
     let nz = grid.nz;
@@ -546,7 +600,7 @@ pub fn solve_external_lbm_3d(
     require_reference_area(ref_area_cells)?;
     let cs_smag = 0.14_f32;
 
-    match try_solve_gpu(grid, &flow, ref_area_cells, cs_smag, steps) {
+    match try_solve_gpu(grid, &flow, ref_area_cells, cs_smag, steps, cancel) {
         Ok(gpu_res) => Ok(gpu_res),
         Err(err) => {
             // No adapter at all is the documented CPU path (`backend` says
@@ -564,13 +618,20 @@ pub fn solve_external_lbm_3d(
                     "GPU external-LBM run failed; falling back to the CPU kernel"
                 );
             }
-            let mut res = solve_external_lbm_cpu(
+            // A cancellation is not a GPU failure to fall back from:
+            // rerunning on the CPU would do the very compute the caller
+            // asked to stop.
+            if matches!(err, GpuError::Cancelled(_)) {
+                return Err(err);
+            }
+            let mut res = solve_external_lbm_cpu_cancellable(
                 grid,
                 u_inlet,
                 reynolds,
                 ref_len_cells,
                 ref_area_cells,
                 steps,
+                cancel,
             )?;
             res.gpu_fallback_reason = reason;
             Ok(res)
@@ -594,6 +655,19 @@ pub const DEFAULT_INLET_VELOCITY: f64 = 0.05;
 /// viscosity. Crossing it is a warning, never a silent clamp: changing `tau`
 /// would change the Reynolds number the result claims to be at.
 pub const FRAGILE_RELAXATION_RATE: f64 = 1.95;
+
+/// BGK relaxation rate below which the kernels' own floor takes
+/// over: both the CPU reference and the WGSL kernels compute
+/// `tau0 = 1 / max(omega, 0.1)`, so a stated Reynolds number
+/// whose omega falls under this floor is not the Reynolds
+/// number simulated -- the run silently solves at the floored
+/// viscosity instead (adversarial cycle 7: MCP `re` 1e-300,
+/// 1e-6 and 0.001 all returned the identical cd with no label).
+/// The floor itself is a kernel-stability guard; what was
+/// missing is naming it beside the result, which the shared
+/// `reynolds_band` payload block ([`ReynoldsBand`], emitted by
+/// both the CLI and MCP external-LBM paths) now does.
+pub const MIN_RELAXATION_RATE: f64 = 0.1;
 
 /// Lattice viscosity and relaxation rate derived from the physical case.
 ///
@@ -677,6 +751,109 @@ impl ExternalLbmFlow {
             omega_0,
         })
     }
+
+    /// Reynolds-number band verdict for this flow: see
+    /// [`ReynoldsBand`]. One implementation for every adapter
+    /// (CLI `cfd lbm-external`, MCP `cfd.lbm_external` sync and
+    /// async), so the payload block cannot drift between them
+    /// (refresh cycle 8 parity; cycle 7 shipped it MCP-only).
+    pub fn reynolds_band(&self) -> ReynoldsBand {
+        ReynoldsBand::for_flow(self)
+    }
+}
+
+/// Regime-validity verdict for an external-LBM result, the
+/// sibling of a settling verdict (`cd_status` on the MCP path).
+/// The band is stated on the BGK relaxation rate the stated
+/// `re` implies at this grid, because that is where the solver
+/// stops simulating the stated case: below
+/// [`MIN_RELAXATION_RATE`] (0.1) the kernels floor omega, so
+/// re = 1e-300 / 1e-6 / 0.001 all returned the identical cd --
+/// the floored-viscosity answer wearing the stated re; above
+/// [`FRAGILE_RELAXATION_RATE`] (1.95) the molecular viscosity
+/// cannot damp lattice stress and the run is
+/// Smagorinsky-LES-dominated (re = 1000 and re = 1e12 returned
+/// the identical cd at res 8). This is a warning block, not a
+/// refusal: the coefficients stay, beside the band status, the
+/// implied tau/omega/nu, the effective re the floor actually
+/// simulates on the low side, and the remedy. Quoting cd as
+/// the stated-re drag needs `within_band` (and, where the
+/// adapter reports it, a settled `cd_status`).
+///
+/// Serializes to exactly the `reynolds_band` JSON object both
+/// adapters emit; field order and wording are the contract.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ReynoldsBand {
+    /// `within_band` or `outside_band`.
+    pub status: &'static str,
+    /// The stated Reynolds number.
+    pub re: f64,
+    /// Low side only: the Reynolds number at the floored
+    /// viscosity, i.e. the case actually simulated. `None`
+    /// (JSON null) otherwise.
+    pub effective_re: Option<f64>,
+    pub tau_0: f64,
+    pub omega_0: f64,
+    pub nu_lbm: f64,
+    /// `[MIN_RELAXATION_RATE, FRAGILE_RELAXATION_RATE]`.
+    pub omega_band: [f64; 2],
+    /// Why the run is outside the band; empty within it.
+    pub reasons: Vec<String>,
+    /// How to get back in band; `None` (JSON null) within it.
+    pub remedy: Option<&'static str>,
+    pub note: &'static str,
+}
+
+impl ReynoldsBand {
+    pub fn for_flow(flow: &ExternalLbmFlow) -> Self {
+        let mut reasons: Vec<String> = Vec::new();
+        let mut effective_re: Option<f64> = None;
+        if flow.omega_0 < MIN_RELAXATION_RATE {
+            // tau floored at 1/0.1 = 10, nu = (tau - 1/2)/3.
+            let floored_nu = (1.0 / MIN_RELAXATION_RATE - 0.5) / 3.0;
+            effective_re = Some(flow.u_inlet * flow.ref_len_cells / floored_nu);
+            reasons.push(format!(
+                "omega_0 {:.3e} is below the {MIN_RELAXATION_RATE} kernel floor: the \
+                 kernels compute tau from max(omega, {MIN_RELAXATION_RATE}), so this run \
+                 simulated the floored viscosity (effective re {:.3e}), not the stated \
+                 re {:.3e}",
+                flow.omega_0,
+                effective_re.unwrap_or(f64::NAN),
+                flow.reynolds
+            ));
+        }
+        if flow.omega_0 > FRAGILE_RELAXATION_RATE {
+            reasons.push(format!(
+                "omega_0 {:.4} is past the {FRAGILE_RELAXATION_RATE} fragile rate \
+                 (tau_0 - 1/2 = {:.3e}): the molecular viscosity alone cannot damp \
+                 lattice stress, so the result is Smagorinsky-LES-dominated and \
+                 raising re further changes nothing the grid can feel",
+                flow.omega_0,
+                flow.tau_0 - 0.5
+            ));
+        }
+        let outside = !reasons.is_empty();
+        Self {
+            status: if outside {
+                "outside_band"
+            } else {
+                "within_band"
+            },
+            re: flow.reynolds,
+            effective_re,
+            tau_0: flow.tau_0,
+            omega_0: flow.omega_0,
+            nu_lbm: flow.nu_lbm,
+            omega_band: [MIN_RELAXATION_RATE, FRAGILE_RELAXATION_RATE],
+            reasons,
+            remedy: if outside {
+                Some("raise 'res' (more cells across the body lowers omega at the same re) or move 're' toward the band; do not quote cd as the stated-re drag while status is outside_band")
+            } else {
+                None
+            },
+            note: "within_band means the stated re is the re the lattice viscosity represents; it is not validation -- the S4 cylinder gate is NOT met on this host (see s4_gate_note)",
+        }
+    }
 }
 
 /// Refuses a non-positive reference area instead of silently substituting `1.0`.
@@ -702,6 +879,23 @@ pub fn solve_external_lbm_cpu(
     ref_len_cells: f64,
     ref_area_cells: f64,
     steps: usize,
+) -> Result<ExternalLbmResult, GpuError> {
+    solve_external_lbm_cpu_cancellable(
+        grid, u_inlet, reynolds, ref_len_cells, ref_area_cells, steps,
+        &blackbird_core::CancelToken::never(),
+    )
+}
+
+/// [`solve_external_lbm_cpu`] with cooperative cancellation, polled
+/// before every lattice step.
+pub fn solve_external_lbm_cpu_cancellable(
+    grid: &VoxelGrid,
+    u_inlet: f64,
+    reynolds: f64,
+    ref_len_cells: f64,
+    ref_area_cells: f64,
+    steps: usize,
+    cancel: &blackbird_core::CancelToken,
 ) -> Result<ExternalLbmResult, GpuError> {
     let nx = grid.nx;
     let ny = grid.ny;
@@ -753,6 +947,19 @@ pub fn solve_external_lbm_cpu(
     let mut fz_half = [0.0_f64; 2];
 
     for s in 0..steps {
+        if cancel.is_cancelled() {
+            let phase = if s < window_start {
+                "warmup (before the averaging window)"
+            } else if s < window_mid {
+                "averaging window first half"
+            } else {
+                "averaging window second half"
+            };
+            return Err(GpuError::Cancelled(format!(
+                "external LBM {phase} stopped after {s} of {steps} steps; \
+                 no coefficients are returned for a partial run"
+            )));
+        }
         let (f_in, _f_out) = if s % 2 == 0 { (&f_a, &mut f_b) } else { (&f_b, &mut f_a) };
         let step_forces: Vec<[f32; 3]> = (0..n_cells)
             .into_par_iter()
@@ -966,10 +1173,33 @@ pub fn solve_external_lbm_cpu(
         cd_window_first,
         cd_window_second,
         cd_window_drift: relative_drift(cd_window_first, cd_window_second),
+        settling_note: settling_note(nx, u_inlet, steps),
         gpu_fallback_reason: None,
         min_rho: Some(min_rho),
         max_speed: Some(max_speed),
     })
+}
+
+/// Settling verdict for an external-LBM run, from the one scale the solver
+/// already knows: the inlet flow needs `nx / u_inlet` steps to cross the
+/// domain once. A run shorter than that has no developed wake, so its `cd`
+/// is a start-up transient — and `cd_window_drift` cannot catch it, because
+/// both halves of the averaging window sit inside the same transient (the
+/// 15-step demo default read drift 0.25 while `cd` was 25x its developed
+/// value). `None` once the run covers a full flow-through; that is
+/// necessary, not sufficient, and the drift check still applies there.
+fn settling_note(nx: usize, u_inlet: f64, steps: usize) -> Option<String> {
+    if u_inlet <= 0.0 || nx == 0 {
+        return None;
+    }
+    let flow_through_steps = nx as f64 / u_inlet;
+    if steps as f64 >= flow_through_steps {
+        return None;
+    }
+    Some(format!(
+        "unsettled: {steps} steps is {:.1}% of one domain flow-through ({flow_through_steps:.0} steps at u_inlet {u_inlet}); the wake has not developed and cd is a start-up transient, not a steady drag coefficient. Run at least {flow_through_steps:.0} steps before quoting cd, and check cd_window_drift there too — one flow-through is necessary, not sufficient",
+        100.0 * steps as f64 / flow_through_steps
+    ))
 }
 
 /// Drag coefficient over each half of the averaging window from the two
@@ -1015,7 +1245,23 @@ fn try_solve_gpu(
     ref_area_cells: f64,
     cs_smag: f32,
     steps: usize,
+    cancel: &blackbird_core::CancelToken,
 ) -> Result<ExternalLbmResult, GpuError> {
+    // Poll during setup too: adapter/device request, buffer upload
+    // and shader compilation precede the first submission, and a
+    // cancel landing there must not wait for all of it. Each stage
+    // is still individually uninterruptible; the polls bound the
+    // wait to the stage in flight.
+    let setup_cancelled = || {
+        GpuError::Cancelled(
+            "external LBM setup (before warmup) cancelled before the first GPU submission; \
+             no coefficients are reported for the partial run"
+                .to_string(),
+        )
+    };
+    if cancel.is_cancelled() {
+        return Err(setup_cancelled());
+    }
     let instance = wgpu::Instance::default();
     let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::None,
@@ -1025,6 +1271,9 @@ fn try_solve_gpu(
     }))
     .map_err(|_| GpuError::NoAdapter)?;
     let (device, queue, _) = request_compute_device(&adapter)?;
+    if cancel.is_cancelled() {
+        return Err(setup_cancelled());
+    }
 
     let nx = grid.nx;
     let ny = grid.ny;
@@ -1089,6 +1338,9 @@ fn try_solve_gpu(
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
+    if cancel.is_cancelled() {
+        return Err(setup_cancelled());
+    }
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("lbm_external_wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("lbm_external.wgsl").into()),
@@ -1199,16 +1451,34 @@ fn try_solve_gpu(
     // (`cd_window_drift`) instead of a bare number.
     let window_start = steps / 2;
     let window_mid = window_start + (steps - window_start) / 2;
-    if window_start > 0 {
-        let mut warm = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        for s in 0..window_start {
-            let mut pass = warm.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipe);
-            pass.set_bind_group(0, if s % 2 == 0 { &bg_ab } else { &bg_ba }, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
-        queue.submit(Some(warm.finish()));
+    if cancel.is_cancelled() {
+        return Err(GpuError::Cancelled(
+            "external LBM setup (before warmup) cancelled before the first GPU submission; \
+             no coefficients are reported for the partial run"
+                .to_string(),
+        ));
     }
+    let steps_u32 = u32::try_from(steps).map_err(|_| GpuError::BadInput {
+        field: "steps",
+        message: format!("{steps} steps exceeds the GPU path's u32 step index; reduce steps"),
+    })?;
+    let runner = crate::lbm::GpuStepRunner {
+        device: &device,
+        queue: &queue,
+        pipe: &pipe,
+        bg_even: &bg_ab,
+        bg_odd: &bg_ba,
+        wg_x,
+        wg_y,
+    };
+    let mut planner = crate::lbm::GpuChunkPlanner::new();
+    runner.run_chunked(
+        0..window_start as u32,
+        steps_u32,
+        "external LBM warmup (before the averaging window)",
+        cancel,
+        &mut planner,
+    )?;
 
     let center = [(nx as f64 - 1.0) * 0.5, (ny as f64 - 1.0) * 0.5, (nz as f64 - 1.0) * 0.5];
     let mut force_half = [[0.0_f64; 3]; 2];
@@ -1222,14 +1492,32 @@ fn try_solve_gpu(
         if len == 0 {
             continue;
         }
-        queue.write_buffer(&force_buf, 0, &vec![0_u8; force_bytes as usize]);
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        for s in lo..hi {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipe);
-            pass.set_bind_group(0, if s % 2 == 0 { &bg_ab } else { &bg_ba }, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        // The token is polled between bounded submitted chunks inside
+        // the half (and was polled throughout warmup), so a cancel
+        // waits at most for the chunk in flight. The force buffer is
+        // zeroed once per half and accumulates across its chunks;
+        // only the readback copy is submitted after the last chunk.
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(format!(
+                "external LBM averaging window {} half cancelled after step {lo} of {steps}; \
+                 submitted chunks finished on the device, no further work was submitted, \
+                 and no coefficients are reported for the partial run",
+                if half == 0 { "first" } else { "second" }
+            )));
         }
+        queue.write_buffer(&force_buf, 0, &vec![0_u8; force_bytes as usize]);
+        runner.run_chunked(
+            lo as u32..hi as u32,
+            steps_u32,
+            if half == 0 {
+                "external LBM averaging window first half"
+            } else {
+                "external LBM averaging window second half"
+            },
+            cancel,
+            &mut planner,
+        )?;
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         enc.copy_buffer_to_buffer(&force_buf, 0, &read_buf, 0, force_bytes);
         queue.submit(Some(enc.finish()));
         let slice = read_buf.slice(..);
@@ -1293,6 +1581,7 @@ fn try_solve_gpu(
         cd_window_first,
         cd_window_second,
         cd_window_drift: relative_drift(cd_window_first, cd_window_second),
+        settling_note: settling_note(nx, flow.u_inlet, steps),
         gpu_fallback_reason: None,
         // The GPU readback carries force and cell speed, not density.
         min_rho: None,
@@ -1418,6 +1707,23 @@ mod tests {
                 ..
             })
         ));
+
+        // Adversarial cycle 6: an absurd grid sized the voxel
+        // arrays directly and aborted allocating; it is refused
+        // by name before any allocation, overflow included.
+        for (nx, ny, nz) in [(100_000, 100_000, 100_000), (usize::MAX, 2, 2)] {
+            let huge = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz);
+            assert!(
+                matches!(
+                    huge,
+                    Err(GpuError::BadInput {
+                        field: "nx/ny/nz",
+                        ..
+                    })
+                ),
+                "grid {nx}x{ny}x{nz} must refuse by name: {huge:?}"
+            );
+        }
     }
 
     /// The reference length and area must come from the voxelised body, not
@@ -1522,6 +1828,32 @@ mod tests {
     }
 
     #[test]
+    fn a_short_run_says_it_is_unsettled_and_a_flow_through_does_not() {
+        // Break #3: the 15-step demo default returned cd = 30.06 with a
+        // cd_window_drift of 0.25 — a drift that reads as settled while the
+        // drag is 25x its developed value, because both halves of the
+        // averaging window sit inside the same start-up transient. The
+        // verdict comes from the one scale the solver knows: the inlet
+        // flow needs nx / u_inlet steps to cross the domain once.
+        let note = settling_note(124, 0.05, 15).expect("15 steps is 0.6% of a flow-through");
+        assert!(note.contains("unsettled"), "note: {note}");
+        assert!(
+            note.contains("2480"),
+            "the note must name the flow-through scale: {note}"
+        );
+        assert!(
+            settling_note(124, 0.05, 2479).is_some(),
+            "one step short of a flow-through is still unsettled"
+        );
+        assert!(
+            settling_note(124, 0.05, 2480).is_none(),
+            "a full flow-through clears the note (necessary, not sufficient)"
+        );
+        assert!(settling_note(0, 0.05, 15).is_none(), "no domain, no verdict");
+        assert!(settling_note(124, 0.0, 15).is_none(), "no inflow, no verdict");
+    }
+
+    #[test]
     fn voxelize_and_solve_external_lbm_les_bluff_body() {
         let (pos, tris) = closed_box_mesh([0.2, -0.15, -0.15], [0.4, 0.15, 0.15]);
         let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, -0.5, -0.5], [1.5, 0.5, 0.5], 48, 32, 32)
@@ -1546,6 +1878,14 @@ mod tests {
             .expect("cpu external lbm must run");
         assert_eq!(cpu.backend, "cpu_rayon");
         assert!(cpu.cd.is_finite() && cpu.cd > 0.2 && cpu.cd < 4.0, "cpu cd={}", cpu.cd);
+        // A6: 300 steps on a 32-cell domain is 37.5% of one flow-through
+        // (800 steps at u_inlet 0.04), so the verdict rides on the real
+        // solve too, not just the helper above.
+        let note = cpu
+            .settling_note
+            .expect("300 steps < 800-step flow-through must carry the note");
+        assert!(note.contains("unsettled"), "note: {note}");
+        assert!(note.contains("800"), "note must name the flow-through scale: {note}");
 
         // The CPU reference path holds the whole field, so it must report the
         // validity bounds it measured. It used to divide every cell by
@@ -1567,7 +1907,7 @@ mod tests {
         );
 
         let flow = ExternalLbmFlow::new(0.04, 25_000.0, 9.6).expect("valid lattice flow");
-        if let Ok(gpu) = try_solve_gpu(&grid, &flow, 9.6 * 9.6, 0.14, 300) {
+        if let Ok(gpu) = try_solve_gpu(&grid, &flow, 9.6 * 9.6, 0.14, 300, &blackbird_core::CancelToken::never()) {
             // The GPU readback carries force and cell speed, not density. An
             // absent measurement is `None`; inventing a bound here would be the
             // same class of error the guard exists to prevent.
@@ -1584,5 +1924,86 @@ mod tests {
                 rel * 100.0
             );
         }
+    }
+    /// Cancelling the GPU external path mid-phase must return after
+    /// at most the chunk in flight, not after the whole warmup or
+    /// averaging half (each was one unbounded submission before
+    /// chunking). Skips only when no adapter exists at all; the CPU
+    /// path's per-step polling is covered elsewhere.
+    #[test]
+    fn cancelling_gpu_external_lbm_mid_phase_is_bounded() {
+        let (pos, tris) = closed_box_mesh([0.2, -0.15, -0.15], [0.4, 0.15, 0.15]);
+        let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, -0.5, -0.5], [1.5, 0.5, 0.5], 32, 24, 24)
+            .expect("valid voxel inputs");
+        let flow = ExternalLbmFlow::new(0.04, 25_000.0, 9.6).expect("valid lattice flow");
+        let token = blackbird_core::CancelToken::new();
+        let solver_token = token.clone();
+        let handle = std::thread::spawn(move || {
+            try_solve_gpu(&grid, &flow, 9.6 * 9.6, 0.14, 200_000, &solver_token)
+        });
+        // Long enough that adapter/shader setup has finished and
+        // steps are actually submitted when the cancel lands.
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let cancel_at = Instant::now();
+        token.cancel();
+        let result = handle.join().expect("external LBM thread panicked");
+        let latency = cancel_at.elapsed();
+        match result {
+            Err(GpuError::NoAdapter) => {
+                eprintln!("external cancel: no GPU adapter, skipping live leg");
+            }
+            Err(GpuError::Cancelled(msg)) => {
+                eprintln!("external cancel latency {latency:?}: {msg}");
+                assert!(msg.contains("submitted chunks"), "message: {msg}");
+                assert!(
+                    latency < std::time::Duration::from_secs(10),
+                    "cancel took {latency:?}; chunking must bound it well under a whole phase"
+                );
+            }
+            other => panic!("expected a bounded cancellation, got {other:?}"),
+        }
+    }
+
+    /// Refresh cycle 8 parity: the shared band verdict both
+    /// adapters emit. Bands stated from the omega arithmetic
+    /// (u=0.05, L=20): re=10 -> nu=0.1, tau=0.8, omega=1.25
+    /// within; re=1e-300 -> omega ~0 below the 0.1 floor,
+    /// effective re at floored nu 9.5/3 is 0.05*20/(9.5/3)
+    /// = 0.3158; re=1e12 -> omega ~2 past the 1.95 fragile
+    /// rate. Serialized keys are exactly the payload contract.
+    #[test]
+    fn reynolds_band_labels_within_low_and_high() {
+        let within = ExternalLbmFlow::new(0.05, 10.0, 20.0).unwrap().reynolds_band();
+        assert_eq!(within.status, "within_band");
+        assert!(within.reasons.is_empty());
+        assert_eq!(within.effective_re, None);
+        assert_eq!(within.remedy, None);
+        assert_eq!(within.omega_band, [MIN_RELAXATION_RATE, FRAGILE_RELAXATION_RATE]);
+
+        let low = ExternalLbmFlow::new(0.05, 1e-300, 20.0).unwrap().reynolds_band();
+        assert_eq!(low.status, "outside_band");
+        let eff = low.effective_re.expect("low side names effective re");
+        assert!((eff - 0.05 * 20.0 / (9.5 / 3.0)).abs() < 1e-12, "eff {eff}");
+        assert!(low.reasons[0].contains("kernel floor"), "{:?}", low.reasons);
+        assert!(low.remedy.unwrap().contains("outside_band"));
+
+        let high = ExternalLbmFlow::new(0.05, 1e12, 20.0).unwrap().reynolds_band();
+        assert_eq!(high.status, "outside_band");
+        assert_eq!(high.effective_re, None);
+        assert!(high.reasons[0].contains("LES-dominated"), "{:?}", high.reasons);
+
+        let json = serde_json::to_value(&low).unwrap();
+        let mut keys: Vec<&str> =
+            json.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["effective_re", "note", "nu_lbm", "omega_0", "omega_band",
+             "re", "reasons", "remedy", "status", "tau_0"],
+            "payload keys are the CLI/MCP parity contract: {json}"
+        );
+        assert_eq!(json["status"], "outside_band");
+        assert_eq!(serde_json::to_value(&within).unwrap()["effective_re"], serde_json::Value::Null);
+        assert_eq!(serde_json::to_value(&within).unwrap()["remedy"], serde_json::Value::Null);
     }
 }

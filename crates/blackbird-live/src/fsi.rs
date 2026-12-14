@@ -747,14 +747,26 @@ pub fn solve_typical_section_flutter(
             "flutter sweep u_max must be finite and positive, got {u_max}"
         )));
     }
+    if n_speeds == 0 {
+        return Err(LiveError::Solver(
+            "flutter sweep n_speeds must be at least 1, got 0".to_string(),
+        ));
+    }
     let base = TwoWayFsiStepper::new(cfg.clone(), 0.01);
     let u_div = base.divergence_speed_m_s();
     let mut speeds = Vec::new();
     let mut growth = Vec::new();
     let mut crit_speed = None;
 
-    for i in 1..=n_speeds.max(2) {
-        let u = u_max * (i as f64) / (n_speeds.max(2) as f64);
+    // Exactly `n_speeds` speeds, at fractions `i/n_speeds` of
+    // `u_max`. `n_speeds.max(2)` used to turn a 1-speed request into
+    // speeds at `u_max/2` and `u_max` — a different sweep than the
+    // one asked for, reported as if it were the request. One speed
+    // is meaningful on its own: it asks whether the section is
+    // unstable at `u_max` itself, and `speeds_m_s` in the result
+    // shows exactly what was solved, so no flooring label is needed.
+    for i in 1..=n_speeds {
+        let u = u_max * (i as f64) / (n_speeds as f64);
         let mut c = cfg.clone();
         c.u_inf_m_s = u;
         let mut st = TwoWayFsiStepper::new(c, 0.02);
@@ -818,6 +830,26 @@ mod tests {
         assert!(sweep.flutter_or_divergence_speed_m_s.is_some());
         let crit = sweep.flutter_or_divergence_speed_m_s.unwrap();
         assert!(crit <= u_div * 1.25 && crit > 10.0, "crit={crit} vs u_div={u_div}");
+    }
+
+    /// `n_speeds: 1` used to silently become 2 speeds (`max(2)`),
+    /// at `u_max/2` and `u_max`. One speed means the section at
+    /// `u_max` itself; exactly that is returned. Zero speeds is a
+    /// sweep over nothing and is refused by name here too, not only
+    /// at the MCP layer.
+    #[test]
+    fn flutter_sweep_honours_the_requested_speed_count() {
+        let cfg = AeroelasticConfig::default();
+        let one = solve_typical_section_flutter(&cfg, 25.0, 1).unwrap();
+        assert_eq!(one.speeds_m_s, vec![25.0]);
+        assert_eq!(one.log_amplitude_growth.len(), 1);
+
+        let three = solve_typical_section_flutter(&cfg, 30.0, 3).unwrap();
+        assert_eq!(three.speeds_m_s, vec![10.0, 20.0, 30.0]);
+
+        let err = solve_typical_section_flutter(&cfg, 25.0, 0)
+            .expect_err("0 speeds must be refused");
+        assert!(err.to_string().contains("n_speeds"), "{err}");
     }
 
     /// The along-wind gust can exceed the freestream. That is reversed flow, which
