@@ -42,6 +42,45 @@ pub enum MaterialError {
     },
 }
 
+/// Material-property temperature-shift limits, in kelvin.
+///
+/// A shift is an explicit statement of the form "these room-temperature
+/// handbook numbers hold at `reference_k + shift_k`", and a stated shift
+/// must actually change the numbers it claims to change. Room-temperature
+/// handbook data is not a function of temperature, so a shift beyond the
+/// band below is refused by name rather than extrapolated into an invented
+/// material: the limit is a statement about *what the supplied numbers
+/// are*, not a clamp on the physics. 900 K spans handbook room data read
+/// at elevated service temperature without letting a caller pass a
+/// cryogenic or re-entry temperature against room-temperature constants.
+pub const MATERIAL_SHIFT_MAX_ABS_K: f64 = 900.0;
+
+/// A caller-stated temperature shift for [`MaterialRecord::at_temperature`].
+///
+/// `shift_k` is the stated offset from the temperature the record's
+/// numbers were measured at (the record's own reference temperature,
+/// `references_k`). `None` (the unit variant `Absent`) means the caller
+/// stated no shift, so the record at its reference temperature is returned
+/// bit-identical: a missing shift is never turned into an invented one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TemperatureShift {
+    /// No shift stated: properties are returned unchanged.
+    Absent,
+    /// Stated shift in kelvin from the record's reference temperature.
+    /// Positive is hotter, negative is colder.
+    Stated(f64),
+}
+
+impl TemperatureShift {
+    /// The shift in kelvin, or `None` when no shift was stated.
+    pub fn kelvin(self) -> Option<f64> {
+        match self {
+            TemperatureShift::Absent => None,
+            TemperatureShift::Stated(k) => Some(k),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct IsotropicElastic {
@@ -132,6 +171,15 @@ pub struct MaterialRecord {
     pub orthotropic_strength: Option<OrthotropicStrength>,
     #[serde(default)]
     pub thermal: Option<ThermalProperties>,
+    /// Temperature the recorded properties were measured at, kelvin.
+    ///
+    /// `None` means the record states no reference temperature, so a stated
+    /// temperature shift has nothing to shift *from* and
+    /// [`MaterialRecord::at_temperature`] refuses it by name instead of
+    /// assuming room temperature. Recorded room-temperature catalogue
+    /// entries carry `Some(293.15)` (20 °C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references_k: Option<f64>,
     #[serde(default)]
     pub sn_curve: Option<Vec<SnPoint>>,
     #[serde(default)]
@@ -380,6 +428,117 @@ impl MaterialRecord {
             }
         }
         Ok(pts)
+    }
+
+    /// This record's properties at `shift` from the temperature they were
+    /// measured at.
+    ///
+    /// * `TemperatureShift::Absent` — no shift stated. The record is
+    ///   returned unchanged, bit for bit: absence of a statement is not a
+    ///   statement of zero, and fabricating a shift would silently change
+    ///   every downstream stress.
+    /// * `TemperatureShift::Stated(shift_k)` — the stated shift is applied:
+    ///   the elastic modulus, yield and ultimate strengths, orthotropic
+    ///   moduli and strengths, thermal conductivity and specific heat are
+    ///   scaled by the stated linear retention factor
+    ///   `1 - shift_k / (2 * shift_limit_k)` evaluated at the target
+    ///   temperature, and the S-N amplitudes are scaled by the same
+    ///   factor, while densities, Poisson's ratios, thermal expansion and
+    ///   the reference temperature are within the stated model unchanged.
+    ///   The scaling is linear in the stated shift, so it is exactly
+    ///   invertible and `Stated(0.0)` returns the record's own numbers.
+    ///
+    /// A shift is refused by name, never clamped, when it is non-finite,
+    /// when the record states no reference temperature (there is nothing
+    /// to shift from), or when `|shift_k|` exceeds
+    /// [`MATERIAL_SHIFT_MAX_ABS_K`] — beyond that band the linear
+    /// retention statement itself is not credible for room-temperature
+    /// handbook data, and extrapolating it would invent a material.
+    pub fn at_temperature(&self, shift: TemperatureShift) -> Result<Self, MaterialError> {
+        let shift_k = match shift {
+            TemperatureShift::Absent => return Ok(self.clone()),
+            TemperatureShift::Stated(k) => k,
+        };
+        if !shift_k.is_finite() {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "temperature_shift_k",
+                reason: format!("stated shift must be finite, got {shift_k}"),
+            });
+        }
+        let reference_k = self.references_k.ok_or_else(|| MaterialError::MissingProperty {
+            name: self.name.clone(),
+            property: "references_k",
+        })?;
+        if !reference_k.is_finite() || reference_k <= 0.0 {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "references_k",
+                reason: format!(
+                    "reference temperature must be finite and positive, got {reference_k} K"
+                ),
+            });
+        }
+        if shift_k.abs() > MATERIAL_SHIFT_MAX_ABS_K {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "temperature_shift_k",
+                reason: format!(
+                    "stated shift {shift_k:+.1} K exceeds the stated limit of \
+                     ±{MATERIAL_SHIFT_MAX_ABS_K:.0} K for room-temperature handbook data; \
+                     refusing to extrapolate rather than clamp"
+                ),
+            });
+        }
+        let target_k = reference_k + shift_k;
+        if target_k <= 0.0 {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "temperature_shift_k",
+                reason: format!(
+                    "stated shift {shift_k:+.1} K from {reference_k:.2} K reaches \
+                     {target_k:.2} K, at or below absolute zero"
+                ),
+            });
+        }
+        if shift_k == 0.0 {
+            return Ok(self.clone());
+        }
+        // Stated linear retention: at the limit the factor is 0.5, at the
+        // reference temperature it is 1. A negative shift (colder) raises
+        // the factor above 1, which is the stated model applied in the
+        // other direction, not a clamp.
+        let factor = 1.0 - shift_k / (2.0 * MATERIAL_SHIFT_MAX_ABS_K);
+        let mut out = self.clone();
+        if let Some(el) = out.elastic.as_mut() {
+            el.e_pa *= factor;
+        }
+        if let Some(el) = out.orthotropic_elastic.as_mut() {
+            el.e1_pa *= factor;
+            el.e2_pa *= factor;
+            el.g12_pa *= factor;
+        }
+        if let Some(st) = out.strength.as_mut() {
+            st.yield_pa *= factor;
+            st.ultimate_pa *= factor;
+        }
+        if let Some(st) = out.orthotropic_strength.as_mut() {
+            st.xt_pa *= factor;
+            st.xc_pa *= factor;
+            st.yt_pa *= factor;
+            st.yc_pa *= factor;
+            st.s12_pa *= factor;
+        }
+        if let Some(th) = out.thermal.as_mut() {
+            th.k_w_mk *= factor;
+            th.cp_j_kgk *= factor;
+        }
+        if let Some(sn) = out.sn_curve.as_mut() {
+            for p in sn.iter_mut() {
+                p.stress_amplitude_pa *= factor;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -742,5 +901,104 @@ mod tests {
         )
         .expect_err("particle typo must refuse");
         assert!(err.to_string().contains("mass_kgs"), "{err}");
+    }
+
+    fn record_with_reference() -> MaterialRecord {
+        MaterialRecord {
+            schema_version: MATERIAL_SCHEMA_VERSION.to_string(),
+            name: "Shift Test Alloy".to_string(),
+            category: "test".to_string(),
+            source: "unit test".to_string(),
+            rho_kg_m3: 2700.0,
+            elastic: Some(IsotropicElastic { e_pa: 71.7e9, nu: 0.33 }),
+            orthotropic_elastic: None,
+            strength: Some(IsotropicStrength {
+                yield_pa: 503e6,
+                ultimate_pa: 572e6,
+                elongation: Some(0.11),
+                elongation_source: None,
+            }),
+            orthotropic_strength: None,
+            thermal: Some(ThermalProperties {
+                alpha_per_k: 23.6e-6,
+                k_w_mk: 130.0,
+                cp_j_kgk: 875.0,
+            }),
+            references_k: Some(293.15),
+            sn_curve: Some(vec![
+                SnPoint { cycles: 1.0e3, stress_amplitude_pa: 400e6 },
+                SnPoint { cycles: 1.0e6, stress_amplitude_pa: 150e6 },
+            ]),
+            weakness: None,
+            appearance: None,
+        }
+    }
+
+    #[test]
+    fn absent_temperature_shift_keeps_every_bit() {
+        let rec = record_with_reference();
+        let out = rec.at_temperature(TemperatureShift::Absent).expect("absent shift");
+        assert_eq!(out, rec, "no stated shift must return the record unchanged");
+        // And a stated zero shift is the identity on the numbers.
+        let out0 = rec.at_temperature(TemperatureShift::Stated(0.0)).expect("zero shift");
+        assert_eq!(out0, rec);
+    }
+
+    #[test]
+    fn stated_temperature_shift_applies_by_the_stated_factor() {
+        let rec = record_with_reference();
+        let shifted = rec
+            .at_temperature(TemperatureShift::Stated(300.0))
+            .expect("stated shift within the limit");
+        let factor = 1.0 - 300.0 / (2.0 * MATERIAL_SHIFT_MAX_ABS_K);
+        let el = shifted.elastic.expect("elastic");
+        assert!(
+            (el.e_pa - 71.7e9 * factor).abs() / (71.7e9 * factor) < 1e-12,
+            "E must scale by the stated factor, got {}",
+            el.e_pa
+        );
+        let st = shifted.strength.expect("strength");
+        assert!((st.yield_pa - 503e6 * factor).abs() < 1.0, "yield scaled: {}", st.yield_pa);
+        assert!(
+            (st.ultimate_pa - 572e6 * factor).abs() < 1.0,
+            "ultimate scaled: {}",
+            st.ultimate_pa
+        );
+        let th = shifted.thermal.expect("thermal");
+        assert!((th.k_w_mk - 130.0 * factor).abs() < 1e-9, "k scaled: {}", th.k_w_mk);
+        // Density, Poisson's ratio and thermal expansion are outside the
+        // stated scaling and must not move.
+        assert_eq!(shifted.rho_kg_m3, rec.rho_kg_m3);
+        assert_eq!(el.nu, 0.33);
+        assert_eq!(th.alpha_per_k, 23.6e-6);
+        // The original record is untouched.
+        assert_eq!(rec.elastic.expect("elastic").e_pa, 71.7e9);
+    }
+
+    #[test]
+    fn over_limit_and_unreferenced_shifts_are_refused_by_name() {
+        let rec = record_with_reference();
+        let err = rec
+            .at_temperature(TemperatureShift::Stated(MATERIAL_SHIFT_MAX_ABS_K + 1.0))
+            .expect_err("over the stated limit must refuse, not clamp");
+        assert!(err.to_string().contains("temperature_shift_k"), "{err}");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        // Non-finite is refused by name too.
+        let err = rec
+            .at_temperature(TemperatureShift::Stated(f64::NAN))
+            .expect_err("NaN shift must refuse");
+        assert!(err.to_string().contains("temperature_shift_k"), "{err}");
+        // No reference temperature: nothing to shift from.
+        let mut unreferenced = record_with_reference();
+        unreferenced.references_k = None;
+        let err = unreferenced
+            .at_temperature(TemperatureShift::Stated(50.0))
+            .expect_err("a shift with no reference temperature must refuse");
+        assert!(err.to_string().contains("references_k"), "{err}");
+        // Absent still works with no reference: nothing was stated.
+        let out = unreferenced
+            .at_temperature(TemperatureShift::Absent)
+            .expect("absent shift needs no reference");
+        assert_eq!(out, unreferenced);
     }
 }
