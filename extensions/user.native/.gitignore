@@ -1,0 +1,3 @@
+/target
+# The built artefact is committed on purpose: it is what the host
+# loads, and extension.json pins its SHA-256.
