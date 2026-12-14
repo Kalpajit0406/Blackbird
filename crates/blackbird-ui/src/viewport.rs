@@ -24,6 +24,9 @@ struct Uniforms {
                         // z = horizon dissolve near distance (m), w = far distance (m)
     tex: [f32; 4],      // x = model coarse freq, y = model fine freq, z = model extent, w = env coarse freq
     cloud: [f32; 4],    // x = cover, y = advection m/s, z = wavelength m, w = time s
+    /// x, y = the unit bearing the pattern travels toward; z = deck
+    /// thickness m; w = raymarch step count.
+    cloud_deck: [f32; 4],
     /// Inverse of `view_proj`, for the sky background's unprojection.
     inv_view_proj: [[f32; 4]; 4],
 }
@@ -353,6 +356,7 @@ impl ViewportRenderResources {
                 output: [srgb_encode_flag(target_format), 0.0, 0.0, 0.0],
                 tex: tex_uniform(1.0, 1.0),
                 cloud: Lighting::default().uniform_cloud(),
+                cloud_deck: Lighting::default().uniform_cloud_deck(),
                 inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -807,7 +811,30 @@ pub struct Lighting {
     /// the same number, so the shadow moves with the weather it belongs to.
     pub cloud_advection_m_s: f32,
     /// Full wavelength of the cloud pattern, metres.
+    ///
+    /// This is the **actual distance between crests on the ground**, because
+    /// `cloud_shadow` projects the sampling point onto the bearing's unit
+    /// vector before applying `2*pi/lambda`. It used to be applied to an
+    /// unnormalised `(1, 0.5)` diagonal, so the shipped crest spacing was
+    /// `1.118 * cloud_wavelength_m` - a stated parameter that was not the
+    /// number it claimed to be.
     pub cloud_wavelength_m: f32,
+    /// Compass bearing the cloud pattern travels **toward**, degrees clockwise
+    /// from `+x` (east) - the same convention as
+    /// [`Self::sun_azimuth_deg`].
+    ///
+    /// The default is `atan2(0.5, 1) = 26.565` deg, which is the fixed diagonal
+    /// the pattern used to travel on, so a scene with no wind renders the
+    /// heading it always had. A scene that states a wind sets this from it; see
+    /// [`Self::bearing_from_wind`].
+    pub cloud_bearing_deg: f32,
+    /// Geometric thickness of the cloud deck, metres.
+    ///
+    /// The deck is raymarched through this slab, so a thicker deck occludes
+    /// more and a grazing view sees more cloud than a steep one. Zero is
+    /// refused by the uniform (see [`Self::CLOUD_THICKNESS_MIN_M`]): a
+    /// zero-thickness deck is not a cloud, it is a plane.
+    pub cloud_thickness_m: f32,
     /// Scene time, seconds. Drives the cloud shadow's motion.
     pub time_s: f32,
 }
@@ -827,6 +854,8 @@ impl Default for Lighting {
             cloud_cover: 0.0,
             cloud_advection_m_s: 10.0,
             cloud_wavelength_m: 400.0,
+            cloud_bearing_deg: 26.565,
+            cloud_thickness_m: CLOUD_DECK_THICKNESS_M,
             time_s: 0.0,
         }
     }
@@ -852,6 +881,48 @@ impl Lighting {
     /// the CPU pattern and the shader's uniform read it from the same place.
     pub const CLOUD_WAVELENGTH_MIN_M: f32 = 1.0;
 
+    /// Thinnest deck the raymarch will integrate, metres.
+    ///
+    /// A zero-thickness slab has no path length inside it, so every sample
+    /// would have zero optical depth and the deck would vanish: the number is a
+    /// geometric guard on a construct, not a floor on a measurement.
+    pub const CLOUD_THICKNESS_MIN_M: f32 = 1.0;
+
+    /// Compass bearing the pattern travels toward, from a meteorological wind
+    /// direction in degrees.
+    ///
+    /// A meteorological direction is where the wind blows **from**; a cloud
+    /// pattern is carried **toward** the opposite side. So the travel bearing
+    /// is `direction_deg + 180`, wrapped into `[0, 360)`. Measured, not
+    /// assumed: `bearing_from_wind(270.0)` is 90.0 (a westerly carries the
+    /// pattern eastward, `+x`).
+    pub fn bearing_from_wind(direction_deg: f64) -> f32 {
+        let b = (direction_deg + 180.0).rem_euclid(360.0);
+        b as f32
+    }
+
+    /// The `cloud_deck` uniform: bearing unit vector, thickness m, step count.
+    ///
+    /// The bearing is a **unit** vector, not an angle: the shader projects the
+    /// sample position onto it, so a length-1 vector is what makes the stated
+    /// wavelength the real crest spacing. A non-finite or zero angle falls back
+    /// to the default diagonal rather than producing a NaN direction that would
+    /// blank the whole sky.
+    fn uniform_cloud_deck(&self) -> [f32; 4] {
+        let deg = if self.cloud_bearing_deg.is_finite() {
+            self.cloud_bearing_deg
+        } else {
+            26.565
+        };
+        let a = deg.to_radians();
+        [
+            a.cos(),
+            a.sin(),
+            self.cloud_thickness_m.clamp(Self::CLOUD_THICKNESS_MIN_M, 20_000.0),
+            crate::viewport::CLOUD_DECK_STEPS as f32,
+        ]
+    }
+
     /// Sunlight scale after the moving cloud shadow at a point, in metres.
     ///
     /// The pattern is a unit-mean modulation, so cloud does not change the
@@ -866,11 +937,37 @@ impl Lighting {
         } else {
             let k = std::f32::consts::TAU / self.cloud_wavelength_m.max(Self::CLOUD_WAVELENGTH_MIN_M);
             let omega = k * self.cloud_advection_m_s;
-            let phase = k * x_m + 0.5 * k * z_m - omega * self.time_s;
+            // Project onto the travel bearing, so the stated wavelength is the
+            // real crest spacing and the pattern follows the wind. The shader's
+            // `cloud_density` does the same projection with the same unit
+            // bearing; the two must agree or the shadow lands where the cloud
+            // is not.
+            let (along, _across) = self.pattern_coordinates(x_m, z_m);
+            let phase = k * along - omega * self.time_s;
             let raw = 1.0 - cover * (0.5 + 0.5 * phase.sin());
             // Divide by the pattern's own mean so the average stays 1.
             raw / (1.0 - 0.5 * cover)
         }
+    }
+
+    /// A ground position in the cloud pattern's own frame: `along` the travel
+    /// bearing, `across` perpendicular to it, both in metres.
+    ///
+    /// The projection is onto a **unit** vector, which is what makes
+    /// `cloud_wavelength_m` the actual distance between crests. The old form
+    /// used `k*x + 0.5*k*z`, i.e. the unnormalised direction `(1, 0.5)` of
+    /// length 1.118, so the delivered crest spacing was 1.118 wavelengths.
+    pub fn pattern_coordinates(&self, x_m: f32, z_m: f32) -> (f32, f32) {
+        let deg = if self.cloud_bearing_deg.is_finite() {
+            self.cloud_bearing_deg
+        } else {
+            26.565
+        };
+        let a = deg.to_radians();
+        let (bx, bz) = (a.cos(), a.sin());
+        let along = x_m * bx + z_m * bz;
+        let across = -x_m * bz + z_m * bx;
+        (along, across)
     }
 
     // `sun_intensity_now()` used to live here: the sun scale multiplied by the
@@ -943,6 +1040,22 @@ impl Lighting {
 /// receiver, not of the camera, so orbiting and zooming do not move the haze.
 const GROUND_HAZE_NEAR_FRAC: f32 = 0.35;
 const GROUND_HAZE_FAR_FRAC: f32 = 0.98;
+
+/// Geometric thickness of the cloud deck, metres.
+///
+/// A stated modelling substitute, like `CLOUD_DECK_HEIGHT_M` in the shader: a
+/// scene states a cover, a speed and a spacing, and no cloud depth. 400 m is a
+/// fair-weather cumulus depth, and it is the depth that decides how much a
+/// grazing view occludes - the thing a single-plane deck could not express.
+pub const CLOUD_DECK_THICKNESS_M: f32 = 400.0;
+
+/// Raymarch samples through the cloud deck per sky pixel.
+///
+/// The step count is a quality/cost number, not physics: 12 steps over 400 m is
+/// 33 m per sample, which resolves the deck's cells at the spacing
+/// `cloud_deck_spacing_m()` floors them to. It is sent to the shader as
+/// `u.cloud_deck.w` so the loop bound and this number cannot disagree.
+pub const CLOUD_DECK_STEPS: u32 = 12;
 
 /// The viewport shader, as uploaded to `wgpu`.
 ///
@@ -1040,6 +1153,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             ],
             tex: tex_uniform(extent, env_extent),
             cloud: self.lighting.uniform_cloud(),
+            cloud_deck: self.lighting.uniform_cloud_deck(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1384,8 +1498,8 @@ mod tests {
 #[cfg(test)]
 mod shader_tests {
     use super::{
-        ENV_CELLS_COARSE, ENV_CELL_MAX_M, ENV_CELL_MIN_M, SHADER_SOURCE, TEX_CELLS_COARSE,
-        TEX_CELL_MAX_M, TEX_CELL_MIN_M, TEX_FINE_RATIO, env_fine_frequency,
+        CLOUD_DECK_STEPS, ENV_CELLS_COARSE, ENV_CELL_MAX_M, ENV_CELL_MIN_M, Lighting, SHADER_SOURCE,
+        TEX_CELLS_COARSE, TEX_CELL_MAX_M, TEX_CELL_MIN_M, TEX_FINE_RATIO, env_fine_frequency,
         env_texel_frequencies, srgb_encode_flag, texel_frequencies,
     };
     use egui_wgpu::wgpu::TextureFormat;
@@ -1538,53 +1652,90 @@ mod shader_tests {
         );
     }
 
-    /// The scene states a cloud cover; the sky has to show it.
+    /// The scene states a cloud cover; the sky has to show it, and the deck has
+    /// to be a **volume**, not a painted plane.
     ///
     /// `cases/sun_cloud_render` states 0.7 cover and was solved under a broken
     /// sky while every picture showed a clear blue one: the cover only entered
     /// `cloud_shadow_at`, which darkens the ground and draws nothing overhead.
-    /// The deck is the same density field (`cloud_density`) intersected at a
-    /// stated height, so what is overhead and what is dark on the ground are one
-    /// object, and the sun's aureole is occluded by it.
+    /// The deck is the same density field (`cloud_density`), so what is overhead
+    /// and what is dark on the ground are one object.
     ///
-    /// Three things this gate pins, each of which was a measured defect while it
-    /// was being built:
+    /// The deck then had to become a volume. A single plane intersection gives
+    /// the same answer for the top of a deck and its underside, for a grazing
+    /// view and a steep one, and for a thin cell and a thick one - which is why
+    /// it read as a painted ceiling. This gate pins the properties that make it
+    /// a cloud instead of a plane:
     ///
-    /// * one density field with an **explicit** spacing, called twice. Folding
-    ///   the deck's floored spacing into the field itself silently overrode the
-    ///   scene's stated ground spacing;
-    /// * the deck is a plane intersection at `CLOUD_DECK_HEIGHT_M`, not a
-    ///   function of the direction alone;
-    /// * the ground passes `u.cloud.z`, so a stated spacing is never replaced.
+    /// * one density field with an **explicit** spacing. Folding the deck's
+    ///   floored spacing into the field itself silently overrode the scene's
+    ///   stated ground spacing;
+    /// * the ray enters and leaves a **slab** (two distances, not one hit);
+    /// * transmittance is accumulated per step, so depth matters;
+    /// * a sample's own path to the sun is sampled, so a top is lit and an
+    ///   underside is not;
+    /// * the ground still passes `u.cloud.z`, so a stated spacing is never
+    ///   replaced.
     #[test]
     fn the_scene_cloud_cover_is_drawn_in_the_sky_it_shades() {
         assert!(
             SHADER_SOURCE.contains("fn cloud_density(ground_xz: vec2<f32>, spacing_m: f32) -> f32 {"),
             "the cloud field must take its spacing, not decide one"
         );
+        // One definition, the ground shadow, the deck march and the sun-shadow
+        // taps. A *call* count is pinned rather than only presence: a second
+        // deck call site would integrate the same cloud twice.
         assert_eq!(
             SHADER_SOURCE.matches("cloud_density(").count(),
-            3,
-            "one definition plus the ground shadow and the deck"
+            4,
+            "definition, the ground shadow, the deck march, and the sun-shadow taps"
         );
         assert!(
             SHADER_SOURCE.contains("cloud_density(p.xz, u.cloud.z)"),
             "the ground transmittance must use the scene's own cloud spacing"
         );
         assert!(
-            SHADER_SOURCE.contains("cloud_density(hit, cloud_deck_spacing_m())"),
-            "the deck must use its own floored spacing"
+            SHADER_SOURCE.contains("cloud_density(p.xz, spacing) * cover"),
+            "the deck march must sample the same field at the deck's own spacing"
         );
         assert!(
             SHADER_SOURCE.contains("const CLOUD_DECK_HEIGHT_M: f32 = 1200.0;"),
-            "the deck needs a stated height; a direction alone cannot place it"
+            "the deck needs a stated base; a direction alone cannot place it"
+        );
+        // A slab, not a plane: the entry and exit distances both exist.
+        assert!(
+            SHADER_SOURCE.contains("let t0 = (deck_base - u.eye_pos.y) / max(dir.y, 1.0e-3);")
+                && SHADER_SOURCE
+                    .contains("let t1 = (deck_top - u.eye_pos.y) / max(dir.y, 1.0e-3);"),
+            "the deck must be a slab the ray enters and leaves, not one hit point"
         );
         assert!(
-            SHADER_SOURCE.contains("let t_hit = (deck_y - u.eye_pos.y) / max(dir.y, 1.0e-3);"),
-            "the deck must be the ray's intersection with its own plane"
+            SHADER_SOURCE.contains("let deck_top = deck_base + max(u.cloud_deck.z, 1.0);"),
+            "the slab's own thickness is the view's number, not a constant"
+        );
+        // Transmittance accumulated per step: this is what makes depth visible.
+        assert!(
+            SHADER_SOURCE.contains("trans *= 1.0 - a;"),
+            "the march must attenuate what is behind each sample"
         );
         assert!(
-            SHADER_SOURCE.contains("let glow = 1.0 - 0.92 * alpha;"),
+            SHADER_SOURCE.contains("acc += trans * a * col;"),
+            "the march must accumulate the light the sample itself scatters"
+        );
+        // Self-shadowing: a lit top and a shaded underside.
+        assert!(
+            SHADER_SOURCE.contains("fn sun_shadow_into_deck("),
+            "a sample's own path to the sun must be sampled"
+        );
+        assert!(
+            SHADER_SOURCE.contains("let sun_path = sun_shadow_into_deck(p, sun, spacing, cover);")
+                && SHADER_SOURCE.contains("let col = lit_top * (0.42 + 0.58 * shade);"),
+            "the sample's colour must come from its own shadow, not from its density alone"
+        );
+        // The aureole is occluded by the *marched* transmittance, not a
+        // single-sample alpha: a solid deck has to hide the sun.
+        assert!(
+            SHADER_SOURCE.contains("let glow = 1.0 - 0.92 * (1.0 - trans);"),
             "the sun's aureole must be occluded by the deck in front of it"
         );
         assert!(
@@ -1592,12 +1743,116 @@ mod shader_tests {
             "the deck's visible cell size needs its named floor"
         );
         // One definition, one doc reference in `cloud_density`'s own note, and
-        // one call site: a second *call* site would draw the deck twice, which
-        // is why the count is pinned rather than only the presence.
+        // one call site: a second *call* site would draw the deck twice.
         assert_eq!(
             SHADER_SOURCE.matches("cloud_deck_spacing_m()").count(),
             3,
             "definition, its doc reference, and the deck call site"
+        );
+    }
+
+    /// The pattern travels along the bearing the view gives it, and the stated
+    /// wavelength is the **real** crest spacing.
+    ///
+    /// The old phase was `k*(x + 0.5*z)`, the unnormalised diagonal `(1, 0.5)`
+    /// of length 1.118: two defects in one line. The delivered crest spacing was
+    /// `1.118 * cloud_wavelength_m`, so a scene asking for 400 m got 447 m, and
+    /// the pattern travelled on a fixed heading whatever the wind said, which is
+    /// why the view note had to admit the shadow did not follow the bearing.
+    #[test]
+    fn the_cloud_pattern_follows_its_bearing_and_its_stated_wavelength() {
+        let mut l = Lighting {
+            cloud_cover: 1.0,
+            cloud_advection_m_s: 0.0,
+            cloud_wavelength_m: 400.0,
+            time_s: 0.0,
+            ..Lighting::default()
+        };
+
+        // A meteorological direction is where the wind comes FROM, so the
+        // pattern travels the other way: a westerly (270) carries it east (+x).
+        assert!((Lighting::bearing_from_wind(270.0) - 90.0).abs() < 1e-4);
+        assert!((Lighting::bearing_from_wind(0.0) - 180.0).abs() < 1e-4);
+        assert!((Lighting::bearing_from_wind(180.0) - 0.0).abs() < 1e-4);
+        // Wrapped, never negative.
+        assert!((Lighting::bearing_from_wind(-90.0) - 90.0).abs() < 1e-4);
+        assert!((Lighting::bearing_from_wind(450.0) - 270.0).abs() < 1e-4);
+
+        // Alee: sample along +x only and the crests must be one stated
+        // wavelength apart. This is the assertion the old unnormalised diagonal
+        // could not pass.
+        l.cloud_bearing_deg = 0.0;
+        let lambda = l.cloud_wavelength_m;
+        let at0 = l.cloud_shadow(0.0, 0.0);
+        let at_one_lambda = l.cloud_shadow(lambda, 0.0);
+        let at_half = l.cloud_shadow(0.5 * lambda, 0.0);
+        assert!(
+            (at0 - at_one_lambda).abs() < 1e-5,
+            "one stated wavelength is not one period: {at0} vs {at_one_lambda}"
+        );
+        assert!(
+            (at0 - at_half).abs() > 0.2,
+            "half a wavelength should be half a period apart: {at0} vs {at_half}"
+        );
+
+        // Rotate the bearing 90 deg and the same distance along +x is now
+        // perpendicular to the travel, so the pattern does not advance.
+        l.cloud_bearing_deg = 90.0;
+        let across_0 = l.cloud_shadow(0.0, 0.0);
+        let across_lambda = l.cloud_shadow(lambda, 0.0);
+        assert!(
+            (across_0 - across_lambda).abs() < 1e-5,
+            "with the bearing along +z, moving along +x must not advance the \
+             pattern: {across_0} vs {across_lambda}"
+        );
+        // ... and moving along +z does.
+        let along_z = l.cloud_shadow(0.0, lambda);
+        assert!(
+            (across_0 - along_z).abs() > 0.2,
+            "with the bearing along +z, moving along +z must advance the pattern"
+        );
+
+        // A NaN bearing must not blank the sky: the uniform falls back rather
+        // than building a NaN direction vector.
+        l.cloud_bearing_deg = f32::NAN;
+        let u = l.uniform_cloud_deck();
+        assert!(u[0].is_finite() && u[1].is_finite(), "NaN bearing -> {:?}", u);
+        assert!((u[0] * u[0] + u[1] * u[1] - 1.0).abs() < 1e-5);
+        // A zero-thickness deck is refused: it has no path to integrate.
+        l.cloud_thickness_m = 0.0;
+        assert_eq!(l.uniform_cloud_deck()[2], Lighting::CLOUD_THICKNESS_MIN_M);
+    }
+
+    /// The shader's compile-time loop bound must be at least the step count the
+    /// uniform tells it to march.
+    ///
+    /// WGSL needs a constant bound; the runtime count rides in
+    /// `u.cloud_deck.w`. If the bound were the smaller of the two the march
+    /// would silently stop early, and every number the rest of the code
+    /// believes about the deck (its thickness per step, and so its extinction)
+    /// would be wrong with nothing on screen to say so.
+    #[test]
+    fn the_deck_raymarch_bound_matches_the_step_count_it_is_sent() {
+        let bound = SHADER_SOURCE
+            .split("const CLOUD_DECK_MAX_STEPS: u32 = ")
+            .nth(1)
+            .and_then(|rest| rest.split('u').next())
+            .and_then(|n| n.trim().parse::<u32>().ok())
+            .expect("the shader must state CLOUD_DECK_MAX_STEPS");
+        assert!(
+            bound >= CLOUD_DECK_STEPS,
+            "the shader marches at most {bound} steps but is sent {CLOUD_DECK_STEPS}"
+        );
+        let default_steps = Lighting::default().uniform_cloud_deck()[3];
+        assert_eq!(
+            default_steps as u32, CLOUD_DECK_STEPS,
+            "the uniform must send the same count this file declares"
+        );
+        // The loop must read the runtime count, not the bound, or the two
+        // numbers would have to be equal for no reason.
+        assert!(
+            SHADER_SOURCE.contains("if f32(i) >= steps || trans < 0.02 {"),
+            "the march must stop at the runtime step count and on opacity"
         );
     }
 

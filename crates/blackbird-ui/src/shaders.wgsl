@@ -11,6 +11,12 @@ struct Uniforms {
     tex: vec4<f32>, // x = model coarse freq (cycles/m), y = model fine freq, z = model extent (m), w = env coarse freq
     // x = cloud cover (0..1), y = advection m/s, z = wavelength m, w = time s
     cloud: vec4<f32>,
+    // x, y = the unit bearing the cloud pattern travels toward; z = deck
+    // geometric thickness (m); w = raymarch step count. The bearing is a unit
+    // vector, not an angle, because `cloud_density` projects the sample
+    // position onto it: that projection is what makes `cloud.z` the real
+    // distance between crests.
+    cloud_deck: vec4<f32>,
     // Inverse of `view_proj`. The sky needs it to turn a screen position back
     // into the direction the eye looked, which is the inverse of exactly the
     // projection the geometry used.
@@ -360,41 +366,96 @@ fn sky_env(r: vec3<f32>) -> vec3<f32> {
     // until now those only darkened the ground: the sky overhead was always
     // clear, so `cases/sun_cloud_render` solved under 0.9 cover and showed a
     // cloudless blue sky. The deck below is the *same field* the shadow is
-    // taken from (`cloud_density`), intersected at a stated height, so what is
-    // overhead and what is dark on the ground are one object.
+    // taken from (`cloud_density`), so what is overhead and what is dark on
+    // the ground are one object.
     //
-    // The height is a named modelling substitute: a scene carries no cloud
-    // base, and drawing the deck at the pattern's own wavelength (400 m by
-    // default) would put clouds a few body-lengths up. `CLOUD_DECK_HEIGHT_M`
-    // is a cumulus base.
+    // It is **marched through a slab**, not intersected with a plane. A single
+    // intersection cannot express a cloud: the top of a deck is lit and its
+    // underside is dark, a grazing view passes through more cloud than a steep
+    // one, and a thick cell hides the cells behind it. One sample gave all
+    // three the same answer, which is why the deck used to read as a painted
+    // ceiling.
+    //
+    // The heights are named modelling substitutes: a scene carries no cloud
+    // base and no depth, so `CLOUD_DECK_HEIGHT_M` is a cumulus base and the
+    // thickness comes from `u.cloud_deck.z` (the view's own number).
     let cover = clamp(u.cloud.x, 0.0, 1.0);
     if cover > 0.0 && dir.y > 0.0 {
-        let deck_y = max(u.eye_pos.y + CLOUD_DECK_HEIGHT_M, CLOUD_DECK_HEIGHT_M);
-        let t_hit = (deck_y - u.eye_pos.y) / max(dir.y, 1.0e-3);
-        let hit = u.eye_pos.xz + dir.xz * t_hit;
-        let d = cloud_density(hit, cloud_deck_spacing_m()) * cover;
-        // A flat deck seen at a grazing angle is a kilometre of cloud in a few
-        // pixels; the noise aliases into speckle there. The fade hands that band
-        // back to the clear-sky colour, which is also what haze does to a
-        // distant deck.
+        let deck_base = max(u.eye_pos.y + CLOUD_DECK_HEIGHT_M, CLOUD_DECK_HEIGHT_M);
+        let deck_top = deck_base + max(u.cloud_deck.z, 1.0);
+        // The base is above the eye by construction, so `dir.y > 0` is the
+        // only way in and the entry distance is the smaller root.
+        let t0 = (deck_base - u.eye_pos.y) / max(dir.y, 1.0e-3);
+        let t1 = (deck_top - u.eye_pos.y) / max(dir.y, 1.0e-3);
+        let span = t1 - t0;
+        let steps = max(u.cloud_deck.w, 1.0);
+        let ds = span / steps;
+        let spacing = cloud_deck_spacing_m();
+        // Extinction per metre at unit density: a fully formed cell is opaque
+        // after about 100 m of path, which is what makes the underside of a
+        // thick deck dark rather than uniformly grey.
+        let extinction = 1.0 / 100.0;
+        // A direction-based dither, so the step phases do not line up into
+        // rings around the eye. Direction rather than screen position keeps it
+        // stable as the camera moves, and it costs no extra uniform.
+        let dither = fract(sin(dot(dir.xz, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+        var trans = 1.0;
+        var acc = vec3<f32>(0.0);
+        let lit_top = sun_radiance() * sun_trans * 0.92 + air_above * 0.55;
+        for (var i = 0u; i < CLOUD_DECK_MAX_STEPS; i = i + 1u) {
+            if f32(i) >= steps || trans < 0.02 {
+                break;
+            }
+            let t = t0 + ds * (f32(i) + dither);
+            let p = u.eye_pos.xyz + dir * t;
+            let d = cloud_density(p.xz, spacing) * cover;
+            // The same threshold the shadow uses, so a cell that casts a dark
+            // shadow is a cell that is drawn.
+            let dens = smoothstep(0.42, 0.88, d);
+            if dens > 0.002 {
+                // Self-shadow: how much cloud sits between this sample and the
+                // sun decides whether it is a lit top or a shaded underside.
+                let sun_path = sun_shadow_into_deck(p, sun, spacing, cover);
+                let shade = 1.0 - sun_path;
+                let col = lit_top * (0.42 + 0.58 * shade);
+                let a = 1.0 - exp(-dens * ds * extinction);
+                acc += trans * a * col;
+                trans *= 1.0 - a;
+            }
+        }
+        // A deck seen at a grazing angle is a kilometre of cloud in a few
+        // pixels, which aliases. The fade hands that band back to the clear-sky
+        // colour, which is also what haze does to a distant deck.
         let fade = smoothstep(0.010, 0.11, dir.y);
-        // alpha from the density: clear sky has no cloud, a thick cell is opaque.
-        let alpha = clamp(smoothstep(0.42, 0.88, d) * fade, 0.0, 1.0);
-        // Lit from above, shaded underneath. A thick cell is deeper, so its
-        // underside is darker; the beam is the same depleted sun as the ground's,
-        // which is why a sunset deck is amber and not white.
-        let lit = sun_radiance() * sun_trans * 0.92 + air_above * 0.55;
-        let underside = lit * (0.62 - 0.22 * clamp(d, 0.0, 1.0));
-        let cloud_col = mix(lit, underside, smoothstep(0.35, 0.95, d));
-        c = mix(c, cloud_col, alpha);
+        c = c * (1.0 - (1.0 - trans) * fade) + acc * fade;
         // A cloud in front of the sun has to hide it, or the aureole burns
         // through a solid deck.
-        let glow = 1.0 - 0.92 * alpha;
+        let glow = 1.0 - 0.92 * (1.0 - trans);
         c += sun_radiance() * mie * sun_trans * glow;
         return c;
     }
     c += sun_radiance() * mie * sun_trans;
     return c;
+}
+
+/// Fraction of the sunlight a point inside the deck loses on its way to the
+/// sun, 0 (it sees the sun) to 1 (an overcast layer above it).
+///
+/// Two taps along the sun direction, spaced by the deck's own thickness
+/// divided by the ray's vertical component, so a low sun looks through more
+/// cloud than a high one. Two is a deliberate quality choice: it distinguishes
+/// a lit top from a shaded underside, which is the effect the single-plane deck
+/// could not draw at all.
+fn sun_shadow_into_deck(p: vec3<f32>, sun: vec3<f32>, spacing: f32, cover: f32) -> f32 {
+    let up = max(sun.y, 0.08);
+    let thick = max(u.cloud_deck.z, 1.0);
+    var trans = 1.0;
+    for (var i = 1u; i <= 2u; i = i + 1u) {
+        let q = p + sun * (thick * f32(i) / (2.0 * up));
+        let d = cloud_density(q.xz, spacing) * cover;
+        trans = trans * (1.0 - smoothstep(0.42, 0.88, d));
+    }
+    return 1.0 - trans;
 }
 
 fn shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
@@ -459,6 +520,16 @@ const CLOUD_DECK_CELL_MIN_FRAC: f32 = 0.18;
 /// and a spacing on the ground is not a height.
 const CLOUD_DECK_HEIGHT_M: f32 = 1200.0;
 
+/// The raymarch loop's compile-time bound.
+///
+/// WGSL needs a constant bound for the loop; the *runtime* count arrives as
+/// `u.cloud_deck.w` and the loop breaks when it reaches it. This number must be
+/// at least that one, and `viewport`'s `CLOUD_DECK_STEPS` is the authority: the
+/// gate `the_deck_raymarch_bound_matches_the_step_count_it_is_sent` fails if
+/// they drift apart, because a bound below the sent count would silently march
+/// fewer samples than the rest of the code believes.
+const CLOUD_DECK_MAX_STEPS: u32 = 16u;
+
 fn cloud_shadow_at(p: vec3<f32>) -> f32 {
     let cover = clamp(u.cloud.x, 0.0, 1.0);
     if cover <= 0.0 {
@@ -505,14 +576,19 @@ fn cloud_deck_spacing_m() -> f32 {
 fn cloud_density(ground_xz: vec2<f32>, spacing_m: f32) -> f32 {
     let k = 6.28318530718 / max(spacing_m, 1.0);
     let omega = k * u.cloud.y;
-    // The same heading as `cloud_shadow_at` always had: a front travelling on a
-    // fixed diagonal, which is why the view note says the shadow does not follow
-    // the scene's wind bearing.
-    let phase = k * ground_xz.x + 0.5 * k * ground_xz.y - omega * u.cloud.w;
+    // The pattern travels along the bearing the scene's wind gives it. The
+    // projection is onto a **unit** vector, so `u.cloud.z` is the actual
+    // distance between crests on the ground: the old form used the
+    // unnormalised diagonal `(1, 0.5)` of length 1.118, so the delivered
+    // spacing was 1.118 wavelengths and the shadow never followed the wind.
+    let bearing = u.cloud_deck.xy;
+    let along = dot(ground_xz, bearing);
+    let across = dot(ground_xz, vec2<f32>(-bearing.y, bearing.x));
+    let phase = k * along - omega * u.cloud.w;
     let base = 0.5 + 0.5 * sin(phase);
     // 1.4 cells per wavelength, so the detail reads as structure inside the
     // front rather than as a second, unrelated pattern.
-    let detail = fbm(vec3<f32>(ground_xz.x * k * 1.4, ground_xz.y * k * 1.4, 0.0));
+    let detail = fbm(vec3<f32>(along * k * 1.4, across * k * 1.4, 0.0));
     // Noise-dominant, so the field is cloud-shaped rather than a plane wave.
     // A pure travelling sine projects in perspective as a set of parallel
     // streaks across the sky - measured on the first deck, which read as a

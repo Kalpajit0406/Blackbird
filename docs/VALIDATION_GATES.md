@@ -235,6 +235,39 @@ about which law ran, and every run reports `wall_law` and
   the answer insensitive to first-cell placement; whether that answer is right
   is still the Ladson gate's question, and that gate is still NOT met.
 
+### Second-order convection now covers the turbulence scalars (2026-12-14)
+
+`use_second_order_convection` used to reach **momentum only**: the SA `nu_tilde`
+and the SST `k` / `omega` equations were always first-order upwind, so refining
+the momentum scheme left the closure's own transport on the coarse stencil. The
+flag now reaches `transport_sweep` for all four scalars.
+
+- The reconstruction is a **bounded deferred correction**, not a second matrix:
+  `bounded_face_value(up, dn, raw)` returns `up + clamp(raw)`, where a
+  correction that points back upwind is dropped and one that overshoots the
+  downwind value is cut to it. The matrix therefore stays the first-order
+  upwind one, so diagonal dominance and the measured mean flow are unchanged,
+  and the flux can never create a new extremum.
+- Gate `the_second_order_face_value_never_leaves_the_two_cells_it_bridges`:
+  every admitted correction keeps the face value inside `[min(a,b), max(a,b)]`
+  for five cell pairs in both flow directions.
+- Gate `second_order_convection_reaches_the_turbulence_scalars` (16x8 channel,
+  `Re = 1000`, SST, 30 iterations), first order -> second order:
+
+  | quantity | first order | second order |
+  |---|---|---|
+  | `max nu_t/nu` | 0.0996542314 | 0.0996886928 (`+3.45e-5`) |
+  | `cd` | 0.054562 | 0.054879 (`+0.58 %`) |
+  | final residual | 2.056e-4 | 1.621e-4 (`-21 %`) |
+
+  The eddy viscosity max moves, which can only happen through the closure's
+  transported fields — that is the evidence the flag reached the scalars. The
+  residual falls, so the higher-order closure terms are not destabilising.
+- **Not claimed**: this does not close the Ladson 5-count gate. The scalars are
+  one of several first-order-limited pieces; the face-gradient reconstruction
+  of momentum and the Rhie–Chow decoupling are still open, and S2/S3 stay
+  **measured, NOT met** until `run_ladson_grid_study` reports within 5 counts.
+
 ### S1 — a scene runs RANS on an imported mesh (2026-12-14)
 
 `RansParams.mesh_path` makes the scene solve the `.msh` file it names instead
@@ -2901,6 +2934,69 @@ the unstructured solver and its measured `cl`, `cd`, `cm` become the headline;
 reports `ref_area_m2`, `cd_momentum` (control-volume momentum balance) and
 `momentum_balance_error`.
 
+### Cell gradients are least-squares, not Green-Gauss (2026-12-14)
+
+Both `scalar_gradients` and `velocity_gradients` were Green-Gauss: the
+face value taken as the average of the two cell values, summed over
+`phi_f * A` and divided by the volume. That is exact for a linear field
+**only where the face centre is the midpoint of the two cell centroids**.
+A uniform lattice and an affinely sheared one both satisfy it, which is
+why the old meshes never showed the error; a geometrically stretched mesh
+- what a boundary-layer mesh is - does not, and it carries an `O(h)`
+gradient error on a field that is exactly linear. The boundary faces were
+worse still: the code used the *cell* value there, so a boundary cell's
+gradient was wrong by the whole half-cell jump.
+
+Both are replaced by a least-squares fit over the cell's face neighbours:
+the `G` that minimises `sum_f (phi_n - phi_c - G . d_f)^2`, solved as a
+`dims x dims` normal-equations system with partial pivoting. `dims` comes
+from the mesh's own `dimension`, so an extruded 2D mesh never invents a
+`z` gradient out of a zero-width neighbourhood. A neighbourhood that does
+not span the solve is refused by name (`UnspannedGradient(cell)`) rather
+than quietly given a worse gradient: a one-column channel has interior
+cells whose only neighbours are above and below, and there is no `x`
+gradient to recover.
+
+Gates:
+
+- `the_least_squares_gradient_is_exact_where_green_gauss_is_not` - an
+  exactly linear field `1 + 2x + 3y` on a 1.3-ratio stretched channel
+  (8x6, 24 all-interior cells), with Green-Gauss kept as the **reference**
+  the shipped code is measured against (it is not called by the solver;
+  one gradient authority lives in the code):
+
+  | construction | max gradient error |
+  |---|---|
+  | least-squares, all 48 cells | 4.441e-15 |
+  | least-squares, 24 interior cells | 4.441e-15 |
+  | Green-Gauss, interior cells, stretched mesh | 5.192e-2 |
+  | Green-Gauss, interior cells, uniform mesh | 1.800e-7 |
+  | Green-Gauss, all cells, stretched mesh | 1.949e0 |
+
+  The uniform-mesh figure is the `.msh` writer's own 8-decimal coordinate
+  precision, not a scheme error: it is the control that says the midpoint
+  identity really does hold there. The all-cells figure is the boundary
+  fault multiplied by the exact-gradient magnitude, which is why the
+  shipped solver no longer uses that construction anywhere.
+- `the_least_squares_velocity_gradient_recovers_a_linear_field` - the
+  tensor is three scalar solves sharing one matrix, so it recovers
+  `u = 1 + 2x - 0.5y`, `v = -2 + 0.75x + 3y` to 1e-12 component by
+  component, cross terms included, and leaves every out-of-plane entry at
+  zero on a 2D mesh.
+- `a_neighbourhood_that_does_not_span_the_solve_is_refused_by_name` - a
+  one-column mesh, refused both by the gradient function and through
+  `solve_unstructured_rans`, with a message that names the cause.
+
+**Measured effect on the Ladson case** (NACA 0012, Re 6e6, alpha 0, 80x40
+= 3,200 cells): `cd` 0.026035 -> **0.027085** (+189.9 counts against
+Ladson's 0.00809, was +179.5), `cl` -0.016725, `cm` 0.010451, pressure
+part 0.025682. The drag went slightly **up**, which is not a regression to
+fix by tuning: the gradient feeds the deferred-correction reconstruction
+and the SST production terms, and the direction it moves the answer is a
+property of the scheme, not an error. **S2/S3 stay measured, NOT met.**
+The 5-count band still needs the resolution the observed first-order rate
+demands, and no coefficient was touched to close it.
+
 ### The drag: measured, and the error is a grid error with a measured order
 
 NACA 0012, Re 6e6, alpha 0, 1200-2000 iterations, one wall-function run per grid:
@@ -2909,6 +3005,10 @@ NACA 0012, Re 6e6, alpha 0, 1200-2000 iterations, one wall-function run per grid
 |---|---|---|---|---|---|---|
 | 80x40 | 3,200 | 0.026035 | 0.024594 | +179.5 | 0.005371 | 79.4% |
 | 120x60 | 7,200 | 0.018698 | 0.017378 | +106.1 | 0.004225 | 77.4% |
+
+> Table measured with Green-Gauss cell gradients. The least-squares
+> construction (next section) moves the 80x40 point to `cd` 0.027085,
+> +189.9 counts; the conclusion below is unchanged.
 
 Observed order between 80x40 and 120x60: error ratio
 (0.026035-0.00809)/(0.018698-0.00809) = 1.69 on a grid ratio of 1.5, so
