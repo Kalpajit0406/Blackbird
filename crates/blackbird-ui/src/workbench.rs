@@ -737,7 +737,13 @@ impl WorkbenchState {
             moving_part: 1,
             offset_m: self.mate_gap_m,
         }];
-        let overlaps = solve_mates_and_check_interference(&mut parts, &mates);
+        let overlaps = match solve_mates_and_check_interference(&mut parts, &mates) {
+            Ok(overlaps) => overlaps,
+            Err(e) => {
+                self.assembly_report = format!("Assembly mates rejected the input: {e}");
+                return;
+            }
+        };
         let mate_rep = format!(
             "Mates applied={}, interference_pairs={}",
             mates.len(),
@@ -1411,20 +1417,10 @@ impl WorkbenchState {
         let mut stl = String::from("solid blackbird_workbench\n");
         for t in tris {
             let (a, b, c) = (pos[t[0]], pos[t[1]], pos[t[2]]);
-            // Real facet normal from the triangle, not a zero placeholder.
-            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let n = [
-                u[1] * v[2] - u[2] * v[1],
-                u[2] * v[0] - u[0] * v[2],
-                u[0] * v[1] - u[1] * v[0],
-            ];
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            let n = if len > 0.0 {
-                [n[0] / len, n[1] / len, n[2] / len]
-            } else {
-                [0.0, 0.0, 0.0]
-            };
+            // Real facet normal from the triangle, not a zero placeholder
+            // (shared helper with `blackbird_cad::write_stl` and the CLI
+            // feature-tree export).
+            let n = blackbird_cad::facet_normal(a, b, c);
             stl.push_str(&format!(
                 "facet normal {:.6} {:.6} {:.6}\n  outer loop\n    vertex {:.6} {:.6} {:.6}\n    vertex {:.6} {:.6} {:.6}\n    vertex {:.6} {:.6} {:.6}\n  endloop\nendfacet\n",
                 n[0], n[1], n[2],
@@ -2348,5 +2344,35 @@ mod tests {
 
         // No solve, no curve.
         assert!(cht_profile_points(&[], 0.005).is_empty());
+    }
+
+    #[test]
+    fn export_with_nothing_to_export_says_what_to_run_first() {
+        // The happy paths are covered by the exports test; the
+        // nothing-to-export statuses were not. The message must name
+        // the step that produces something, not just say "failed".
+        let mut st = WorkbenchState::default();
+        st.export_stl();
+        assert!(
+            st.export_status.contains("nothing to export"),
+            "status: {}",
+            st.export_status
+        );
+        assert!(
+            st.export_status.contains("run the sketch first"),
+            "status: {}",
+            st.export_status
+        );
+        st.export_svg();
+        assert!(
+            st.export_status.contains("nothing to export"),
+            "status: {}",
+            st.export_status
+        );
+        assert!(
+            st.export_status.contains("run the mate solve first"),
+            "status: {}",
+            st.export_status
+        );
     }
 }

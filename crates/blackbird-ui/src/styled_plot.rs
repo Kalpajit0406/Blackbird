@@ -1335,4 +1335,16 @@ mod tests {
             min.y
         );
     }
+
+    #[test]
+    fn format_coord_switches_notation_at_the_edges() {
+        // `format_si` is tested; `format_coord` (the readout path) was
+        // not, although it has its own thresholds.
+        assert_eq!(format_coord(1.23456, ""), "1.2346");
+        assert_eq!(format_coord(0.0, ""), "0.0000");
+        assert_eq!(format_coord(123456.0, ""), "1.235e5");
+        assert_eq!(format_coord(0.000123, ""), "1.230e-4");
+        assert_eq!(format_coord(f64::NAN, ""), "NaN");
+        assert_eq!(format_coord(12.5, "mm"), "12.50 mm");
+    }
 }
