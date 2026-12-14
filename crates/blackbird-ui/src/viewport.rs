@@ -1781,18 +1781,23 @@ mod shader_tests {
         // Alee: sample along +x only and the crests must be one stated
         // wavelength apart. This is the assertion the old unnormalised diagonal
         // could not pass.
+        // The bearing points along +x here, so `x` *is* the distance along
+        // the pattern and the sine's own period is the stated wavelength. The
+        // comparison has to be a quarter wavelength: at 0 and at lambda/2 the
+        // sine is zero at both samples, so a "half a period" probe tests the
+        // zero crossings against each other and cannot see the phase at all.
         l.cloud_bearing_deg = 0.0;
         let lambda = l.cloud_wavelength_m;
         let at0 = l.cloud_shadow(0.0, 0.0);
         let at_one_lambda = l.cloud_shadow(lambda, 0.0);
-        let at_half = l.cloud_shadow(0.5 * lambda, 0.0);
+        let at_quarter = l.cloud_shadow(0.25 * lambda, 0.0);
         assert!(
             (at0 - at_one_lambda).abs() < 1e-5,
             "one stated wavelength is not one period: {at0} vs {at_one_lambda}"
         );
         assert!(
-            (at0 - at_half).abs() > 0.2,
-            "half a wavelength should be half a period apart: {at0} vs {at_half}"
+            (at0 - at_quarter).abs() > 0.2,
+            "a quarter wavelength should be a quarter of a period apart: {at0} vs {at_quarter}"
         );
 
         // Rotate the bearing 90 deg and the same distance along +x is now
@@ -1805,8 +1810,9 @@ mod shader_tests {
             "with the bearing along +z, moving along +x must not advance the \
              pattern: {across_0} vs {across_lambda}"
         );
-        // ... and moving along +z does.
-        let along_z = l.cloud_shadow(0.0, lambda);
+        // ... and moving along +z does. Again a quarter wavelength: at a full
+        // one the pattern is back where it started.
+        let along_z = l.cloud_shadow(0.0, 0.25 * lambda);
         assert!(
             (across_0 - along_z).abs() > 0.2,
             "with the bearing along +z, moving along +z must advance the pattern"
@@ -2180,6 +2186,12 @@ mod shader_tests {
             cloud_cover: 0.8,
             cloud_advection_m_s: 12.0,
             cloud_wavelength_m: 400.0,
+            // Along +x. The mean of a sine is only the mean over an exact
+            // period when the sample spacing *is* the period; the default
+            // bearing is 26.565 deg, so 400 m along +x advances the phase by
+            // 0.894 * 2*pi and the sum over it is not a mean at all (measured
+            // 0.9747 before this fixture said so).
+            cloud_bearing_deg: 0.0,
             ..Default::default()
         };
 

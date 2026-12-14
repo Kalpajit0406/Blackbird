@@ -737,7 +737,16 @@ impl WorkbenchState {
             moving_part: 1,
             offset_m: self.mate_gap_m,
         }];
-        let overlaps = solve_mates_and_check_interference(&mut parts, &mates);
+        let overlaps = match solve_mates_and_check_interference(&mut parts, &mates) {
+            Ok(pairs) => pairs,
+            Err(e) => {
+                // A mate that cannot be solved is reported, not skipped: a
+                // silently-dropped constraint would draw a part where the
+                // assembly never placed it.
+                self.assembly_report = format!("Mates rejected the input: {e}");
+                return;
+            }
+        };
         let mate_rep = format!(
             "Mates applied={}, interference_pairs={}",
             mates.len(),

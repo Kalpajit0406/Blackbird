@@ -484,7 +484,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blackbird-core",
- "blackbird-rigid",
  "faer",
  "nalgebra",
  "ndarray",
@@ -522,7 +521,6 @@ dependencies = [
  "blackbird-gpu",
  "blackbird-live",
  "blackbird-opt",
- "blackbird-rigid",
  "blackbird-solvers",
  "blackbird-structures",
  "bytemuck",

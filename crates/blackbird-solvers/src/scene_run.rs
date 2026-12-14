@@ -112,6 +112,13 @@ pub enum SceneRunError {
     },
     #[error("gpu_lbm_bench is handled by the adapter (blackbird-gpu), not by run_scene")]
     GpuHandledByAdapter,
+    #[error(
+        "a rigid scene is solved by blackbird-rigid, not by run_scene: the crate graph has \
+         blackbird-rigid depending on core and cad, so solvers cannot reach it. Call the rigid \
+         crate's own solve path; run_scene refuses rather than reporting zero headline \
+         coefficients as if a fluid solver had measured them"
+    )]
+    RigidHandledByCrate,
     #[error("result serialization failed: {0}")]
     Serialize(String),
 }
@@ -641,6 +648,11 @@ where
     });
 
     let (mut results, headline, residual) = match &scene.solver {
+        // A rigid scene is an articulated-body problem, not a fluid one. The
+        // crate graph forbids `solvers -> rigid` (rigid depends on core and
+        // cad), so this path cannot solve it and says so by name instead of
+        // returning a zeroed headline that would read as a measured result.
+        SolverChoice::Rigid { .. } => return Err(SceneRunError::RigidHandledByCrate),
         SolverChoice::Panel2d => {
             let source = scene
                 .airfoil

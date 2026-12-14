@@ -89,6 +89,12 @@ pub enum UnstructuredRansError {
     MassFlowOutletWithoutTarget { index: usize },
     #[error("mesh has no wall boundary faces, so a wall distance cannot be defined for the turbulence closure")]
     NoWallFaces,
+    #[error(
+        "face {index} points away from the cell it couples to (S . d_hat = {dot:.3e}), so its \
+         diffusion coefficient would be negative and the matrix would lose diagonal dominance: \
+         the mesh winding or its connectivity is inverted there"
+    )]
+    InvertedFaceCoupling { index: usize, dot: f64 },
     #[error("cell {0} has no set of neighbour centroids spanning enough directions to fit a least-squares gradient: its neighbourhood is degenerate or one-dimensional, so a reconstructed face value there would be invented")]
     UnspannedGradient(usize),
     #[error("cell {0} has no faces, so its momentum equation has no diagonal; the mesh has a disconnected cell")]
@@ -519,14 +525,14 @@ impl UnstructuredFluidMesh {
     /// Generates an in-memory Gmsh `.msh` v2 ASCII 2D quad channel around an obstacle/wall
     /// so tests and grid studies can exercise the exact `.msh` import path.
     pub fn generate_channel_msh2(nx: usize, ny: usize, length: f64, height: f64) -> String {
-        channel_msh2_text(nx, ny, length, height, None, 1.0)
+        channel_msh2_text(nx, ny, length, height, None, 1.0, 0.0)
     }
 
     /// The S2/S3 body case only: a square block centred in a 2.0 m x 0.5 m
     /// channel. Private on purpose; the gate calls it with three fixed sizes.
     fn block_channel_msh2(nx: usize, ny: usize) -> String {
         let block = (7 * nx / 16, 9 * nx / 16, ny / 4, 3 * ny / 4);
-        channel_msh2_text(nx, ny, 2.0, 0.5, Some(block), 1.0)
+        channel_msh2_text(nx, ny, 2.0, 0.5, Some(block), 1.0, 0.0)
     }
 
     /// A channel stretched geometrically in `y` (`ratio` is the height ratio
@@ -544,7 +550,13 @@ impl UnstructuredFluidMesh {
         height: f64,
         ratio: f64,
     ) -> String {
-        channel_msh2_text(nx, ny, length, height, None, ratio)
+        channel_msh2_text(nx, ny, length, height, None, ratio, 0.0)
+    }
+
+    /// A channel sheared in `x` by `shear` metres per metre of `y`: the one
+    /// fixture whose interior side faces are not normal to the centroid line.
+    fn sheared_channel_msh2(nx: usize, ny: usize, length: f64, height: f64, shear: f64) -> String {
+        channel_msh2_text(nx, ny, length, height, None, 1.0, shear)
     }
 
     /// Generates a body-fitted O-grid Gmsh `.msh` v2 mesh around a NACA 0012
@@ -605,6 +617,7 @@ fn channel_msh2_text(
     height: f64,
     block: Option<(usize, usize, usize, usize)>,
     stretch: f64,
+    shear: f64,
 ) -> String {
     let node_id = |ix: usize, iy: usize| iy * (nx + 1) + ix + 1;
     let mut s = String::new();
@@ -626,7 +639,13 @@ fn channel_msh2_text(
             height * (stretch.powi(iy as i32) - 1.0) / (stretch.powi(ny as i32) - 1.0)
         };
         for ix in 0..=nx {
-            let x = length * (ix as f64) / (nx as f64);
+            // `shear` is the x offset per metre of y: 0 is a rectangle, and
+            // anything else makes a parallelogram whose side faces are no
+            // longer normal to the line joining neighbouring cell centres.
+            // That is the one condition the two-point diffusion term cannot
+            // represent, so it is the fixture the non-orthogonal correction is
+            // measured on.
+            let x = length * (ix as f64) / (nx as f64) + shear * y;
             let _ = writeln!(s, "{} {x:.8} {y:.8} 0.0", node_id(ix, iy));
         }
     }
@@ -1601,9 +1620,46 @@ fn face_distances(mesh: &UnstructuredFluidMesh) -> Result<Vec<f64>, Unstructured
                 None => UnstructuredRansError::DegenerateBoundaryFace(fid),
             });
         }
+        // The same split every diffusion term uses, checked once here: a face
+        // vector pointing away from the cell it couples to would make the
+        // coefficient negative and the two-point term anti-diffusive.
+        let (orth, _) = face_diffusion_parts(face, d, dist);
+        if !(orth > 0.0) || !orth.is_finite() {
+            return Err(UnstructuredRansError::InvertedFaceCoupling {
+                index: fid,
+                dot: orth,
+            });
+        }
         out.push(dist);
     }
     Ok(out)
+}
+
+/// The two parts of a face's diffusive coupling: the part the two-point
+/// difference can see, and the part it cannot.
+///
+/// The face vector is `S_f` (normal * area, outward from the owner) and the
+/// centroids are joined by `d`, of length `dist`. A two-point difference
+/// `(phi_N - phi_P)` measures the derivative **along `d`**, so the normal
+/// derivative is
+///
+/// ```text
+/// grad(phi) . S_f = (phi_N - phi_P)/dist * (S_f . d_hat) + grad_face . S_tan
+/// ```
+///
+/// with `S_tan = S_f - (S_f . d_hat) d_hat`. The first term is implicit and
+/// keeps the matrix an M-matrix; the second is evaluated from the cell
+/// gradients and added to the right-hand side as a deferred correction.
+///
+/// On an orthogonal mesh `S_tan` is exactly zero, so this is bit-identical to
+/// the plain `area / distance` coefficient the solver used before.
+fn face_diffusion_parts(face: &FvmFace, d: [f64; 3], dist: f64) -> (f64, [f64; 3]) {
+    let inv = 1.0 / dist;
+    let d_hat = [d[0] * inv, d[1] * inv, d[2] * inv];
+    let s = face.normal_area;
+    let orth = dot(s, d_hat);
+    let tan = [s[0] - orth * d_hat[0], s[1] - orth * d_hat[1], s[2] - orth * d_hat[2]];
+    (orth, tan)
 }
 
 /// Characteristic length of a cell (`V^(1/3)` in 3D, `sqrt(A)` in 2D).
@@ -1909,8 +1965,12 @@ fn transport_sweep(
     wall_value: f64,
     alpha: f64,
     sweeps: usize,
-    // Current scalar gradient per cell, or `None` for first-order upwind.
-    grad: Option<&[[f64; 3]]>,
+    // Current scalar gradient per cell. It is used for two independent things:
+    // the second-order convection reconstruction (only when `second_order`),
+    // and the non-orthogonal part of the diffusion (always, because that part
+    // is a property of the mesh, not of the convection order).
+    grad: &[[f64; 3]],
+    second_order: bool,
 ) {
     let n = mesh.cells.len();
     let mut ap = vec![0.0_f64; n];
@@ -1925,39 +1985,52 @@ fn transport_sweep(
             let flux = face_flux[fid];
             match face.neighbor {
                 Some(nbr) => {
-                    let c = 0.5 * (diff[own] + diff[nbr]) * face.area / face_dist[fid];
+                    let d = sub(mesh.cells[nbr].centroid, mesh.cells[own].centroid);
+                    let (orth, tan) = face_diffusion_parts(face, d, face_dist[fid]);
+                    let gamma = 0.5 * (diff[own] + diff[nbr]);
+                    let c = gamma * orth / face_dist[fid];
                     let to_own = c + (-flux).max(0.0);
                     let to_nbr = c + flux.max(0.0);
                     ap[own] += to_own;
                     ap[nbr] += to_nbr;
+                    // The part of the face vector the two-point difference
+                    // cannot see. Explicit, and exactly zero on an orthogonal
+                    // mesh, so a structured case is unchanged to the bit.
+                    let g_face = [
+                        0.5 * (grad[own][0] + grad[nbr][0]),
+                        0.5 * (grad[own][1] + grad[nbr][1]),
+                        0.5 * (grad[own][2] + grad[nbr][2]),
+                    ];
+                    let nonorth = gamma * dot(g_face, tan);
+                    b[own] += nonorth;
+                    b[nbr] -= nonorth;
                     // Diffusion stays a two-point term. Convection is
                     // assembled as upwind plus an explicit, bounded
                     // reconstruction of the face value; with `grad == None`
                     // the face value is the upwind cell value and this is
                     // bit-identical to the first-order assembly.
                     let up = if flux >= 0.0 { own } else { nbr };
-                    let face_phi = match grad {
-                        Some(g) => {
-                            let dn = if flux >= 0.0 { nbr } else { own };
-                            let n_area = face.normal_area;
-                            let mag = dot(n_area, n_area).sqrt();
-                            // Half a cell from the upwind cell centre toward
-                            // the face; the owner's normal points outward, so
-                            // it is negated when the neighbour is upstream.
-                            let half = 0.5 * face_dist[fid];
-                            let sign = if up == own { 1.0 } else { -1.0 };
-                            let step = if mag > 0.0 {
-                                [
-                                    sign * n_area[0] / mag * half,
-                                    sign * n_area[1] / mag * half,
-                                    sign * n_area[2] / mag * half,
-                                ]
-                            } else {
-                                [0.0; 3]
-                            };
-                            bounded_face_value(old[up], old[dn], dot(g[up], step))
-                        }
-                        None => old[up],
+                    let face_phi = if second_order {
+                        let dn = if flux >= 0.0 { nbr } else { own };
+                        let n_area = face.normal_area;
+                        let mag = dot(n_area, n_area).sqrt();
+                        // Half a cell from the upwind cell centre toward
+                        // the face; the owner's normal points outward, so
+                        // it is negated when the neighbour is upstream.
+                        let half = 0.5 * face_dist[fid];
+                        let sign = if up == own { 1.0 } else { -1.0 };
+                        let step = if mag > 0.0 {
+                            [
+                                sign * n_area[0] / mag * half,
+                                sign * n_area[1] / mag * half,
+                                sign * n_area[2] / mag * half,
+                            ]
+                        } else {
+                            [0.0; 3]
+                        };
+                        bounded_face_value(old[up], old[dn], dot(grad[up], step))
+                    } else {
+                        old[up]
                     };
                     if flux >= 0.0 {
                         b[own] += c * old[nbr];
@@ -1968,16 +2041,22 @@ fn transport_sweep(
                     }
                 }
                 None => {
-                    let c = diff[own] * face.area / face_dist[fid];
+                    let d = sub(face.center, mesh.cells[own].centroid);
+                    let (orth, tan) = face_diffusion_parts(face, d, face_dist[fid]);
+                    let c = diff[own] * orth / face_dist[fid];
+                    // The boundary face's own non-orthogonality, evaluated from
+                    // the cell gradient: a boundary face of a sheared mesh is
+                    // not normal to the centroid-to-face line either.
+                    let nonorth = diff[own] * dot(grad[own], tan);
                     match face.bc {
                         Some(FluidBcKind::Inlet | FluidBcKind::Farfield | FluidBcKind::PressureInlet) => {
                             let a = c + (-flux).max(0.0);
                             ap[own] += a;
-                            b[own] += a * inlet_value;
+                            b[own] += a * inlet_value + nonorth;
                         }
                         Some(FluidBcKind::Wall) => {
                             ap[own] += c;
-                            b[own] += c * wall_value;
+                            b[own] += c * wall_value + nonorth;
                         }
                         _ => {
                             // Zero normal gradient: the face value is the cell value.
@@ -2058,11 +2137,7 @@ fn advance_turbulence(
                 sink[i] = SA_CW1 * fw * turb.nu_tilde[i] / d2;
                 diff[i] = (nu + turb.nu_tilde[i]) / SA_SIGMA;
             }
-            let grad_sa = if second_order {
-                Some(least_squares_gradients(mesh, cell_faces, &turb.nu_tilde)?)
-            } else {
-                None
-            };
+            let grad_sa = least_squares_gradients(mesh, cell_faces, &turb.nu_tilde)?;
             transport_sweep(
                 mesh,
                 face_flux,
@@ -2075,7 +2150,8 @@ fn advance_turbulence(
                 0.0,
                 alpha,
                 sweeps,
-                grad_sa.as_deref(),
+                &grad_sa,
+                second_order,
             );
             let bound = MAX_EDDY_VISCOSITY_RATIO * nu;
             turb.nu_tilde
@@ -2116,7 +2192,8 @@ fn advance_turbulence(
                 0.0,
                 alpha,
                 sweeps,
-                if second_order { Some(grad_k.as_slice()) } else { None },
+                &grad_k,
+                second_order,
             );
             turb.k.iter_mut().for_each(|v| *v = v.max(K_FLOOR));
 
@@ -2147,7 +2224,8 @@ fn advance_turbulence(
                 omega_wall,
                 alpha,
                 sweeps,
-                if second_order { Some(grad_w.as_slice()) } else { None },
+                &grad_w,
+                second_order,
             );
             turb.omega
                 .iter_mut()
@@ -2555,7 +2633,12 @@ pub fn solve_unstructured_rans(
             ];
             if let Some(nbr) = face.neighbor {
                 let dist = face_dist[fid];
-                let diff_c = nu_eff * face.area / dist;
+                // The face vector's component along the centroid line is what
+                // the two-point term can represent; the rest is added below
+                // from the cell gradients.
+                let d = sub(mesh.cells[nbr].centroid, mesh.cells[own].centroid);
+                let (orth, tan) = face_diffusion_parts(face, d, dist);
+                let diff_c = nu_eff * orth / dist;
                 // Owner diagonal gets the outflow flux, neighbour diagonal the
                 // inflow: `D + max(F,0)` and `D + max(-F,0)`. The cross terms are
                 // the other way round. Mixing the two inflates the diagonal by the
@@ -2596,6 +2679,31 @@ pub fn solve_unstructured_rans(
                     rhs_v[nbr] -= corr[1];
                     rhs_w[nbr] -= corr[2];
                 }
+                // Non-orthogonal correction to the viscous term, the same
+                // deferred treatment the turbulence scalars use. Zero when the
+                // face vector is parallel to the centroid line.
+                for (comp, grads) in [&grad_u, &grad_v, &grad_w].iter().enumerate() {
+                    let g_face = [
+                        0.5 * (grads[own][0] + grads[nbr][0]),
+                        0.5 * (grads[own][1] + grads[nbr][1]),
+                        0.5 * (grads[own][2] + grads[nbr][2]),
+                    ];
+                    let nonorth = nu_eff * dot(g_face, tan);
+                    match comp {
+                        0 => {
+                            rhs_u[own] += nonorth;
+                            rhs_u[nbr] -= nonorth;
+                        }
+                        1 => {
+                            rhs_v[own] += nonorth;
+                            rhs_v[nbr] -= nonorth;
+                        }
+                        _ => {
+                            rhs_w[own] += nonorth;
+                            rhs_w[nbr] -= nonorth;
+                        }
+                    }
+                }
                 rhs_u[own] += w_nbr * u[nbr] + p_term[0];
                 rhs_v[own] += w_nbr * v[nbr] + p_term[1];
                 rhs_w[own] += w_nbr * w[nbr] + p_term[2];
@@ -2604,7 +2712,9 @@ pub fn solve_unstructured_rans(
                 rhs_w[nbr] += w_own * w[own] - p_term[2];
             } else {
                 let dist = face_dist[fid];
-                let diff_c = nu_eff * face.area / dist;
+                let dbf = sub(face.center, mesh.cells[own].centroid);
+                let (orth, tan) = face_diffusion_parts(face, dbf, dist);
+                let diff_c = nu_eff * orth / dist;
                 let bc = face.bc.ok_or(UnstructuredRansError::UnmappedBoundaryFace {
                     index: fid,
                     nodes: face.nodes.clone(),
@@ -2613,9 +2723,15 @@ pub fn solve_unstructured_rans(
                     FluidBcKind::Inlet | FluidBcKind::Farfield => {
                         ap_diag[own] += diff_c + flux.max(0.0);
                         let rhs_coeff = diff_c + (-flux).max(0.0);
-                        rhs_u[own] += rhs_coeff * freestream + p_term[0];
-                        rhs_v[own] += p_term[1];
-                        rhs_w[own] += p_term[2];
+                        // A boundary face of a sheared mesh is not normal to
+                        // the centroid-to-face line either, so the same
+                        // explicit part applies here, from the owner's own
+                        // gradient.
+                        rhs_u[own] += rhs_coeff * freestream
+                            + p_term[0]
+                            + nu_eff * dot(grad_u[own], tan);
+                        rhs_v[own] += p_term[1] + nu_eff * dot(grad_v[own], tan);
+                        rhs_w[own] += p_term[2] + nu_eff * dot(grad_w[own], tan);
                     }
                     FluidBcKind::Wall => {
                         // No-slip: the wall velocity is zero, so only the diagonal
@@ -4642,6 +4758,215 @@ mod tests {
         assert!(
             matches!(solve_err, UnstructuredRansError::UnspannedGradient(_)),
             "solver returned {solve_err}"
+        );
+    }
+
+    /// A face's diffusion term is exact for a linear field only when the face
+    /// vector is **split**: the two-point difference sees the part along the
+    /// centroid line, and the gradients supply the rest.
+    ///
+    /// This is the assertion the old `gamma * area / distance` coefficient
+    /// cannot pass. On a sheared mesh that coefficient is too large by
+    /// `1 / cos(theta)`, so every side face over-predicts the diffusive flux -
+    /// and over-predicting diffusion is what makes a body's drag and a
+    /// boundary layer's thickness move with the mesh's skewness rather than
+    /// with the flow.
+    #[test]
+    fn the_non_orthogonal_face_split_is_exact_for_a_linear_field_where_the_two_point_one_is_not() {
+        const SHEAR: f64 = 0.5;
+        let msh = UnstructuredFluidMesh::sheared_channel_msh2(8, 6, 2.0, 0.5, SHEAR);
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("sheared channel");
+        let face_dist = face_distances(&mesh).expect("distances");
+
+        // An exactly linear field and its exact gradient.
+        let g = [2.0_f64, 3.0, 0.0];
+        let phi = |p: [f64; 3]| 1.0 + g[0] * p[0] + g[1] * p[1];
+        let gamma = 0.7_f64;
+
+        let mut checked = 0usize;
+        let mut worst_new = 0.0_f64;
+        let mut worst_old_rel = 0.0_f64;
+        for (fid, face) in mesh.faces.iter().enumerate() {
+            let Some(nbr) = face.neighbor else { continue };
+            let own = face.owner;
+            let d = sub(mesh.cells[nbr].centroid, mesh.cells[own].centroid);
+            let dist = face_dist[fid];
+            let (orth, tan) = face_diffusion_parts(face, d, dist);
+            // The split's own invariants: the two parts add back to the face
+            // vector, and the tangential one is perpendicular to the centroid
+            // line.
+            let rebuilt = [
+                orth * d[0] / dist + tan[0],
+                orth * d[1] / dist + tan[1],
+                orth * d[2] / dist + tan[2],
+            ];
+            for k in 0..3 {
+                assert!(
+                    (rebuilt[k] - face.normal_area[k]).abs() < 1e-12,
+                    "face {fid}: the two parts do not add back to the face vector on axis {k}"
+                );
+            }
+            assert!(
+                dot(tan, d).abs() < 1e-12,
+                "face {fid}: the tangential part is not perpendicular to the centroid line"
+            );
+            // Only the skewed faces can tell the two constructions apart.
+            if dot(tan, tan).sqrt() < 1e-9 {
+                continue;
+            }
+            checked += 1;
+
+            let phi_own = phi(mesh.cells[own].centroid);
+            let phi_nbr = phi(mesh.cells[nbr].centroid);
+            // Exact flux leaving `own` through this face: -gamma * grad . S.
+            let exact = -gamma * dot(g, face.normal_area);
+
+            // The shipped construction: implicit part plus the gradient's
+            // tangential contribution. For a linear field the face-averaged
+            // gradient IS `g`, so this reproduces the exact flux.
+            let new_flux = gamma * orth / dist * (phi_own - phi_nbr) - gamma * dot(g, tan);
+            // The old construction, kept here as the reference this replaces.
+            let old_flux = gamma * face.area / dist * (phi_own - phi_nbr);
+
+            let new_err = (new_flux - exact).abs();
+            let old_err = (old_flux - exact).abs();
+            worst_new = worst_new.max(new_err);
+            if exact.abs() > 1e-12 {
+                worst_old_rel = worst_old_rel.max(old_err / exact.abs());
+            }
+        }
+        println!(
+            "sheared channel (shear {SHEAR}): {checked} skewed interior faces, worst split error \
+             {worst_new:.3e}, worst two-point relative error {worst_old_rel:.3e}"
+        );
+        assert!(checked > 10, "the fixture has only {checked} skewed faces");
+        assert!(
+            worst_new < 1e-12,
+            "the split is not exact for a linear field: {worst_new:.3e}"
+        );
+        assert!(
+            worst_old_rel > 0.1,
+            "the sheared fixture does not separate the constructions: the two-point term is \
+             within {worst_old_rel:.3e} of the exact flux"
+        );
+    }
+
+    /// On an orthogonal mesh the tangential part is exactly zero, so the
+    /// correction is not a change to the numbers: every structured case in the
+    /// repository solves to the same bits it did before.
+    #[test]
+    fn an_orthogonal_mesh_gets_no_non_orthogonal_correction() {
+        let msh = UnstructuredFluidMesh::generate_channel_msh2(8, 6, 2.0, 0.5);
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("channel");
+        let face_dist = face_distances(&mesh).expect("distances");
+        let mut worst = 0.0_f64;
+        for (fid, face) in mesh.faces.iter().enumerate() {
+            let d = match face.neighbor {
+                Some(nbr) => sub(mesh.cells[nbr].centroid, mesh.cells[face.owner].centroid),
+                None => sub(face.center, mesh.cells[face.owner].centroid),
+            };
+            let (orth, tan) = face_diffusion_parts(face, d, face_dist[fid]);
+            worst = worst.max(dot(tan, tan).sqrt());
+            assert!(
+                (orth - face.area).abs() < 1e-12,
+                "face {fid}: the orthogonal coefficient is {orth}, the area is {}",
+                face.area
+            );
+        }
+        println!("orthogonal channel: worst tangential part {worst:.3e}");
+        assert_eq!(
+            worst, 0.0,
+            "an orthogonal mesh must give an exactly zero tangential part, got {worst:.3e}"
+        );
+    }
+
+    /// A sheared mesh is not just a geometry exercise: the solver runs on it.
+    ///
+    /// This is a smoke gate, not a validation: it exists so the corrected
+    /// operator is exercised end to end, including the boundary faces, whose
+    /// own skew is easy to leave out.
+    #[test]
+    fn a_sheared_channel_solves_and_reports_a_positive_drag() {
+        let msh = UnstructuredFluidMesh::sheared_channel_msh2(16, 8, 2.0, 0.5, 0.35);
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("sheared channel");
+        let cfg = UnstructuredRansConfig {
+            model: RansModel::KOmegaSst,
+            reynolds: 1000.0,
+            freestream_u: 1.0,
+            ref_area: 0.5,
+            ref_chord: 0.5,
+            iterations: 30,
+            moment_ref_m: [0.0; 3],
+            inlet_pressure_pa: None,
+            target_mass_flow: None,
+            use_wall_function: false,
+            scalable_wall_function: false,
+            use_second_order_convection: true,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
+        };
+        let r = solve_unstructured_rans(&mesh, &cfg).expect("sheared channel solve");
+        println!(
+            "sheared channel: cells {}, cd {:.6}, residual {:.3e}, continuity {:.3e}",
+            mesh.cells.len(),
+            r.cd,
+            r.momentum_residual,
+            r.final_residual
+        );
+        assert!(r.cd.is_finite() && r.cd > 0.0, "cd must be a positive number");
+        assert!(r.momentum_residual.is_finite(), "residual must be finite");
+    }
+
+
+    /// The corrected coefficients are wired into **every** diffusion term, not
+    /// just the one the scalar gates measure.
+    ///
+    /// A split that is applied to the turbulence transport and left out of the
+    /// momentum equation leaves the two operators disagreeing about the mesh,
+    /// which is invisible in a coefficient and visible only as a solution that
+    /// depends on skewness. So the call sites are pinned by count, in source,
+    /// the same way the shader's call sites are.
+    #[test]
+    fn the_face_split_is_wired_into_every_diffusion_term() {
+        let src = include_str!("unstructured_rans.rs");
+        // Count in the solver only: this test's own body calls the helper too,
+        // and a gate that counts itself can never see a site go missing.
+        let solver = src
+            .split("mod tests {")
+            .next()
+            .expect("the solver body precedes its test module");
+        // transport_sweep: interior face, then boundary face.
+        // momentum: interior face, then boundary face.
+        let calls = solver.matches("let (orth, tan) = face_diffusion_parts(").count();
+        assert_eq!(
+            calls, 4,
+            "expected the split at four sites (scalar interior/boundary, momentum \
+             interior/boundary), found {calls}"
+        );
+        // The implicit coefficients use the orthogonal part, never `face.area`.
+        for expr in [
+            "let c = gamma * orth / face_dist[fid];",
+            "let c = diff[own] * orth / face_dist[fid];",
+            "let diff_c = nu_eff * orth / dist;",
+        ] {
+            assert!(src.contains(expr), "missing implicit coefficient: {expr}");
+        }
+        // The explicit parts exist for the three velocity components and the
+        // scalars, so a component cannot be forgotten.
+        for expr in [
+            "let nonorth = gamma * dot(g_face, tan);",
+            "let nonorth = nu_eff * dot(g_face, tan);",
+            "nu_eff * dot(grad_u[own], tan)",
+            "nu_eff * dot(grad_v[own], tan)",
+            "nu_eff * dot(grad_w[own], tan)",
+        ] {
+            assert!(src.contains(expr), "missing explicit part: {expr}");
+        }
+        // A face vector that points away from its neighbour must be refused,
+        // not used as a negative diffusion coefficient.
+        assert!(
+            src.contains("UnstructuredRansError::InvertedFaceCoupling"),
+            "the inverted-face refusal must be raised"
         );
     }
 }
