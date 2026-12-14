@@ -632,7 +632,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("user.pack.table"), "{err}");
-        assert!(err.contains("no `data/capabilities` entry"), "{err}");
+        // The pack's own message names the sections an `asset_pack` may live
+        // in, so the assertion follows the loader rather than a copy of it.
+        assert!(err.contains("no `color_maps/data` entry"), "{err}");
+        assert!(err.contains("needs content"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
