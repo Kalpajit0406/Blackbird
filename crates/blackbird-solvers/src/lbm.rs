@@ -55,6 +55,10 @@ pub enum LbmError {
         /// Highest fluid-cell speed found.
         max_speed: f64,
     },
+    /// The caller's `CancelToken` fired; the step loop stopped between
+    /// steps and no profile is returned for the partial run.
+    #[error("LBM solve cancelled after {steps_done} steps; no profile is returned for a partial run")]
+    Cancelled { steps_done: usize },
     #[error("checkpoint refused: {0}")]
     BadCheckpoint(String),
 }
@@ -474,8 +478,28 @@ pub fn solve_lbm_poiseuille_cpu(
     omega: f64,
     body_fx: f64,
 ) -> Result<Vec<f64>, LbmError> {
+    solve_lbm_poiseuille_cpu_cancellable(
+        nx, ny, nz, steps, omega, body_fx,
+        &blackbird_core::CancelToken::never(),
+    )
+}
+
+/// [`solve_lbm_poiseuille_cpu`] with cooperative cancellation: the token
+/// is polled before every lattice step.
+pub fn solve_lbm_poiseuille_cpu_cancellable(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    steps: usize,
+    omega: f64,
+    body_fx: f64,
+    cancel: &blackbird_core::CancelToken,
+) -> Result<Vec<f64>, LbmError> {
     let mut stepper = LbmPoiseuilleStepper::new(nx, ny, nz, omega, body_fx);
-    for _ in 0..steps {
+    for step in 0..steps {
+        if cancel.is_cancelled() {
+            return Err(LbmError::Cancelled { steps_done: step });
+        }
         stepper.step();
         stepper.check_physical()?;
     }
@@ -485,6 +509,15 @@ pub fn solve_lbm_poiseuille_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_lbm_run_returns_no_profile() {
+        let token = blackbird_core::CancelToken::new();
+        token.cancel();
+        let err = solve_lbm_poiseuille_cpu_cancellable(8, 9, 4, 10_000, 1.0, 1e-5, &token)
+            .expect_err("a cancelled run must not return a profile");
+        assert!(matches!(err, LbmError::Cancelled { steps_done: 0 }), "{err}");
+    }
 
     #[test]
     fn a_diverged_lattice_is_refused_instead_of_reported_as_a_profile() {

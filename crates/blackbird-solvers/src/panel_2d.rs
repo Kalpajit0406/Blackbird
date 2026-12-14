@@ -694,30 +694,30 @@ fn solve_boundary_layers(
     // `None` means the stagnation point landed on an end point, so there is no
     // surface left to march. Name the side and its point count here, where both
     // are known.
-    let up = march_one_side(
+    let up = march_one_side(SideMarchInput {
         pts,
         s_arc,
         gamma,
-        &upper_idx,
+        indices: &upper_idx,
         reynolds,
         n_crit,
-        trip_x_upper,
-        &mut delta_star,
-    )
+        trip_x: trip_x_upper,
+        delta_star_out: &mut delta_star,
+    })
         .ok_or(Panel2dError::BoundaryLayerTooCoarse {
             side: "upper",
             points: upper_idx.len(),
         })?;
-    let lo = march_one_side(
+    let lo = march_one_side(SideMarchInput {
         pts,
         s_arc,
         gamma,
-        &lower_idx,
+        indices: &lower_idx,
         reynolds,
         n_crit,
-        trip_x_lower,
-        &mut delta_star,
-    )
+        trip_x: trip_x_lower,
+        delta_star_out: &mut delta_star,
+    })
         .ok_or(Panel2dError::BoundaryLayerTooCoarse {
             side: "lower",
             points: lower_idx.len(),
@@ -752,21 +752,32 @@ struct SideBlResult {
     separated: bool,
 }
 
-// Eight inputs of one boundary-layer march. Grouping them would add a struct
-// the march immediately destructures, and the slices are the caller's own; the
-// one pair that could be transposed (`reynolds`, `n_crit`) sits next to a `nu`
-// that is computed from `reynolds` on the first line.
-#[allow(clippy::too_many_arguments)]
-fn march_one_side(
-    pts: &[[f64; 2]],
-    s_arc: &[f64],
-    gamma: &[f64],
-    indices: &[usize],
+/// Everything one surface march needs: the panel solution it reads
+/// (`pts`/`s_arc`/`gamma` over `indices`), the flow condition
+/// (`reynolds`/`n_crit`/`trip_x`), and the displacement-thickness sink it
+/// writes into (`delta_star_out`, indexed by panel point).
+struct SideMarchInput<'a> {
+    pts: &'a [[f64; 2]],
+    s_arc: &'a [f64],
+    gamma: &'a [f64],
+    indices: &'a [usize],
     reynolds: f64,
     n_crit: f64,
     trip_x: Option<f64>,
-    delta_star_out: &mut [f64],
-) -> Option<SideBlResult> {
+    delta_star_out: &'a mut [f64],
+}
+
+fn march_one_side(input: SideMarchInput<'_>) -> Option<SideBlResult> {
+    let SideMarchInput {
+        pts,
+        s_arc,
+        gamma,
+        indices,
+        reynolds,
+        n_crit,
+        trip_x,
+        delta_star_out,
+    } = input;
     let nu = 1.0 / reynolds;
     let m = indices.len();
     if m < 3 {
@@ -923,16 +934,16 @@ mod tests {
     #[test]
     fn a_degenerate_side_refuses_instead_of_inventing_a_boundary_layer() {
         let mut ds = [0.0_f64; 2];
-        let m = march_one_side(
-            &[[0.0, 0.0], [1.0, 0.0]],
-            &[0.0, 1.0],
-            &[0.5, 0.5],
-            &[0, 1],
-            1e6,
-            9.0,
-            None,
-            &mut ds,
-        );
+        let m = march_one_side(SideMarchInput {
+            pts: &[[0.0, 0.0], [1.0, 0.0]],
+            s_arc: &[0.0, 1.0],
+            gamma: &[0.5, 0.5],
+            indices: &[0, 1],
+            reynolds: 1e6,
+            n_crit: 9.0,
+            trip_x: None,
+            delta_star_out: &mut ds,
+        });
         assert!(
             m.is_none(),
             "a two-point side has no boundary layer to march"

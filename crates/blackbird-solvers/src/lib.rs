@@ -31,7 +31,10 @@ pub use avl::{
     AvlBody, AvlControl, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json,
     avl_to_vlm_config, avl_to_vlm_stations, emit_avl, parse_avl,
 };
-pub use demo::{DemoSolverOutcome, DemoSuiteResult, run_demo_suite};
+pub use demo::{
+    DEMO_SOLVER_NAMES, DemoSolverOutcome, DemoSuiteResult, run_demo_suite,
+    run_demo_suite_selected, validate_demo_selection,
+};
 pub use gust::{DrydenConfig, DrydenGustFilter, GustError, MIN_DRYDEN_AIRSPEED_M_S};
 pub use d2q9_mrt::{
     d2q9_weights, mrt_rates, mrt_viscosity, poiseuille_profile, poiseuille_umax,
@@ -39,6 +42,7 @@ pub use d2q9_mrt::{
 };
 pub use lbm::{
     LatticeField, LbmPoiseuilleStepper, init_solver_rayon_pool, solve_lbm_poiseuille_cpu,
+    solve_lbm_poiseuille_cpu_cancellable,
 };
 pub use mrt_run::run_mrt_channel;
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
@@ -49,11 +53,13 @@ pub use propulsion::{
 };
 pub use scene_run::{
     ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
-    run_scene, run_scene_with_events,
+    run_scene, run_scene_cancellable, run_scene_with_events,
 };
 pub use verify::{
-    run_airfoil_gates, run_canonical_verification, run_scene_verification, AirfoilGateResult,
-    VerificationReport,
+    run_airfoil_gates, run_canonical_verification, run_canonical_verification_cases,
+    run_rigid_verification, run_rigid_verification_cases, run_scene_verification,
+    run_scene_verification_cases, AirfoilGateResult, VerificationReport, CANONICAL_CASE_IDS,
+    RIGID_CASE_IDS, SCENE_CASE_IDS,
 };
 pub use vlm::{
     VlmError, VlmGust, VlmResult, VlmStation, VlmWingConfig, solve_vlm_wing,
