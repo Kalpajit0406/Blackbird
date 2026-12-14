@@ -42,7 +42,7 @@ pub const FILLET_DEFAULT_SEGMENTS: usize = 4;
 pub const FILLET_MAX_SEGMENTS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeatureOp {
     ExtrudeBox { width_m: f64, height_m: f64, depth_m: f64 },
     /// Prism from a convex XY polygon, extruded along +Z.
@@ -62,7 +62,13 @@ pub enum FeatureOp {
     LinearPattern { count: usize, spacing_x_m: f64 },
 }
 
+/// One feature. Unknown JSON fields are refused: there is no `fixed`
+/// flag on a feature (that flag lives on `sketch::SketchPoint`, where
+/// the solver honours it), and silently dropping a caller's
+/// `"fixed": true` would report success for a constraint that never
+/// ran.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeatureNode {
     pub id: String,
     pub suppressed: bool,
@@ -70,6 +76,7 @@ pub struct FeatureNode {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeatureTree {
     pub features: Vec<FeatureNode>,
     pub rollback_index: Option<usize>,
@@ -1195,6 +1202,34 @@ mod tests {
         counts.values().all(|&c| c == 2)
     }
 
+
+    #[test]
+    fn a_fixed_flag_on_a_feature_or_tree_is_refused_not_dropped() {
+        // Verdict (refresh cycle 4): FeatureTree/FeatureNode have no
+        // `fixed` field -- the flag is SketchPoint's, and the sketch
+        // solver honours it. But serde used to drop an unknown
+        // `"fixed": true` silently, so JSON written against a
+        // SolidWorks-style fixed feature evaluated as if the flag
+        // had never been set. Unknown fields now fail by name.
+        let node_fixed = r#"{"features":[{"id":"base","suppressed":false,
+            "fixed":true,
+            "op":{"kind":"extrude_box","width_m":1.0,"height_m":1.0,"depth_m":1.0}}],
+            "rollback_index":null}"#;
+        let err = serde_json::from_str::<FeatureTree>(node_fixed).unwrap_err();
+        assert!(err.to_string().contains("fixed"), "{err}");
+
+        let tree_fixed = r#"{"features":[],"rollback_index":null,"fixed":true}"#;
+        let err = serde_json::from_str::<FeatureTree>(tree_fixed).unwrap_err();
+        assert!(err.to_string().contains("fixed"), "{err}");
+
+        // The documented shape still parses and evaluates.
+        let ok = r#"{"features":[{"id":"base","suppressed":false,
+            "op":{"kind":"extrude_box","width_m":1.0,"height_m":1.0,"depth_m":1.0}}],
+            "rollback_index":null}"#;
+        let tree: FeatureTree = serde_json::from_str(ok).unwrap();
+        assert_eq!(tree.evaluate().unwrap().active_feature_count, 1);
+    }
+
     /// `rollback_index` used to be silently clamped:
     /// `unwrap_or(len).min(len)`. A tree of three features with
     /// `rollback_index = 99` evaluated all three and reported success, so the
@@ -1515,5 +1550,41 @@ mod tests {
         .expect_err("an absurd fillet resolution must be refused")
         .to_string();
         assert!(over.contains("segments"), "{over}");
+    }
+
+    #[test]
+    fn suppressed_features_are_skipped_and_all_suppressed_is_an_error() {
+        // `suppressed` had no test: every test node set it false, so the
+        // filter in `evaluate` never ran. A suppressed fillet must leave
+        // the base box untouched, and a tree with nothing active must
+        // fail loudly instead of returning an empty mesh.
+        let base = || FeatureNode {
+            id: "base".into(),
+            suppressed: false,
+            op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 },
+        };
+        let tree = FeatureTree {
+            features: vec![
+                base(),
+                FeatureNode {
+                    id: "fillet".into(),
+                    suppressed: true,
+                    op: FeatureOp::Fillet { radius_m: 0.02, segments: 4 },
+                },
+            ],
+            rollback_index: None,
+        };
+        let body = tree.evaluate().unwrap();
+        assert_eq!(body.active_feature_count, 1);
+        assert_eq!(body.triangles.len(), 12, "a suppressed fillet must not add geometry");
+
+        let all_suppressed = FeatureTree {
+            features: vec![FeatureNode { suppressed: true, ..base() }],
+            rollback_index: None,
+        };
+        let err = all_suppressed
+            .evaluate()
+            .expect_err("an all-suppressed tree must fail loudly");
+        assert!(err.to_string().contains("all features are suppressed"), "{err}");
     }
 }
