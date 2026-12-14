@@ -65,9 +65,25 @@ pub struct ScriptHostState {
     pub run_order: Vec<String>,
     pub journal: Vec<JournalEntry>,
     pub logs: Vec<String>,
+    log_bytes: usize,
     pub last_results_hash: Option<String>,
     run_counter: u64,
 }
+
+/// Total captured log bytes per script run (adversarial cycle
+/// 10): logs accumulate host-side, outside the Rune memory
+/// budget, and the whole outcome persists into the MCP script
+/// task store. Measured pre-fix: a 200_000-iteration log loop
+/// produced a 21.2 MB outcome in under 3 s; three such runs
+/// would write a script store past its 64 MiB budget and poison
+/// every record in it. Past the cap, log calls refuse by name.
+pub const MAX_SCRIPT_LOG_BYTES: usize = 1024 * 1024;
+/// Polar sweep point budget, the CLI `polar` cap
+/// (MAX_CLI_POLAR_POINTS) applied to Rune `sweep::polar` for
+/// parity (cycle 10): the script path had no point or alpha
+/// range cap and burned the full 5 s wall clock on a
+/// 360_001-point sweep instead of refusing by name up front.
+pub const MAX_SCRIPT_POLAR_POINTS: usize = 10_001;
 
 pub type SharedHost = Arc<Mutex<ScriptHostState>>;
 
@@ -83,9 +99,26 @@ impl ScriptHostState {
             run_order: Vec::new(),
             journal: Vec::new(),
             logs: Vec::new(),
+            log_bytes: 0,
             last_results_hash: None,
             run_counter: 0,
         }
+    }
+
+    /// Captures one log line under the total log byte budget.
+    pub fn push_log(&mut self, line: String) -> Result<(), String> {
+        if self.log_bytes + line.len() > MAX_SCRIPT_LOG_BYTES {
+            return Err(format!(
+                "script log budget exceeded ({} B captured + {} B line, \
+                 {MAX_SCRIPT_LOG_BYTES} B budget): log less, or summarize \
+                 instead of logging per iteration",
+                self.log_bytes,
+                line.len()
+            ));
+        }
+        self.log_bytes += line.len();
+        self.logs.push(line);
+        Ok(())
     }
 
     pub fn check_deadline(&self) -> Result<(), String> {
@@ -381,6 +414,21 @@ impl ScriptHostState {
             return Err(format!(
    "sweep::polar aoa_start {aoa_start} is above aoa_end {aoa_end}; the sweep \
   would contain no points"
+            ));
+        }
+        if aoa_start < -180.0 || aoa_end > 180.0 {
+            return Err(format!(
+                "sweep::polar bounds {aoa_start}..{aoa_end} outside -180..=180 \
+                 degrees: past that the incidence wraps and the polar repeats \
+                 angles under new labels (the CLI polar bound)"
+            ));
+        }
+        let sweep_points = ((aoa_end - aoa_start) / step.abs()).floor() + 1.0;
+        if sweep_points > MAX_SCRIPT_POLAR_POINTS as f64 {
+            return Err(format!(
+                "sweep::polar would contain {sweep_points:.0} points, past the \
+                 {MAX_SCRIPT_POLAR_POINTS} point budget (the CLI polar cap): \
+                 widen the step or narrow the range"
             ));
         }
         let mut points = Vec::new();
