@@ -641,9 +641,11 @@ pipeline audit; `--help` is the authority for flags):
   `aircraft list <assembly.json|scene.json>`, `aircraft test
   <scene.json>` (the scene must carry an embedded `aircraft`
   assembly; without one it is refused, not solved on a default wing),
-  `vehicle <drone|airplane> <out_dir> [--materials-dir <dir>]
-  [--params <json>]` (unknown params fields are refused, not
-  dropped), `scenario <drone-gust|airplane-taxi|quarter-car-bump|
+  `vehicle <drone|airplane|blueprint-airplane> <out_dir> [--materials-dir <dir>]
+  [--params <json>] [--drawing <svg>] [--step]` (unknown params fields are refused, not
+  dropped; blueprint-airplane takes a station-table JSON, see
+  `docs/AGENT_VEHICLE_WORKFLOW.md`; `--step` runs external
+  `freecadcmd` and names it in `step_error` when absent), `scenario <drone-gust|airplane-taxi|quarter-car-bump|
   motor-esc> <out_dir> [--seed N] [--steps N]` (`--steps` bounds the
   run at or below the scenario default — quarter-car keeps its 12 s
   window and coarsens dt — refused outside its range, labelled
@@ -818,7 +820,13 @@ error 64 KiB; script outcome 16 MiB with elapsed, run-id, and
 journal actor/operation/hash shapes checked — and persist
 refuses to write either store past the 64 MiB byte budget,
 script submit rolling back on persist failure) and `aircraft.build`, `aircraft.list` (build report carries
-no mass; materials resolution is CLI-only) and `selection.list`
+no mass; materials resolution is CLI-only), `vehicle.build` /
+`vehicle.report` / `cad.validate` (full detailed plane/drone/
+blueprint-station-table builder behind path-scoped args; same
+GLB/STL/mass-report output as the CLI vehicle command, no materials
+database on the MCP path so masses are named missing, optional
+three-view `drawing.svg` and external-FreeCAD STEP with a named
+`step_error`; see `docs/AGENT_VEHICLE_WORKFLOW.md`) and `selection.list`
 (same JSON as `blackbird selection list`; read-only, no materials
 resolution, no mutation tool) and `vlm.avl` (parse a
 project-relative `.avl` file and solve its first lifting surface; same
