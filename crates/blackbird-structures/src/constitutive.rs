@@ -279,6 +279,7 @@ impl StressStrainCurve {
             })?;
         let strength = material
             .strength
+            .as_ref()
             .ok_or_else(|| MaterialError::ConstitutiveFit {
                 field: "strength",
                 message: format!(

@@ -70,6 +70,12 @@ const LOCK_KORN_WAVE_COEFF: f64 = 20.0;
 /// (`unsteady::solve_unsteady_pitch_gust`), not this one.
 const VLM_GUST_MAX_AMPLITUDE_DEG: f64 = 30.0;
 
+/// Largest wing dimension [m] the VLM accepts (adversarial cycle 8).
+/// An input cap, not a physical claim: past it `s_ref = span * chord`
+/// overflows toward inf and coefficients serialize as JSON null beside
+/// a success label.
+pub const MAX_VLM_DIMENSION_M: f64 = 1.0e6;
+
 impl VlmWingConfig {
     /// Checks every field this linear method divides by, differentiates, or
     /// reports as an operating point.
@@ -86,22 +92,25 @@ impl VlmWingConfig {
             value,
             reason,
         });
-        if self.span_m <= 0.0 || !self.span_m.is_finite() {
-            return bad("span_m", self.span_m, "must be positive and finite");
-        }
-        if self.root_chord_m <= 0.0 || !self.root_chord_m.is_finite() {
-            return bad(
-                "root_chord_m",
-                self.root_chord_m,
-                "must be positive and finite",
-            );
-        }
-        if self.tip_chord_m <= 0.0 || !self.tip_chord_m.is_finite() {
-            return bad(
-                "tip_chord_m",
-                self.tip_chord_m,
-                "must be positive and finite; a zero tip chord is a pointed tip this                  constant-chord lattice cannot mesh",
-            );
+        // Dimension cap (adversarial cycle 8): span 1e308 m solved
+        // "successfully" with cl/aspect_ratio serialized as JSON null
+        // (s_ref overflowed) beside cdi 0.0 — a non-finite headline
+        // under a success label. 1e6 m matches the rigid position cap;
+        // no wing this lattice models is within orders of it.
+        for (field, value) in [
+            ("span_m", self.span_m),
+            ("root_chord_m", self.root_chord_m),
+            ("tip_chord_m", self.tip_chord_m),
+        ] {
+            if value <= 0.0 || !value.is_finite() || value > MAX_VLM_DIMENSION_M {
+                return bad(
+                    field,
+                    value,
+                    "must be positive, finite, and at most MAX_VLM_DIMENSION_M = 1e6 m; \
+                     past that the reference area overflows and coefficients \
+                     serialize as null",
+                );
+            }
         }
         if self.n_span < 2 {
             return bad(
@@ -117,14 +126,36 @@ impl VlmWingConfig {
                 "needs at least 1 chordwise panel",
             );
         }
-        if !self.alpha_deg.is_finite() {
-            return bad("alpha_deg", self.alpha_deg, "must be finite");
+        // Dense-solve budget: an unbounded panel count allocated
+        // terabytes and aborted the process instead of erroring
+        // (adversarial cycle 4, span_stations=100000).
+        if self
+            .n_span
+            .checked_mul(self.n_chord)
+            .is_none_or(|n| n > blackbird_core::scene::MAX_VLM_PANELS)
+        {
+            return bad(
+                "n_span*n_chord",
+                (self.n_span as f64) * (self.n_chord as f64),
+                "exceeds the dense lattice panel budget (MAX_VLM_PANELS = 8192); \
+                 reduce n_span or n_chord",
+            );
+        }
+        if !self.alpha_deg.is_finite() || self.alpha_deg.abs() > 180.0 {
+            return bad(
+                "alpha_deg",
+                self.alpha_deg,
+                "must be finite and within -180..=180 degrees; past that the \
+                 incidence wraps through sin(alpha) and the lattice returns a \
+                 plausible coefficient for an angle nobody asked for \
+                 (alpha 1e308 returned cl 4.19, adversarial cycle 8)",
+            );
         }
         if self.mach < 0.0 || !self.mach.is_finite() {
             return bad("mach", self.mach, "must be non-negative and finite");
         }
         if let Some(h) = self.ground_height_m {
-            if h <= 0.0 || !h.is_finite() {
+            if h <= 0.0 || !h.is_finite() || h > MAX_VLM_DIMENSION_M {
                 return bad(
                     "ground_height_m",
                     h,

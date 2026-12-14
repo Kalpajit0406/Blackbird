@@ -99,14 +99,105 @@ pub fn run_airfoil_gates(project_root: &Path) -> Result<Vec<AirfoilGateResult>, 
     Ok(airfoil_gates)
 }
 
-/// Runs all three canonical Phase 0 verification cases.
-pub fn run_canonical_verification() -> VerificationReport {
-    let poiseuille = verify_poiseuille();
-    let blasius = verify_blasius();
-    let cavity = verify_lid_driven_cavity_re100();
-    let cases = vec![poiseuille, blasius, cavity];
+/// Stable case ids for the canonical group, for bounded subset runs
+/// (`blackbird verify --cases ...`, adversarial/pipeline cycle 8).
+/// The full-size canonical/rigid/scene groups were gate-only because
+/// a debug run of every case is slow; a named subset runs the same
+/// case code at full size for the selected cases only, labelled
+/// subset by the caller — never a smaller physics problem.
+pub const CANONICAL_CASE_IDS: [&str; 3] = ["poiseuille", "blasius", "lid_driven_cavity_re100"];
+/// Stable case ids for the scene group (see [`CANONICAL_CASE_IDS`]).
+pub const SCENE_CASE_IDS: [&str; 10] = [
+    "panel",
+    "vlm",
+    "propwash",
+    "unsteady",
+    "rans",
+    "rans_poiseuille",
+    "lbm_cpu",
+    "missing_airfoil",
+    "preflight_bad_re",
+    "repeat_hash",
+];
+/// Stable case ids for the rigid group (see [`CANONICAL_CASE_IDS`]).
+pub const RIGID_CASE_IDS: [&str; 15] = [
+    "rigid_free_fall",
+    "rigid_resting",
+    "rigid_sliding_friction",
+    "rigid_stack_of_five",
+    "rigid_pendulum_period",
+    "rigid_hanging_chain",
+    "rigid_ccd_thin_wall",
+    "rigid_terrain_resting",
+    "rigid_mesh_resting",
+    "rigid_prismatic_slide",
+    "rigid_ccd_dynamic_wall",
+    "rigid_terrain_friction_slide",
+    "rigid_snapshot_restore_bit_identical",
+    "rigid_terrain_stack_rest",
+    "rigid_box_ccd_mesh_wall",
+];
+
+/// Validates a case selection against a group's ids: empty, unknown
+/// and duplicated ids refuse by name (a typo must not silently run a
+/// different subset, and an empty selection must not report green
+/// for running nothing).
+fn validate_case_selection(
+    group: &str,
+    ids: &[&str],
+    selected: Option<&[&str]>,
+) -> Result<Vec<String>, String> {
+    match selected {
+        None => Ok(ids.iter().map(|id| id.to_string()).collect()),
+        Some([]) => Err(format!(
+            "no {group} verify cases selected; name at least one of: {}",
+            ids.join(", ")
+        )),
+        Some(sel) => {
+            let mut out: Vec<String> = Vec::new();
+            for id in sel {
+                if !ids.contains(id) {
+                    return Err(format!(
+                        "unknown {group} verify case '{id}'; known cases: {}",
+                        ids.join(", ")
+                    ));
+                }
+                if out.iter().any(|seen| seen == id) {
+                    return Err(format!("{group} verify case '{id}' selected twice"));
+                }
+                out.push(id.to_string());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn report_from(cases: Vec<CaseVerificationResult>) -> VerificationReport {
     let all_passed = cases.iter().all(|c| c.passed);
     VerificationReport { all_passed, cases }
+}
+
+/// Runs all three canonical Phase 0 verification cases.
+pub fn run_canonical_verification() -> VerificationReport {
+    run_canonical_verification_cases(None).expect("full canonical selection is valid")
+}
+
+/// Canonical verification over a named subset of cases (full-size
+/// case code; `None` runs all). Unknown/duplicate/empty selections
+/// refuse by name.
+pub fn run_canonical_verification_cases(
+    selected: Option<&[&str]>,
+) -> Result<VerificationReport, String> {
+    let ids = validate_case_selection("canonical", &CANONICAL_CASE_IDS, selected)?;
+    let mut cases = Vec::new();
+    for id in &ids {
+        cases.push(match id.as_str() {
+            "poiseuille" => verify_poiseuille(),
+            "blasius" => verify_blasius(),
+            _ => verify_lid_driven_cavity_re100(),
+        });
+    }
+    Ok(report_from(cases))
 }
 
 /// Scene-path note: the GPU bench is not checked here. `blackbird-solvers`
@@ -115,20 +206,1185 @@ pub fn run_canonical_verification() -> VerificationReport {
 /// Runs one scene-path check per CPU solver through `run_scene`, plus two
 /// contract checks. Tolerances come from theory or each solver's unit test.
 pub fn run_scene_verification(project_root: &Path) -> VerificationReport {
-    let cases = vec![
-        check_panel(project_root),
-        check_vlm(project_root, 0.05),
-        check_propwash(project_root),
-        check_unsteady(project_root),
-        check_rans(project_root),
-        check_rans_poiseuille(),
-        check_lbm_cpu(project_root),
-        check_missing_airfoil(project_root),
-        check_preflight_bad_re(project_root),
-        check_repeat_hash(project_root),
+    run_scene_verification_cases(project_root, None).expect("full scene selection is valid")
+}
+
+/// Scene verification over a named subset of cases (see
+/// [`run_canonical_verification_cases`]).
+pub fn run_scene_verification_cases(
+    project_root: &Path,
+    selected: Option<&[&str]>,
+) -> Result<VerificationReport, String> {
+    let ids = validate_case_selection("scene", &SCENE_CASE_IDS, selected)?;
+    let mut cases = Vec::new();
+    for id in &ids {
+        cases.push(match id.as_str() {
+            "panel" => check_panel(project_root),
+            "vlm" => check_vlm(project_root, 0.05),
+            "propwash" => check_propwash(project_root),
+            "unsteady" => check_unsteady(project_root),
+            "rans" => check_rans(project_root),
+            "rans_poiseuille" => check_rans_poiseuille(),
+            "lbm_cpu" => check_lbm_cpu(project_root),
+            "missing_airfoil" => check_missing_airfoil(project_root),
+            "preflight_bad_re" => check_preflight_bad_re(project_root),
+            _ => check_repeat_hash(project_root),
+        });
+    }
+    Ok(report_from(cases))
+}
+
+/// Rigid-body gates (R3+R5+R6+R8+cycle 7): free-fall against the
+/// discrete analytic solution, a resting box + sphere held for 600
+/// steps, sliding friction stopping distance against the analytic
+/// value (R5 band +-5%), a stack of five boxes stable for 600
+/// steps, ball-joint pendulum period against 2π√(L/g) (R6 band
+/// +-2%), a five-link hanging chain held for 600 steps, CCD
+/// thin-wall (static and dynamic), terrain/mesh resting, a
+/// prismatic slide against its analytic distance, a box
+/// sliding on terrain against the analytic friction stop, and
+/// the R9 snapshot/restore bit-identity gate. These
+/// run the real evolution; a failure here fails the `rigid`
+/// verify group.
+pub fn run_rigid_verification() -> VerificationReport {
+    run_rigid_verification_cases(None).expect("full rigid selection is valid")
+}
+
+/// Rigid verification over a named subset of cases (see
+/// [`run_canonical_verification_cases`]).
+pub fn run_rigid_verification_cases(
+    selected: Option<&[&str]>,
+) -> Result<VerificationReport, String> {
+    let ids = validate_case_selection("rigid", &RIGID_CASE_IDS, selected)?;
+    let mut cases = Vec::new();
+    for id in &ids {
+        cases.push(match id.as_str() {
+            "rigid_free_fall" => check_rigid_free_fall(),
+            "rigid_resting" => check_rigid_resting(),
+            "rigid_sliding_friction" => check_rigid_sliding_friction(),
+            "rigid_stack_of_five" => check_rigid_stack_of_five(),
+            "rigid_pendulum_period" => check_rigid_pendulum_period(),
+            "rigid_hanging_chain" => check_rigid_hanging_chain(),
+            "rigid_ccd_thin_wall" => check_rigid_ccd_thin_wall(),
+            "rigid_terrain_resting" => check_rigid_terrain_resting(),
+            "rigid_mesh_resting" => check_rigid_mesh_resting(),
+            "rigid_prismatic_slide" => check_rigid_prismatic_slide(),
+            "rigid_ccd_dynamic_wall" => check_rigid_ccd_dynamic_wall(),
+            "rigid_terrain_friction_slide" => check_rigid_terrain_friction_slide(),
+            "rigid_snapshot_restore_bit_identical" => check_rigid_snapshot_restore(),
+            "rigid_terrain_stack_rest" => check_rigid_terrain_stack_rest(),
+            _ => check_rigid_box_ccd_mesh_wall(),
+        });
+    }
+    Ok(report_from(cases))
+}
+
+fn rigid_scene(
+    bodies: Vec<blackbird_core::scene::RigidBodySpec>,
+    dt_s: f64,
+    steps: u32,
+) -> blackbird_rigid::RigidScene {
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s,
+        steps,
+        bodies,
+        joints: Vec::new(),
+        ..Default::default()
+    };
+    blackbird_rigid::RigidScene::from_params(&params).expect("rigid verify scene must build")
+}
+
+fn check_rigid_free_fall() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec};
+    let dt = 1.0 / 240.0;
+    let steps = 240_u32;
+    let mut scene = rigid_scene(
+        vec![RigidBodySpec {
+            name: "ball".to_string(),
+            mass_kg: 1.0,
+            position_m: [0.0, 10.0, 0.0],
+            velocity_m_s: [0.0; 3],
+            is_static: false,
+            shape: RigidShapeSpec::Sphere { radius_m: 0.5 },
+        }],
+        dt,
+        steps,
+    );
+    let name = "rigid_free_fall";
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(_) => {
+            let y = scene.bodies[0].position_m.y;
+            // Semi-implicit Euler discrete analytic form.
+            let analytic = 10.0 - 9.81 * dt * dt * steps as f64 * (steps as f64 + 1.0) / 2.0;
+            let error = (y - analytic).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= 1e-6,
+                metric_name: "free_fall_position_error_m".to_string(),
+                measured_value: error,
+                tolerance: 1e-6,
+                details: format!(
+                    "sphere free fall 1 s at dt=1/240: y {y:.6} vs discrete analytic {analytic:.6}"
+                ),
+            }
+        }
+        Err(e) => fail(
+            name,
+            "free_fall_position_error_m",
+            f64::INFINITY,
+            1e-6,
+            e.to_string(),
+        ),
+    }
+}
+
+fn check_rigid_resting() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec};
+    let mut scene = rigid_scene(
+        vec![
+            RigidBodySpec {
+                name: "ground".to_string(),
+                mass_kg: 0.0,
+                position_m: [0.0; 3],
+                velocity_m_s: [0.0; 3],
+                is_static: true,
+                shape: RigidShapeSpec::Plane {
+                    normal: [0.0, 1.0, 0.0],
+                    offset_m: 0.0,
+                },
+            },
+            RigidBodySpec {
+                name: "crate".to_string(),
+                mass_kg: 2.0,
+                position_m: [0.0, 0.5, 0.0],
+                velocity_m_s: [0.0; 3],
+                is_static: false,
+                shape: RigidShapeSpec::Box {
+                    half_extents_m: [0.5; 3],
+                },
+            },
+            RigidBodySpec {
+                name: "ball".to_string(),
+                mass_kg: 1.0,
+                position_m: [3.0, 0.5, 0.0],
+                velocity_m_s: [0.0; 3],
+                is_static: false,
+                shape: RigidShapeSpec::Sphere { radius_m: 0.5 },
+            },
+        ],
+        1.0 / 60.0,
+        600,
+    );
+    let name = "rigid_resting_box_sphere_600_steps";
+    let mut solver = blackbird_rigid::RigidSolver::default();
+    let mut max_deviation = 0.0_f64;
+    let mut max_speed = 0.0_f64;
+    for _ in 0..600 {
+        if let Err(e) = solver.step(&mut scene) {
+            return fail(
+                name,
+                "resting_deviation_m",
+                f64::INFINITY,
+                0.005,
+                e.to_string(),
+            );
+        }
+        for body in &scene.bodies[1..] {
+            max_deviation = max_deviation.max((body.position_m.y - 0.5).abs());
+            max_speed = max_speed.max(body.velocity_m_s.length());
+        }
+    }
+    CaseVerificationResult {
+        name: name.to_string(),
+        passed: max_deviation <= 0.005 && max_speed <= 0.05,
+        metric_name: "resting_deviation_m".to_string(),
+        measured_value: max_deviation,
+        tolerance: 0.005,
+        details: format!(
+            "box + sphere resting on plane, 600 steps at dt=1/60: max deviation {max_deviation:.6} m, max speed {max_speed:.6} m/s (limit 0.05)"
+        ),
+    }
+}
+
+fn rigid_ground_spec() -> blackbird_core::scene::RigidBodySpec {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec};
+    RigidBodySpec {
+        name: "ground".to_string(),
+        mass_kg: 0.0,
+        position_m: [0.0; 3],
+        velocity_m_s: [0.0; 3],
+        is_static: true,
+        shape: RigidShapeSpec::Plane {
+            normal: [0.0, 1.0, 0.0],
+            offset_m: 0.0,
+        },
+    }
+}
+
+fn rigid_box_spec(
+    name: &str,
+    position_m: [f64; 3],
+    velocity_m_s: [f64; 3],
+) -> blackbird_core::scene::RigidBodySpec {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec};
+    RigidBodySpec {
+        name: name.to_string(),
+        mass_kg: 2.0,
+        position_m,
+        velocity_m_s,
+        is_static: false,
+        shape: RigidShapeSpec::Box {
+            half_extents_m: [0.5; 3],
+        },
+    }
+}
+
+fn check_rigid_sliding_friction() -> CaseVerificationResult {
+    // Box sliding at 2 m/s, default mu_d = 0.4: analytic stopping
+    // distance v^2/(2 mu_d g) = 0.510 m. R5 gate band +-5%, stated
+    // before the fix was measured (R3 stopped at 0.585 m, +15%).
+    let mut scene = rigid_scene(
+        vec![
+            rigid_ground_spec(),
+            rigid_box_spec("crate", [0.0, 0.5, 0.0], [2.0, 0.0, 0.0]),
+        ],
+        1.0 / 240.0,
+        480,
+    );
+    let name = "rigid_sliding_friction_stopping_distance";
+    let analytic = 4.0 / (2.0 * 0.4 * 9.81);
+    let tolerance = 0.05 * analytic;
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(_) => {
+            let x = scene.bodies[1].position_m.x;
+            let speed = scene.bodies[1].velocity_m_s.length();
+            let error = (x - analytic).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= tolerance && speed <= 0.05,
+                metric_name: "stopping_distance_error_m".to_string(),
+                measured_value: error,
+                tolerance,
+                details: format!(
+                    "box sliding 2 m/s, mu_d=0.4, dt=1/240: stopped at x {x:.6} m vs analytic {analytic:.6} m (band +-5%), final speed {speed:.6} m/s (limit 0.05)"
+                ),
+            }
+        }
+        Err(e) => fail(
+            name,
+            "stopping_distance_error_m",
+            f64::INFINITY,
+            tolerance,
+            e.to_string(),
+        ),
+    }
+}
+
+fn check_rigid_stack_of_five() -> CaseVerificationResult {
+    // Five 1 m boxes stacked on the plane, dt = 1/60, 600 steps:
+    // each centre within 0.02 m of nominal, top box under 0.1 m/s.
+    let mut bodies = vec![rigid_ground_spec()];
+    for i in 0..5 {
+        bodies.push(rigid_box_spec(
+            &format!("box{i}"),
+            [0.0, 0.5 + i as f64, 0.0],
+            [0.0; 3],
+        ));
+    }
+    let mut scene = rigid_scene(bodies, 1.0 / 60.0, 600);
+    let name = "rigid_stack_of_five_600_steps";
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(_) => {
+            let mut max_deviation = 0.0_f64;
+            for i in 0..5 {
+                let nominal = 0.5 + i as f64;
+                max_deviation =
+                    max_deviation.max((scene.bodies[i + 1].position_m.y - nominal).abs());
+            }
+            let top_speed = scene.bodies[5].velocity_m_s.length();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: max_deviation <= 0.02 && top_speed <= 0.1,
+                metric_name: "stack_centre_deviation_m".to_string(),
+                measured_value: max_deviation,
+                tolerance: 0.02,
+                details: format!(
+                    "stack of five boxes, 600 steps at dt=1/60: max centre deviation {max_deviation:.6} m, top speed {top_speed:.6} m/s (limit 0.1)"
+                ),
+            }
+        }
+        Err(e) => fail(
+            name,
+            "stack_centre_deviation_m",
+            f64::INFINITY,
+            0.02,
+            e.to_string(),
+        ),
+    }
+}
+
+fn rigid_joint_spec(
+    name: &str,
+    kind: blackbird_core::scene::RigidJointKindSpec,
+    body_a: &str,
+    body_b: &str,
+    anchor_a_m: [f64; 3],
+    anchor_b_m: [f64; 3],
+) -> blackbird_core::scene::RigidJointSpec {
+    blackbird_core::scene::RigidJointSpec {
+        name: name.to_string(),
+        kind,
+        body_a: body_a.to_string(),
+        body_b: body_b.to_string(),
+        anchor_a_m,
+        anchor_b_m,
+        axis_a: None,
+        axis_b: None,
+        angle_limits_rad: None,
+        drive_target_angle_rad: None,
+        drive_compliance_rad_per_nm: None,
+        rest_length_m: None,
+        length_limits_m: None,
+        compliance_m_per_n: 0.0,
+        angular_compliance_rad_per_nm: 0.0,
+        break_force_n: None,
+        break_torque_nm: None,
+        slide_limits_m: None,
+        slide_drive_target_m: None,
+        slide_drive_compliance_m_per_n: None,
+        linear_limits_m: None,
+        angular_limits_rad: None,
+        linear_drive_target_m: None,
+        linear_drive_compliance_m_per_n: None,
+        angular_drive_target_rad: None,
+        angular_drive_compliance_rad_per_nm: None,
+        friction_force_n: None,
+        friction_torque_nm: None,
+        plastic_yield_force_n: None,
+        plastic_yield_torque_nm: None,
+    }
+}
+
+fn check_rigid_pendulum_period() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidJointKindSpec, RigidShapeSpec};
+    // R6 gate, band stated before measuring (take-plan): mean
+    // period within 2% of T = 2π√(L/g), L = 1 m. The bob starts
+    // at the bottom with the tangential speed of a 5° release
+    // (scene specs carry no initial rotation, so the amplitude is
+    // set by velocity); period from same-direction zero crossings
+    // over 12 s at dt = 1/240.
+    let name = "rigid_pendulum_period";
+    let amplitude = 5.0_f64.to_radians();
+    let speed = (2.0 * 9.81 * (1.0 - amplitude.cos())).sqrt();
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s: 1.0 / 240.0,
+        steps: 2880,
+        bodies: vec![
+            RigidBodySpec {
+                name: "pivot".to_string(),
+                mass_kg: 0.0,
+                position_m: [0.0, 2.0, 0.0],
+                velocity_m_s: [0.0; 3],
+                is_static: true,
+                shape: RigidShapeSpec::Box {
+                    half_extents_m: [0.05; 3],
+                },
+            },
+            RigidBodySpec {
+                name: "bob".to_string(),
+                mass_kg: 1.0,
+                position_m: [0.0, 1.0, 0.0],
+                velocity_m_s: [speed, 0.0, 0.0],
+                is_static: false,
+                shape: RigidShapeSpec::Sphere { radius_m: 0.1 },
+            },
+        ],
+        joints: vec![rigid_joint_spec(
+            "pendulum",
+            RigidJointKindSpec::Ball,
+            "pivot",
+            "bob",
+            [0.0; 3],
+            [0.0, 1.0, 0.0],
+        )],
+        ..Default::default()
+    };
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => {
+            return fail(
+                name,
+                "pendulum_period_error_ratio",
+                f64::INFINITY,
+                0.02,
+                e.to_string(),
+            )
+        }
+    };
+    let dt = scene.dt_s;
+    let mut solver = blackbird_rigid::RigidSolver::default();
+    let mut crossings: Vec<f64> = Vec::new();
+    let mut prev_x = scene.bodies[1].position_m.x;
+    for step in 0..2880 {
+        if let Err(e) = solver.step(&mut scene) {
+            return fail(
+                name,
+                "pendulum_period_error_ratio",
+                f64::INFINITY,
+                0.02,
+                e.to_string(),
+            );
+        }
+        let x = scene.bodies[1].position_m.x;
+        if prev_x < 0.0 && x >= 0.0 {
+            crossings.push((step as f64 - prev_x / (x - prev_x)) * dt);
+        }
+        prev_x = x;
+    }
+    let analytic = 2.0 * std::f64::consts::PI * (1.0_f64 / 9.81).sqrt();
+    if crossings.len() < 5 {
+        return fail(
+            name,
+            "pendulum_period_error_ratio",
+            f64::INFINITY,
+            0.02,
+            format!("only {} zero crossings in 12 s", crossings.len()),
+        );
+    }
+    let periods: Vec<f64> = crossings.windows(2).map(|w| w[1] - w[0]).collect();
+    let period = periods.iter().sum::<f64>() / periods.len() as f64;
+    let error_ratio = (period / analytic - 1.0).abs();
+    CaseVerificationResult {
+        name: name.to_string(),
+        passed: error_ratio <= 0.02,
+        metric_name: "pendulum_period_error_ratio".to_string(),
+        measured_value: error_ratio,
+        tolerance: 0.02,
+        details: format!(
+            "ball-joint pendulum L=1 m, 5 deg amplitude, dt=1/240: mean period \
+             {period:.6} s over {} periods vs analytic {analytic:.6} s (band +-2%)",
+            periods.len()
+        ),
+    }
+}
+
+fn check_rigid_hanging_chain() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidJointKindSpec, RigidShapeSpec};
+    // R6 gate, band stated before measuring: five ball-jointed
+    // links hanging from a static pivot, 600 steps at dt = 1/120;
+    // bottom link ends within 0.1 m of its start (anchor-error
+    // bound is in the crate unit gate).
+    let name = "rigid_hanging_chain_600_steps";
+    let mut bodies = vec![RigidBodySpec {
+        name: "pivot".to_string(),
+        mass_kg: 0.0,
+        position_m: [0.0, 2.3, 0.0],
+        velocity_m_s: [0.0; 3],
+        is_static: true,
+        shape: RigidShapeSpec::Box {
+            half_extents_m: [0.05; 3],
+        },
+    }];
+    for i in 0..5 {
+        bodies.push(RigidBodySpec {
+            name: format!("link{i}"),
+            mass_kg: 1.0,
+            position_m: [0.0, 1.9 - 0.2 * i as f64, 0.0],
+            velocity_m_s: [0.0; 3],
+            is_static: false,
+            shape: RigidShapeSpec::Box {
+                half_extents_m: [0.1; 3],
+            },
+        });
+    }
+    let mut joints = vec![rigid_joint_spec(
+        "chain0",
+        RigidJointKindSpec::Ball,
+        "pivot",
+        "link0",
+        [0.0, -0.3, 0.0],
+        [0.0, 0.1, 0.0],
+    )];
+    for i in 0..4 {
+        joints.push(rigid_joint_spec(
+            &format!("chain{}", i + 1),
+            RigidJointKindSpec::Ball,
+            &format!("link{i}"),
+            &format!("link{}", i + 1),
+            [0.0, -0.1, 0.0],
+            [0.0, 0.1, 0.0],
+        ));
+    }
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s: 1.0 / 120.0,
+        steps: 600,
+        bodies,
+        joints,
+        ..Default::default()
+    };
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => {
+            return fail(
+                name,
+                "chain_bottom_drift_m",
+                f64::INFINITY,
+                0.1,
+                e.to_string(),
+            )
+        }
+    };
+    let bottom_start = scene.bodies[5].position_m;
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(_) => {
+            let drift = (scene.bodies[5].position_m - bottom_start).length();
+            let speed = scene.bodies[5].velocity_m_s.length();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: drift <= 0.1 && speed <= 0.5,
+                metric_name: "chain_bottom_drift_m".to_string(),
+                measured_value: drift,
+                tolerance: 0.1,
+                details: format!(
+                    "five-link ball-joint chain, 600 steps at dt=1/120: bottom \
+                     drift {drift:.6} m, bottom speed {speed:.6} m/s (limit 0.5)"
+                ),
+            }
+        }
+        Err(e) => fail(name, "chain_bottom_drift_m", f64::INFINITY, 0.1, e.to_string()),
+    }
+}
+
+/// R8 gate: sphere r = 0.1 m at 100 m/s, dt = 1/60, wall 0.02 m
+/// thick, CCD on through the scene schema. Band stated before
+/// measuring: centre ends at the contact plane x = -0.11 +- 0.01 m
+/// (incident side, no tunnelling).
+fn check_rigid_ccd_thin_wall() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec};
+    let name = "rigid_ccd_thin_wall_100ms";
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0; 3],
+        dt_s: 1.0 / 60.0,
+        steps: 10,
+        bodies: vec![
+            RigidBodySpec {
+                name: "wall".to_string(),
+                mass_kg: 0.0,
+                position_m: [0.0; 3],
+                velocity_m_s: [0.0; 3],
+                is_static: true,
+                shape: RigidShapeSpec::Box {
+                    half_extents_m: [0.01, 2.0, 2.0],
+                },
+            },
+            RigidBodySpec {
+                name: "shot".to_string(),
+                mass_kg: 1.0,
+                position_m: [-1.0, 0.0, 0.0],
+                velocity_m_s: [100.0, 0.0, 0.0],
+                is_static: false,
+                shape: RigidShapeSpec::Sphere { radius_m: 0.1 },
+            },
+        ],
+        ccd_enabled: true,
+        ..Default::default()
+    };
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => return fail(name, "ccd_contact_plane_error_m", f64::INFINITY, 0.01, e.to_string()),
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(report) => {
+            let x = scene.bodies[1].position_m.x;
+            let error = (x + 0.11).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= 0.01 && report.ccd_hits >= 1,
+                metric_name: "ccd_contact_plane_error_m".to_string(),
+                measured_value: error,
+                tolerance: 0.01,
+                details: format!(
+                    "sphere r=0.1 at 100 m/s, dt=1/60, wall 0.02 m thick, CCD on:                      centre x {x:.6} vs contact plane -0.11, {} CCD hits",
+                    report.ccd_hits
+                ),
+            }
+        }
+        Err(e) => fail(name, "ccd_contact_plane_error_m", f64::INFINITY, 0.01, e.to_string()),
+    }
+}
+
+/// R8 gate: sphere dropped on flat heightfield terrain rests at
+/// y = r +- 0.01 m after 120 steps at dt = 1/60.
+fn check_rigid_terrain_resting() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec, RigidTerrainSpec};
+    let name = "rigid_terrain_resting_sphere";
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s: 1.0 / 60.0,
+        steps: 120,
+        bodies: vec![RigidBodySpec {
+            name: "ball".to_string(),
+            mass_kg: 1.0,
+            position_m: [0.0, 1.0, 0.0],
+            velocity_m_s: [0.0; 3],
+            is_static: false,
+            shape: RigidShapeSpec::Sphere { radius_m: 0.5 },
+        }],
+        terrain: Some(RigidTerrainSpec {
+            origin_xz_m: [-5.0, -5.0],
+            spacing_xz_m: [1.0, 1.0],
+            rows: 11,
+            cols: 11,
+            heights_m: vec![0.0; 121],
+        }),
+        ..Default::default()
+    };
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => return fail(name, "terrain_resting_error_m", f64::INFINITY, 0.01, e.to_string()),
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(report) => {
+            let y = scene.bodies[0].position_m.y;
+            let error = (y - 0.5).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= 0.01 && report.static_collider_contacts > 0,
+                metric_name: "terrain_resting_error_m".to_string(),
+                measured_value: error,
+                tolerance: 0.01,
+                details: format!(
+                    "sphere r=0.5 dropped on flat terrain, 120 steps at dt=1/60:                      centre y {y:.6} vs r = 0.5, {} collider contacts",
+                    report.static_collider_contacts
+                ),
+            }
+        }
+        Err(e) => fail(name, "terrain_resting_error_m", f64::INFINITY, 0.01, e.to_string()),
+    }
+}
+
+/// R8 gate: sphere dropped on a mesh ground quad rests at
+/// y = r +- 0.01 m after 120 steps at dt = 1/60.
+fn check_rigid_mesh_resting() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidMeshSpec, RigidShapeSpec};
+    let name = "rigid_mesh_resting_sphere";
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s: 1.0 / 60.0,
+        steps: 120,
+        bodies: vec![RigidBodySpec {
+            name: "ball".to_string(),
+            mass_kg: 1.0,
+            position_m: [1.0, 1.0, -1.0],
+            velocity_m_s: [0.0; 3],
+            is_static: false,
+            shape: RigidShapeSpec::Sphere { radius_m: 0.5 },
+        }],
+        static_meshes: vec![RigidMeshSpec {
+            name: "ground".to_string(),
+            vertices_m: vec![
+                [-5.0, 0.0, -5.0],
+                [5.0, 0.0, -5.0],
+                [5.0, 0.0, 5.0],
+                [-5.0, 0.0, 5.0],
+            ],
+            triangles: vec![[0, 2, 1], [0, 3, 2]],
+        }],
+        ..Default::default()
+    };
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => return fail(name, "mesh_resting_error_m", f64::INFINITY, 0.01, e.to_string()),
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(report) => {
+            let y = scene.bodies[0].position_m.y;
+            let error = (y - 0.5).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= 0.01 && report.static_collider_contacts > 0,
+                metric_name: "mesh_resting_error_m".to_string(),
+                measured_value: error,
+                tolerance: 0.01,
+                details: format!(
+                    "sphere r=0.5 dropped on mesh ground quad, 120 steps at dt=1/60:                      centre y {y:.6} vs r = 0.5, {} collider contacts",
+                    report.static_collider_contacts
+                ),
+            }
+        }
+        Err(e) => fail(name, "mesh_resting_error_m", f64::INFINITY, 0.01, e.to_string()),
+    }
+}
+
+/// Cycle-7 gate: prismatic slider (2 kg) on an axis tilted 30°
+/// below horizontal, g·axis = 4.905 m/s², dt = 1/240, 1 s through
+/// the scene schema. Band stated before measuring: slide within
+/// ±2% of ½·4.905 = 2.4525 m.
+fn check_rigid_prismatic_slide() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidJointKindSpec, RigidShapeSpec};
+    let name = "rigid_prismatic_slide";
+    let mut joint = rigid_joint_spec(
+        "slide",
+        RigidJointKindSpec::Prismatic,
+        "rail",
+        "slider",
+        [0.0, -1.0, 0.0],
+        [0.0; 3],
+    );
+    joint.axis_a = Some([3.0_f64.sqrt() / 2.0, -0.5, 0.0]);
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s: 1.0 / 240.0,
+        steps: 240,
+        bodies: vec![
+            RigidBodySpec {
+                name: "rail".to_string(),
+                mass_kg: 0.0,
+                position_m: [0.0, 3.0, 0.0],
+                velocity_m_s: [0.0; 3],
+                is_static: true,
+                shape: RigidShapeSpec::Sphere { radius_m: 0.05 },
+            },
+            RigidBodySpec {
+                name: "slider".to_string(),
+                mass_kg: 2.0,
+                position_m: [0.0, 2.0, 0.0],
+                velocity_m_s: [0.0; 3],
+                is_static: false,
+                shape: RigidShapeSpec::Box {
+                    half_extents_m: [0.1; 3],
+                },
+            },
+        ],
+        joints: vec![joint],
+        ..Default::default()
+    };
+    let analytic = 0.5 * 4.905;
+    let tolerance = 0.02 * analytic;
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => return fail(name, "prismatic_slide_error_m", f64::INFINITY, tolerance, e.to_string()),
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(_) => {
+            let slide = scene.joints[0]
+                .slide_coordinate_m(&scene.bodies)
+                .unwrap_or(f64::NAN);
+            let error = (slide - analytic).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= tolerance,
+                metric_name: "prismatic_slide_error_m".to_string(),
+                measured_value: error,
+                tolerance,
+                details: format!(
+                    "prismatic slider 2 kg, axis 30 deg below horizontal, dt=1/240, 1 s: slide {slide:.6} m vs analytic {analytic} m"
+                ),
+            }
+        }
+        Err(e) => fail(name, "prismatic_slide_error_m", f64::INFINITY, tolerance, e.to_string()),
+    }
+}
+
+/// Cycle-7 gate: dynamic-vs-dynamic CCD. Sphere r = 0.1 m at
+/// 100 m/s, dt = 1/60, dynamic thin wall 0.02 m thick, mass
+/// 100 kg, CCD on through the scene schema. Band stated before
+/// measuring: after 10 steps the separation shot.x - wall.x is
+/// the contact separation -0.11 +- 0.01 m (incident side, no
+/// tunnelling) and the wall gained vx > 0.
+fn check_rigid_ccd_dynamic_wall() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec};
+    let name = "rigid_ccd_dynamic_wall_100ms";
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0; 3],
+        dt_s: 1.0 / 60.0,
+        steps: 10,
+        bodies: vec![
+            RigidBodySpec {
+                name: "wall".to_string(),
+                mass_kg: 100.0,
+                position_m: [0.0; 3],
+                velocity_m_s: [0.0; 3],
+                is_static: false,
+                shape: RigidShapeSpec::Box {
+                    half_extents_m: [0.01, 2.0, 2.0],
+                },
+            },
+            RigidBodySpec {
+                name: "shot".to_string(),
+                mass_kg: 1.0,
+                position_m: [-1.0, 0.0, 0.0],
+                velocity_m_s: [100.0, 0.0, 0.0],
+                is_static: false,
+                shape: RigidShapeSpec::Sphere { radius_m: 0.1 },
+            },
+        ],
+        ccd_enabled: true,
+        ..Default::default()
+    };
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => return fail(name, "ccd_dynamic_separation_error_m", f64::INFINITY, 0.01, e.to_string()),
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(report) => {
+            let separation = scene.bodies[1].position_m.x - scene.bodies[0].position_m.x;
+            let error = (separation + 0.11).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= 0.01 && scene.bodies[0].velocity_m_s.x > 0.0 && report.ccd_hits >= 1,
+                metric_name: "ccd_dynamic_separation_error_m".to_string(),
+                measured_value: error,
+                tolerance: 0.01,
+                details: format!(
+                    "sphere r=0.1 at 100 m/s vs dynamic wall 0.02 m thick (100 kg), dt=1/60, CCD on: separation {separation:.6} m vs contact -0.11, wall vx {:.6}, {} CCD hits",
+                    scene.bodies[0].velocity_m_s.x, report.ccd_hits
+                ),
+            }
+        }
+        Err(e) => fail(name, "ccd_dynamic_separation_error_m", f64::INFINITY, 0.01, e.to_string()),
+    }
+}
+
+/// Cycle-7 gate: box sliding on flat terrain at 2 m/s stops by
+/// Coulomb friction (mu_d = 0.4 default). Band stated before
+/// measuring: stop distance within ±10% of v²/(2 mu_d g) =
+/// 0.5097 m after 120 steps at dt = 1/60.
+fn check_rigid_terrain_friction_slide() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec, RigidTerrainSpec};
+    let name = "rigid_terrain_friction_slide";
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s: 1.0 / 60.0,
+        steps: 120,
+        bodies: vec![RigidBodySpec {
+            name: "crate".to_string(),
+            mass_kg: 2.0,
+            position_m: [-2.0, 0.5, 0.0],
+            velocity_m_s: [2.0, 0.0, 0.0],
+            is_static: false,
+            shape: RigidShapeSpec::Box {
+                half_extents_m: [0.5; 3],
+            },
+        }],
+        terrain: Some(RigidTerrainSpec {
+            origin_xz_m: [-5.0, -5.0],
+            spacing_xz_m: [1.0, 1.0],
+            rows: 11,
+            cols: 11,
+            heights_m: vec![0.0; 121],
+        }),
+        ..Default::default()
+    };
+    let analytic = 4.0 / (2.0 * 0.4 * 9.81);
+    let tolerance = 0.10 * analytic;
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => return fail(name, "terrain_friction_stop_error_m", f64::INFINITY, tolerance, e.to_string()),
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(report) => {
+            let travelled = scene.bodies[0].position_m.x + 2.0;
+            let error = (travelled - analytic).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= tolerance && scene.bodies[0].velocity_m_s.length() < 0.01,
+                metric_name: "terrain_friction_stop_error_m".to_string(),
+                measured_value: error,
+                tolerance,
+                details: format!(
+                    "box sliding at 2 m/s on flat terrain, mu_d=0.4, dt=1/60: stop distance {travelled:.6} m vs analytic {analytic:.6} m, {} collider contacts",
+                    report.static_collider_contacts
+                ),
+            }
+        }
+        Err(e) => fail(name, "terrain_friction_stop_error_m", f64::INFINITY, tolerance, e.to_string()),
+    }
+}
+
+/// Cycle-9 gate (band stated before measuring): three 1 m
+/// crates resting on flat terrain alone (no ground plane),
+/// 600 steps dt=1/60, stay within 0.01 m of spawn centres with
+/// |v| <= 0.01 m/s. Before cycle 9 the manifold velocity solve
+/// could not see terrain support, the upper crates saturated at
+/// vy = -0.4905 m/s, and the stack toppled within ~4 s.
+fn check_rigid_terrain_stack_rest() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidShapeSpec, RigidTerrainSpec};
+    let name = "rigid_terrain_stack_rest";
+    let crate_spec = |name: &str, y: f64| RigidBodySpec {
+        name: name.to_string(),
+        mass_kg: 1.0,
+        position_m: [0.0, y, 0.0],
+        velocity_m_s: [0.0; 3],
+        is_static: false,
+        shape: RigidShapeSpec::Box {
+            half_extents_m: [0.5; 3],
+        },
+    };
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0, -9.81, 0.0],
+        dt_s: 1.0 / 60.0,
+        steps: 600,
+        bodies: vec![
+            crate_spec("crate_a", 0.5),
+            crate_spec("crate_b", 1.5),
+            crate_spec("crate_c", 2.5),
+        ],
+        terrain: Some(RigidTerrainSpec {
+            origin_xz_m: [-5.0, -5.0],
+            spacing_xz_m: [1.0, 1.0],
+            rows: 11,
+            cols: 11,
+            heights_m: vec![0.0; 121],
+        }),
+        ..Default::default()
+    };
+    let tolerance = 0.01;
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => {
+            return fail(
+                name,
+                "terrain_stack_centre_deviation_m",
+                f64::INFINITY,
+                tolerance,
+                e.to_string(),
+            )
+        }
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(report) => {
+            let deviation = scene
+                .bodies
+                .iter()
+                .zip([0.5, 1.5, 2.5])
+                .map(|(body, want_y)| {
+                    ((body.position_m.x).powi(2) + (body.position_m.y - want_y).powi(2) + (body.position_m.z).powi(2)).sqrt()
+                })
+                .fold(0.0_f64, f64::max);
+            let max_speed = scene
+                .bodies
+                .iter()
+                .map(|body| body.velocity_m_s.length())
+                .fold(0.0_f64, f64::max);
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: deviation <= tolerance && max_speed <= 0.01,
+                metric_name: "terrain_stack_centre_deviation_m".to_string(),
+                measured_value: deviation,
+                tolerance,
+                details: format!(
+                    "three crates on terrain alone, 600 steps: max centre deviation \
+                     {deviation:.6} m, max speed {max_speed:.6} m/s, {} collider contacts",
+                    report.static_collider_contacts
+                ),
+            }
+        }
+        Err(e) => fail(
+            name,
+            "terrain_stack_centre_deviation_m",
+            f64::INFINITY,
+            tolerance,
+            e.to_string(),
+        ),
+    }
+}
+
+/// Cycle-9 gate (band stated before measuring): box half 0.1 m
+/// at 100 m/s, dt=1/60, CCD on, against a closed thin mesh wall
+/// (x in [0, 0.02]): centre stops at the contact plane x=-0.10
+/// within 0.01 m with |vx| <= 0.01 and at least one CCD hit.
+/// Before cycle 9 box-vs-mesh was not swept and the box
+/// tunnelled (the CCD-off control in the rigid crate test
+/// reaches x > 0.5).
+fn check_rigid_box_ccd_mesh_wall() -> CaseVerificationResult {
+    use blackbird_core::scene::{RigidBodySpec, RigidMeshSpec, RigidShapeSpec};
+    let name = "rigid_box_ccd_mesh_wall";
+    let vertices = vec![
+        [0.0, -2.0, -2.0],
+        [0.02, -2.0, -2.0],
+        [0.02, 2.0, -2.0],
+        [0.0, 2.0, -2.0],
+        [0.0, -2.0, 2.0],
+        [0.02, -2.0, 2.0],
+        [0.02, 2.0, 2.0],
+        [0.0, 2.0, 2.0],
     ];
-    let all_passed = cases.iter().all(|c| c.passed);
-    VerificationReport { all_passed, cases }
+    let quads = [
+        [0, 4, 7, 3],
+        [1, 2, 6, 5],
+        [0, 1, 5, 4],
+        [3, 7, 6, 2],
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+    ];
+    let mut triangles = Vec::new();
+    for q in quads {
+        triangles.push([q[0], q[1], q[2]]);
+        triangles.push([q[0], q[2], q[3]]);
+    }
+    let params = blackbird_core::scene::RigidParams {
+        gravity_m_s2: [0.0; 3],
+        dt_s: 1.0 / 60.0,
+        steps: 10,
+        bodies: vec![RigidBodySpec {
+            name: "shot".to_string(),
+            mass_kg: 1.0,
+            position_m: [-1.0, 0.5, 0.0],
+            velocity_m_s: [100.0, 0.0, 0.0],
+            is_static: false,
+            shape: RigidShapeSpec::Box {
+                half_extents_m: [0.1; 3],
+            },
+        }],
+        ccd_enabled: true,
+        static_meshes: vec![RigidMeshSpec {
+            name: "wall".to_string(),
+            vertices_m: vertices,
+            triangles,
+        }],
+        ..Default::default()
+    };
+    let tolerance = 0.01;
+    let mut scene = match blackbird_rigid::RigidScene::from_params(&params) {
+        Ok(scene) => scene,
+        Err(e) => {
+            return fail(
+                name,
+                "box_ccd_contact_plane_error_m",
+                f64::INFINITY,
+                tolerance,
+                e.to_string(),
+            )
+        }
+    };
+    match blackbird_rigid::RigidSolver::default().run(&mut scene) {
+        Ok(report) => {
+            let shot = &scene.bodies[0];
+            let error = (shot.position_m.x + 0.10).abs();
+            CaseVerificationResult {
+                name: name.to_string(),
+                passed: error <= tolerance
+                    && shot.velocity_m_s.x.abs() <= 0.01
+                    && report.ccd_hits >= 1,
+                metric_name: "box_ccd_contact_plane_error_m".to_string(),
+                measured_value: error,
+                tolerance,
+                details: format!(
+                    "box at 100 m/s vs thin mesh wall, CCD on: centre x {:.6} m \
+                     (contact plane -0.10), vx {:.6} m/s, {} CCD hits",
+                    shot.position_m.x, shot.velocity_m_s.x, report.ccd_hits
+                ),
+            }
+        }
+        Err(e) => fail(
+            name,
+            "box_ccd_contact_plane_error_m",
+            f64::INFINITY,
+            tolerance,
+            e.to_string(),
+        ),
+    }
+}
+
+/// R9 gate (band stated before measuring: exact, tolerance 0):
+/// snapshot a three-crate stack mid-run (warm-start manifolds
+/// live), JSON round-trip it, restore into a fresh scene/solver,
+/// continue — final state hash and body positions must be
+/// bit-identical to the uninterrupted run, and restoring the
+/// same snapshot into a renamed-body scene must refuse by name.
+fn check_rigid_snapshot_restore() -> CaseVerificationResult {
+    let name = "rigid_snapshot_restore_bit_identical";
+    let metric = "snapshot_restore_position_difference_m";
+    let make_scene = || {
+        rigid_scene(
+            vec![
+                rigid_ground_spec(),
+                rigid_box_spec("crate_a", [0.0, 0.5, 0.0], [0.0; 3]),
+                rigid_box_spec("crate_b", [0.05, 1.5, 0.0], [0.0; 3]),
+                rigid_box_spec("crate_c", [-0.04, 2.5, 0.03], [0.1, 0.0, 0.0]),
+            ],
+            1.0 / 60.0,
+            600,
+        )
+    };
+    let run = |scene: &mut blackbird_rigid::RigidScene,
+               solver: &mut blackbird_rigid::RigidSolver,
+               steps: usize|
+     -> Result<(), String> {
+        for _ in 0..steps {
+            solver.step(scene).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    let mut scene = make_scene();
+    let mut solver = blackbird_rigid::RigidSolver::default();
+    if let Err(e) = run(&mut scene, &mut solver, 90) {
+        return fail(name, metric, f64::INFINITY, 0.0, e);
+    }
+    let snapshot = match blackbird_rigid::RigidSnapshot::from_json(
+        &solver.snapshot(&scene).to_json(),
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(e) => return fail(name, metric, f64::INFINITY, 0.0, e.to_string()),
+    };
+    if let Err(e) = run(&mut scene, &mut solver, 180) {
+        return fail(name, metric, f64::INFINITY, 0.0, e);
+    }
+    let expected_hash = solver.snapshot(&scene).state_hash();
+    let expected: Vec<[f64; 3]> = scene
+        .bodies
+        .iter()
+        .map(|body| body.position_m.to_array())
+        .collect();
+
+    let mut restored_scene = make_scene();
+    let mut restored = blackbird_rigid::RigidSolver::default();
+    if let Err(e) = restored.restore(&mut restored_scene, &snapshot) {
+        return fail(name, metric, f64::INFINITY, 0.0, e.to_string());
+    }
+    if let Err(e) = run(&mut restored_scene, &mut restored, 180) {
+        return fail(name, metric, f64::INFINITY, 0.0, e);
+    }
+    let restored_hash = restored.snapshot(&restored_scene).state_hash();
+    let max_difference = restored_scene
+        .bodies
+        .iter()
+        .zip(&expected)
+        .flat_map(|(body, want)| {
+            body.position_m
+                .to_array()
+                .iter()
+                .zip(want)
+                .map(|(got, want)| (got - want).abs())
+                .collect::<Vec<_>>()
+        })
+        .fold(0.0_f64, f64::max);
+
+    // Foreign scene (renamed body) must refuse by name.
+    let mut foreign = make_scene();
+    foreign.bodies[1].name = "crate_z".to_string();
+    let foreign_refused = matches!(
+        blackbird_rigid::RigidSolver::default().restore(&mut foreign, &snapshot),
+        Err(blackbird_rigid::RigidError::SnapshotSceneMismatch { .. })
+    );
+    CaseVerificationResult {
+        name: name.to_string(),
+        passed: max_difference == 0.0 && restored_hash == expected_hash && foreign_refused,
+        metric_name: metric.to_string(),
+        measured_value: max_difference,
+        tolerance: 0.0,
+        details: format!(
+            "three-crate stack snapshot at step 90 (JSON round-trip), restored fresh, \
+             continued 180 steps: max position difference {max_difference} m, state hash \
+             {} vs uninterrupted {}, foreign-scene restore refused: {foreign_refused}",
+            &restored_hash[..12],
+            &expected_hash[..12]
+        ),
+    }
 }
 
 fn scene(raw: &str) -> CaseScene {
@@ -731,6 +1987,20 @@ fn verify_lid_driven_cavity_re100() -> CaseVerificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rigid_verification_group_all_green() {
+        let rep = run_rigid_verification();
+        assert_eq!(rep.cases.len(), 15, "rigid group case count");
+        for c in &rep.cases {
+            assert!(
+                c.passed,
+                "{} failed: {} = {} tol {} ({})",
+                c.name, c.metric_name, c.measured_value, c.tolerance, c.details
+            );
+        }
+        assert!(rep.all_passed);
+    }
 
     #[test]
     fn scene_suite_passes_and_has_one_case_per_solver() {

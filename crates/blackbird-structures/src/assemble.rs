@@ -21,12 +21,13 @@ pub enum AssembleError {
     UnsupportedElement(ElementKind),
     #[error("node index {0} out of bounds")]
     NodeOutOfBounds(usize),
-    #[error("element index {0} out of bounds")]
+    #[error("no element with id {0} in the mesh (loads name elements by id, not by position)")]
     ElementOutOfBounds(usize),
-    #[error("load targets element {element_id}, which is {kind:?}, not a Beam2 element")]
+    #[error("load targets element {element_id}, which is {kind:?}, not a {expected} element")]
     LoadOnWrongElement {
         element_id: usize,
         kind: ElementKind,
+        expected: &'static str,
     },
     #[error("invalid load: {0}")]
     InvalidLoad(String),
@@ -37,6 +38,7 @@ pub enum AssembleError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DirichletBc {
     pub node: usize,
     /// Local DOF index: 0=ux, 1=uy, 2=uz (and 3=rx, 4=ry, 5=rz for 6-DOF elements).
@@ -45,7 +47,9 @@ pub struct DirichletBc {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+// deny_unknown_fields works on internally-tagged enums in current serde:
+// a typo beside `nodes`/`axis` is refused naming the field, not dropped.
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConstraintPreset {
     Fixed { nodes: Vec<usize> },
     Pinned { nodes: Vec<usize> },
@@ -53,6 +57,7 @@ pub enum ConstraintPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PointLoad {
     pub node: usize,
     pub force: [f64; 3],
@@ -61,6 +66,7 @@ pub struct PointLoad {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DistributedBeamLoad {
     pub element_id: usize,
     /// Uniform force per unit length [fx, fy, fz] in global N/m.
@@ -68,6 +74,7 @@ pub struct DistributedBeamLoad {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct FacePressureLoad {
     pub element_id: usize,
     /// Pressure in Pa applied along the outward Tri3 surface normal.
@@ -75,24 +82,28 @@ pub struct FacePressureLoad {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AeroPressurePoint {
     pub position_m: [f64; 3],
     pub pressure_pa: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AeroPressureField {
     /// Dynamic pressure q_inf (Pa) used if mapping Cp, or direct pressure_pa points.
     pub points: Vec<AeroPressurePoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CentrifugalLoad {
     pub omega_rad_s: [f64; 3],
     pub origin_m: [f64; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SectionConfig {
     #[serde(default)]
     pub bar_area_m2: Option<f64>,
@@ -164,6 +175,20 @@ pub fn expand_constraint_presets(
         }
     }
     out
+}
+
+/// Loads name their target by element `id` — the same id results report —
+/// never by position in `mesh.elements`. (Position lookup meant a scene
+/// whose ids were offset or shuffled either failed on a load whose element
+/// existed or, worse, loaded a different element silently.)
+pub fn element_by_id(
+    mesh: &StructMesh,
+    element_id: usize,
+) -> Result<&crate::mesh::ElementRecord, AssembleError> {
+    mesh.elements
+        .iter()
+        .find(|e| e.id == element_id)
+        .ok_or(AssembleError::ElementOutOfBounds(element_id))
 }
 
 pub fn mesh_dof_per_node(mesh: &StructMesh) -> usize {
@@ -301,6 +326,21 @@ pub fn assemble_static_system(
         if load.node >= mesh.nodes.len() {
             return Err(AssembleError::NodeOutOfBounds(load.node));
         }
+        if !load.force.iter().chain(load.moment.iter()).all(|v| v.is_finite()) {
+            return Err(AssembleError::InvalidLoad(format!(
+                "point load on node {} must be finite, got force {:?} moment {:?}",
+                load.node, load.force, load.moment
+            )));
+        }
+        // A moment on a translational (3-DOF) mesh has nowhere to go; dropping
+        // it silently would report a solve of a different load case.
+        if dof_per_node != 6 && load.moment.iter().any(|m| *m != 0.0) {
+            return Err(AssembleError::InvalidLoad(format!(
+                "point load on node {} carries moment {:?} but this mesh has {dof_per_node} \
+                 DOFs per node (no rotational DOFs); use Beam2/Tri3 elements or drop the moment",
+                load.node, load.moment
+            )));
+        }
         for d in 0..3 {
             f_global[load.node * dof_per_node + d] += load.force[d];
             if dof_per_node == 6 {
@@ -317,14 +357,12 @@ pub fn assemble_static_system(
     // meshes (and zero mid-span deflection for a one-element simply supported
     // beam). The local vector is rotated back to global with the element frame.
     for bl in beam_loads {
-        let elem = mesh
-            .elements
-            .get(bl.element_id)
-            .ok_or(AssembleError::ElementOutOfBounds(bl.element_id))?;
+        let elem = element_by_id(mesh, bl.element_id)?;
         if elem.kind != ElementKind::Beam2 {
             return Err(AssembleError::LoadOnWrongElement {
                 element_id: bl.element_id,
                 kind: elem.kind,
+                expected: "Beam2",
             });
         }
         if !bl.force_per_m.iter().all(|f| f.is_finite()) {
@@ -374,12 +412,24 @@ pub fn assemble_static_system(
         }
     }
 
-    // Face pressure loads on Tri3 shells
+    // Face pressure loads on Tri3 shells. A pressure naming a non-Tri3
+    // element used to be dropped silently by apply_tri3_pressure, so the
+    // run completed with zero load and a zero-displacement "result".
     for fp in face_pressures {
-        let elem = mesh
-            .elements
-            .get(fp.element_id)
-            .ok_or(AssembleError::ElementOutOfBounds(fp.element_id))?;
+        let elem = element_by_id(mesh, fp.element_id)?;
+        if elem.kind != ElementKind::Tri3 {
+            return Err(AssembleError::LoadOnWrongElement {
+                element_id: fp.element_id,
+                kind: elem.kind,
+                expected: "Tri3",
+            });
+        }
+        if !fp.pressure_pa.is_finite() {
+            return Err(AssembleError::InvalidLoad(format!(
+                "face_pressures pressure_pa for element {} must be finite, got {}",
+                fp.element_id, fp.pressure_pa
+            )));
+        }
         apply_tri3_pressure(&mesh.nodes, elem, fp.pressure_pa, dof_per_node, &mut f_global);
     }
 
@@ -448,6 +498,26 @@ pub fn assemble_static_system(
     }
 
     // Body forces: gravity & centrifugal
+    if let Some(g) = gravity_mps2 {
+        if !g.iter().all(|v| v.is_finite()) {
+            return Err(AssembleError::InvalidLoad(format!(
+                "gravity_mps2 must be finite, got {g:?}"
+            )));
+        }
+    }
+    if let Some(cent) = centrifugal {
+        if !cent
+            .omega_rad_s
+            .iter()
+            .chain(cent.origin_m.iter())
+            .all(|v| v.is_finite())
+        {
+            return Err(AssembleError::InvalidLoad(format!(
+                "centrifugal omega_rad_s/origin_m must be finite, got {:?} about {:?}",
+                cent.omega_rad_s, cent.origin_m
+            )));
+        }
+    }
     if gravity_mps2.is_some() || centrifugal.is_some() {
         for (eidx, elem) in mesh.elements.iter().enumerate() {
             let mass = material.rho_kg_m3 * elem_volumes[eidx];
@@ -841,5 +911,137 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, AssembleError::LoadOnWrongElement { .. }));
+    }
+
+    /// Loads name elements by `id`, not by position: with ids offset by 100
+    /// a beam load on id 101 must land on the second element, and the same
+    /// scene with sequential ids must give the identical force vector.
+    /// Position lookup failed the offset scene ("element index 101 out of
+    /// bounds") and would have loaded the wrong element for shuffled ids.
+    #[test]
+    fn beam_load_resolves_element_by_id_not_position() {
+        let build = |ids: [usize; 2]| {
+            let mesh = StructMesh {
+                nodes: vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                elements: vec![
+                    ElementRecord {
+                        id: ids[0],
+                        kind: ElementKind::Beam2,
+                        nodes: vec![0, 1],
+                        physical_tag: None,
+                    },
+                    ElementRecord {
+                        id: ids[1],
+                        kind: ElementKind::Beam2,
+                        nodes: vec![1, 2],
+                        physical_tag: None,
+                    },
+                ],
+                node_sets: Default::default(),
+                element_sets: Default::default(),
+            };
+            let sections = SectionConfig {
+                bar_area_m2: None,
+                beam_section: Some(BeamSection::rectangular(0.05, 0.1)),
+                shell_thickness_m: None,
+            };
+            assemble_static_system(
+                &mesh,
+                &material(),
+                &sections,
+                &[],
+                &[ConstraintPreset::Fixed { nodes: vec![0] }],
+                &[],
+                &[DistributedBeamLoad {
+                    element_id: ids[1],
+                    force_per_m: [0.0, 0.0, -100.0],
+                }],
+                &[],
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .f_global
+        };
+        let sequential = build([0, 1]);
+        let offset = build([100, 101]);
+        assert_eq!(sequential, offset);
+        // Total applied z force: -100 N/m over the 0.5 m element.
+        let fz: f64 = (0..3).map(|n| sequential[n * 6 + 2]).sum();
+        assert!((fz + 50.0).abs() < 1e-9, "fz={fz}");
+    }
+
+    /// A face pressure on a non-Tri3 element and a moment on a
+    /// translational mesh are errors, not silent drops.
+    #[test]
+    fn face_pressure_on_a_beam_and_moment_on_a_bar_are_refused() {
+        let beam_mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Beam2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let sections = SectionConfig {
+            bar_area_m2: None,
+            beam_section: Some(BeamSection::rectangular(0.05, 0.1)),
+            shell_thickness_m: None,
+        };
+        let err = assemble_static_system(
+            &beam_mesh,
+            &material(),
+            &sections,
+            &[],
+            &[ConstraintPreset::Fixed { nodes: vec![0] }],
+            &[],
+            &[],
+            &[FacePressureLoad {
+                element_id: 0,
+                pressure_pa: 1000.0,
+            }],
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AssembleError::LoadOnWrongElement { .. }), "{err}");
+
+        let bar_mesh = StructMesh {
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Bar2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            ..beam_mesh
+        };
+        let err = assemble_static_system(
+            &bar_mesh,
+            &material(),
+            &SectionConfig {
+                bar_area_m2: Some(1.0e-4),
+                ..Default::default()
+            },
+            &[],
+            &[ConstraintPreset::Fixed { nodes: vec![0] }],
+            &[PointLoad {
+                node: 1,
+                force: [0.0; 3],
+                moment: [0.0, 0.0, 10.0],
+            }],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AssembleError::InvalidLoad(_)), "{err}");
+        assert!(err.to_string().contains("no rotational DOFs"), "{err}");
     }
 }

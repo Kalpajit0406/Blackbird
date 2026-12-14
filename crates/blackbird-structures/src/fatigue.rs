@@ -55,6 +55,9 @@ pub struct FatigueCycle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+// Unknown fields are refused, not dropped: a typo'd key beside the
+// correct one used to parse and solve as if it had never been written.
+#[serde(deny_unknown_fields)]
 pub struct FatigueScene {
     pub case_name: String,
     pub material: String,

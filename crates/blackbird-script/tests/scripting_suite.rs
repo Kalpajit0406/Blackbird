@@ -46,7 +46,7 @@ fn module_surface_all_functions_work() {
             }
         }
     "#;
-    check_script(src).expect("admission check should pass");
+    assert!(check_script(src).expect("admission check should pass").valid);
     let out = run_script(src, None, &default_cfg()).expect("module surface script should run");
     assert_eq!(out.return_value["st"], "completed");
     assert_eq!(out.return_value["st2"], "cancelled");
@@ -79,7 +79,7 @@ fn a_scene_the_cli_would_refuse_is_not_reported_valid_to_a_script() {
             }
         }
     "#;
-    check_script(src).expect("admission check should pass");
+    assert!(check_script(src).expect("admission check should pass").valid);
     let out = run_script(src, None, &default_cfg()).expect("validate script should run");
     let r = &out.return_value;
     assert_eq!(r["good_valid"], true, "the shipped case must be valid");
@@ -115,7 +115,7 @@ fn a_script_seed_override_is_recorded_against_the_seed_the_scene_asked_for() {
             #{ id: id, seed: r.receipt.seed }
         }
     "#;
-    check_script(src).expect("admission check should pass");
+    assert!(check_script(src).expect("admission check should pass").valid);
     let cfg = ScriptConfig {
         seed: 11,
         ..default_cfg()
@@ -187,8 +187,15 @@ fn sandbox_rejects_unexposed_std_fs_at_admission() {
             std::fs::read_to_string("Cargo.toml")
         }
     "#;
-    let err = check_script(bad).expect_err("std::fs must fail admission check");
-    assert!(matches!(err, ScriptError::AdmissionFailed(_)));
+    // A refused script is a report, not an error: valid:false with
+    // diagnostics naming the blocked item.
+    let report = check_script(bad).expect("a refused script is a report, not an Err");
+    assert!(!report.valid, "std::fs must fail admission: {report:?}");
+    assert!(
+        report.diagnostics.join("\n").contains("std::fs"),
+        "diagnostics must name the blocked item: {:?}",
+        report.diagnostics
+    );
 }
 
 #[test]
@@ -199,8 +206,9 @@ fn sandbox_blocks_raw_stdout_so_json_stays_parseable() {
         r#"pub fn main() { std::io::print("hijack") }"#,
         r#"pub fn main() { std::io::dbg("hijack") }"#,
     ] {
-        let err = check_script(src).expect_err("raw stdout must fail admission check");
-        assert!(matches!(err, ScriptError::AdmissionFailed(_)), "{err:?}");
+        let report = check_script(src).expect("a refused script is a report, not an Err");
+        assert!(!report.valid, "raw stdout must fail admission: {report:?}");
+        assert!(!report.diagnostics.is_empty(), "{report:?}");
     }
     // `log::info` is the supported path and is captured, not printed.
     let out = run_script(
@@ -415,7 +423,8 @@ fn all_three_examples_run_and_format() {
         "scripts/examples/custom_wind.rn",
     ] {
         let src = std::fs::read_to_string(root.join(rel)).unwrap();
-        check_script(&src).unwrap_or_else(|e| panic!("{rel} failed check: {e}"));
+        let report = check_script(&src).unwrap_or_else(|e| panic!("{rel} failed check: {e}"));
+        assert!(report.valid, "{rel} must be admitted: {:?}", report.diagnostics);
         let _formatted = format_script(&src).unwrap_or_else(|e| panic!("{rel} failed fmt: {e}"));
         let out = run_script(&src, None, &cfg).unwrap_or_else(|e| panic!("{rel} failed run: {e}"));
         assert!(!out.journal_entries.is_empty(), "{rel} wrote no journal entries");
@@ -435,7 +444,7 @@ fn script_can_choose_vlm_solver_and_submit() {
             }
         }
     "#;
-    check_script(src).expect("admission check should pass");
+    assert!(check_script(src).expect("admission check should pass").valid);
     let cfg = ScriptConfig {
         wall_clock_timeout_ms: 30_000,
         ..default_cfg()
@@ -443,4 +452,146 @@ fn script_can_choose_vlm_solver_and_submit() {
     let out = run_script(src, None, &cfg).expect("vlm script should run");
     assert_eq!(out.return_value["solver"], "vlm");
     assert!(out.return_value["cl"].as_f64().unwrap() > 0.1);
+}
+
+#[test]
+fn admission_requires_a_callable_pub_fn_main() {
+    // A private `fn main` compiled and passed admission, then `run`
+    // failed with Rune's `Missing entry 'main' with hash '0x…'`.
+    // Admission now refuses it naming the fix, and a direct run gets
+    // the same remedy instead of the hash.
+    let private = "fn main() { log::info(\"hi\"); }";
+    let report = check_script(private).expect("a refused script is a report, not an Err");
+    assert!(!report.valid, "private main must fail admission: {report:?}");
+    assert!(
+        report.diagnostics.join("\n").contains("pub fn main"),
+        "the refusal must name the fix: {:?}",
+        report.diagnostics
+    );
+    let err = run_script(private, None, &default_cfg()).expect_err("private main must not run");
+    assert!(
+        err.to_string().contains("pub fn main") && !err.to_string().contains("Missing entry"),
+        "run must name the fix, not a hash: {err}"
+    );
+
+    // No entry point at all (including the empty script, which used
+    // to report valid) is refused the same way.
+    for src in ["", "pub fn other() { 1 }", "mod m { pub fn main() { 1 } }"] {
+        let report = check_script(src).expect("a refused script is a report, not an Err");
+        assert!(!report.valid, "{src:?} must fail admission: {report:?}");
+        assert!(
+            report.diagnostics.join("\n").contains("pub fn main"),
+            "{src:?} refusal must name the entry point to add: {:?}",
+            report.diagnostics
+        );
+    }
+
+    // `pub async fn main` IS callable (the VM drives it; verified
+    // live against the MCP server: log emitted, return value 42),
+    // so admission accepts it and it runs.
+    assert!(check_script("pub async fn main() { 42 }").expect("pub async fn main passes admission").valid);
+    let out = run_script("pub async fn main() { 42 }", None, &default_cfg())
+        .expect("pub async fn main runs");
+    assert_eq!(out.return_value, 42);
+
+    // A `fn main` mentioned in a comment or a string does not make a
+    // private main public, and the real thing still passes.
+    let report = check_script("// pub fn main() {}\nfn main() { log::info(\"pub fn main\"); }")
+        .expect("a refused script is a report, not an Err");
+    assert!(!report.valid, "comment/string mentions must not count: {report:?}");
+    assert!(
+        report.diagnostics.join("\n").contains("private"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(check_script("pub fn main() { log::info(\"hi\"); }").expect("pub fn main passes admission").valid);
+}
+
+#[test]
+fn non_finite_script_return_refuses_by_name_not_null() {
+    // Adversarial cycle 8: NaN/inf returns serialized as JSON null,
+    // indistinguishable from unit, under a success label.
+    for src in [
+        "pub fn main() { 0.0 / 0.0 }",
+        "pub fn main() { 1.0 / 0.0 }",
+        "pub fn main() { [1.0, 0.0 / 0.0] }",
+        "pub fn main() { #{ cl: 1.0 / 0.0 } }",
+    ] {
+        let err = run_script(src, None, &default_cfg())
+            .expect_err("non-finite return must refuse");
+        assert!(
+            err.to_string().contains("non-finite"),
+            "{src}: {err}"
+        );
+    }
+    // Unit and finite nested returns still work, shapes unchanged.
+    let out = run_script("pub fn main() { }", None, &default_cfg()).unwrap();
+    assert!(out.return_value.is_null());
+    let out = run_script(
+        "pub fn main() { #{ cl: 0.5, pts: [1.0, 2], name: \"x\", ok: true } }",
+        None,
+        &default_cfg(),
+    )
+    .unwrap();
+    assert_eq!(out.return_value["cl"], 0.5);
+    assert_eq!(out.return_value["pts"][1], 2);
+    assert_eq!(out.return_value["name"], "x");
+    assert_eq!(out.return_value["ok"], true);
+}
+
+#[test]
+fn oversized_script_source_refuses_at_admission() {
+    // Cycle 9: a 20 MiB comment was admitted and compiled.
+    let big = format!(
+        "//{}\npub fn main() {{ 1.0 }}",
+        "x".repeat(blackbird_script::MAX_SCRIPT_SOURCE_BYTES)
+    );
+    let report = blackbird_script::check_script(&big).unwrap();
+    assert!(!report.valid);
+    assert!(
+        report.diagnostics.join(" ").contains("admission budget"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(blackbird_script::run_script(
+        &big,
+        None,
+        &blackbird_script::ScriptConfig::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn log_flood_and_huge_sweep_refuse_by_name() {
+    // Cycle 10: logs accumulated host-side unbounded (200_000
+    // lines = 21.2 MB outcome, persisted into the MCP script
+    // store), and sweep::polar had no point/range cap (a
+    // 360_001-point sweep burned the full wall clock).
+    let flood = r#"
+        pub fn main() {
+            let i = 0;
+            while i < 200000 {
+                log::info("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                i += 1;
+            }
+            i
+        }
+    "#;
+    let err = run_script(flood, None, &default_cfg()).expect_err("log flood must refuse");
+    assert!(
+        err.to_string().contains("log budget"),
+        "error does not name the log budget: {err}"
+    );
+    let sweep = r#"
+        pub fn main() {
+            let sc = scene::load("cases/naca0012_re1e6/case.blackbird.json");
+            let polar = sweep::polar(sc, -180.0, 180.0, 0.001);
+            polar.cl_max
+        }
+    "#;
+    let err = run_script(sweep, None, &default_cfg()).expect_err("huge sweep must refuse");
+    assert!(
+        err.to_string().contains("point budget"),
+        "error does not name the point budget: {err}"
+    );
 }

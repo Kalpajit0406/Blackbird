@@ -7,6 +7,7 @@
 //! mid-span slice are display aids fed by the saved angle of attack
 //! and lift coefficient; they are not saved data.
 
+use blackbird_core::aircraft::{AircraftAssembly, ComponentKind, ComponentParams, EngineKind};
 use blackbird_core::Airfoil;
 use blackbird_live::{LiveFieldSnapshot, LiveFrame};
 use bytemuck::{Pod, Zeroable};
@@ -122,6 +123,47 @@ pub struct PickHit {
     /// Bernoulli relation applies, otherwise `None`.
     pub speed_ratio: Option<f32>,
     pub quantity: PickQuantity,
+    /// Aircraft component the hit triangle belongs to, when the snapshot
+    /// carries an assembly. `None` for a section-only view. A non-wing
+    /// body carries no Cp, so its hit reports the component and the
+    /// point, never a pressure coefficient it does not have.
+    pub component: Option<String>,
+}
+
+/// Where a drawn body's placement came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementSource {
+    /// The scene declares the placement (an engine `position`).
+    Declared,
+    /// The scene declares no placement for this component; the view
+    /// derived one from the assembly by the convention documented on
+    /// [`build_display_snapshot_with_assembly`]. The assembly note
+    /// names every body placed this way.
+    DerivedDefault,
+    /// The wing itself: the reference body every other placement is
+    /// measured from, drawn where it has always been drawn.
+    Reference,
+}
+
+/// One named body in a multi-body [`DisplaySnapshot`]: a wing, fuselage,
+/// nacelle or engine housing drawn from an aircraft assembly.
+///
+/// Component identity is preserved (name, kind, material, placement
+/// source and the body's own bounds and buffer ranges) so selections
+/// and materials can address a body instead of a merged blob. The
+/// ranges index `mesh_vertices` / `mesh_indices` / `pick_tris` of the
+/// owning snapshot.
+#[derive(Clone, Debug)]
+pub struct DisplayBody {
+    pub name: String,
+    pub kind: ComponentKind,
+    pub material: Option<String>,
+    pub placement: PlacementSource,
+    pub bbox_min: Vec3,
+    pub bbox_max: Vec3,
+    pub vertex_range: std::ops::Range<usize>,
+    pub index_range: std::ops::Range<usize>,
+    pub pick_tri_range: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +199,9 @@ pub struct DisplaySnapshot {
     /// receiver's measured bounds is the one authority for where it actually is.
     pub ground_bounds: Option<(Vec3, Vec3)>,
     pub pick_positions: Vec<[f32; 3]>,
+    /// Per pick vertex, the index into [`Self::bodies`] it belongs to.
+    /// Parallel to `pick_positions`; `None` when the view has no assembly.
+    pub pick_body: Vec<Option<u32>>,
     pub pick_cp: Vec<f32>,
     pub pick_tris: Vec<[u32; 3]>,
     /// Meaning of `pick_cp`, used for the hover/tooltip readout.
@@ -194,6 +239,32 @@ pub struct DisplaySnapshot {
     /// empty and this says why, so the two toggles can name the reason instead
     /// of silently doing nothing.
     pub flow_note: Option<String>,
+    /// Named bodies drawn from an aircraft assembly (wing first, then
+    /// fuselage / nacelle / engine components in scene order). Empty
+    /// for a section-only view, which is exactly the old behaviour.
+    pub bodies: Vec<DisplayBody>,
+    /// Which assembly components are drawn, which placements are
+    /// derived defaults, how the propeller is represented, and which
+    /// components were skipped and why. `None` with no assembly.
+    pub assembly_note: Option<String>,
+    /// How high the model is drawn above the terrain, and whether that
+    /// height is the scene's stated flight height or a labelled
+    /// derived display default. `None` with no terrain: a scene with
+    /// no ground description keeps the exact wing-only view, model at
+    /// the origin over the shadow-catcher quad.
+    pub terrain_note: Option<String>,
+    /// Vertical offset applied to every model buffer (mesh, pick,
+    /// wireframe, streamlines, slice, body bounds) so the wing plane
+    /// sits at the flight height above the terrain datum (y = 0, the
+    /// height the orographic decay is evaluated at). Zero with no
+    /// terrain, and zero for a stated contact height.
+    pub model_lift_m: f32,
+    /// Terrain height under the model centre, in display y. `None`
+    /// with no terrain. Initial framing and the shadow frustum union
+    /// this ground point with the model box, so a model at a stated
+    /// 30 m is first shown with the ground it flies over, not alone
+    /// in the sky; `bbox_min/max` stay the model alone.
+    pub ground_y_below_model_m: Option<f32>,
 }
 
 impl DisplaySnapshot {
@@ -290,6 +361,42 @@ impl DisplaySnapshot {
             .into_iter()
             .flatten()
             .collect()
+    }
+
+    /// The assembly sentence: drawn components, derived placements,
+    /// propeller representation and skipped components.
+    pub fn assembly_note(&self) -> Option<&str> {
+        self.assembly_note.as_deref()
+    }
+
+    /// The terrain sentence: stated or derived flight height, terrain
+    /// peak, and any intersection the stated case itself implies.
+    pub fn terrain_note(&self) -> Option<&str> {
+        self.terrain_note.as_deref()
+    }
+
+    /// Bounds for the first framing of a scene: the model box, unioned
+    /// with the ground point under the model when the case carries a
+    /// terrain, so the separation the scene states is visible instead
+    /// of the model floating in an empty frame. With no terrain this
+    /// is exactly the model box. The Frame Model action keeps using
+    /// `bbox_min/max` (the model alone) on purpose.
+    pub fn initial_frame_bounds(&self) -> (Vec3, Vec3) {
+        match self.ground_y_below_model_m {
+            Some(ground_y) => (
+                Vec3::new(
+                    self.bbox_min.x,
+                    self.bbox_min.y.min(ground_y),
+                    self.bbox_min.z,
+                ),
+                Vec3::new(
+                    self.bbox_max.x,
+                    self.bbox_max.y.max(ground_y),
+                    self.bbox_max.z,
+                ),
+            ),
+            None => (self.bbox_min, self.bbox_max),
+        }
     }
 
     /// Why the schematic flow field is absent, if it is.
@@ -1067,6 +1174,504 @@ pub fn colour_bar_ticks(min: f32, max: f32, count: usize) -> Vec<f32> {
     ticks
 }
 
+
+/// A body mesh already transformed into display coordinates
+/// (x aft from the root leading edge, y up, z span).
+struct BodyMesh {
+    positions: Vec<Vec3>,
+    triangles: Vec<[usize; 3]>,
+}
+
+/// One assembly body waiting to be appended to the snapshot buffers.
+struct PendingBody {
+    name: String,
+    kind: ComponentKind,
+    material: Option<String>,
+    placement: PlacementSource,
+    /// Sentence fragment naming a derived placement, when there is one.
+    placement_note: Option<String>,
+    mesh: BodyMesh,
+    color: [f32; 4],
+    pbr: [f32; 4],
+}
+
+/// Transform a CAD body mesh into display coordinates.
+///
+/// The CAD builders (`build_fuselage` / `build_nacelle`) loft along
+/// local +x from the nose / inlet lip (x = 0) to the tail / back face
+/// (x = length), with rings in the local y/z plane. The display frame
+/// is x aft from the wing root leading edge, y up, z span, so the
+/// mapping is `x = centre.x + (x_cad - length/2)`, `y = centre.y +
+/// z_cad`, `z = centre.z - y_cad` — a rotation about the body axis,
+/// so winding and outward normals survive it.
+fn cad_body_to_display(
+    mesh: &blackbird_cad::ValidatedMesh,
+    centre: Vec3,
+    length_m: f64,
+) -> BodyMesh {
+    let positions = mesh
+        .vertices_m
+        .iter()
+        .map(|v| {
+            Vec3::new(
+                centre.x + (v[0] - 0.5 * length_m) as f32,
+                centre.y + v[2] as f32,
+                centre.z - v[1] as f32,
+            )
+        })
+        .collect();
+    BodyMesh {
+        positions,
+        triangles: mesh.triangles.clone(),
+    }
+}
+
+/// Static actuator-disk mesh for a propeller: a thin solid disc of the
+/// propeller radius at the housing front plane, the same display
+/// representation `blackbird-cad` writes for `aircraft build`. It is
+/// deliberately not blades and it does not spin: the solver produces
+/// BEMT numbers, not a rotating geometry, and a blurred disc would
+/// claim motion nobody computed.
+fn actuator_disk_mesh(radius_m: f32, centre: Vec3) -> BodyMesh {
+    const RING: usize = 32;
+    const HALF_THICKNESS_M: f32 = 0.01;
+    let mut positions = Vec::with_capacity(2 * RING + 2);
+    for dx in [-HALF_THICKNESS_M, HALF_THICKNESS_M] {
+        for i in 0..RING {
+            let a = 2.0 * std::f32::consts::PI * i as f32 / RING as f32;
+            positions.push(Vec3::new(
+                centre.x + dx,
+                centre.y + radius_m * a.cos(),
+                centre.z + radius_m * a.sin(),
+            ));
+        }
+    }
+    let front_centre = positions.len();
+    positions.push(Vec3::new(centre.x - HALF_THICKNESS_M, centre.y, centre.z));
+    let back_centre = positions.len();
+    positions.push(Vec3::new(centre.x + HALF_THICKNESS_M, centre.y, centre.z));
+    let mut triangles = Vec::with_capacity(4 * RING);
+    for i in 0..RING {
+        let j = (i + 1) % RING;
+        // Side wall, front cap (faces -x, into the freestream), back cap.
+        triangles.push([i, RING + i, RING + j]);
+        triangles.push([i, RING + j, j]);
+        triangles.push([front_centre, j, i]);
+        triangles.push([back_centre, RING + i, RING + j]);
+    }
+    BodyMesh {
+        positions,
+        triangles,
+    }
+}
+
+/// Neutral material colours for non-lifting bodies. They are geometry,
+/// not a field: no Cp ramp, no fake pressure. Nacelle and engine
+/// housing share a colour on purpose — in the trainer they are the
+/// same numbers at the same place, and identical colours make the
+/// coincident surfaces read as one tube instead of z-fighting.
+const FUSELAGE_COLOUR: [f32; 4] = [0.60, 0.64, 0.68, 1.0];
+const NACELLE_COLOUR: [f32; 4] = [0.44, 0.48, 0.53, 1.0];
+const DISK_COLOUR: [f32; 4] = [0.10, 0.10, 0.11, 1.0];
+/// Lit material path (unlit data flag 0): these bodies carry no field.
+const BODY_PBR: [f32; 4] = [0.25, 0.50, 0.0, 0.0];
+
+/// Build the non-wing bodies of an assembly, placed in display
+/// coordinates, plus the note fragments and skipped-component lines.
+///
+/// Placement convention (the scene schema declares a position only
+/// for engines; everything else is a labelled derived default):
+/// - Display frame: x aft from the wing root leading edge (the wing
+///   as drawn today), y up, z span with +z = the assembly's +y span
+///   direction (`engine_right` at +2.5 m sits at z = +2.5 m).
+/// - The assembly origin is taken at the wing root quarter-chord on
+///   the centreline. A declared engine position
+///   `[x_fwd, y_span, z_up]` (aircraft coords) is the housing centre,
+///   mapped to `(0.25*root_chord - x_fwd, z_up, y_span)`.
+/// - Fuselage (no declared position): centreline, wing plane, with
+///   the wing quarter-chord at 40% of the fuselage length from the
+///   nose — a conventional trainer layout, labelled as a default.
+/// - Standalone nacelle (no declared position): at the matching
+///   engine's declared position (matched by the `_left` / `_right`
+///   name suffix, else the first engine), labelled as a default.
+///   With no engine at all it sits on the centreline at the wing
+///   quarter-chord, also labelled.
+/// - Propeller: static actuator disk at the housing front plane.
+///   Jet: housing only.
+fn assembly_bodies(
+    assembly: &AircraftAssembly,
+    root_chord_m: f32,
+) -> (Vec<PendingBody>, Vec<String>, Vec<String>) {
+    let quarter_chord_x = 0.25 * root_chord_m;
+    // Declared engine centres in display coordinates, by component name.
+    let engine_centre = |position: [f64; 3]| {
+        Vec3::new(
+            quarter_chord_x - position[0] as f32,
+            position[2] as f32,
+            position[1] as f32,
+        )
+    };
+    let engines: Vec<(&str, Vec3)> = assembly
+        .components
+        .iter()
+        .filter_map(|c| match &c.params {
+            ComponentParams::Engine { position, .. }
+                if position.iter().all(|v| v.is_finite()) =>
+            {
+                Some((c.name.as_str(), engine_centre(*position)))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut pending: Vec<PendingBody> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut has_propeller_disk = false;
+    let mut has_jet = false;
+
+    for component in &assembly.components {
+        match &component.params {
+            ComponentParams::Wing { .. } => {
+                // Drawn by the wing path; identity is recorded there.
+            }
+            ComponentParams::Fuselage {
+                length_m,
+                max_radius_m,
+                axial_stations,
+                radial_points,
+            } => {
+                let params = blackbird_cad::FuselageParams {
+                    length_m: *length_m,
+                    max_radius_m: *max_radius_m,
+                    axial_stations: *axial_stations,
+                    radial_points: *radial_points,
+                };
+                match blackbird_cad::build_fuselage(&params) {
+                    Ok(mesh) => {
+                        // Wing quarter-chord at 40% of the length from
+                        // the nose: centre = quarter + (0.5 - 0.4)*L.
+                        let centre = Vec3::new(
+                            quarter_chord_x + 0.1 * *length_m as f32,
+                            0.0,
+                            0.0,
+                        );
+                        pending.push(PendingBody {
+                            name: component.name.clone(),
+                            kind: component.kind,
+                            material: component.material.clone(),
+                            placement: PlacementSource::DerivedDefault,
+                            placement_note: Some(format!(
+                                "{} centred on the wing quarter-chord at 40% of its length \
+                                 from the nose",
+                                component.name
+                            )),
+                            mesh: cad_body_to_display(&mesh, centre, *length_m),
+                            color: FUSELAGE_COLOUR,
+                            pbr: BODY_PBR,
+                        });
+                    }
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                }
+            }
+            ComponentParams::Nacelle {
+                length_m,
+                outer_radius_m,
+                inner_radius_m,
+                axial_stations,
+                radial_points,
+                position,
+            } => {
+                let params = blackbird_cad::NacelleParams {
+                    length_m: *length_m,
+                    outer_radius_m: *outer_radius_m,
+                    inner_radius_m: *inner_radius_m,
+                    axial_stations: *axial_stations,
+                    radial_points: *radial_points,
+                };
+                // Matching engine by name suffix (`nacelle_left` ->
+                // `engine_left`), else the first engine, else centreline.
+                let suffix = component.name.rsplit('_').next().unwrap_or("");
+                let matched = engines
+                    .iter()
+                    .find(|(name, _)| name.rsplit('_').next() == Some(suffix))
+                    .or_else(|| engines.first());
+                // A declared nacelle position (origin schema) wins over
+                // the derived matching-engine placement.
+                let declared = match position {
+                    Some(pos) if pos.iter().all(|v| v.is_finite()) => {
+                        Some(engine_centre(*pos))
+                    }
+                    Some(pos) => {
+                        skipped.push(format!(
+                            "{} skipped (declared position {pos:?} is not finite)",
+                            component.name
+                        ));
+                        continue;
+                    }
+                    None => None,
+                };
+                let (centre, placement, placement_note) = match declared {
+                    Some(centre) => (centre, PlacementSource::Declared, None),
+                    None => {
+                        let (centre, note) = match matched {
+                            Some((engine_name, centre)) => (
+                                *centre,
+                                format!(
+                                    "{} at {engine_name}'s declared position",
+                                    component.name
+                                ),
+                            ),
+                            None => (
+                                Vec3::new(quarter_chord_x, 0.0, 0.0),
+                                format!(
+                                    "{} on the centreline at the wing quarter-chord (no engine \
+                                     position to derive from)",
+                                    component.name
+                                ),
+                            ),
+                        };
+                        (centre, PlacementSource::DerivedDefault, Some(note))
+                    }
+                };
+                match blackbird_cad::build_nacelle(&params) {
+                    Ok(mesh) => pending.push(PendingBody {
+                        name: component.name.clone(),
+                        kind: component.kind,
+                        material: component.material.clone(),
+                        placement,
+                        placement_note,
+                        mesh: cad_body_to_display(&mesh, centre, *length_m),
+                        color: NACELLE_COLOUR,
+                        pbr: BODY_PBR,
+                    }),
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                }
+            }
+            ComponentParams::Engine {
+                engine_kind,
+                housing,
+                position,
+                propeller,
+                ..
+            } => {
+                if !position.iter().all(|v| v.is_finite()) {
+                    skipped.push(format!(
+                        "{} skipped (declared position {position:?} is not finite)",
+                        component.name
+                    ));
+                    continue;
+                }
+                let centre = engine_centre(*position);
+                let params = blackbird_cad::NacelleParams {
+                    length_m: housing.length_m,
+                    outer_radius_m: housing.outer_radius_m,
+                    inner_radius_m: housing.inner_radius_m,
+                    axial_stations: housing.axial_stations,
+                    radial_points: housing.radial_points,
+                };
+                match blackbird_cad::build_nacelle(&params) {
+                    Ok(mesh) => pending.push(PendingBody {
+                        name: component.name.clone(),
+                        kind: component.kind,
+                        material: component.material.clone(),
+                        placement: PlacementSource::Declared,
+                        placement_note: None,
+                        mesh: cad_body_to_display(&mesh, centre, housing.length_m),
+                        color: NACELLE_COLOUR,
+                        pbr: BODY_PBR,
+                    }),
+                    Err(e) => {
+                        skipped.push(format!("{} skipped ({e})", component.name));
+                        continue;
+                    }
+                }
+                match engine_kind {
+                    EngineKind::Propeller => match propeller {
+                        Some(prop)
+                            if prop.radius_m.is_finite()
+                                && prop.radius_m > 0.0
+                                && prop.radius_m <= housing.outer_radius_m =>
+                        {
+                            let front = Vec3::new(
+                                centre.x - 0.5 * housing.length_m as f32,
+                                centre.y,
+                                centre.z,
+                            );
+                            pending.push(PendingBody {
+                                name: format!("{} (actuator disk)", component.name),
+                                kind: component.kind,
+                                material: component.material.clone(),
+                                placement: PlacementSource::Declared,
+                                placement_note: None,
+                                mesh: actuator_disk_mesh(prop.radius_m as f32, front),
+                                color: DISK_COLOUR,
+                                pbr: BODY_PBR,
+                            });
+                            has_propeller_disk = true;
+                        }
+                        Some(prop) => skipped.push(format!(
+                            "{} propeller disk skipped (radius {} m against housing outer \
+                             radius {} m)",
+                            component.name, prop.radius_m, housing.outer_radius_m
+                        )),
+                        None => skipped.push(format!(
+                            "{} propeller disk skipped (propeller engine carries no \
+                             propeller numbers)",
+                            component.name
+                        )),
+                    },
+                    EngineKind::Jet => has_jet = true,
+                }
+            }
+        }
+    }
+    if has_propeller_disk {
+        notes.push(
+            "propellers are static actuator disks at the housing front plane (no blades, \
+             no spin)"
+                .to_string(),
+        );
+    }
+    if has_jet {
+        notes.push("jet engines are housing only (no exhaust drawn)".to_string());
+    }
+    // Coincident nacelle/housing pairs (the trainer's own numbers):
+    // say so, so one visible tube is not read as a missing component.
+    for nacelle in pending.iter().filter(|b| b.kind == ComponentKind::Nacelle) {
+        for engine in pending
+            .iter()
+            .filter(|b| b.kind == ComponentKind::Engine && !b.name.contains("(actuator disk)"))
+        {
+            let same = nacelle.mesh.positions.len() == engine.mesh.positions.len()
+                && nacelle
+                    .mesh
+                    .positions
+                    .iter()
+                    .zip(&engine.mesh.positions)
+                    .all(|(a, b)| (*a - *b).length() < 1.0e-6);
+            if same {
+                notes.push(format!(
+                    "{} coincides with {}'s housing (same numbers, same place), so the pair \
+                     draws as one tube",
+                    nacelle.name, engine.name
+                ));
+            }
+        }
+    }
+    (pending, notes, skipped)
+}
+
+/// Append one pending body to the snapshot buffers, recording its
+/// identity and ranges. Smooth vertex normals are averaged from the
+/// body's own faces. Returns `false` when the surface budget refuses
+/// the body (the caller names it in the note).
+struct BodyBuffers<'a> {
+    bodies: &'a mut Vec<DisplayBody>,
+    mesh_vertices: &'a mut Vec<MeshVertex>,
+    mesh_indices: &'a mut Vec<u32>,
+    pick_positions: &'a mut Vec<[f32; 3]>,
+    pick_body: &'a mut Vec<Option<u32>>,
+    pick_cp: &'a mut Vec<f32>,
+    pick_tris: &'a mut Vec<[u32; 3]>,
+}
+
+fn append_body(body: PendingBody, buf: &mut BodyBuffers<'_>) -> bool {
+    let BodyBuffers {
+        bodies,
+        mesh_vertices,
+        mesh_indices,
+        pick_positions,
+        pick_body,
+        pick_cp,
+        pick_tris,
+    } = buf;
+    if pick_tris.len() + body.mesh.triangles.len() > MAX_DISPLAY_TRIS {
+        return false;
+    }
+    let body_index = bodies.len() as u32;
+    let vertex_start = mesh_vertices.len();
+    let index_start = mesh_indices.len();
+    let pick_tri_start = pick_tris.len();
+    let mut normals = vec![Vec3::ZERO; body.mesh.positions.len()];
+    for tri in &body.mesh.triangles {
+        let [a, b, c] = *tri;
+        if a >= normals.len() || b >= normals.len() || c >= normals.len() {
+            continue;
+        }
+        let n = (body.mesh.positions[b] - body.mesh.positions[a])
+            .cross(body.mesh.positions[c] - body.mesh.positions[a]);
+        normals[a] += n;
+        normals[b] += n;
+        normals[c] += n;
+    }
+    for (pos, normal) in body.mesh.positions.iter().zip(&normals) {
+        let n = normal.normalize_or(Vec3::Y);
+        mesh_vertices.push(MeshVertex {
+            pos: pos.to_array(),
+            normal: n.to_array(),
+            color: body.color,
+            surface: [0.0, 0.0],
+            pbr: body.pbr,
+        });
+        pick_positions.push(pos.to_array());
+        pick_body.push(Some(body_index));
+        // No Cp on a non-lifting body; the pick readout reports the
+        // component instead of this placeholder.
+        pick_cp.push(0.0);
+    }
+    for tri in &body.mesh.triangles {
+        let [a, b, c] = *tri;
+        if a >= body.mesh.positions.len()
+            || b >= body.mesh.positions.len()
+            || c >= body.mesh.positions.len()
+        {
+            continue;
+        }
+        let tri = [
+            (vertex_start + a) as u32,
+            (vertex_start + b) as u32,
+            (vertex_start + c) as u32,
+        ];
+        mesh_indices.extend_from_slice(&tri);
+        pick_tris.push(tri);
+    }
+    let (bbox_min, bbox_max) = bbox_of(&mesh_vertices[vertex_start..]);
+    bodies.push(DisplayBody {
+        name: body.name,
+        kind: body.kind,
+        material: body.material,
+        placement: body.placement,
+        bbox_min,
+        bbox_max,
+        vertex_range: vertex_start..mesh_vertices.len(),
+        index_range: index_start..mesh_indices.len(),
+        pick_tri_range: pick_tri_start..pick_tris.len(),
+    });
+    true
+}
+
+/// Scene-level display inputs beyond the wing section: the case's own
+/// ground and its aircraft assembly, when the scene carries them.
+#[derive(Clone, Copy, Default)]
+pub struct SceneDisplay<'a> {
+    pub terrain: Option<&'a blackbird_core::ground::Terrain>,
+    pub assembly: Option<&'a AircraftAssembly>,
+    /// Stated flight height above the ground datum [m], from
+    /// `CaseScene::flight_height_agl_m()` (scene `flight_height_m`,
+    /// else the inline wing's `ground_height_m`, else
+    /// `wind.flight_height_m`). `None` is "the scene did not say":
+    /// with a terrain the builder then derives a labelled display
+    /// default instead of drawing the model inside the hills. It is
+    /// only read when `terrain` is present; a no-terrain scene is
+    /// drawn exactly as before whatever this holds.
+    pub flight_height_m: Option<f64>,
+    /// Validated CAD parts (origin display_parts path). Parts already drawn
+    /// as assembly bodies are not drawn twice; the wing part is drawn only
+    /// when the sheet is suppressed.
+    pub parts: &'a [DisplayPart],
+}
+
 /// Builds an extruded 3D finite-wing display mesh + streamlines + mid-span slice.
 ///
 /// `cp` holds saved `(x, cp)` pairs in Selig order, matching the
@@ -1186,22 +1791,11 @@ pub fn build_display_snapshot_with_terrain(
     wing: WingDisplay,
     terrain: Option<&blackbird_core::ground::Terrain>,
 ) -> (DisplaySnapshot, ScalarRange) {
-    build_wing_snapshot(
-        version, airfoil, cp, alpha_deg, cl, wing, terrain, &[],
-    )
+    build_wing_snapshot(version, airfoil, cp, alpha_deg, cl, wing, terrain, &[], None, None)
 }
 
 /// Same as [`build_display_snapshot_with_terrain`], plus an assembly's other
-/// bodies. A trainer scene carries a fuselage, two nacelles and two engines, and
-/// drawing only the wing showed a flying plank for an aeroplane. The parts are
-/// the CAD builders' own validated triangles; see [`DisplayPart`].
-///
-/// Eight arguments, one more than clippy's threshold: the seven the panel builder
-/// already takes plus the parts. They are the snapshot's identity (`version`),
-/// the section (`airfoil`, `cp`, `alpha_deg`, `cl`), the planform (`wing`) and the
-/// two environments (`terrain`, `parts`). Grouping them for the sake of the count
-/// would make every call site name all seven fields to pass the same six it
-/// already has.
+/// bodies as validated CAD parts; see [`DisplayPart`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_display_snapshot_with_parts(
     version: u64,
@@ -1213,8 +1807,27 @@ pub fn build_display_snapshot_with_parts(
     terrain: Option<&blackbird_core::ground::Terrain>,
     parts: &[DisplayPart],
 ) -> (DisplaySnapshot, ScalarRange) {
+    build_wing_snapshot(version, airfoil, cp, alpha_deg, cl, wing, terrain, parts, None, None)
+}
+
+/// Same as [`build_display_snapshot_with_terrain`], plus the scene's
+/// aircraft assembly drawn as named bodies around the wing (see
+/// [`SceneDisplay`]). Bodies are appended before wireframe/bounds/ground;
+/// validated CAD parts in `scene.parts` that are not already drawn as
+/// assembly bodies are appended too (the wing part only when the sheet
+/// is suppressed, so one wing is never drawn as two surfaces).
+pub fn build_display_snapshot_with_assembly(
+    version: u64,
+    airfoil: &Airfoil,
+    cp: &[(f64, f64)],
+    alpha_deg: f64,
+    cl: f64,
+    wing: WingDisplay,
+    scene: SceneDisplay<'_>,
+) -> (DisplaySnapshot, ScalarRange) {
     build_wing_snapshot(
-        version, airfoil, cp, alpha_deg, cl, wing, terrain, parts,
+        version, airfoil, cp, alpha_deg, cl, wing, scene.terrain, scene.parts,
+        scene.assembly, scene.flight_height_m,
     )
 }
 
@@ -1228,6 +1841,8 @@ fn build_wing_snapshot(
     wing: WingDisplay,
     terrain: Option<&blackbird_core::ground::Terrain>,
     parts: &[DisplayPart],
+    assembly: Option<&AircraftAssembly>,
+    flight_height_m: Option<f64>,
 ) -> (DisplaySnapshot, ScalarRange) {
     let WingDisplay {
         span_m,
@@ -1417,11 +2032,10 @@ fn build_wing_snapshot(
         ]
     };
     let emit_sheet = !suppress_sheet;
-    let span_rings: std::ops::RangeInclusive<usize> = if emit_sheet {
-        0..=n_span
+    let span_rings: Vec<usize> = if emit_sheet {
+        (0..=n_span).collect()
     } else {
-        // An empty range: `1..=0` yields nothing.
-        1..=0
+        Vec::new()
     };
     for j in span_rings {
         let z = -half_b + (j as f32 / n_span as f32) * (2.0 * half_b);
@@ -1576,6 +2190,105 @@ fn build_wing_snapshot(
         }
     }
 
+    // Assembly bodies (fuselage / nacelles / engine housings / disks)
+    // are appended before the wireframe, bounding box and ground are
+    // taken, so framing, picking, wireframe and clip all cover the
+    // whole aircraft, not just the wing. The wing's own buffers above
+    // are untouched: its Cp colouring path is exactly as before.
+    let wing_pick_tri_count = pick_tris.len();
+    let mut bodies: Vec<DisplayBody> = Vec::new();
+    let mut pick_body: Vec<Option<u32>> = vec![None; pick_positions.len()];
+    let mut assembly_note: Option<String> = None;
+    let mut body_tris_refused = 0usize;
+    if let Some(ac) = assembly {
+        if let Some(wing_component) = ac.first_wing() {
+            let (wing_bbox_min, wing_bbox_max) = bbox_of(&mesh_vertices);
+            bodies.push(DisplayBody {
+                name: wing_component.name.clone(),
+                kind: ComponentKind::Wing,
+                material: wing_component.material.clone(),
+                placement: PlacementSource::Reference,
+                bbox_min: wing_bbox_min,
+                bbox_max: wing_bbox_max,
+                vertex_range: 0..mesh_vertices.len(),
+                index_range: 0..mesh_indices.len(),
+                pick_tri_range: 0..wing_pick_tri_count,
+            });
+            pick_body.fill(Some(0));
+        }
+        let (pending, mut notes, mut skipped) = assembly_bodies(ac, root_chord_m);
+        let mut placement_notes: Vec<String> = Vec::new();
+        for mut body in pending {
+            // Assembly bodies are built at the datum; the wing sheet is
+            // already at ground_height_m, so lift bodies to match before
+            // any terrain lift moves the whole model together.
+            for pos in &mut body.mesh.positions { pos.y += ground_height_m; }
+            let placement_note = body.placement_note.clone();
+            let name = body.name.clone();
+            let tri_count = body.mesh.triangles.len();
+            let appended = append_body(
+                body,
+                &mut BodyBuffers {
+                    bodies: &mut bodies,
+                    mesh_vertices: &mut mesh_vertices,
+                    mesh_indices: &mut mesh_indices,
+                    pick_positions: &mut pick_positions,
+                    pick_body: &mut pick_body,
+                    pick_cp: &mut pick_cp,
+                    pick_tris: &mut pick_tris,
+                },
+            );
+            if appended {
+                if let Some(note) = placement_note {
+                    placement_notes.push(note);
+                }
+            } else {
+                body_tris_refused += tri_count;
+                skipped.push(format!(
+                    "{name} skipped (display surface budget of {MAX_DISPLAY_TRIS} triangles)"
+                ));
+            }
+        }
+        let drawn: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+        let mut note = format!(
+            "Assembly '{}': drawn {}.",
+            ac.name,
+            if drawn.is_empty() {
+                "no components".to_string()
+            } else {
+                drawn.join(", ")
+            }
+        );
+        if !placement_notes.is_empty() {
+            note.push_str(&format!(
+                " Derived placement defaults (the scene declares no position for these): {}.",
+                placement_notes.join("; ")
+            ));
+        }
+        if bodies
+            .iter()
+            .any(|b| b.placement == PlacementSource::Declared)
+        {
+            note.push_str(
+                " Engine housings sit at the scene's declared positions (housing centre,                  assembly origin at the wing root quarter-chord).",
+            );
+        }
+        notes.append(&mut skipped);
+        for extra in notes {
+            note.push(' ');
+            note.push_str(&extra);
+            if !extra.ends_with('.') {
+                note.push('.');
+            }
+        }
+        assembly_note = Some(note);
+    }
+
+    // Wireframe edges as camera-facing quad ribbons (never LineList).
+    // Assembly bodies go first: the wing alone can exceed the wire
+    // budget, and a wireframe that never reaches the fuselage would
+    // make the bodies look unmeshed. The count and truncation note
+    // still cover every triangle.
     // The assembly's non-lifting bodies, after the wing so their vertices never
     // shift a wing index. They are appended to `mesh_vertices`/`mesh_indices`
     // only: `pick_positions` and `pick_cp` stay the wing's, because a fuselage
@@ -1585,6 +2298,15 @@ fn build_wing_snapshot(
         let mut drawn = 0usize;
         let mut local_frame: Vec<&str> = Vec::new();
         for part in parts {
+            // Union rule: a part already drawn as a named assembly body is
+            // not drawn twice. The wing part is drawn only when the sheet
+            // is suppressed (otherwise sheet + CAD wing = two surfaces).
+            let wing_name = assembly.and_then(|ac| ac.first_wing()).map(|w| w.name.as_str());
+            if Some(part.name.as_str()) == wing_name {
+                if !suppress_sheet { continue; }
+            } else if bodies.iter().any(|b| b.name == part.name) {
+                continue;
+            }
             if part.positions.is_empty() || part.triangles.is_empty() {
                 continue;
             }
@@ -1673,7 +2395,11 @@ aid, not a laid-out airframe.",
     // Wireframe edges as camera-facing quad ribbons (never LineList)
     let mut wire_vertices = Vec::new();
     let wire_drawn = pick_tris.len().min(MAX_WIRE_TRIS);
-    for tri in pick_tris.iter().take(MAX_WIRE_TRIS) {
+    let wire_order = (wing_pick_tri_count..pick_tris.len())
+        .chain(0..wing_pick_tri_count)
+        .take(MAX_WIRE_TRIS);
+    for tri_index in wire_order {
+        let tri = &pick_tris[tri_index];
         for &(u, v) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
             let p0 = Vec3::from_array(pick_positions[u as usize]);
             let p1 = Vec3::from_array(pick_positions[v as usize]);
@@ -1752,7 +2478,131 @@ aid, not a laid-out airframe.",
         }
     }
 
-    let (bbox_min, bbox_max) = bbox_of(&mesh_vertices);
+    let (mut bbox_min, mut bbox_max) = bbox_of(&mesh_vertices);
+
+    // Flight height over terrain. The terrain heights are true heights
+    // over the y = 0 datum (the datum the orographic decay
+    // `exp(-2*pi*z/L)` is evaluated from), so the model is lifted to
+    // the scene's stated flight height instead of being drawn at
+    // ground level inside the hills. The lift is one translation of
+    // every model buffer, applied before the ground is appended, so
+    // mesh, pick positions, wireframe, streamlines, slice, body
+    // bounds and the model box cannot disagree about where the model
+    // is; the clip plane (z, span) is untouched by a y lift. With no
+    // terrain nothing moves: the wing-only view is byte-identical.
+    let mut terrain_note: Option<String> = None;
+    let mut model_lift_m = 0.0_f32;
+    let mut ground_y_below_model_m: Option<f32> = None;
+    if let Some(t) = terrain {
+        let peak = t
+            .heights
+            .iter()
+            .copied()
+            .filter(|h| h.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let trough = t
+            .heights
+            .iter()
+            .copied()
+            .filter(|h| h.is_finite())
+            .fold(f64::INFINITY, f64::min);
+        let (peak, trough) = if peak.is_finite() {
+            (peak, trough)
+        } else {
+            (0.0, 0.0)
+        };
+        // Display x is terrain x; display z (span) is terrain y.
+        let centre = 0.5 * (bbox_min + bbox_max);
+        let ground_below = t.height_at(centre.x as f64, centre.z as f64);
+        ground_y_below_model_m = Some(ground_below as f32);
+        // A stated height the preflight would refuse (negative or not
+        // a number) is not silently used or silently dropped: it is
+        // named, and the derived default below is used instead.
+        // Stated height may arrive via flight_height_m (assembly path)
+        // or already applied to the wing via WingDisplay::at_height
+        // (parts path); either way lift only the difference so the
+        // model is never lifted twice.
+        let stated = match flight_height_m {
+            Some(h) if h.is_finite() && h >= 0.0 => Some(h),
+            _ if ground_height_m != 0.0 => Some(ground_height_m as f64),
+            _ => None,
+        };
+        let refused = match flight_height_m {
+            Some(h) if stated.is_none() => {
+                format!(" The stated flight height {h} m is not a non-negative number and was refused (preflight bad_flight_height).")
+            }
+            _ => String::new(),
+        };
+        let (lift, mut note) = if let Some(h) = stated {
+            let lowest = bbox_min.y as f64 + (h - ground_height_m as f64);
+            let mut note = format!(
+                "Terrain: model drawn at the stated flight height {h:.1} m above the ground                  datum (wing plane; terrain peak {peak:.1} m, ground under the model centre                  {ground_below:.1} m, lowest point of the model {lowest:.1} m)."
+            );
+            if lowest < ground_below {
+                note.push_str(
+                    " That stated height puts the model into the ground under it; it is drawn                      as stated, not raised.",
+                );
+            } else if lowest < peak {
+                note.push_str(
+                    " The highest terrain rises above the model's lowest point, so hills near                      the peak can intersect the model; that is the stated case, drawn as stated.",
+                );
+            }
+            ((h - ground_height_m as f64) as f32, note)
+        } else if peak - trough > 1.0e-9 {
+            // No stated height over hills: deriving one is a display
+            // default, labelled as such, never a silent burial. The
+            // lowest point of the model clears the highest terrain
+            // point by the stated clearance.
+            const DERIVED_CLEARANCE_M: f64 = 1.0;
+            let lift = peak + DERIVED_CLEARANCE_M - bbox_min.y as f64;
+            (
+                lift as f32,
+                format!(
+                    "Terrain: the scene states no flight height (flight_height_m, wing                      ground_height_m, wind.flight_height_m), so a derived display default is                      used: the model's lowest point is drawn {DERIVED_CLEARANCE_M:.1} m above                      the highest terrain point (peak {peak:.1} m, wing plane {lift:.1} m above                      the ground datum). This height is display-only; `run` refuses terrain                      without a stated height (terrain_without_flight_height)."
+                ),
+            )
+        } else {
+            // Level terrain, no stated height: rest the model's lowest
+            // point on the surface rather than burying it under a flat
+            // plateau, and say that is what was derived.
+            let lift = peak - bbox_min.y as f64;
+            (
+                lift as f32,
+                format!(
+                    "Terrain: level ground at {peak:.1} m and the scene states no flight                      height, so a derived display default rests the model's lowest point on                      the surface (wing plane {lift:.1} m above the ground datum). This height                      is display-only."
+                ),
+            )
+        };
+        note.push_str(&refused);
+        if lift > 60.0 {
+            note.push_str(
+                " At this height the initial framing cannot include both model and ground                  (camera distance limit); Frame Model centres the aircraft.",
+            );
+        }
+        terrain_note = Some(note);
+        model_lift_m = lift;
+        if lift != 0.0 {
+            for v in &mut mesh_vertices {
+                v.pos[1] += lift;
+            }
+            for pos in &mut pick_positions {
+                pos[1] += lift;
+            }
+            for v in wire_vertices.iter_mut().chain(stream_vertices.iter_mut()) {
+                v.pos[1] += lift;
+            }
+            for v in &mut slice_vertices {
+                v.pos[1] += lift;
+            }
+            for body in &mut bodies {
+                body.bbox_min.y += lift;
+                body.bbox_max.y += lift;
+            }
+            bbox_min.y += lift;
+            bbox_max.y += lift;
+        }
+    }
+
     // `WingDisplay::height_m` is a height above the terrain's mean plane, which
     // is the coordinate system's ground plane. Only a wing *above* that plane
     // moves the catcher and the datum grid down to it; at zero the section is on
@@ -1810,7 +2660,8 @@ aid, not a laid-out airframe.",
     // If the triangle budget (or a truncated surface) kept a tip cap off, the body
     // is still an open shell and the view must say so rather than show a hole that
     // reads as geometry.
-    let expected_tris = n_span * n_ring * 2 + 2 * n_ring;
+    let expected_tris = n_span * n_ring * 2 + 2 * n_ring + body_tris_refused
+        + (pick_tris.len() - wing_pick_tri_count);
     let surface_truncated = (emit_sheet && (capped_tips < 2 || pick_tris.len() < expected_tris))
         .then_some((pick_tris.len(), expected_tris.max(pick_tris.len())));
 
@@ -1842,15 +2693,19 @@ aid, not a laid-out airframe.",
         ground_extent_m,
         ground_bounds,
         pick_positions,
+        pick_body,
         pick_cp,
         pick_tris,
         pick_quantity: PickQuantity::PressureCoefficient,
         wire_truncated,
-        // The panel path draws one airfoil section; it only reports a shortfall
-        // if the triangle budget kept a cap off, which would leave a hole.
         surface_truncated,
         planform_note,
         flow_note: None,
+        bodies,
+        assembly_note,
+        terrain_note,
+        model_lift_m,
+        ground_y_below_model_m,
     };
     // The bodies that could not be drawn ride on the view's one note channel.
     if let Some(note) = parts_note {
@@ -1942,15 +2797,31 @@ pub fn pick_mesh(snap: &DisplaySnapshot, ray_origin: Vec3, ray_dir: Vec3) -> Opt
                 let value = w * snap.pick_cp[i0 as usize]
                     + u * snap.pick_cp[i1 as usize]
                     + v * snap.pick_cp[i2 as usize];
-                let speed_ratio = match snap.pick_quantity {
+                // A non-wing assembly body carries no Cp: report the
+                // component and the point, never a pressure coefficient
+                // the body does not have.
+                let body = snap
+                    .pick_body
+                    .get(i0 as usize)
+                    .copied()
+                    .flatten()
+                    .and_then(|idx| snap.bodies.get(idx as usize));
+                let is_field_body = body.is_none_or(|b| b.kind == ComponentKind::Wing);
+                let quantity = if is_field_body {
+                    snap.pick_quantity
+                } else {
+                    PickQuantity::Scalar
+                };
+                let speed_ratio = match quantity {
                     PickQuantity::PressureCoefficient => Some((1.0 - value).max(0.0).sqrt()),
                     PickQuantity::Scalar => None,
                 };
                 best_hit = Some(PickHit {
                     point: ray_origin + ray_dir * t,
-                    value,
+                    value: if is_field_body { value } else { 0.0 },
                     speed_ratio,
-                    quantity: snap.pick_quantity,
+                    quantity,
+                    component: body.map(|b| b.name.clone()),
                 });
             }
         }
@@ -2062,6 +2933,7 @@ pub fn build_live_snapshot(
                 bbox_max,
                 // No ground receiver is emitted on this path.
                 ground_extent_m: 0.0,
+                pick_body: vec![None; pick_positions.len()],
             ground_bounds: None,
                 pick_positions,
                 pick_cp,
@@ -2072,6 +2944,11 @@ pub fn build_live_snapshot(
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
             flow_note: None,
+            bodies: Vec::new(),
+            assembly_note: None,
+            terrain_note: None,
+            model_lift_m: 0.0,
+            ground_y_below_model_m: None,
             };
             (
                 snap,
@@ -2105,6 +2982,7 @@ pub fn build_live_snapshot(
                 ground_extent_m: 0.0,
             ground_bounds: None,
                 pick_positions: Vec::new(),
+                pick_body: Vec::new(),
                 pick_cp: Vec::new(),
                 pick_tris: Vec::new(),
                 pick_quantity: PickQuantity::Scalar,
@@ -2113,6 +2991,11 @@ pub fn build_live_snapshot(
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
             flow_note: None,
+            bodies: Vec::new(),
+            assembly_note: None,
+            terrain_note: None,
+            model_lift_m: 0.0,
+            ground_y_below_model_m: None,
             };
             (
                 snap,
@@ -2237,6 +3120,7 @@ pub fn build_live_snapshot(
                 bbox_max: Vec3::new(aspect, 0.5, 0.05),
                 // No ground is emitted for an airfoil section view.
                 ground_extent_m: 0.0,
+                pick_body: vec![None; pick_positions.len()],
             ground_bounds: None,
                 pick_positions,
                 pick_cp,
@@ -2247,6 +3131,11 @@ pub fn build_live_snapshot(
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
             flow_note: None,
+            bodies: Vec::new(),
+            assembly_note: None,
+            terrain_note: None,
+            model_lift_m: 0.0,
+            ground_y_below_model_m: None,
             };
             (
                 snap,
@@ -2333,6 +3222,7 @@ pub fn build_live_snapshot(
                 bbox_max: bmax,
                 // No ground receiver is emitted on this path.
                 ground_extent_m: 0.0,
+                pick_body: vec![None; pick_positions.len()],
             ground_bounds: None,
                 pick_positions,
                 pick_cp,
@@ -2343,6 +3233,11 @@ pub fn build_live_snapshot(
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
             flow_note: None,
+            bodies: Vec::new(),
+            assembly_note: None,
+            terrain_note: None,
+            model_lift_m: 0.0,
+            ground_y_below_model_m: None,
             };
             (
                 snap,
@@ -2486,6 +3381,7 @@ pub fn build_live_snapshot(
                 bbox_max,
                 // No ground receiver is emitted on this path.
                 ground_extent_m: 0.0,
+                pick_body: vec![None; pick_positions.len()],
             ground_bounds: None,
                 pick_positions,
                 pick_cp,
@@ -2496,6 +3392,11 @@ pub fn build_live_snapshot(
             // This path draws geometry, not a planform the scene named.
             planform_note: None,
             flow_note: None,
+            bodies: Vec::new(),
+            assembly_note: None,
+            terrain_note: None,
+            model_lift_m: 0.0,
+            ground_y_below_model_m: None,
             };
             (
                 snap,
@@ -2652,6 +3553,7 @@ pub fn build_triangle_mesh_snapshot(
         bbox_min: bmin,
         bbox_max: bmax,
         ground_extent_m,
+        pick_body: vec![None; pick_positions.len()],
         // A CAD triangle mesh carries no ground receiver.
         ground_bounds: None,
         pick_positions,
@@ -2671,6 +3573,11 @@ pub fn build_triangle_mesh_snapshot(
              mid-span slice need a solved case."
                 .to_string(),
         ),
+        bodies: Vec::new(),
+        assembly_note: None,
+            terrain_note: None,
+            model_lift_m: 0.0,
+            ground_y_below_model_m: None,
     };
     (
         snap,
@@ -4299,6 +5206,466 @@ mod tests {
             .all(|v| v.pos.iter().all(|c| c.is_finite())));
     }
 
+    /// The trainer assembly from `cases/aircraft_trainer/scene.json`:
+    /// 10 m wing, 6 m fuselage r 0.8, two 2 m nacelles r 0.6, two
+    /// propeller engines r 0.45 at `[0.5, ±2.5, 0]`.
+    fn trainer_assembly() -> AircraftAssembly {
+        serde_json::from_str(
+            r#"{"name":"trainer","components":[
+              {"kind":"wing","name":"main_wing","material":"Al 7075-T6","params":
+                {"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,
+                 "thickness_ratio":0.12,"span_stations":9,"chord_points":24}},
+              {"kind":"fuselage","name":"fuselage","material":"Al 6061-T6","params":
+                {"kind":"fuselage","length_m":6.0,"max_radius_m":0.8,
+                 "axial_stations":13,"radial_points":24}},
+              {"kind":"nacelle","name":"nacelle_left","params":
+                {"kind":"nacelle","length_m":2.0,"outer_radius_m":0.6,"inner_radius_m":0.45,
+                 "axial_stations":6,"radial_points":24}},
+              {"kind":"nacelle","name":"nacelle_right","params":
+                {"kind":"nacelle","length_m":2.0,"outer_radius_m":0.6,"inner_radius_m":0.45,
+                 "axial_stations":6,"radial_points":24}},
+              {"kind":"engine","name":"engine_left","material":"Ti-6Al-4V","params":
+                {"kind":"engine","engine_kind":"propeller",
+                 "housing":{"length_m":2.0,"outer_radius_m":0.6,"inner_radius_m":0.45,
+                            "axial_stations":6,"radial_points":24},
+                 "position":[0.5,-2.5,0.0],
+                 "propeller":{"radius_m":0.45,"num_blades":2,"rpm":4500.0}}},
+              {"kind":"engine","name":"engine_right","material":"Ti-6Al-4V","params":
+                {"kind":"engine","engine_kind":"propeller",
+                 "housing":{"length_m":2.0,"outer_radius_m":0.6,"inner_radius_m":0.45,
+                            "axial_stations":6,"radial_points":24},
+                 "position":[0.5,2.5,0.0],
+                 "propeller":{"radius_m":0.45,"num_blades":2,"rpm":4500.0}}}
+            ]}"#,
+        )
+        .expect("trainer assembly parses")
+    }
+
+    fn trainer_snapshot(assembly: &AircraftAssembly) -> DisplaySnapshot {
+        trainer_snapshot_over(assembly, None, None)
+    }
+
+    fn trainer_snapshot_over(
+        assembly: &AircraftAssembly,
+        terrain: Option<&blackbird_core::ground::Terrain>,
+        flight_height_m: Option<f64>,
+    ) -> DisplaySnapshot {
+        let foil = Airfoil::naca4("0012", 65).unwrap();
+        // 125 span panels is what `display_wing` picks for a 10 m span;
+        // the wing alone then exceeds the wireframe budget.
+        let wing = WingDisplay::tapered(10.0, 125, 1.5, 1.0, ColorMap::Viridis);
+        build_display_snapshot_with_assembly(
+            1,
+            &foil,
+            &[],
+            5.0,
+            0.0,
+            wing,
+            SceneDisplay {
+                terrain,
+                assembly: Some(assembly),
+                flight_height_m,
+                parts: &[],
+            },
+        )
+        .0
+    }
+
+    /// The complex trainer case's ground: 240 m, 8 m hills, 90 m
+    /// wavelength, seed 7, stated flight height 30 m.
+    fn complex_terrain() -> blackbird_core::ground::Terrain {
+        blackbird_core::ground::Terrain::analytic(240.0, 48, 48, 8.0, 90.0, 7)
+            .expect("complex terrain is valid")
+    }
+
+    fn body<'a>(snap: &'a DisplaySnapshot, name: &str) -> &'a DisplayBody {
+        snap.bodies
+            .iter()
+            .find(|b| b.name == name)
+            .unwrap_or_else(|| panic!("body {name} missing from {:?}", snap.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()))
+    }
+
+    /// Break #4: the viewport drew the wing only. The full assembly
+    /// must draw as named bodies at the trainer's own numbers, with
+    /// derived placements labelled and the propeller a static disk.
+    #[test]
+    fn the_trainer_assembly_draws_every_component_as_a_named_body() {
+        let snap = trainer_snapshot(&trainer_assembly());
+        let names: Vec<&str> = snap.bodies.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "main_wing",
+                "fuselage",
+                "nacelle_left",
+                "nacelle_right",
+                "engine_left",
+                "engine_left (actuator disk)",
+                "engine_right",
+                "engine_right (actuator disk)",
+            ]
+        );
+        // Fuselage: nominal 6 m tube, r 0.8, quarter-chord (x = 0.375)
+        // at 40% of the nominal length from the nose ring -> rings at
+        // -2.025..3.975. The CAD builder's apex caps extend 0.3*L/6
+        // ahead and 0.2*L/6 behind (its own convention, the same mesh
+        // `aircraft build` writes), so the drawn tube is 6.5 m tip to
+        // tip: nose -2.325, tail 4.175.
+        let fus = body(&snap, "fuselage");
+        assert!((fus.bbox_min.x + 2.325).abs() < 0.01, "nose {}", fus.bbox_min.x);
+        assert!((fus.bbox_max.x - 4.175).abs() < 0.01, "tail {}", fus.bbox_max.x);
+        assert!((fus.bbox_max.y - 0.8).abs() < 0.01, "radius y {}", fus.bbox_max.y);
+        assert!((fus.bbox_max.z - 0.8).abs() < 0.01, "radius z {}", fus.bbox_max.z);
+        assert_eq!(fus.placement, PlacementSource::DerivedDefault);
+        assert_eq!(fus.material.as_deref(), Some("Al 6061-T6"));
+        // Nacelle at the matching engine's declared position: centre
+        // x = 0.375 - 0.5 = -0.125, z = -2.5, r 0.6, length 2 m
+        // (plus the CAD lip's small forward bulge).
+        let nac = body(&snap, "nacelle_left");
+        assert!((nac.bbox_min.z + 3.1).abs() < 0.01, "nacelle z {}", nac.bbox_min.z);
+        assert!((nac.bbox_max.z + 1.9).abs() < 0.01, "nacelle z {}", nac.bbox_max.z);
+        assert!((nac.bbox_max.y - 0.6).abs() < 0.01);
+        assert!(nac.bbox_min.x < -1.1 && nac.bbox_min.x > -1.25, "lip {}", nac.bbox_min.x);
+        assert!((nac.bbox_max.x - 0.875).abs() < 0.01, "back {}", nac.bbox_max.x);
+        assert_eq!(nac.placement, PlacementSource::DerivedDefault);
+        // Engine housing: declared placement, same tube on the right.
+        let eng = body(&snap, "engine_right");
+        assert_eq!(eng.placement, PlacementSource::Declared);
+        assert!((eng.bbox_min.z - 1.9).abs() < 0.01);
+        assert!((eng.bbox_max.z - 3.1).abs() < 0.01);
+        // Propeller: static disk r 0.45 at the housing front plane.
+        let disk = body(&snap, "engine_right (actuator disk)");
+        assert!((disk.bbox_min.x + 1.135).abs() < 0.01, "disk x {}", disk.bbox_min.x);
+        assert!((disk.bbox_max.y - 0.45).abs() < 0.01);
+        assert!((disk.bbox_max.z - 2.95).abs() < 0.01);
+        // Identity ranges are real, ordered and inside the buffers;
+        // pick vertices stay parallel to mesh vertices.
+        assert_eq!(snap.pick_positions.len(), snap.pick_body.len());
+        assert_eq!(snap.pick_positions.len(), snap.pick_cp.len());
+        for b in &snap.bodies {
+            assert!(!b.vertex_range.is_empty(), "{} has no vertices", b.name);
+            assert!(!b.index_range.is_empty(), "{} has no indices", b.name);
+            assert!(!b.pick_tri_range.is_empty(), "{} is not pickable", b.name);
+            assert!(b.vertex_range.end <= snap.mesh_vertices.len());
+            assert!(b.index_range.end <= snap.mesh_indices.len());
+            assert!(b.pick_tri_range.end <= snap.pick_tris.len());
+        }
+        // The note names the components, the defaults, the disk and
+        // the coincident nacelle/housing pair.
+        let note = snap.assembly_note().expect("assembly note");
+        for want in [
+            "main_wing",
+            "fuselage",
+            "nacelle_left",
+            "engine_right",
+            "Derived placement defaults",
+            "static actuator disks",
+            "coincides with engine_left's housing",
+            "declared positions",
+        ] {
+            assert!(note.contains(want), "note misses {want:?}: {note}");
+        }
+        // Non-lifting bodies are neutral material, not Cp ramp: the
+        // fuselage colour is the body colour and the unlit flag is off.
+        let fus_vertex = &snap.mesh_vertices[fus.vertex_range.start];
+        assert_eq!(fus_vertex.color, FUSELAGE_COLOUR);
+        assert_eq!(fus_vertex.pbr[3], 0.0, "body must take the lit path");
+    }
+
+    /// Engine `position` semantics, pinned at the trainer numbers:
+    /// `[0.5, 2.5, 0.0]` is the housing centre in aircraft coords
+    /// (origin at the root quarter-chord, x fwd, y span, z up), so
+    /// in display coords (x aft from root LE, y up, z span) the
+    /// centre is `(0.375 - 0.5, 0, 2.5) = (-0.125, 0, 2.5)`, the
+    /// housing back face is centre + length/2 aft, and the
+    /// propeller disk sits on the front (inlet) plane centre -
+    /// length/2. The same centre's y is propwash's slipstream
+    /// centre (pinned in blackbird-solvers) and `aircraft build`
+    /// reports it verbatim as `position_m`.
+    #[test]
+    fn engine_position_is_the_housing_centre_at_the_trainer_numbers() {
+        let snap = trainer_snapshot(&trainer_assembly());
+        let eng = body(&snap, "engine_right");
+        // Spanwise and vertical centre exactly at the declared centre.
+        assert!(((eng.bbox_min.z + eng.bbox_max.z) * 0.5 - 2.5).abs() < 0.01);
+        assert!(((eng.bbox_min.y + eng.bbox_max.y) * 0.5).abs() < 0.01);
+        // Back face at centre + half the 2 m housing; the front is
+        // the inlet lip, a small bulge ahead of the front plane.
+        assert!((eng.bbox_max.x - 0.875).abs() < 0.01, "back {}", eng.bbox_max.x);
+        assert!(
+            eng.bbox_min.x < -1.125 && eng.bbox_min.x > -1.25,
+            "lip {} must bulge just ahead of the -1.125 front plane",
+            eng.bbox_min.x
+        );
+        // Disk centre on the front plane, radius the propeller's.
+        let disk = body(&snap, "engine_right (actuator disk)");
+        assert!(((disk.bbox_min.x + disk.bbox_max.x) * 0.5 + 1.125).abs() < 0.01);
+        assert!(((disk.bbox_min.z + disk.bbox_max.z) * 0.5 - 2.5).abs() < 0.01);
+        // Left engine mirrors in span, same axial centre.
+        let left = body(&snap, "engine_left");
+        assert!(((left.bbox_min.z + left.bbox_max.z) * 0.5 + 2.5).abs() < 0.01);
+        assert!((left.bbox_max.x - eng.bbox_max.x).abs() < 1e-4);
+    }
+
+    /// Framing, picking and wireframe cover the assembly, not the
+    /// wing span alone.
+    #[test]
+    fn framing_picking_and_wireframe_cover_the_full_assembly() {
+        let snap = trainer_snapshot(&trainer_assembly());
+        // Bounds: fuselage nose/tail in x, wing span in z, fuselage
+        // radius in y.
+        assert!(snap.bbox_min.x < -2.0, "bbox nose {}", snap.bbox_min.x);
+        assert!(snap.bbox_max.x > 3.9, "bbox tail {}", snap.bbox_max.x);
+        assert!((snap.bbox_min.z + 5.0).abs() < 0.01);
+        assert!((snap.bbox_max.z - 5.0).abs() < 0.01);
+        assert!(snap.bbox_max.y > 0.79, "bbox top {}", snap.bbox_max.y);
+        // frame_bounds on those bounds centres on the assembly.
+        let mut cam = crate::camera::OrbitCamera::default();
+        cam.frame_bounds(snap.bbox_min, snap.bbox_max);
+        let centre = 0.5 * (snap.bbox_min + snap.bbox_max);
+        assert!((cam.target - centre).length() < 1.0e-4, "target {:?}", cam.target);
+        assert!(cam.distance > 8.0, "distance {} frames the wing only", cam.distance);
+        // Picking hits the fuselage ahead of the wing and reports the
+        // component, not a Cp.
+        let hit = pick_mesh(&snap, Vec3::new(-1.5, 5.0, 0.0), Vec3::new(0.0, -1.0, 0.0))
+            .expect("ray down the centreline ahead of the wing hits the fuselage");
+        assert_eq!(hit.component.as_deref(), Some("fuselage"));
+        assert_eq!(hit.quantity, PickQuantity::Scalar);
+        assert!(hit.speed_ratio.is_none());
+        assert!(hit.point.y > 0.3 && hit.point.y < 0.85, "hit {:?}", hit.point);
+        // Picking the wing still reports Cp and the wing's name.
+        let hit = pick_mesh(&snap, Vec3::new(0.5, 5.0, 4.0), Vec3::new(0.0, -1.0, 0.0))
+            .expect("ray over the outer wing hits the wing");
+        assert_eq!(hit.component.as_deref(), Some("main_wing"));
+        assert_eq!(hit.quantity, PickQuantity::PressureCoefficient);
+        // Wireframe: bodies are drawn even though the wing alone
+        // exceeds the budget (a wire vertex sits at the fuselage nose).
+        assert!(snap.wire_truncated.is_some());
+        assert!(
+            snap.wire_vertices.iter().any(|v| v.pos[0] < -2.0),
+            "no wireframe edge reaches the fuselage nose"
+        );
+    }
+
+    /// An unusable component is skipped by name; the rest still draws.
+    #[test]
+    fn an_unusable_fuselage_is_skipped_by_name_and_the_wing_still_draws() {
+        let mut assembly = trainer_assembly();
+        for component in &mut assembly.components {
+            if let ComponentParams::Fuselage { max_radius_m, .. } = &mut component.params {
+                *max_radius_m = 0.0;
+            }
+        }
+        let snap = trainer_snapshot(&assembly);
+        assert!(snap.bodies.iter().all(|b| b.name != "fuselage"));
+        assert!(snap.bodies.iter().any(|b| b.name == "main_wing"));
+        assert!(snap.bodies.iter().any(|b| b.name == "engine_left"));
+        let note = snap.assembly_note().expect("assembly note");
+        assert!(note.contains("fuselage skipped"), "note: {note}");
+        // Bounds fall back to wing + nacelles, still the full span.
+        assert!((snap.bbox_max.z - 5.0).abs() < 0.01);
+        assert!(snap.bbox_min.x > -1.3, "no fuselage nose: {}", snap.bbox_min.x);
+    }
+
+    /// No assembly: exactly the old wing-only snapshot.
+    #[test]
+    fn a_wing_only_scene_renders_exactly_as_before() {
+        let foil = Airfoil::naca4("0012", 65).unwrap();
+        let wing = WingDisplay::tapered(10.0, 125, 1.5, 1.0, ColorMap::Viridis);
+        let (snap, _) = build_display_snapshot_with_terrain(1, &foil, &[], 5.0, 0.0, wing, None);
+        assert!(snap.bodies.is_empty());
+        assert!(snap.assembly_note().is_none());
+        assert!(snap.pick_body.iter().all(|b| b.is_none()));
+        // Wing bounds only: LE at x = 0, span z = ±5.
+        assert!(snap.bbox_min.x.abs() < 0.01, "bbox x {}", snap.bbox_min.x);
+        assert!((snap.bbox_max.z - 5.0).abs() < 0.01);
+        // And the assembly view's wing body is that same wing, vertex
+        // for vertex.
+        let with_assembly = trainer_snapshot(&trainer_assembly());
+        let wing_body = body(&with_assembly, "main_wing");
+        assert_eq!(wing_body.vertex_range.end, snap.pick_positions.len());
+        for (a, b) in with_assembly.mesh_vertices[wing_body.vertex_range.clone()]
+            .iter()
+            .zip(&snap.mesh_vertices)
+        {
+            assert_eq!(a.pos, b.pos);
+            assert_eq!(a.color, b.color);
+        }
+    }
+
+    /// Terrain + stated flight height: the whole model (every buffer)
+    /// is lifted to that height over the true terrain, instead of
+    /// being drawn at ground level inside the hills.
+    #[test]
+    fn a_stated_flight_height_lifts_the_whole_assembly_above_the_terrain() {
+        let assembly = trainer_assembly();
+        let terrain = complex_terrain();
+        let ground = trainer_snapshot(&assembly);
+        let snap = trainer_snapshot_over(&assembly, Some(&terrain), Some(30.0));
+
+        assert_eq!(snap.model_lift_m, 30.0);
+        let peak = terrain
+            .heights
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max) as f32;
+        assert!(
+            snap.bbox_min.y > peak,
+            "lowest model point {} must clear terrain peak {peak}",
+            snap.bbox_min.y
+        );
+        // Model box: y lifted by exactly the stated height, x/z (and
+        // so the clip range) untouched.
+        assert_eq!(snap.bbox_min.x, ground.bbox_min.x);
+        assert_eq!(snap.bbox_max.z, ground.bbox_max.z);
+        assert!((snap.bbox_min.y - ground.bbox_min.y - 30.0).abs() < 1e-4);
+        assert!((snap.bbox_max.y - ground.bbox_max.y - 30.0).abs() < 1e-4);
+        // Every model buffer moved by the same lift; none was left at
+        // ground level. The terrain tail keeps its true heights.
+        let model_verts = snap.mesh_vertices.len() - terrain.nx * terrain.ny;
+        assert_eq!(model_verts, ground.mesh_vertices.len() - GROUND_RECEIVER_VERTICES);
+        for (a, b) in snap.mesh_vertices[..model_verts]
+            .iter()
+            .zip(&ground.mesh_vertices)
+        {
+            assert_eq!(a.pos[0], b.pos[0]);
+            assert_eq!(a.pos[2], b.pos[2]);
+            assert!((a.pos[1] - b.pos[1] - 30.0).abs() < 1e-4);
+        }
+        for (k, v) in snap.mesh_vertices[model_verts..].iter().enumerate() {
+            assert!((v.pos[1] as f64 - terrain.heights[k]).abs() < 1e-4);
+        }
+        for (a, b) in snap.pick_positions.iter().zip(&ground.pick_positions) {
+            assert!((a[1] - b[1] - 30.0).abs() < 1e-4);
+        }
+        for (a, b) in snap.wire_vertices.iter().zip(&ground.wire_vertices) {
+            assert!((a.pos[1] - b.pos[1] - 30.0).abs() < 1e-4);
+        }
+        for (a, b) in snap.stream_vertices.iter().zip(&ground.stream_vertices) {
+            assert!((a.pos[1] - b.pos[1] - 30.0).abs() < 1e-4);
+        }
+        for (a, b) in snap.slice_vertices.iter().zip(&ground.slice_vertices) {
+            assert!((a.pos[1] - b.pos[1] - 30.0).abs() < 1e-4);
+        }
+        for name in ["main_wing", "fuselage", "engine_right"] {
+            let (a, b) = (body(&snap, name), body(&ground, name));
+            assert!((a.bbox_min.y - b.bbox_min.y - 30.0).abs() < 1e-4, "{name}");
+            assert_eq!(a.bbox_min.x, b.bbox_min.x, "{name}");
+            assert_eq!(a.bbox_max.z, b.bbox_max.z, "{name}");
+        }
+        // Picking finds the fuselage at flight height, not at ground.
+        let hit = pick_mesh(&snap, Vec3::new(-1.5, 35.0, 0.0), Vec3::new(0.0, -1.0, 0.0))
+            .expect("ray down the centreline hits the lifted fuselage");
+        assert_eq!(hit.component.as_deref(), Some("fuselage"));
+        assert!(hit.point.y > 30.3 && hit.point.y < 30.85, "hit {:?}", hit.point);
+        // The grid follows the terrain surface (origin behaviour), not
+        // a plane under the aircraft and not the y = 0 datum inside
+        // the hills: every grid vertex sits at terrain height (plus
+        // the grid lift), well below the lifted model.
+        let trough = terrain
+            .heights
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min) as f32;
+        assert!(snap.grid_vertices.iter().all(|v| v.pos[1] >= trough - 1e-4));
+        assert!(snap.grid_vertices.iter().all(|v| v.pos[1] < snap.bbox_min.y));
+        assert!(snap.grid_vertices.iter().any(|v| v.pos[1] < 0.0));
+        // Initial framing unions the ground under the model; the model
+        // box itself stays the aircraft.
+        let (frame_min, frame_max) = snap.initial_frame_bounds();
+        assert_eq!(frame_max, snap.bbox_max);
+        assert!(frame_min.y < snap.bbox_min.y && frame_min.y <= peak);
+        assert_eq!(frame_min.x, snap.bbox_min.x);
+        let note = snap.terrain_note().expect("terrain note");
+        for want in ["stated flight height 30.0 m", "terrain peak"] {
+            assert!(note.contains(want), "note misses {want:?}: {note}");
+        }
+    }
+
+    /// No stated height over hills: a labelled derived default clears
+    /// the peak; a stated height that intersects is drawn as stated
+    /// and labelled; a refused height is named, not used.
+    #[test]
+    fn an_unstated_or_bad_flight_height_is_a_labelled_derived_default() {
+        let assembly = trainer_assembly();
+        let terrain = complex_terrain();
+        let peak = terrain
+            .heights
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max) as f32;
+
+        let snap = trainer_snapshot_over(&assembly, Some(&terrain), None);
+        assert!(
+            (snap.bbox_min.y - (peak + 1.0)).abs() < 1e-3,
+            "lowest point {} must clear peak {peak} by the derived 1 m",
+            snap.bbox_min.y
+        );
+        let note = snap.terrain_note().expect("terrain note");
+        for want in [
+            "states no flight height",
+            "derived display default",
+            "terrain_without_flight_height",
+        ] {
+            assert!(note.contains(want), "note misses {want:?}: {note}");
+        }
+
+        let low = trainer_snapshot_over(&assembly, Some(&terrain), Some(2.0));
+        assert_eq!(low.model_lift_m, 2.0);
+        let note = low.terrain_note().expect("terrain note");
+        assert!(note.contains("drawn as stated"), "note: {note}");
+
+        let bad = trainer_snapshot_over(&assembly, Some(&terrain), Some(-5.0));
+        assert_eq!(bad.bbox_min.y, snap.bbox_min.y, "bad height must not be used");
+        let note = bad.terrain_note().expect("terrain note");
+        assert!(note.contains("bad_flight_height"), "note: {note}");
+        assert!(note.contains("derived display default"), "note: {note}");
+    }
+
+    /// Level terrain with no stated height rests the model on the
+    /// surface (labelled); a stated height over level ground lifts it.
+    #[test]
+    fn level_terrain_rests_or_lifts_the_model_and_says_which() {
+        let assembly = trainer_assembly();
+        let flat = blackbird_core::ground::Terrain::analytic(90.0, 24, 24, 0.0, 60.0, 5)
+            .expect("level terrain is valid");
+        let rest = trainer_snapshot_over(&assembly, Some(&flat), None);
+        assert!(rest.bbox_min.y.abs() < 1e-3, "belly {}", rest.bbox_min.y);
+        assert!(rest
+            .terrain_note()
+            .expect("terrain note")
+            .contains("derived display default"));
+        let flown = trainer_snapshot_over(&assembly, Some(&flat), Some(10.0));
+        assert_eq!(flown.model_lift_m, 10.0);
+        assert!((flown.bbox_min.y - 9.2).abs() < 0.01, "belly {}", flown.bbox_min.y);
+    }
+
+    /// No terrain: byte-identical behaviour, whatever flight height
+    /// the caller passes. The height only places a model over a
+    /// ground the scene actually describes.
+    #[test]
+    fn no_terrain_is_byte_identical_whatever_the_flight_height() {
+        let assembly = trainer_assembly();
+        let plain = trainer_snapshot(&assembly);
+        let with_height = trainer_snapshot_over(&assembly, None, Some(30.0));
+        assert!(with_height.terrain_note().is_none());
+        assert_eq!(with_height.model_lift_m, 0.0);
+        assert_eq!(with_height.initial_frame_bounds(), (plain.bbox_min, plain.bbox_max));
+        assert_eq!(with_height.bbox_min, plain.bbox_min);
+        assert_eq!(with_height.bbox_max, plain.bbox_max);
+        assert_eq!(with_height.mesh_vertices.len(), plain.mesh_vertices.len());
+        for (a, b) in with_height.mesh_vertices.iter().zip(&plain.mesh_vertices) {
+            assert_eq!(a.pos, b.pos);
+            assert_eq!(a.color, b.color);
+        }
+        assert_eq!(with_height.pick_positions, plain.pick_positions);
+        for (a, b) in with_height.grid_vertices.iter().zip(&plain.grid_vertices) {
+            assert_eq!(a.pos, b.pos);
+        }
+        for (a, b) in with_height.wire_vertices.iter().zip(&plain.wire_vertices) {
+            assert_eq!(a.pos, b.pos);
+        }
+    }
     /// A cube as a [`DisplayPart`]: eight corners, twelve triangles, outward
     /// winding, so the normal test has something with a known answer.
     fn cube_part(name: &str, offset: [f64; 3], placement: PartPlacement) -> DisplayPart {

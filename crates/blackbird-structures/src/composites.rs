@@ -44,6 +44,7 @@ pub enum CompositeError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PlySpec {
     pub angle_deg: f64,
     pub thickness_m: f64,

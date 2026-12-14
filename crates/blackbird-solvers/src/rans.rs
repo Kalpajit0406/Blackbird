@@ -26,6 +26,7 @@
 //! wall shear from `(mu + mu_t) u_t / d`. No coefficient is calibrated to a
 //! drag target; the numbers are whatever the discretised equations produce.
 
+use blackbird_core::CancelToken;
 use serde::{Deserialize, Serialize};
 
 /// Turbulence closure selection.
@@ -114,6 +115,10 @@ pub enum RansError {
     /// mesh the solver cannot report a coefficient for, and it says so instead
     /// of dividing by a floor.
     DegenerateReferenceArea(f64),
+    /// The caller's `CancelToken` fired; the SIMPLE loop stopped at an
+    /// iteration boundary. No result is returned: a half-converged field
+    /// dressed as coefficients would be a fabricated answer.
+    Cancelled { iterations_done: usize },
 }
 
 impl std::fmt::Display for RansError {
@@ -134,6 +139,11 @@ impl std::fmt::Display for RansError {
                 f,
                 "the obstacle's reference (frontal) area is {a} m^2; a drag \
                  coefficient needs a positive area, so the mesh is degenerate"
+            ),
+            RansError::Cancelled { iterations_done } => write!(
+                f,
+                "RANS solve cancelled after {iterations_done} SIMPLE iterations; \
+                 no coefficients are returned for a partial solve"
             ),
         }
     }
@@ -890,13 +900,37 @@ pub fn solve_rans_3d(
     ny: usize,
     nz: usize,
 ) -> Result<RansResult, RansError> {
+    solve_rans_3d_cancellable(cfg, nx, ny, nz, &CancelToken::never())
+}
+
+/// [`solve_rans_3d`] with cooperative cancellation: the token is polled
+/// at every SIMPLE iteration boundary, so a cancelled solve stops within
+/// one iteration and returns [`RansError::Cancelled`], never a partial
+/// result.
+pub fn solve_rans_3d_cancellable(
+    cfg: &RansConfig,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cancel: &CancelToken,
+) -> Result<RansResult, RansError> {
     let mesh = RansMesh::backward_facing_step(nx, ny, nz);
-    solve_rans_on_mesh(&mesh, cfg)
+    solve_rans_on_mesh_cancellable(&mesh, cfg, cancel)
 }
 
 /// Runs the SIMPLE loop on an arbitrary [`RansMesh`].
 pub fn solve_rans_on_mesh(mesh: &RansMesh, cfg: &RansConfig) -> Result<RansResult, RansError> {
-    solve_rans_core(mesh, cfg).map(|(report, _, _)| report)
+    solve_rans_on_mesh_cancellable(mesh, cfg, &CancelToken::never())
+}
+
+/// [`solve_rans_on_mesh`] with cooperative cancellation (see
+/// [`solve_rans_3d_cancellable`]).
+pub fn solve_rans_on_mesh_cancellable(
+    mesh: &RansMesh,
+    cfg: &RansConfig,
+    cancel: &CancelToken,
+) -> Result<RansResult, RansError> {
+    solve_rans_core(mesh, cfg, cancel).map(|(report, _, _)| report)
 }
 
 /// Same solve, returning the streamwise velocity and kinematic pressure fields
@@ -905,12 +939,13 @@ pub fn solve_rans_field(
     mesh: &RansMesh,
     cfg: &RansConfig,
 ) -> Result<(RansResult, Vec<f64>, Vec<f64>), RansError> {
-    solve_rans_core(mesh, cfg)
+    solve_rans_core(mesh, cfg, &CancelToken::never())
 }
 
 fn solve_rans_core(
     mesh: &RansMesh,
     cfg: &RansConfig,
+    cancel: &CancelToken,
 ) -> Result<(RansResult, Vec<f64>, Vec<f64>), RansError> {
     let n = mesh.n();
     if mesh.solid.iter().all(|s| *s) {
@@ -1018,6 +1053,11 @@ fn solve_rans_core(
     compute_imbalance(&faces, &mut imbalance, &mut mdot);
 
     for iter in 0..cfg.iterations.max(1) {
+        // Cooperative cancellation, polled once per SIMPLE iteration:
+        // the finest boundary that leaves no half-updated field behind.
+        if cancel.is_cancelled() {
+            return Err(RansError::Cancelled { iterations_done: iter });
+        }
         used = iter + 1;
 
         // ---- 1. Momentum coefficients (from the current flux) ----

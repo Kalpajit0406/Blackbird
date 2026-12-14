@@ -25,7 +25,8 @@ use blackbird_live::uvlm::UvlmWingStepper;
 use blackbird_live::verify::run_live_verification;
 use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, ParameterUpdate};
 use blackbird_solvers::{
-    run_airfoil_gates, run_canonical_verification, run_demo_suite, run_scene_verification,
+    run_airfoil_gates, run_canonical_verification, run_demo_suite, run_rigid_verification,
+    run_scene_verification,
     DemoSuiteResult, ProgressEvent,
 };
 use blackbird_structures::{
@@ -38,11 +39,13 @@ use blackbird_ui::gizmo::{
 };
 use blackbird_ui::mesh_field::{
     ColorMap, DisplayPart, DisplaySnapshot, PartPlacement, PickHit, PickQuantity, ScalarRange,
-    build_display_snapshot_with_parts,
+    SceneDisplay, build_display_snapshot_with_assembly, build_display_snapshot_with_parts,
     DEFAULT_DISPLACEMENT_EXAGGERATION, build_live_snapshot, build_triangle_mesh_snapshot,
     colour_bar_ticks, map_scalar, pick_mesh,
 };
+use blackbird_rigid::{LiveStepper as RigidLiveStepper, RigidScene, RigidSolverSettings};
 use blackbird_ui::measures::{MeasuredValue, rel_err};
+use blackbird_ui::rigid_view::{demo_rigid_params, rigid_display_mesh, rigid_params_from_scene};
 use blackbird_ui::run_file::{
     MatchedScene, SavedRun, case_tree_lines, find_scene_by_hash, load_run_file,
     resolve_airfoil, scene_lines,
@@ -109,10 +112,22 @@ const SELECTIONS_EMPTY_TEXT: &str = "No named selections in this scene.";
 /// Readout text for a picked point. A pressure coefficient also reports the
 /// local speed ratio through Bernoulli; a generic scalar reports only itself.
 fn pick_readout(hit: &PickHit) -> String {
+    // A non-wing assembly body has no Cp: name the component and the
+    // point instead of printing a pressure coefficient it lacks.
+    if let (Some(component), PickQuantity::Scalar) = (&hit.component, hit.quantity) {
+        return format!(
+            "Pick {component} at ({:.2}, {:.2}, {:.2}) m (no Cp on this body)",
+            hit.point.x, hit.point.y, hit.point.z
+        );
+    }
     match (hit.quantity, hit.speed_ratio) {
-        (PickQuantity::PressureCoefficient, Some(ratio)) => {
-            format!("Pick Cp = {:.3} | |V|/Vinf = {:.3}", hit.value, ratio)
-        }
+        (PickQuantity::PressureCoefficient, Some(ratio)) => match &hit.component {
+            Some(component) => format!(
+                "Pick {component} Cp = {:.3} | |V|/Vinf = {:.3}",
+                hit.value, ratio
+            ),
+            None => format!("Pick Cp = {:.3} | |V|/Vinf = {:.3}", hit.value, ratio),
+        },
         _ => format!("Pick = {:.4}", hit.value),
     }
 }
@@ -304,7 +319,7 @@ fn material_stiffness_line(rec: &MaterialRecord) -> String {
 /// One-line strength summary for a material row: yield/ultimate for
 /// isotropic, Xt/Xc for orthotropic.
 fn material_strength_line(rec: &MaterialRecord) -> String {
-    if let Some(st) = rec.strength {
+    if let Some(st) = &rec.strength {
         format!(
             "yield {:.0} MPa, ultimate {:.0} MPa",
             st.yield_pa / 1e6,
@@ -1246,13 +1261,29 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
                 format!("reference library failed to load: {e}"),
             ),
         },
+        VerifyGroup::Rigid => {
+            // R3 XPBD evolution gates (free-fall, resting box+sphere),
+            // run through the real solver in blackbird-solvers::verify.
+            let rep = run_rigid_verification();
+            let passed = rep.cases.iter().filter(|c| c.passed).count();
+            let total = rep.cases.len();
+            (
+                if rep.all_passed {
+                    TestStatus::Passed
+                } else {
+                    TestStatus::Failed
+                },
+                format!("{passed}/{total} cases passed"),
+            )
+        }
     }
 }
 
 /// Fresh-app test-group selection: all groups except Live (slow —
 /// minutes in release). Shared by the app default and by project
 /// load when a project stores an empty `test_groups` list.
-const DEFAULT_TEST_SELECTED: [bool; 9] = [true, true, true, true, false, true, true, true, true];
+const DEFAULT_TEST_SELECTED: [bool; 10] =
+    [true, true, true, true, false, true, true, true, true, true];
 
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
@@ -1365,7 +1396,7 @@ struct BlackbirdApp {
     /// Active tab in the Tests window.
     tests_tab: TestsTab,
     /// One checkbox per verify group, in `VerifyGroup::all()` order.
-    test_selected: [bool; 9],
+    test_selected: [bool; 10],
     /// Stop the run after the first failed group.
     stop_on_first_failure: bool,
     /// A test run is in progress on the worker thread.
@@ -1375,6 +1406,15 @@ struct BlackbirdApp {
     tests_results: Vec<TestGroupResult>,
     /// One-line status of the test run.
     tests_status: String,
+    /// Rigid live tier (R9): the stepper owns scene+solver; the
+    /// UI only calls it and renders its summary/body poses.
+    rigid_live: Option<RigidLiveStepper>,
+    /// Rigid Bodies (Live) window open.
+    rigid_dialog: bool,
+    /// Advance the rigid stepper each frame while true.
+    rigid_running: bool,
+    /// Where the rigid scene came from (scene block vs demo).
+    rigid_source: String,
 }
 
 /// What the binary was asked to start with.
@@ -1400,6 +1440,7 @@ struct StartArgs {
     /// unreachable from `--screenshot-out`. An angle is a stated number, so it
     /// is parsed and refused by name rather than nudged.
     camera_deg: Option<(f32, f32)>,
+    rigid_live_flag: bool,
 }
 
 impl BlackbirdApp {
@@ -1412,6 +1453,7 @@ impl BlackbirdApp {
             open_materials,
             select_material,
             camera_deg,
+            rigid_live_flag,
         } = start;
         if mode_probe.is_some() {
             cc.egui_ctx.add_plugin(ProbePlugin {
@@ -1531,6 +1573,10 @@ impl BlackbirdApp {
             tests_rx: None,
             tests_results: Vec::new(),
             tests_status: String::new(),
+            rigid_live: None,
+            rigid_dialog: false,
+            rigid_running: false,
+            rigid_source: String::new(),
         };
 
         if let Some(warning) = prefs_warning {
@@ -1547,6 +1593,10 @@ impl BlackbirdApp {
             if let Some(path) = &scene_path {
                 app.open_scene_file(path);
             }
+        }
+        if rigid_live_flag {
+            // Screenshot/proof path: settled state, stated in the log.
+            app.start_rigid_live(120);
         }
         // A screenshot needs a way to open a window: `--open-materials` plus
         // `--select-material` is what puts a stress-strain chart on screen for
@@ -1615,15 +1665,19 @@ impl BlackbirdApp {
         let (wing, planform_note) = display_wing(&scene, self.colormap);
         let (terrain, terrain_note) = scene_terrain(&scene);
         let (parts, parts_note) = display_parts(&scene);
-        let (snap, range) = build_display_snapshot_with_parts(
+        let (snap, range) = build_display_snapshot_with_assembly(
             self.snapshot_version,
             &foil,
             &[],
             alpha,
             0.0,
             wing,
-            terrain.as_ref(),
-            &parts,
+            SceneDisplay {
+                terrain: terrain.as_ref(),
+                assembly: scene.aircraft.as_ref(),
+                flight_height_m: scene.flight_height_agl_m(),
+                parts: &parts,
+            },
         );
         // Opening a scene is not a solve, so there is no `cl` to seed the
         // schematic flow field with. Draw the geometry and say the flow needs a
@@ -1634,6 +1688,8 @@ impl BlackbirdApp {
              solved cl, and this scene was opened without a run; open a saved run file to see a \
              flow field.",
         );
+        let assembly_note = snap.assembly_note().map(str::to_string);
+        let height_note = snap.terrain_note().map(str::to_string);
         let snap = Arc::new(snap);
         {
             let (lo, hi) = snap.framing_bounds();
@@ -1645,8 +1701,10 @@ impl BlackbirdApp {
         for note in planform_note
             .into_iter()
             .chain(terrain_note)
-            .chain(parts_note)
             .chain(foil_note)
+            .chain(assembly_note)
+            .chain(height_note)
+            .chain(parts_note)
         {
             self.logs.push(note);
         }
@@ -1808,16 +1866,22 @@ impl BlackbirdApp {
                     let (wing, planform_note) = display_wing(&scene, self.colormap);
                     let (terrain, terrain_note) = scene_terrain(&scene);
                     let (parts, parts_note) = display_parts(&scene);
-                    let (snap, range) = build_display_snapshot_with_parts(
+                    let (snap, range) = build_display_snapshot_with_assembly(
                         self.snapshot_version,
                         &foil,
                         &[],
                         alpha,
                         0.0,
                         wing,
-                        terrain.as_ref(),
-                        &parts,
+                        SceneDisplay {
+                            terrain: terrain.as_ref(),
+                            assembly: scene.aircraft.as_ref(),
+                            flight_height_m: scene.flight_height_agl_m(),
+                            parts: &parts,
+                        },
                     );
+                    let assembly_note = snap.assembly_note().map(str::to_string);
+                    let height_note = snap.terrain_note().map(str::to_string);
                     let snap = Arc::new(snap);
                     {
             let (lo, hi) = snap.framing_bounds();
@@ -1830,6 +1894,12 @@ impl BlackbirdApp {
                         self.logs.push(note);
                     }
                     if let Some(note) = terrain_note {
+                        self.logs.push(note);
+                    }
+                    if let Some(note) = assembly_note {
+                        self.logs.push(note);
+                    }
+                    if let Some(note) = height_note {
                         self.logs.push(note);
                     }
                     if let Some(note) = parts_note {
@@ -2246,6 +2316,8 @@ impl BlackbirdApp {
         // A saved run takes over the 3D view, so stop the live
         // solver first. The two modes never share the view.
         self.stop_live_mode();
+        self.rigid_running = false;
+        self.rigid_dialog = false;
         let matched = find_scene_by_hash(&run.receipt.scene_hash, self.scene_path.as_deref());
         let mut built_run_geometry = false;
         let geometry_note = match &matched {
@@ -2261,16 +2333,22 @@ impl BlackbirdApp {
                         let (wing, planform_note) = display_wing(&scene, self.colormap);
                         let (terrain, terrain_note) = scene_terrain(&scene);
                         let (parts, parts_note) = display_parts(&scene);
-                        let (snap, range) = build_display_snapshot_with_parts(
+                        let (snap, range) = build_display_snapshot_with_assembly(
                             self.snapshot_version,
                             &foil,
                             &cp_pairs,
                             alpha,
                             cl,
                             wing,
-                            terrain.as_ref(),
-                            &parts,
+                            SceneDisplay {
+                                terrain: terrain.as_ref(),
+                                assembly: scene.aircraft.as_ref(),
+                                flight_height_m: scene.flight_height_agl_m(),
+                                parts: &parts,
+                            },
                         );
+                        let assembly_note = snap.assembly_note().map(str::to_string);
+                        let height_note = snap.terrain_note().map(str::to_string);
                         let snap = Arc::new(snap);
                         let n = run.cp_surface.len();
                         {
@@ -2298,6 +2376,14 @@ impl BlackbirdApp {
                         if let Some(ground) = terrain_note {
                             note.push(' ');
                             note.push_str(&ground);
+                        }
+                        if let Some(assembly) = assembly_note {
+                            note.push(' ');
+                            note.push_str(&assembly);
+                        }
+                        if let Some(height) = height_note {
+                            note.push(' ');
+                            note.push_str(&height);
                         }
                         if let Some(bodies) = parts_note {
                             note.push(' ');
@@ -2633,6 +2719,277 @@ impl BlackbirdApp {
         }
     }
 
+
+    /// Starts the rigid live tier (R9): the loaded scene's rigid
+    /// solver block when it has one, else the labelled built-in
+    /// demo rigid scene. `pre_steps` substeps run immediately
+    /// (the `--rigid-live` screenshot path states 120, so the
+    /// picture shows the settled stack and swung pendulum, and
+    /// the log says so). The UI holds no simulation logic: the
+    /// stepper steps, this renders its summary and body poses.
+    fn start_rigid_live(&mut self, pre_steps: usize) {
+        self.stop_live_mode();
+        // Edges separate resting bodies that share the speed-0
+        // colour; the user can toggle wireframe off again.
+        self.show_wireframe = true;
+        let (params, source) = match rigid_params_from_scene(&self.demo_scene) {
+            Some(params) if !params.bodies.is_empty() => (
+                params,
+                format!("rigid solver block of scene '{}'", self.demo_scene.case_name),
+            ),
+            _ => (
+                demo_rigid_params(),
+                "built-in demo rigid scene (loaded scene has no rigid solver block)"
+                    .to_string(),
+            ),
+        };
+        let scene = match RigidScene::from_params(&params) {
+            Ok(scene) => scene,
+            Err(e) => {
+                self.logs.push(format!("Rigid live not started: {e}"));
+                return;
+            }
+        };
+        let mut live = match RigidLiveStepper::with_default_ring(
+            scene,
+            RigidSolverSettings::default(),
+        ) {
+            Ok(live) => live,
+            Err(e) => {
+                self.logs.push(format!("Rigid live not started: {e}"));
+                return;
+            }
+        };
+        for _ in 0..pre_steps {
+            if let Err(e) = live.step() {
+                self.logs.push(format!("Rigid live pre-step failed: {e}"));
+                break;
+            }
+        }
+        self.rigid_source = source.clone();
+        self.rigid_live = Some(live);
+        self.rigid_dialog = true;
+        self.rigid_running = false;
+        self.geometry_is_demo = false;
+        self.refresh_rigid_snapshot(true);
+        self.logs.push(format!(
+            "Rigid live started from {source}; {pre_steps} substep(s) pre-stepped. \
+             Headline cl/cd/cm stay 0.0: this solver computes no aero coefficients."
+        ));
+    }
+
+    /// Rebuilds the 3D display snapshot from the rigid stepper's
+    /// current body poses (display triangulation only).
+    fn refresh_rigid_snapshot(&mut self, frame_camera: bool) {
+        let Some(live) = &self.rigid_live else {
+            return;
+        };
+        let mesh = rigid_display_mesh(live.scene());
+        self.snapshot_version += 1;
+        let (snap, range) = build_triangle_mesh_snapshot(
+            self.snapshot_version,
+            &mesh.positions,
+            &mesh.triangles,
+            Some(&mesh.scalars),
+            &mesh.label,
+            self.colormap,
+        );
+        if frame_camera {
+            // Frame the bounded bodies, not the display mesh: the
+            // plane quad and terrain grid would push the camera so
+            // far back the bodies vanish behind the panel.
+            let mut min = glam::Vec3::splat(f32::INFINITY);
+            let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+            for body in &live.scene().bodies {
+                if matches!(body.shape, blackbird_rigid::RigidShape::Plane { .. }) {
+                    continue;
+                }
+                let pos = glam::Vec3::new(
+                    body.position_m.x as f32,
+                    body.position_m.y as f32,
+                    body.position_m.z as f32,
+                );
+                min = min.min(pos - glam::Vec3::splat(0.75));
+                max = max.max(pos + glam::Vec3::splat(0.75));
+            }
+            if min.x.is_finite() {
+                // A three-quarter view reads as 3D in the proof
+                // screenshot; the user can orbit from there.
+                self.camera.azimuth_rad = 0.9;
+                self.camera.elevation_rad = 0.55;
+                self.camera.frame_bounds(min, max);
+                // Shift the bodies left of the summary window,
+                // which opens over the viewport's right side.
+                self.camera.pan(-260.0, 0.0);
+            } else {
+                self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
+            }
+        }
+        self.snapshot = Arc::new(snap);
+        self.scalar_range = range;
+    }
+
+    /// Rigid Bodies (Live) window (R9): the labelled LiveSummary
+    /// plus Step / Run / Step back / Reset controls. All numbers
+    /// come from the stepper's summary; nothing is computed here.
+    fn show_rigid_window(&mut self, ui: &mut egui::Ui) {
+        let Some(live) = &self.rigid_live else {
+            self.rigid_dialog = false;
+            return;
+        };
+        let summary = live.summary();
+        let mut open = true;
+        let mut action: Option<&'static str> = None;
+        egui::Window::new("Rigid Bodies (Live)")
+            .open(&mut open)
+            .default_pos([1080.0, 70.0])
+            .default_width(430.0)
+            .show(ui, |ui| {
+                ui.label(format!("Source: {}", self.rigid_source));
+                ui.label(&summary.label);
+                ui.label(format!(
+                    "step {}  t = {:.3} s  dt = {:.5} s  step-back available: {}",
+                    summary.step_index,
+                    summary.simulated_time_s,
+                    summary.dt_s,
+                    summary.step_back_available
+                ));
+                ui.label(format!(
+                    "contacts {}  candidate pairs {}  max penetration {:.4} m  \
+                     sleeping {}  broken joints {}  CCD hits {}  collider contacts {}",
+                    summary.contact_points,
+                    summary.candidate_pairs,
+                    summary.max_penetration_m,
+                    summary.sleeping_bodies,
+                    summary.broken_joints,
+                    summary.ccd_hits,
+                    summary.static_collider_contacts
+                ));
+                ui.label(format!(
+                    "headline cl/cd/cm = {:.1}/{:.1}/{:.1} ({})",
+                    summary.headline_cl,
+                    summary.headline_cd,
+                    summary.headline_cm,
+                    summary.headline_note
+                ));
+                ui.separator();
+                egui::Grid::new("rigid_bodies_grid")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label("body");
+                        ui.label("state");
+                        ui.label("position [m]");
+                        ui.label("velocity [m/s]");
+                        ui.end_row();
+                        for body in &summary.bodies {
+                            ui.label(&body.name);
+                            ui.label(&body.state);
+                            ui.label(format!(
+                                "({:.2}, {:.2}, {:.2})",
+                                body.position_m[0], body.position_m[1], body.position_m[2]
+                            ));
+                            ui.label(format!(
+                                "({:.2}, {:.2}, {:.2})",
+                                body.velocity_m_s[0],
+                                body.velocity_m_s[1],
+                                body.velocity_m_s[2]
+                            ));
+                            ui.end_row();
+                        }
+                    });
+                if !summary.joints.is_empty() {
+                    ui.separator();
+                    for joint in &summary.joints {
+                        ui.label(format!(
+                            "joint {} ({}) broken={} force {:.1} N torque {:.1} N·m",
+                            joint.name, joint.kind, joint.broken, joint.force_n,
+                            joint.torque_nm
+                        ));
+                    }
+                }
+                for warning in &summary.warnings {
+                    ui.colored_label(egui::Color32::YELLOW, warning);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if self.rigid_running { "Pause" } else { "Run" })
+                        .clicked()
+                    {
+                        action = Some("run_pause");
+                    }
+                    if ui.button("Step").clicked() {
+                        action = Some("step");
+                    }
+                    if ui
+                        .add_enabled(
+                            summary.step_back_available > 0,
+                            egui::Button::new("Step back"),
+                        )
+                        .clicked()
+                    {
+                        action = Some("step_back");
+                    }
+                    if ui.button("Reset").clicked() {
+                        action = Some("reset");
+                    }
+                    if ui.button("Snapshot hash").clicked() {
+                        action = Some("hash");
+                    }
+                });
+                ui.label(
+                    "Plane bodies draw as a finite quad on the surface (display window, \
+                     not a physical extent).",
+                );
+            });
+        if !open {
+            self.rigid_dialog = false;
+            self.rigid_running = false;
+        }
+        match action {
+            Some("run_pause") => self.rigid_running = !self.rigid_running,
+            Some("step") => {
+                self.rigid_running = false;
+                if let Some(live) = &mut self.rigid_live {
+                    if let Err(e) = live.step() {
+                        self.logs.push(format!("Rigid step failed: {e}"));
+                    }
+                }
+                self.refresh_rigid_snapshot(false);
+            }
+            Some("step_back") => {
+                self.rigid_running = false;
+                if let Some(live) = &mut self.rigid_live {
+                    if let Err(e) = live.step_back(1) {
+                        self.logs.push(format!("Rigid step-back failed: {e}"));
+                    }
+                }
+                self.refresh_rigid_snapshot(false);
+            }
+            Some("reset") => {
+                self.rigid_running = false;
+                if let Some(live) = &mut self.rigid_live {
+                    if let Err(e) = live.reset() {
+                        self.logs.push(format!("Rigid reset failed: {e}"));
+                    }
+                }
+                self.refresh_rigid_snapshot(false);
+            }
+            Some("hash") => {
+                if let Some(live) = &self.rigid_live {
+                    let snapshot = live.snapshot();
+                    self.logs.push(format!(
+                        "Rigid snapshot step {} hash {} ({} JSON bytes)",
+                        snapshot.step_index,
+                        snapshot.state_hash(),
+                        snapshot.to_json().len()
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn spawn_live_mode(&mut self, mode: LiveSimMode, start_running: bool) {
         // Live mode and a saved run are two modes of one view.
         // Refuse live mode while a saved run is open. Open a run
@@ -2772,6 +3129,16 @@ impl eframe::App for BlackbirdApp {
                 ui.menu_button("Workbench", |ui| {
                     if ui.button("Workbench Studio...").clicked() {
                         self.workbench_dialog = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Rigid", |ui| {
+                    if ui.button("Rigid Bodies (Live)...").clicked() {
+                        if self.rigid_live.is_none() {
+                            self.start_rigid_live(0);
+                        } else {
+                            self.rigid_dialog = true;
+                        }
                         ui.close();
                     }
                 });
@@ -2948,6 +3315,25 @@ impl eframe::App for BlackbirdApp {
             self.scalar_range = range;
             self.geometry_is_demo = false;
             ctx.request_repaint();
+        }
+
+        // Rigid live tier (R9): advance on frame time while
+        // running; the stepper owns all simulation logic.
+        if self.rigid_dialog && self.rigid_running {
+            if let Some(live) = &mut self.rigid_live {
+                let frame_dt = (self.last_frame_ms as f64 / 1000.0).clamp(0.0, 0.1);
+                match live.advance(frame_dt) {
+                    Ok(_) => self.refresh_rigid_snapshot(false),
+                    Err(e) => {
+                        self.rigid_running = false;
+                        self.logs.push(format!("Rigid live advance failed: {e}"));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        if self.rigid_dialog {
+            self.show_rigid_window(ui);
         }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
@@ -3311,6 +3697,12 @@ impl eframe::App for BlackbirdApp {
             }
             ui.separator();
             ui.label("View");
+            if let Some(note) = self.snapshot.assembly_note() {
+                ui.label(egui::RichText::new(note).small());
+            }
+            if let Some(note) = self.snapshot.terrain_note() {
+                ui.label(egui::RichText::new(note).small());
+            }
             ui.checkbox(&mut self.show_grid, "Ground grid & axes");
             // With no solved field these two toggles have nothing to show. They
             // are disabled rather than left looking live, and the reason is
@@ -3353,7 +3745,11 @@ impl eframe::App for BlackbirdApp {
             ui.checkbox(&mut self.flat_shading, "Flat shading");
             ui.checkbox(&mut self.clip_enabled, "Section clip (z > z_clip)");
             if self.clip_enabled {
-                ui.add(egui::Slider::new(&mut self.clip_z, -2.5..=2.5).text("z_clip (m)"));
+                // The clip range spans the drawn model (assembly
+                // included), not a fixed 5 m window the wing alone
+                // already overflowed.
+                let z_range = self.snapshot.bbox_min.z..=self.snapshot.bbox_max.z.max(0.1);
+                ui.add(egui::Slider::new(&mut self.clip_z, z_range).text("z_clip (m)"));
             }
             // Structural deflection is drawn at true scale unless the viewer
             // asks otherwise; the label under the ramp states the factor.
@@ -3839,6 +4235,7 @@ fn main() -> eframe::Result<()> {
             mode_probe = Some(PathBuf::from(p));
         }
     }
+    let rigid_live_flag = args.iter().any(|a| a == "--rigid-live");
 
     // The two verification paths cannot both run. `--screenshot-out` closes the
     // app at frame 4; the probe does not start until frame 20, so it never
@@ -3880,6 +4277,7 @@ fn main() -> eframe::Result<()> {
                     open_materials,
                     select_material: select_material.clone(),
                     camera_deg,
+                    rigid_live_flag,
                 },
             )))
         }),
@@ -3970,12 +4368,16 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
         tests_tab: TestsTab::What,
         // All groups selected except Live (slow — minutes in release).
-        test_selected: [true, true, true, true, false, true, true, true, true],
+        test_selected: [true, true, true, true, false, true, true, true, true, true],
         stop_on_first_failure: false,
         tests_running: false,
         tests_rx: None,
         tests_results: Vec::new(),
         tests_status: String::new(),
+        rigid_live: None,
+        rigid_dialog: false,
+        rigid_running: false,
+        rigid_source: String::new(),
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
@@ -4121,7 +4523,7 @@ fn empty_test_groups_apply_fresh_app_default_live_off() {
     assert_eq!(app.test_selected, DEFAULT_TEST_SELECTED);
     // Deliberately select everything, then apply an empty list: the
     // result must be the fresh-app default again, Live off.
-    app.test_selected = [true; 9];
+    app.test_selected = [true; 10];
     app.apply_test_groups(&[]);
     assert_eq!(app.test_selected, DEFAULT_TEST_SELECTED);
     assert!(!app.test_selected[live_idx]);
@@ -4134,28 +4536,28 @@ fn empty_test_groups_apply_fresh_app_default_live_off() {
 
 /// F3 nit (b) save side: only a selection equal to the fresh-app
 /// default is stored as an empty `test_groups`; any other selection
-/// — in particular all nine groups with Live on — is stored
+/// — in particular all ten groups with Live on — is stored
 /// explicitly, so a save/load round-trip preserves it.
 #[test]
 fn test_groups_save_load_round_trip_preserves_selection() {
     let dir = std::env::temp_dir().join("blackbird_test_groups_roundtrip");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("project.blackbird.json");
-    // All nine selected (Live on) must survive save -> load, and the
-    // stored list must name all nine groups explicitly.
+    // All ten selected (Live on) must survive save -> load, and the
+    // stored list must name all ten groups explicitly.
     let mut app = test_app(None, None);
-    app.test_selected = [true; 9];
+    app.test_selected = [true; 10];
     app.save_project_file(&path);
     let stored = Project::load(&path)
         .expect("saved project must load")
         .project
         .settings
         .test_groups;
-    assert_eq!(stored.len(), 9);
+    assert_eq!(stored.len(), 10);
     assert!(stored.contains(&"live".to_string()));
     let mut loaded = test_app(None, None);
     loaded.open_project_file(&path);
-    assert_eq!(loaded.test_selected, [true; 9]);
+    assert_eq!(loaded.test_selected, [true; 10]);
     // The fresh-app default round-trips as the empty stored list.
     let mut app2 = test_app(None, None);
     assert_eq!(app2.test_selected, DEFAULT_TEST_SELECTED);
@@ -4809,6 +5211,99 @@ mod aircraft_geometry_tests {
         let (wing, _) = display_wing(&old, ColorMap::Viridis);
         assert_eq!(wing.sweep_deg, 0.0);
         assert_eq!(wing.dihedral_deg, 0.0);
+    }
+
+    #[test]
+    fn project_save_load_round_trip_through_the_app() {
+        // F1 at the UI layer: core `Project` has its own tests, but
+        // `open_project_file` / `save_project_file` — the methods the
+        // Project menu actually calls — had none. The round trip must
+        // preserve the scene and the view state, and a missing file
+        // must log an actionable error instead of crashing or
+        // silently keeping the demo scene.
+        let dir = std::env::temp_dir().join("blackbird_ui_project_roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roundtrip.blackbird.json");
+
+        let mut app = test_app(None, None);
+        app.colormap = ColorMap::Turbo;
+        app.camera.distance = 5.0;
+        app.save_project_file(&path);
+        assert!(path.is_file(), "save must write the file");
+        assert!(
+            app.logs.iter().any(|l| l.contains("Saved project")),
+            "save must log: {:?}",
+            app.logs
+        );
+
+        let mut other = test_app(None, None);
+        other.open_project_file(&path);
+        assert_eq!(other.demo_scene.case_name, app.demo_scene.case_name);
+        assert_eq!(other.colormap, ColorMap::Turbo, "the saved colormap must come back");
+        assert!(
+            (other.camera.distance - 5.0).abs() < 1e-5,
+            "the saved camera distance must come back: {}",
+            other.camera.distance
+        );
+        assert!(
+            other.logs.iter().any(|l| l.contains("Opened project")),
+            "open must log: {:?}",
+            other.logs
+        );
+
+        // Missing file: actionable log, demo scene untouched.
+        let mut third = test_app(None, None);
+        let missing = dir.join("no_such_project.blackbird.json");
+        third.open_project_file(&missing);
+        assert!(
+            third.logs.iter().any(|l| l.contains("Could not open project")),
+            "missing file must log: {:?}",
+            third.logs
+        );
+        assert!(third.geometry_is_demo, "a failed open must keep the demo scene");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_state_round_trip_preserves_the_view() {
+        // F2 at the UI layer: `current_ui_state` / `apply_ui_state`
+        // had no test, so a renamed colormap string or a dropped field
+        // would silently reset the view on project load.
+        let mut app = test_app(None, None);
+        app.camera.azimuth_rad = 1.1;
+        app.camera.elevation_rad = 0.3;
+        app.camera.distance = 5.0;
+        app.colormap = ColorMap::Turbo;
+        app.clip_enabled = true;
+        app.clip_z = 0.5;
+        app.live_mode = LiveSimMode::CylinderLbm;
+        let state = app.current_ui_state();
+        let mut other = test_app(None, None);
+        other.apply_ui_state(&state);
+        assert!((other.camera.azimuth_rad - 1.1).abs() < 1e-5);
+        assert!((other.camera.elevation_rad - 0.3).abs() < 1e-5);
+        assert!((other.camera.distance - 5.0).abs() < 1e-5);
+        assert_eq!(other.colormap, ColorMap::Turbo);
+        assert!(other.clip_enabled);
+        assert!((other.clip_z - 0.5).abs() < 1e-5);
+        assert_eq!(other.live_mode, LiveSimMode::CylinderLbm);
+    }
+
+    #[test]
+    fn load_materials_with_a_missing_directory_reports_the_directory() {
+        // F4 at the UI layer: `load_materials` with a bad directory
+        // must leave an error naming the directory the user can fix,
+        // not an empty list with no explanation.
+        let mut app = test_app(None, None);
+        app.materials_dir_text = "/definitely/not/a/materials/dir".to_string();
+        app.load_materials();
+        assert!(app.materials.is_empty());
+        let err = app
+            .materials_error
+            .as_ref()
+            .expect("a missing materials directory must report an error");
+        assert!(err.contains("/definitely/not/a/materials/dir"), "{err}");
     }
 }
 

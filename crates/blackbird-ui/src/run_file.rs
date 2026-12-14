@@ -514,4 +514,57 @@ mod tests {
         assert_eq!(single.len(), 3);
         assert!(other.is_empty());
     }
+
+    #[test]
+    fn resolve_airfoil_naca_builds_the_section() {
+        // `resolve_airfoil` is called from three places in `main.rs`
+        // but had no test of its own: the NACA path, the UIUC path and
+        // both error paths were all unexercised.
+        let scene = CaseScene::first_flight_naca0012_scene().unwrap();
+        let foil = resolve_airfoil(&scene, std::path::Path::new(".")).unwrap();
+        assert_eq!(foil.points.len(), 129, "65 stations give 129 Selig points");
+    }
+
+    #[test]
+    fn resolve_airfoil_without_an_airfoil_names_the_case() {
+        let mut scene = CaseScene::first_flight_naca0012_scene().unwrap();
+        scene.airfoil = None;
+        let err = resolve_airfoil(&scene, std::path::Path::new("."))
+            .expect_err("a case with no airfoil must fail");
+        assert!(err.contains("no airfoil"), "{err}");
+    }
+
+    #[test]
+    fn resolve_airfoil_uiuc_round_trips_a_dat_file() {
+        let dir = std::env::temp_dir().join("blackbird_uiuc_foil");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("test0012.dat");
+        std::fs::write(
+            &path,
+            "test foil\n1.0 0.0\n0.75 0.03\n0.5 0.05\n0.25 0.04\n0.0 0.0\n0.25 -0.04\n0.5 -0.05\n0.75 -0.03\n1.0 0.0\n",
+        )
+        .unwrap();
+        let mut scene = CaseScene::first_flight_naca0012_scene().unwrap();
+        scene.airfoil = Some(blackbird_core::scene::AirfoilSource::UiucDat {
+            path: "test0012.dat".to_string(),
+        });
+        let foil = resolve_airfoil(&scene, &dir).unwrap();
+        assert_eq!(foil.points.len(), 9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_airfoil_missing_dat_file_names_the_path() {
+        // The error must name the file the user can fix — a bare
+        // "could not read" with no path leaves a case unloadable for
+        // no visible reason.
+        let mut scene = CaseScene::first_flight_naca0012_scene().unwrap();
+        scene.airfoil = Some(blackbird_core::scene::AirfoilSource::UiucDat {
+            path: "no_such_foil.dat".to_string(),
+        });
+        let err = resolve_airfoil(&scene, std::path::Path::new("/tmp"))
+            .expect_err("a missing .dat file must fail");
+        assert!(err.contains("no_such_foil.dat"), "{err}");
+        assert!(err.contains("could not read"), "{err}");
+    }
 }

@@ -14,6 +14,7 @@ pub enum ParticleError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DemParticle {
     pub pos_m: [f64; 3],
     pub vel_mps: [f64; 3],

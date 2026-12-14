@@ -2,7 +2,7 @@
 
 Status: Job 1 audit plus Job 2 GPU-core, Job 3 boundaries, Job 4 geometry/forces, Job 5 particles, and Job 6 scale updates.
 Base: `main` at `39ecb860f5d563d9de2b4af4a414331bbf9ac11e` plus Job 2-6 changes.
-Untracked `gui-from-rocky.bundle` was left alone.
+`gui-from-rocky.bundle` was committed in error at `b8424d9` and removed from the tree in this branch (refresh-c2-integration); history was not purged.
 
 ## Job 6 result (measured on Dell, RTX 3050 6GB Laptop GPU)
 
@@ -195,4 +195,4 @@ Untracked `gui-from-rocky.bundle` was left alone.
 
 - No solver, shader, or test change. This doc is the only change.
 - No commit, push, PR, merge, or branch action.
-- `gui-from-rocky.bundle` untouched.
+- `gui-from-rocky.bundle`: committed in error at `b8424d9`, removed from the tree in this branch (refresh-c2-integration); no history purge.

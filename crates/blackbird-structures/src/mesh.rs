@@ -52,6 +52,7 @@ impl ElementKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ElementRecord {
     pub id: usize,
     pub kind: ElementKind,
@@ -61,6 +62,7 @@ pub struct ElementRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StructMesh {
     pub nodes: Vec<[f64; 3]>,
     pub elements: Vec<ElementRecord>,
@@ -127,6 +129,19 @@ impl StructMesh {
         for (i, n) in self.nodes.iter().enumerate() {
             if !n.iter().all(|v| v.is_finite()) {
                 errors.push(format!("node {i} has non-finite coordinates"));
+                break;
+            }
+        }
+
+        // Loads and results name elements by `id`, so a duplicated id makes
+        // a load's target (and a result row) ambiguous.
+        let mut seen_ids = std::collections::HashSet::new();
+        for el in &self.elements {
+            if !seen_ids.insert(el.id) {
+                errors.push(format!(
+                    "element id {} appears more than once; element ids must be unique",
+                    el.id
+                ));
                 break;
             }
         }
@@ -763,6 +778,38 @@ mod tests {
     use super::*;
 
     use blackbird_core::scene::MeshSizeField;
+
+    #[test]
+    fn duplicate_element_ids_are_invalid() {
+        // Loads and results name elements by id; a duplicate makes the
+        // target of a load (and the meaning of a result row) ambiguous.
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            elements: vec![
+                ElementRecord {
+                    id: 7,
+                    kind: ElementKind::Beam2,
+                    nodes: vec![0, 1],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 7,
+                    kind: ElementKind::Beam2,
+                    nodes: vec![1, 2],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.validate();
+        assert!(!rep.valid);
+        assert!(
+            rep.errors.iter().any(|e| e.contains("element id 7")),
+            "{:?}",
+            rep.errors
+        );
+    }
 
     #[test]
     fn generates_and_validates_hex8_box() {

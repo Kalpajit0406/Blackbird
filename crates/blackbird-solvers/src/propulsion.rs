@@ -366,6 +366,19 @@ pub struct PropwashWingResult {
     pub outboard_upwash_deg: f64,
     /// Fraction of the span the slipstream was taken to cover.
     pub immersed_fraction: f64,
+    /// Name of the propeller engine whose slipstream was solved, when the
+    /// caller named one: an aircraft assembly names its first propeller
+    /// engine. An inline propeller has no name, so this is `None` there.
+    /// A twin-engine assembly solves only its first engine - the rest are
+    /// listed in `unmodelled_propeller_engines` - so a result without this
+    /// field must never be read as the whole aircraft's slipstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_name: Option<String>,
+    /// Propeller engines the assembly carries that this solve did not model
+    /// (every propeller engine after the first). Empty for a single-engine
+    /// assembly and for an inline propeller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmodelled_propeller_engines: Vec<String>,
 }
 
 /// Solves radial BEMT with Prandtl tip-loss factor and compares against
@@ -777,6 +790,10 @@ pub fn solve_propwash_vlm(
         cl_augmentation_ratio,
         outboard_upwash_deg,
         immersed_fraction: immersed_frac,
+        // The engine name is set by the caller that knows it (`scene_run`
+        // names the assembly engine; an inline propeller has no name).
+        engine_name: None,
+        unmodelled_propeller_engines: Vec::new(),
     })
 }
 
