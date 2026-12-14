@@ -1640,6 +1640,7 @@ mod tests {
                     attached_flow: true,
                 },
                 gate_note: None,
+                extensions_applied: Vec::new(),
             }),
             results: Some(fixture_results),
             error: None,
@@ -1919,6 +1920,7 @@ mod tests {
                 attached_flow: true,
             },
             gate_note: None,
+            extensions_applied: Vec::new(),
         };
         let record = JobRecord {
             job_id: job_id.clone(),
