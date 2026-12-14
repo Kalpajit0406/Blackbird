@@ -173,7 +173,11 @@ pub struct NativeBackend {
     ext_id: String,
     table: BbExtVTableV1,
     /// Kept alive for as long as `table`'s pointers are callable.
-    _lib: Library,
+    ///
+    /// `Option` so [`Drop`] can unmap it *before* deleting the shadow copy:
+    /// on Windows a mapped image refuses `remove_file`, and `Drop::drop` runs
+    /// while the fields are still alive.
+    lib: Option<Library>,
     /// The shadow copy that was mapped, removed on unload.
     shadow_path: PathBuf,
     /// The host table. Boxed, and *not* moved after `init` has seen its
@@ -264,7 +268,7 @@ impl NativeBackend {
         Ok(Self {
             ext_id: manifest.id.clone(),
             table,
-            _lib: lib,
+            lib: Some(lib),
             shadow_path,
             _host_table: host_table,
         })
@@ -275,12 +279,13 @@ impl NativeBackend {
     }
 }
 
-// SAFETY: the table holds function pointers into a library this struct owns
-// (`_lib` is dropped last, so every pointer outlives the struct) and a `user`
-// slot this host leaves null. The registry calls one backend from one thread;
-// `Send` is what lets an entry move between the registry's maps, not licence
-// to call a module concurrently. `Sync` is deliberately *not* implemented:
-// `invoke` takes `&mut self`, so two calls cannot overlap by construction.
+// SAFETY: the table holds function pointers into the library this struct owns
+// (`lib`), and the library is unmapped only in `Drop` after `shutdown` has
+// been called and no pointer is live. The `user` slot is null. The registry
+// calls one backend from one thread; `Send` is what lets an entry move
+// between the registry's maps, not licence to call a module concurrently.
+// `Sync` is deliberately *not* implemented: `invoke` takes `&mut self`, so
+// two calls cannot overlap by construction.
 unsafe impl Send for NativeBackend {}
 
 impl ExtensionBackend for NativeBackend {
@@ -357,7 +362,21 @@ impl ExtensionBackend for NativeBackend {
             unsafe { shutdown() };
         }
         self.table = BbExtVTableV1::new();
+    }
+}
+
+impl Drop for NativeBackend {
+    fn drop(&mut self) {
+        // Unmap first, then delete the shadow copy: a mapped image cannot be
+        // deleted on Windows, and `shutdown` runs while this struct (and so
+        // its library) is still alive.
+        drop(self.lib.take());
         let _ = std::fs::remove_file(&self.shadow_path);
+        // The scratch directory held only that one file; removing it keeps a
+        // process that reloads repeatedly from accumulating empty dirs.
+        if let Some(dir) = self.shadow_path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
