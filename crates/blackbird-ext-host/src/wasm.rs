@@ -111,6 +111,21 @@ impl std::fmt::Debug for WasmBackend {
 }
 
 impl WasmBackend {
+    /// Replaces the per-call fuel budget.
+    ///
+    /// Test-only. A production backend always takes [`WASM_FUEL_PER_CALL`],
+    /// but that budget is deliberately large (a real kernel may do real work),
+    /// and a debug-built interpreter burns it slowly enough that proving the
+    /// exhaustion path would take minutes. Setting a small budget here
+    /// exercises the same code — the same `set_fuel`, the same trap, the same
+    /// refusal naming the number — so a test proves the mechanism, not a
+    /// shorter copy of it.
+    #[cfg(test)]
+    fn with_fuel_budget(mut self, fuel: u64) -> Self {
+        self.fuel_per_call = fuel;
+        self
+    }
+
     pub fn load(
         manifest: &ExtensionManifest,
         entry: &Path,
@@ -547,8 +562,14 @@ mod tests {
     (i32.const 0))
 )"#;
         let path = write_module("loop", looping);
+        // A small budget proves the same path the production budget takes.
+        // The default is [`WASM_FUEL_PER_CALL`]; asserting on that number
+        // would make this test cost a debug-built interpreter's whole budget
+        // in wall clock and prove nothing extra.
+        let budget = 50_000u64;
         let mut backend = WasmBackend::load(&manifest(), &path, &path.parent().unwrap().join("cache"))
-            .unwrap();
+            .unwrap()
+            .with_fuel_budget(budget);
         let mut ctx = InvokeContext {
             extension_id: "user.wasm",
             capability: "user.wasm.thing",
@@ -561,6 +582,9 @@ mod tests {
             .expect_err("an infinite loop must stop");
         let text = err.to_string();
         assert!(text.contains("fuel budget"), "{text}");
+        // The refusal reports the budget that actually applied, not a
+        // constant copied from the source.
+        assert!(text.contains(&budget.to_string()), "{text}");
         // Fuel was refreshed for the next call, which therefore traps again
         // rather than reporting a spent budget from the previous call.
         let again = backend.invoke("user.wasm.thing", b"{}", &mut ctx);
