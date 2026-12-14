@@ -498,8 +498,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let err = validate_wgsl(GOOD_KERNEL, "not_the_entry").unwrap_err();
         assert!(err.contains("no entry point named `not_the_entry`"), "{err}");
         assert!(err.contains("found: main"), "{err}");
+        // Parsec fine, stores into a read-only buffer: the error comes from
+        // the validator, not the parser, which is the path a hand-written
+        // kernel is most likely to hit.
         let err = validate_wgsl(
-            "@compute @workgroup_size(1) fn main() { let x: f32 = 1u; }",
+            "@group(0) @binding(0) var<storage, read> src: array<f32>;\n\
+             @compute @workgroup_size(1) fn main() { src[0] = 1.0; }",
             "main",
         )
         .unwrap_err();
