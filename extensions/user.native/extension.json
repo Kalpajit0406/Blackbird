@@ -1,0 +1,27 @@
+{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "user.native",
+  "name": "user.native",
+  "version": "0.1.0",
+  "description": "Written by `blackbird ext scaffold` (native)",
+  "backend": "native",
+  "entry": "user_native.dll",
+  "capabilities": [
+    {
+      "kind": "solver",
+      "id": "user.native.main",
+      "mode": "add",
+      "priority": 0,
+      "description": "Generated capability"
+    }
+  ],
+  "files": [
+    {
+      "path": "user_native.dll",
+      "sha256": "dcc82dee2d35027ef3b84b81b1cbae0a41254f14425ee76c03ff288db9b655bb",
+      "size": 229376
+    }
+  ],
+  "license": "MIT OR Apache-2.0"
+}
