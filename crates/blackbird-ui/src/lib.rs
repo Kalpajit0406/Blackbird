@@ -7,6 +7,7 @@ pub mod measures;
 pub mod lbm_panel;
 pub mod mesh_field;
 pub mod q_window;
+pub mod rigid_view;
 pub mod run_file;
 pub mod styled_plot;
 pub mod viewport;
