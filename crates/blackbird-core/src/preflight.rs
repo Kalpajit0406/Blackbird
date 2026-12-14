@@ -2328,8 +2328,90 @@ fn check_aircraft_component_numbers(
     }
 }
 
+/// A preflight check contributed by an extension.
+///
+/// `blackbird-core` defines the extension point; `blackbird-ext-host`
+/// implements it. A hook may only add issues — never remove one — which is
+/// what keeps the sealed blockers (`bad_reynolds`, `bad_mach`,
+/// `bad_alpha`, the grid/terrain/rigid budgets) out of reach: the merge in
+/// [`preflight_with_extensions`] starts from the core report and appends.
+///
+/// A hook is called once per validation, on the parsed scene, with no
+/// access to the filesystem. It answers a [`PreflightReport`] of its own so
+/// a mod can distinguish a blocker from a warning by the list it fills.
+pub trait PreflightHook {
+    /// Short name of the extension that owns this hook, for messages.
+    fn owner(&self) -> &str;
+
+    /// The issues this hook finds. Blockers in `blockers`, the rest in
+    /// `warnings`; `summary` and `ok` on the returned report are ignored,
+    /// because the merged report owns those.
+    fn check(&self, scene: &CaseScene) -> PreflightReport;
+}
+
 /// Inspect a parsed scene and report blockers, warnings, and a plain-words summary.
 pub fn preflight(scene: &CaseScene) -> PreflightReport {
+    preflight_with_extensions(scene, &[])
+}
+
+/// [`preflight`], plus the checks contributed by `ext_hooks`.
+///
+/// The core checks run first and unchanged. Each hook's issues are then
+/// appended, tagged with the hook's owner so a reader can tell a core
+/// blocker from a mod's. Merging is additive only: a hook cannot suppress a
+/// core blocker, and an empty hook list produces exactly [`preflight`]'s
+/// report.
+///
+/// A hook whose `check` panics is not a licence to pass: the panic is
+/// caught and turned into a `preflight_hook_failed` blocker naming the
+/// owner, so a broken mod stops the run instead of silently checking
+/// nothing.
+pub fn preflight_with_extensions(scene: &CaseScene, ext_hooks: &[&dyn PreflightHook]) -> PreflightReport {
+    let mut report = preflight_core(scene);
+    if ext_hooks.is_empty() {
+        return report;
+    }
+    for hook in ext_hooks {
+        let owner = hook.owner().to_string();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.check(scene)));
+        match ran {
+            Ok(extra) => {
+                for issue in extra.blockers {
+                    report.blockers.push(PreflightIssue {
+                        code: issue.code,
+                        message: format!("[extension {owner}] {}", issue.message),
+                    });
+                }
+                for issue in extra.warnings {
+                    report.warnings.push(PreflightIssue {
+                        code: issue.code,
+                        message: format!("[extension {owner}] {}", issue.message),
+                    });
+                }
+            }
+            Err(_) => report.blockers.push(PreflightIssue {
+                code: "preflight_hook_failed".to_string(),
+                message: format!(
+                    "extension `{owner}` panicked while checking this scene, so its checks did \
+                     not run: fix or unload the extension (`blackbird ext unload {owner}`) — a \
+                     validation that could not run is not a validation that passed"
+                ),
+            }),
+        }
+    }
+    report.ok = report.blockers.is_empty();
+    if !ext_hooks.is_empty() {
+        report.summary = format!(
+            "{} ({} extension check group(s) also ran)",
+            report.summary,
+            ext_hooks.len()
+        );
+    }
+    report
+}
+
+/// The core checks, with no extension involved.
+fn preflight_core(scene: &CaseScene) -> PreflightReport {
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
 
@@ -2342,6 +2424,60 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
 
     if let SolverChoice::Rigid { rigid } = &scene.solver {
         check_rigid(rigid, &mut blockers, &mut warnings);
+    }
+
+    // Extension contract (Mods.md §3.2). The core cannot validate a mod's
+    // own `params` — that schema belongs to the extension — but it can and
+    // does refuse a scene that names nothing, or names an id no extension
+    // could hold (`deny_unknown_fields` stays on the enclosing enum, so a
+    // typo in `extension` is still caught).
+    if let SolverChoice::Extension {
+        extension,
+        capability,
+        ..
+    } = &scene.solver
+    {
+        if extension.trim().is_empty() {
+            blockers.push(PreflightIssue {
+                code: "bad_extension_solver".to_string(),
+                message: "solver.extension is empty: name the extension that provides this \
+                          solver, for example {\"kind\": \"extension\", \"extension\": \
+                          \"user.plasma_vlm\"}"
+                    .to_string(),
+            });
+        } else if !extension.contains('.') {
+            blockers.push(PreflightIssue {
+                code: "bad_extension_solver".to_string(),
+                message: format!(
+                    "solver.extension `{extension}` is not namespaced: an extension id is \
+                     `<namespace>.<name>` (`builtin.*` is reserved), for example \
+                     `user.plasma_vlm`"
+                ),
+            });
+        }
+        if let Some(cap) = capability {
+            if cap.trim().is_empty() {
+                blockers.push(PreflightIssue {
+                    code: "bad_extension_solver".to_string(),
+                    message: "solver.capability is present but empty: omit it to use the \
+                              extension's default solver capability, or name one"
+                        .to_string(),
+                });
+            }
+        }
+    }
+
+    // A pinned extension is a requirement, so a malformed pin is a blocker
+    // rather than a note. Whether the pinned id is *loaded* is a host
+    // question and is answered by `run` (it refuses by name); preflight has
+    // no registry and must not pretend it checked that.
+    for pin in &scene.extensions {
+        if let Err(e) = pin.validate() {
+            blockers.push(PreflightIssue {
+                code: "bad_extension_pin".to_string(),
+                message: format!("{e}"),
+            });
+        }
     }
 
     // A vlm/propwash scene that carries an aircraft assembly takes its
@@ -3306,7 +3442,8 @@ pub fn preflight(scene: &CaseScene) -> PreflightReport {
                 | SolverChoice::Rans { .. }
                 | SolverChoice::LbmPoiseuilleCpu { .. }
                 | SolverChoice::GpuLbmBench { .. }
-                | SolverChoice::Rigid { .. } => {
+                | SolverChoice::Rigid { .. }
+                | SolverChoice::Extension { .. } => {
                     warnings.push(PreflightIssue {
                         code: "terrain_not_consumed".to_string(),
                         message: format!(
