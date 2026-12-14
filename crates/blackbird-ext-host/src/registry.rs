@@ -423,7 +423,27 @@ impl ExtensionRegistry {
             builtin_invoker: None,
             generation: 1,
         };
+        // `builtins` is on by default. A `core-only` build turns it off, which
+        // is what `Mods.md` §5 gate 4 asks for: a binary with no first-party
+        // slot table, which must still load a `.dll` and a `.rn` mod, solve,
+        // unload and return to zero.
+        #[cfg(feature = "builtins")]
         registry.register_builtin_capabilities();
+        registry
+    }
+
+    /// A registry with **no** first-party capability slots.
+    ///
+    /// This is what a `core-only` build gets: discovery, the five backends,
+    /// boot profiles and every lifecycle call work exactly as they do in a
+    /// full build, but there is no `solver:builtin.vlm` for a mod to override.
+    /// The reason to have it is measured rather than stylistic: a build with
+    /// no domain slots is the microkernel on its own, and a mod still loads,
+    /// runs and unloads against it. What it cannot do is edit a first-party
+    /// capability it was never told about, which is the honest answer.
+    pub fn new_core_only(project_root: impl Into<PathBuf>) -> Self {
+        let mut registry = Self::new(project_root);
+        registry.slots.clear();
         registry
     }
 
@@ -460,23 +480,57 @@ impl ExtensionRegistry {
         self.builtin_invoker = Some(invoker);
     }
 
-    /// The first-party capability names. These are *slots*, not
-    /// implementations: `blackbird-solvers` and the other domain crates
-    /// answer them directly on their zero-overhead path and register a
-    /// [`BuiltinInvoker`] when a wrap needs to call one.
-    fn register_builtin_capabilities(&mut self) {
-        let mut add = |kind: CapabilityKind, id: &str| {
-            let address = capability_address(kind, id);
-            self.slots.insert(
-                address.clone(),
-                CapabilitySlot {
-                    address,
-                    kind,
-                    base_builtin: true,
-                    layers: Vec::new(),
-                },
-            );
-        };
+    /// Adds one first-party capability slot.
+    ///
+    /// A slot is *not* an implementation: `blackbird-solvers` and the other
+    /// domain crates answer their own capabilities on the zero-overhead path,
+    /// and a [`BuiltinInvoker`] is installed when a `wrap` needs to call one.
+    /// The slot exists so an `override`/`wrap` has a name to attach to and so
+    /// `ext list` can show what a mod may edit.
+    fn add_builtin_slot(&mut self, kind: CapabilityKind, id: &str) {
+        let address = capability_address(kind, id);
+        self.slots.insert(
+            address.clone(),
+            CapabilitySlot {
+                address,
+                kind,
+                base_builtin: true,
+                layers: Vec::new(),
+            },
+        );
+    }
+
+    /// The whole first-party capability table.
+    ///
+    /// Each group names the crate that owns the concept. They are separate
+    /// methods (not one list) so a build can register a subset: the adapter
+    /// Cargo features `builtin-*` wire to these, and a `core-only` build
+    /// registers none of them and is left with a microkernel that still loads
+    /// and runs a mod, but has no first-party slot for one to wrap.
+    pub fn register_builtin_capabilities(&mut self) {
+        self.register_builtin_core();
+        self.register_builtin_solvers();
+        self.register_builtin_cad();
+        self.register_builtin_mesh();
+        self.register_builtin_live();
+        self.register_builtin_gpu();
+        self.register_builtin_data();
+        self.register_builtin_assets();
+        self.register_builtin_verify();
+    }
+
+    /// `blackbird-core`: the preflight checker, the scene codec, and the two
+    /// view hooks the viewport and the workbench answer.
+    pub fn register_builtin_core(&mut self) {
+        self.add_builtin_slot(CapabilityKind::Preflight, "builtin.core");
+        self.add_builtin_slot(CapabilityKind::SceneCodec, "builtin.scene_json");
+        self.add_builtin_slot(CapabilityKind::UiPanel, "builtin.workbench");
+        self.add_builtin_slot(CapabilityKind::ViewportOverlay, "builtin.flow");
+    }
+
+    /// `blackbird-solvers`: every CPU solver, every sub-solver closure hook,
+    /// and the RANS/LBM proofs.
+    pub fn register_builtin_solvers(&mut self) {
         for id in [
             "builtin.panel_2d",
             "builtin.vlm",
@@ -490,8 +544,11 @@ impl ExtensionRegistry {
             "builtin.cht",
             "builtin.acoustics",
         ] {
-            add(CapabilityKind::Solver, id);
+            self.add_builtin_slot(CapabilityKind::Solver, id);
         }
+        // One slot per typed hook trait. A mod edits physics inside a solver
+        // without replacing the solver, so the receipt can still name which
+        // solver ran and which closure was replaced.
         for id in [
             "builtin.ibl_transition",
             "builtin.post_stall",
@@ -501,11 +558,21 @@ impl ExtensionRegistry {
             "builtin.wall_law",
             "builtin.device_stamp",
         ] {
-            add(CapabilityKind::SolverClosure, id);
+            self.add_builtin_slot(CapabilityKind::SolverClosure, id);
         }
+    }
+
+    /// `blackbird-cad`: the parametric bodies.
+    pub fn register_builtin_cad(&mut self) {
         for id in ["builtin.wing", "builtin.fuselage", "builtin.nacelle"] {
-            add(CapabilityKind::CadBuilder, id);
+            self.add_builtin_slot(CapabilityKind::CadBuilder, id);
         }
+    }
+
+    /// `blackbird-cad`: the mesh readers. Every one of them answers the same
+    /// validation, so an importer mod is held to `validate_mesh` in the same
+    /// place the built-in readers are.
+    pub fn register_builtin_mesh(&mut self) {
         for id in [
             "builtin.stl",
             "builtin.ply",
@@ -513,8 +580,12 @@ impl ExtensionRegistry {
             "builtin.3mf",
             "builtin.step",
         ] {
-            add(CapabilityKind::MeshImporter, id);
+            self.add_builtin_slot(CapabilityKind::MeshImporter, id);
         }
+    }
+
+    /// `blackbird-live`: the time-marching steppers.
+    pub fn register_builtin_live(&mut self) {
         for id in [
             "builtin.poiseuille",
             "builtin.cylinder",
@@ -524,19 +595,33 @@ impl ExtensionRegistry {
             "builtin.miner_fatigue",
             "builtin.pod_rom",
         ] {
-            add(CapabilityKind::LiveStepper, id);
+            self.add_builtin_slot(CapabilityKind::LiveStepper, id);
         }
-        add(CapabilityKind::GpuKernel, "builtin.lbm_d3q19");
+    }
+
+    /// `blackbird-gpu`: the D3Q19 kernel.
+    pub fn register_builtin_gpu(&mut self) {
+        self.add_builtin_slot(CapabilityKind::GpuKernel, "builtin.lbm_d3q19");
+    }
+
+    /// `blackbird-data`: the frozen connectors.
+    pub fn register_builtin_data(&mut self) {
         for id in ["builtin.open_meteo", "builtin.metar"] {
-            add(CapabilityKind::DataConnector, id);
+            self.add_builtin_slot(CapabilityKind::DataConnector, id);
         }
+    }
+
+    /// `materials/` and `cases/reference/`: the asset packs.
+    pub fn register_builtin_assets(&mut self) {
         for id in ["builtin.materials", "builtin.reference"] {
-            add(CapabilityKind::AssetPack, id);
+            self.add_builtin_slot(CapabilityKind::AssetPack, id);
         }
-        add(CapabilityKind::Preflight, "builtin.core");
-        add(CapabilityKind::SceneCodec, "builtin.scene_json");
-        add(CapabilityKind::UiPanel, "builtin.workbench");
-        add(CapabilityKind::ViewportOverlay, "builtin.flow");
+    }
+
+    /// The `blackbird verify` gates. A mod's `verify_gate` capability is
+    /// listed beside these and never inside them: the core gates stay
+    /// isolated, so a mod cannot pass itself.
+    pub fn register_builtin_verify(&mut self) {
         for id in [
             "builtin.canonical",
             "builtin.airfoil",
@@ -549,10 +634,9 @@ impl ExtensionRegistry {
             "builtin.reference_library",
             "builtin.rigid_verify",
         ] {
-            add(CapabilityKind::VerifyGate, id);
+            self.add_builtin_slot(CapabilityKind::VerifyGate, id);
         }
     }
-
     /// Reads every root and records what it finds.
     ///
     /// A manifest that does not parse is recorded in `rejected` and logged,
