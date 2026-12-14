@@ -59,6 +59,7 @@ pub use scene_run::{
     ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
     run_scene, run_scene_cancellable, run_scene_with_events, run_scene_with_host,
 };
+pub use unstructured_rans::{GridStudyVerdict, grid_study_verdict};
 pub use verify::{
     run_airfoil_gates, run_canonical_verification, run_canonical_verification_cases,
     run_rigid_verification, run_rigid_verification_cases, run_scene_verification,
