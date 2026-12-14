@@ -181,7 +181,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
                 String::new(),
                 vec![
                     format!("blackbird ext load {}", req.id),
-                    format!("blackbird ext call {capability_id} --file {}/tests/smoke.json", req.out_dir.display()),
+                    format!("blackbird ext call {capability_id} --args-file {}/tests/smoke.json", req.out_dir.display()),
                 ],
             )
         }
@@ -191,7 +191,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
                 String::new(),
                 vec![
                     format!("blackbird ext load {}", req.id),
-                    format!("blackbird ext call {capability_id} --file {}/tests/smoke.json", req.out_dir.display()),
+                    format!("blackbird ext call {capability_id} --args-file {}/tests/smoke.json", req.out_dir.display()),
                 ],
             )
         }
@@ -215,7 +215,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
                 vec![
                     format!("blackbird ext build {}", req.out_dir.display()),
                     format!("blackbird ext load {}", req.id),
-                    format!("blackbird ext call {capability_id} --file {}/tests/smoke.json", req.out_dir.display()),
+                    format!("blackbird ext call {capability_id} --args-file {}/tests/smoke.json", req.out_dir.display()),
                 ],
             )
         }
@@ -225,7 +225,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
                 String::from("chmod +x mod.py   # on Windows the `.py` association is enough"),
                 vec![
                     format!("blackbird ext load {}", req.id),
-                    format!("blackbird ext call {capability_id} --file {}/tests/smoke.json", req.out_dir.display()),
+                    format!("blackbird ext call {capability_id} --args-file {}/tests/smoke.json", req.out_dir.display()),
                 ],
             )
         }
@@ -305,15 +305,16 @@ fn rune_module(req: &ScaffoldRequest, capability_id: &str) -> String {
 // disk would make a run's numbers depend on something the receipt does not
 // record.
 pub fn main() {{
-    // Parse what the caller sent. `json::parse` is part of the sandboxed
-    // standard library.
-    let args = json::parse(BB_EXT_ARGS);
+    // `BB_EXT_ARGS` is the caller's arguments as a JSON *string*. Rune's
+    // sandbox has no `json::parse`, so this scaffold echoes it rather than
+    // pretending to decode it; a real solver reads the numbers it needs from
+    // whatever the caller sent and answers with its own object.
     // The answer. A non-finite number anywhere in this object is refused by
     // name rather than written as `null`, because a `null` headline reads
     // like a measured zero.
     #{{
         "capability": BB_EXT_CAPABILITY,
-        "args": args,
+        "args": BB_EXT_ARGS,
         "note": "Replace this with your result.",
     }}
 }}
@@ -381,7 +382,11 @@ fn native_source(req: &ScaffoldRequest, capability_id: &str) -> String {
 //! writes around it. Nothing here names the host, and the host names nothing
 //! here.
 
+// `serde_json` comes from the ABI on purpose: an extension crate needs
+// exactly one dependency, and a second JSON crate could resolve to a
+// different version than the host.
 use blackbird_ext_abi::export_extension;
+use blackbird_ext_abi::serde_json;
 
 {note}
 /// Answers one capability.
@@ -514,12 +519,12 @@ mod tests {
     /// an entry file the host can load.
     #[test]
     fn every_backend_scaffolds_a_loadable_extension() {
-        for (backend, entry) in [
-            (BackendKind::Declarative, "pack.json"),
-            (BackendKind::Rune, "mod.rn"),
-            (BackendKind::Wasm, "mod.wasm"),
-            (BackendKind::Native, "lib"),
-            (BackendKind::Process, "mod.py"),
+        for backend in [
+            BackendKind::Declarative,
+            BackendKind::Rune,
+            BackendKind::Wasm,
+            BackendKind::Native,
+            BackendKind::Process,
         ] {
             let dir = temp(backend.as_str());
             let req = ScaffoldRequest {
@@ -533,6 +538,19 @@ mod tests {
                 description: None,
                 abi_path: None,
             };
+            // The file the host will actually open. A native `cdylib` is
+            // `libfoo.so` on Linux and `foo.dll` on Windows, so the expected
+            // name comes from the same helper the scaffold uses; asserting a
+            // `lib` prefix here is how this test used to fail on the Windows
+            // host while the scaffold was right.
+            let expected = match backend {
+                BackendKind::Declarative => "pack.json".to_string(),
+                BackendKind::Rune => "mod.rn".to_string(),
+                BackendKind::Wasm => "mod.wasm".to_string(),
+                BackendKind::Native => native_artifact_name(&req.stem()),
+                BackendKind::Process => "mod.py".to_string(),
+                BackendKind::Builtin => unreachable!("a builtin has no scaffold"),
+            };
             let report = scaffold_extension(&req)
                 .unwrap_or_else(|e| panic!("{} scaffold failed: {e}", backend.as_str()));
             let text = std::fs::read_to_string(&report.manifest).unwrap();
@@ -541,12 +559,15 @@ mod tests {
             assert_eq!(manifest.backend, backend);
             assert_eq!(manifest.capabilities.len(), 1);
             if let Some(declared) = &manifest.entry {
-                let prefix = if backend == BackendKind::Native { "lib" } else { "" };
-                assert!(
-                    declared == entry || declared.starts_with(prefix),
-                    "{}: entry `{declared}` does not match `{entry}`",
+                assert_eq!(
+                    declared,
+                    &expected,
+                    "{}: the manifest must name the file the host reads",
                     backend.as_str()
                 );
+                // A native or WASM entry is written by `blackbird ext build`,
+                // not by the scaffold; every other backend ships its entry
+                // as source, so a missing one is a scaffold defect.
                 if backend != BackendKind::Native && backend != BackendKind::Wasm {
                     assert!(
                         dir.join(declared).is_file(),
