@@ -1,0 +1,36 @@
+[package]
+name = "blackbird-ext-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# `wasm-wasmi` is the default WASM backend: a pure-Rust interpreter with no
+# C++ toolchain, no JIT page permissions and the same answer on every host.
+default = ["wasm-wasmi", "native-dll"]
+wasm-wasmi = ["dep:wasmi"]
+# Cranelift JIT for a mod whose kernels dominate a run. Declared, pinned in
+# the workspace, and **not wired in this cycle**: enabling it still runs
+# `wasmi`. It exists so a build can name the intent without a second ABI,
+# and so the dependency pin is exercised by `cargo fetch`.
+wasmtime-jit = ["wasm-wasmi"]
+native-dll = ["dep:libloading"]
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+blackbird-ext-abi = { path = "../blackbird-ext-abi" }
+blackbird-script = { path = "../blackbird-script" }
+blackbird-solvers = { path = "../blackbird-solvers" }
+libloading = { workspace = true, optional = true }
+naga.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wasmi = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The WASM backend's tests write their fixtures as WAT so the module under
+# test is legible in the source instead of an opaque byte blob.
+wat.workspace = true
