@@ -2478,6 +2478,107 @@ pub struct RansGridStudyResult {
     pub passed: bool,
 }
 
+/// Verdict of a generic three-size grid-convergence study (item 15).
+///
+/// `sizes` are the mesh sizes (cells, in millions of cells or any monotone
+/// measure of resolution that strictly increases with refinement) and
+/// `values` are the measured quantity on each. The verdict carries the
+/// three sizes, the relative change on each refinement step, and the
+/// observed order `log(c1/c2) / log(r)` with `r` the refinement ratio
+/// between successive sizes.
+///
+/// A flat sequence — identical values on all three sizes, so both changes
+/// are zero and the order is `0/0` — **fails** (`passed = false`, observed
+/// order `NaN` in the receipt): three identical numbers are not a
+/// convergence study, and reporting an order of zero would dress "nothing
+/// changed" as a measurement. A sequence that grows away
+/// (`c2 > c1`) fails as well.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GridStudyVerdict {
+    pub sizes: [f64; 3],
+    pub values: [f64; 3],
+    pub rel_change_coarse_to_mid: f64,
+    pub rel_change_mid_to_fine: f64,
+    /// Observed order `log(c1/c2) / log(r)`. `NaN` when either change is
+    /// zero (including the flat sequence), because a ratio with a zero
+    /// change is not an order.
+    pub observed_order: f64,
+    pub passed: bool,
+}
+
+/// Grade a three-size grid study from its three measured values.
+///
+/// Refused by name (`UnstructuredRansError::BadMeshParameter`): a size or
+/// value that is non-finite, sizes that are not strictly increasing, or
+/// values of mixed sign / zero (a coefficient that crosses zero has no
+/// meaningful relative change). Nothing is clamped: a flat or diverging
+/// sequence returns `passed = false` with the measured changes, so the
+/// caller sees the numbers that failed.
+pub fn grid_study_verdict(
+    sizes: [f64; 3],
+    values: [f64; 3],
+) -> Result<GridStudyVerdict, UnstructuredRansError> {
+    for s in sizes.iter() {
+        if !s.is_finite() || *s <= 0.0 {
+            return Err(UnstructuredRansError::BadMeshParameter {
+                field: "grid_study_size",
+                value: *s,
+                reason: "a grid-study size must be finite and positive",
+            });
+        }
+    }
+    if !(sizes[0] < sizes[1] && sizes[1] < sizes[2]) {
+        return Err(UnstructuredRansError::BadMeshParameter {
+            field: "grid_study_size",
+            value: sizes[1],
+            reason: "grid-study sizes must strictly increase with refinement",
+        });
+    }
+    for v in values.iter() {
+        if !v.is_finite() || *v == 0.0 {
+            return Err(UnstructuredRansError::BadMeshParameter {
+                field: "grid_study_value",
+                value: *v,
+                reason: "a grid-study value must be finite and non-zero for a relative change",
+            });
+        }
+    }
+    if values.iter().any(|v| v.signum() != values[1].signum()) {
+        return Err(UnstructuredRansError::BadMeshParameter {
+            field: "grid_study_value",
+            value: values[0],
+            reason: "grid-study values change sign across refinements; a relative change is undefined",
+        });
+    }
+    let c1 = relative_gap(values[0], values[1]);
+    let c2 = relative_gap(values[1], values[2]);
+    // Refinement ratio between successive sizes, in the same monotone
+    // measure as `sizes`; the geometric mean when the two steps differ.
+    let r = ((sizes[1] / sizes[0]) * (sizes[2] / sizes[1])).sqrt();
+    let observed_order = if c1 > 0.0 && c2 > 0.0 && r > 1.0 {
+        (c1 / c2).ln() / r.ln()
+    } else {
+        f64::NAN
+    };
+    // Pass needs a genuine three-size study: every change finite, the
+    // fine-grid change no larger than the coarse-to-mid change (settling),
+    // at least one change non-zero (a flat sequence is not convergence),
+    // and a positive observed order when an order exists.
+    let passed = c1.is_finite()
+        && c2.is_finite()
+        && c2 <= c1 + 0.05
+        && (c1 > 0.0 || c2 > 0.0)
+        && (observed_order.is_nan() || observed_order > 0.0);
+    Ok(GridStudyVerdict {
+        sizes,
+        values,
+        rel_change_coarse_to_mid: c1,
+        rel_change_mid_to_fine: c2,
+        observed_order,
+        passed,
+    })
+}
+
 /// Runs cell-centred unstructured FVM SIMPLE RANS on an imported `UnstructuredFluidMesh`.
 pub fn solve_unstructured_rans(
     mesh: &UnstructuredFluidMesh,
@@ -3536,7 +3637,11 @@ pub fn run_rans_grid_study(
         rel_change_coarse_to_mid: c1,
         rel_change_mid_to_fine: c2,
         observed_order,
-        passed: counts_grow && cds.iter().all(|v| v.is_finite() && *v > 0.0) && c2 <= c1 + 0.05,
+        // The study's own settling rule, plus the item-15 flat-sequence
+        // failure: three identical drags are not a convergence study even
+        // when the rule above would admit them.
+        passed: counts_grow && cds.iter().all(|v| v.is_finite() && *v > 0.0) && c2 <= c1 + 0.05
+            && (c1 > 0.0 || c2 > 0.0),
     })
 }
 
@@ -3604,7 +3709,10 @@ pub fn run_block_grid_study(
             && cdps.iter().all(|v| v.is_finite() && *v > 0.0)
             && symmetric
             && c2 <= c1 + 0.05
-            && c2 < 0.35,
+            && c2 < 0.35
+            // A flat sequence (nothing changed on any refinement) is not a
+            // convergence study; see `grid_study_verdict`.
+            && (c1 > 0.0 || c2 > 0.0),
     })
 }
 
@@ -4162,6 +4270,74 @@ mod tests {
                 "inactive wall function must not change the result"
             );
         }
+    }
+
+    #[test]
+    fn grid_study_verdict_settling_sequence_reports_a_positive_order() {
+        // Sizes quadruple each step, so r = 4. The values settle toward 1.0:
+        // the second change is smaller than the first, which is convergence.
+        let v = grid_study_verdict([100.0, 400.0, 1600.0], [1.16, 1.04, 1.01])
+            .expect("a settling three-size sequence is a valid study");
+        assert!(v.passed, "{v:?}");
+        assert!(v.rel_change_mid_to_fine < v.rel_change_coarse_to_mid, "{v:?}");
+        assert!(v.observed_order.is_finite() && v.observed_order > 0.0, "{v:?}");
+        assert_eq!(v.sizes, [100.0, 400.0, 1600.0]);
+        assert_eq!(v.values, [1.16, 1.04, 1.01]);
+    }
+
+    #[test]
+    fn grid_study_verdict_flat_sequence_fails_without_inventing_an_order() {
+        // Three identical values are not a convergence study: the verdict
+        // fails, carries the measured zero changes, and reports no order
+        // (NaN) instead of dressing 0/0 up as a number.
+        let v = grid_study_verdict([100.0, 400.0, 1600.0], [1.0, 1.0, 1.0])
+            .expect("a flat sequence is reported, not refused");
+        assert!(!v.passed, "{v:?}");
+        assert_eq!(v.rel_change_coarse_to_mid, 0.0);
+        assert_eq!(v.rel_change_mid_to_fine, 0.0);
+        assert!(v.observed_order.is_nan(), "{v:?}");
+    }
+
+    #[test]
+    fn grid_study_verdict_diverging_sequence_fails() {
+        // Each refinement moves the value further from the previous one.
+        let v = grid_study_verdict([100.0, 400.0, 1600.0], [1.0, 1.1, 1.3])
+            .expect("a diverging sequence is reported, not refused");
+        assert!(!v.passed, "{v:?}");
+        assert!(v.rel_change_mid_to_fine > v.rel_change_coarse_to_mid, "{v:?}");
+        assert!(v.observed_order < 0.0, "{v:?}");
+    }
+
+    #[test]
+    fn grid_study_verdict_refuses_unusable_sizes_and_values_by_name() {
+        // Non-increasing sizes are not a refinement study.
+        let err = grid_study_verdict([100.0, 100.0, 400.0], [1.16, 1.04, 1.01])
+            .expect_err("equal sizes must refuse");
+        assert!(matches!(
+            err,
+            UnstructuredRansError::BadMeshParameter { field: "grid_study_size", .. }
+        ), "{err:?}");
+        // A zero value crosses the sign boundary: relative change is undefined.
+        let err = grid_study_verdict([100.0, 400.0, 1600.0], [0.0, 1.04, 1.01])
+            .expect_err("a zero value must refuse");
+        assert!(matches!(
+            err,
+            UnstructuredRansError::BadMeshParameter { field: "grid_study_value", .. }
+        ), "{err:?}");
+        // Mixed signs likewise.
+        let err = grid_study_verdict([100.0, 400.0, 1600.0], [1.16, -1.04, 1.01])
+            .expect_err("mixed-sign values must refuse");
+        assert!(matches!(
+            err,
+            UnstructuredRansError::BadMeshParameter { field: "grid_study_value", .. }
+        ), "{err:?}");
+        // Non-finite size.
+        let err = grid_study_verdict([100.0, f64::NAN, 1600.0], [1.16, 1.04, 1.01])
+            .expect_err("a NaN size must refuse");
+        assert!(matches!(
+            err,
+            UnstructuredRansError::BadMeshParameter { field: "grid_study_size", .. }
+        ), "{err:?}");
     }
 
     #[test]
