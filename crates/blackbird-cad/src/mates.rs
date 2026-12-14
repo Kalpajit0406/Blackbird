@@ -383,6 +383,93 @@ pub fn project_orthographic_svg(positions: &[[f64; 3]], triangles: &[[usize; 3]]
     svg
 }
 
+
+/// Three-view orthographic drawing (front, top, side) of a whole
+/// vehicle: every part's triangles projected, with overall dimensions
+/// and a 1 m scale bar. Drawn coordinates are metres, so the top-view
+/// span read from the SVG equals the report span (within the 4-decimal
+/// rounding). `overall` is [length, span, height] in metres.
+pub type DrawingPart = (String, Vec<[f64; 3]>, Vec<[usize; 3]>);
+
+pub fn vehicle_orthographic_svg(
+    parts: &[DrawingPart],
+    length_m: f64,
+    span_m: f64,
+    height_m: f64,
+) -> String {
+    // Flatten into one position/triangle set with per-part offsets.
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    for (_n, verts, tris) in parts {
+        let base = positions.len();
+        positions.extend_from_slice(verts);
+        for tr in tris { triangles.push([base + tr[0], base + tr[1], base + tr[2]]); }
+    }
+    if positions.is_empty() || triangles.is_empty() {
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"400\" viewBox=\"-1 -1 2 2\"><!-- no geometry: empty vehicle drawing --></svg>\n".to_string();
+    }
+    // Bounds
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &positions { for k in 0..3 { lo[k] = lo[k].min(v[k]); hi[k] = hi[k].max(v[k]); } }
+    let size = [hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2]];
+    let _ = size;
+    // Layout: front (Y-Z) left, top (X-Y) middle-right, side (X-Z) below top? Keep one row tall:
+    // front at x in [lo1,hi1], top shifted by span+pad, side shifted by span+length+2pad and down.
+    let pad = 0.05 * size[1].max(size[0]).max(size[2]).max(1.0);
+    let top_shift = size[1] + 2.0 * pad;
+    let side_dy = size[2] + 2.0 * pad;
+    let mut min_x = f64::INFINITY; let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY; let mut max_y = f64::NEG_INFINITY;
+    let proj = |p: &[f64;3]| -> [(f64,f64);3] {
+        [(-p[1], -p[2]), (p[0] + top_shift, -p[1]), (p[0] + top_shift, -p[2] + side_dy)]
+    };
+    for p in &positions {
+        for (x,y) in proj(p) { min_x=min_x.min(x); max_x=max_x.max(x); min_y=min_y.min(y); max_y=max_y.max(y); }
+    }
+    let span_sheet = (max_x-min_x).max(max_y-min_y);
+    let vb_pad = 0.02 * span_sheet;
+    let (vb_x, vb_y, vb_w, vb_h) = (min_x-vb_pad, min_y-vb_pad, (max_x-min_x)+2.0*vb_pad, (max_y-min_y)+2.0*vb_pad);
+    let stroke_w = 0.004 * span_sheet;
+    let mut svg = String::new();
+    use std::fmt::Write as _;
+    let _ = writeln!(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"600\" viewBox=\"{vb_x:.4} {vb_y:.4} {vb_w:.4} {vb_h:.4}\">");
+    let _ = writeln!(svg, "<!-- Blackbird vehicle drawing: front / top / side views, units metres. overall_length_m={length_m:.4} overall_span_m={span_m:.4} overall_height_m={height_m:.4} -->");
+    // view frame labels (also machine-readable for tests)
+    let _ = writeln!(svg, "<text id=\"view-front\" x=\"{:.4}\" y=\"{:.4}\">FRONT span {span_m:.4} m height {height_m:.4} m</text>", min_x, min_y);
+    let _ = writeln!(svg, "<text id=\"view-top-span-m\" x=\"{:.4}\" y=\"{:.4}\">{span_m:.4}</text>", lo[0]+top_shift, min_y);
+    let _ = writeln!(svg, "<text id=\"view-top\" x=\"{:.4}\" y=\"{:.4}\">TOP length {length_m:.4} m span {span_m:.4} m</text>", lo[0]+top_shift, min_y);
+    let _ = writeln!(svg, "<text id=\"view-side\" x=\"{:.4}\" y=\"{:.4}\">SIDE length {length_m:.4} m height {height_m:.4} m</text>", lo[0]+top_shift, min_y+side_dy);
+    for tr in &triangles {
+        let pts = [positions[tr[0]], positions[tr[1]], positions[tr[2]]];
+        let pr: Vec<(f64,f64)> = pts.iter().flat_map(&proj).collect();
+        // front 0,1,2 ; top 3,4,5 ; side 6,7,8 in pr? flat_map gives per point 3 views interleaved.
+        // Recompute per view explicitly:
+        let views: [Vec<[f64;2]>; 3] = [
+            pts.iter().map(|p| [-p[1], -p[2]]).collect(),
+            pts.iter().map(|p| [p[0]+top_shift, -p[1]]).collect(),
+            pts.iter().map(|p| [p[0]+top_shift, -p[2]+side_dy]).collect(),
+        ];
+        let colors = ["#1e293b", "#0f172a", "#334155"];
+        for (vi, view) in views.iter().enumerate() {
+            for k in 0..3 {
+                let a = view[k]; let b = view[(k+1)%3];
+                let _ = writeln!(svg, "<line x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" stroke=\"{}\" stroke-width=\"{stroke_w:.4}\"/>", a[0], a[1], b[0], b[1], colors[vi]);
+            }
+        }
+        let _ = pr;
+    }
+    // Scale bar: 1 m in top view, below the side view.
+    let sb_y = max_y + vb_pad + 0.02*span_sheet;
+    let sb_x = lo[0] + top_shift;
+    let _ = writeln!(svg, "<line id=\"scale-bar-1m\" x1=\"{sb_x:.4}\" y1=\"{sb_y:.4}\" x2=\"{:.4}\" y2=\"{sb_y:.4}\" stroke=\"#dc2626\" stroke-width=\"{:.4}\"/>", sb_x+1.0, stroke_w*1.5);
+    let _ = writeln!(svg, "<text id=\"scale-bar-label\" x=\"{sb_x:.4}\" y=\"{:.4}\">1 m</text>", sb_y - 0.01*span_sheet);
+    // Dimension line for top-view span (along sheet Y at left of top view)
+    let dim_x = lo[0] + top_shift - pad;
+    let _ = writeln!(svg, "<line id=\"dim-top-span\" x1=\"{dim_x:.4}\" y1=\"{:.4}\" x2=\"{dim_x:.4}\" y2=\"{:.4}\" stroke=\"#2563eb\" stroke-width=\"{stroke_w:.4}\"/>", -hi[1], -lo[1]);
+    let _ = writeln!(svg, "</svg>");
+    svg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
