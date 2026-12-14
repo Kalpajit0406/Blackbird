@@ -242,7 +242,9 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
                     return VmResult::panic(e);
                 }
                 tracing::info!(target: "blackbird_script", "{msg}");
-                guard.logs.push(format!("INFO: {msg}"));
+                if let Err(e) = guard.push_log(format!("INFO: {msg}")) {
+                    return VmResult::panic(e);
+                }
                 VmResult::Ok(())
             })
             .build()?;
@@ -259,7 +261,9 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
                     return VmResult::panic(e);
                 }
                 tracing::warn!(target: "blackbird_script", "{msg}");
-                guard.logs.push(format!("WARN: {msg}"));
+                if let Err(e) = guard.push_log(format!("WARN: {msg}")) {
+                    return VmResult::panic(e);
+                }
                 VmResult::Ok(())
             })
             .build()?;

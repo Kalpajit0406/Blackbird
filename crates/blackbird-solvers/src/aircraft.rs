@@ -8,7 +8,10 @@
 //!   gates were measured with);
 //! - the FIRST engine component becomes the propeller config, and it
 //!   must be a propeller engine: jet thrust is recorded data only,
-//!   there is no jet propwash solver.
+//!   there is no jet propwash solver. A second propeller engine is NOT
+//!   solved: the result names the engine used and lists the rest in
+//!   `unmodelled_propeller_engines`, and preflight warns about them,
+//!   so a twin is never read as a single's answer.
 //!
 //! Precedence (documented in `scene_run`): when a scene carries an
 //! aircraft, the assembly wins over the inline `wing`/`propeller`
@@ -199,7 +202,11 @@ pub fn aircraft_wing_stations(
 /// component. Freestream speed and density come from the scene
 /// operating point + atmosphere at run time (see
 /// `assembly_freestream_m_s`); the propeller's spanwise centre is
-/// the engine's y position. Errors when there is no engine, when
+/// `position[1]` of the declared housing centre (aircraft coords,
+/// origin at the wing root quarter-chord — see
+/// `ComponentParams::Engine::position`). The housing centre's
+/// x/z are placement only: the slipstream model has no axial or
+/// vertical offset, so neither is read here. Errors when there is no engine, when
 /// the first engine is a jet, or when a propeller engine carries no
 /// propeller numbers.
 pub fn aircraft_to_propeller_config(
@@ -250,6 +257,26 @@ pub fn aircraft_to_propeller_config(
             })
         }
     }
+}
+
+/// Names of the assembly's propeller engines, in component order.
+///
+/// Propwash solves only the first one (`aircraft_to_propeller_config`),
+/// so every name after the first is an engine a run leaves unmodelled.
+/// Jet engines are not listed: they carry no propeller and propwash
+/// refuses a first engine that is a jet outright.
+pub fn propeller_engine_names(assembly: &AircraftAssembly) -> Vec<String> {
+    assembly
+        .components
+        .iter()
+        .filter_map(|c| match &c.params {
+            ComponentParams::Engine {
+                engine_kind: EngineKind::Propeller,
+                ..
+            } => Some(c.name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
