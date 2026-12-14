@@ -47,20 +47,60 @@ pub mod process;
 pub mod registry;
 pub mod rune;
 pub mod scaffold;
+pub mod scene_host;
 pub mod wasm;
 
 use std::path::{Path, PathBuf};
 
-use blackbird_ext_abi::{BackendKind, ExtensionManifest};
+use blackbird_ext_abi::ExtensionManifest;
 
-pub use builder::{build_extension, BuildReport};
+// Adapters (CLI, daemon, MCP, UI) describe extensions — a scaffold request
+// names a `BackendKind`, a `CapabilityKind` and a `CapabilityMode` — so the
+// vocabulary is re-exported here. An adapter that had to depend on
+// `blackbird-ext-abi` directly would be a second place that knows the ABI
+// version.
+pub use blackbird_ext_abi::{
+    capability_address, parse_capability_address, AppliedCapability, AppliedExtension, BackendKind,
+    CapabilityDecl, CapabilityKind, CapabilityMode, ExtError, ExtFilePin, ALL_CAPABILITY_KINDS,
+    EXT_ABI_VERSION, EXT_SCHEMA_VERSION, SEALED_TARGETS,
+};
+
+pub use builder::{build_extension, BuildOptions, BuildReport};
 pub use declarative::{DeclarativePack, KernelRecord};
 pub use registry::{
     BootProfile, BootReport, DiscoveryRoot, ExtensionBackend, ExtensionDetail, ExtensionEntry,
     ExtensionRegistry, ExtensionState, ExtensionSummary, FailureRecord, InvokeContext, LayerEntry,
-    MAX_WRAP_DEPTH,
+    McpToolBinding, DISABLED_MARKER, MAX_WRAP_DEPTH,
 };
 pub use scaffold::{scaffold_extension, ScaffoldReport, ScaffoldRequest};
+pub use scene_host::{
+    run_scene_with_extensions, run_scene_with_extensions_events, ExtRunError,
+};
+
+/// Reads and fully validates an extension directory **without loading it**.
+///
+/// `ext validate`, the MCP `ext.validate` tool and the UI's manager all need
+/// the same answer to "is this directory loadable?", and the answer is three
+/// checks — the manifest parses, it validates against the ABI, and every
+/// `files[]` pin matches the bytes on disk. Keeping them in one function is
+/// what stops `validate` from passing a directory `load` then refuses.
+pub fn validate_extension_dir(dir: &Path) -> Result<ExtensionManifest, ExtHostError> {
+    let manifest_path = dir.join(builder::MANIFEST_NAME);
+    let raw = std::fs::read(&manifest_path).map_err(|e| ExtHostError::io(&manifest_path, e))?;
+    let text = String::from_utf8(raw).map_err(|_| ExtHostError::Backend {
+        id: dir.display().to_string(),
+        backend: "manifest".to_string(),
+        reason: format!(
+            "{} is not valid UTF-8; an extension manifest is a JSON text file",
+            manifest_path.display()
+        ),
+    })?;
+    let manifest =
+        ExtensionManifest::from_json_str(&text, &manifest_path.display().to_string())?;
+    manifest.validate()?;
+    registry::verify_file_pins(&manifest, dir)?;
+    Ok(manifest)
+}
 
 /// GPU bytes an extension may ask the governor for when its manifest does
 /// not state `vram_budget_mb`.
