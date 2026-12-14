@@ -1,0 +1,16 @@
+[package]
+name = "blackbird-rigid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+glam.workspace = true
+serde.workspace = true
+# Snapshot JSON (R9). `float_roundtrip` comes with the workspace pin and
+# is load-bearing: snapshot floats must round-trip bit-exactly.
+serde_json.workspace = true
+# Scene fingerprint / snapshot state hash (R9).
+sha2.workspace = true
+thiserror.workspace = true
