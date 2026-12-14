@@ -7,7 +7,9 @@ use std::path::Path;
 
 use blackbird_core::{PreflightIssue, PreflightReport};
 
-use crate::assemble::{ConstraintPreset, expand_constraint_presets, mesh_dof_per_node};
+use crate::assemble::{
+    ConstraintPreset, element_by_id, expand_constraint_presets, mesh_dof_per_node,
+};
 use crate::material::load_material;
 use crate::mesh::ElementKind;
 use crate::recover::StructScene;
@@ -267,16 +269,180 @@ pub fn preflight_struct_scene(
         }
     }
 
-    let has_loads = !scene.point_loads.is_empty()
-        || !scene.beam_loads.is_empty()
-        || !scene.face_pressures.is_empty()
-        || scene.aero_field.is_some()
-        || scene.gravity_mps2.is_some()
-        || scene.centrifugal.is_some();
-    if !has_loads && all_bcs.iter().all(|b| b.value == 0.0) {
+    // Load targets and values must make sense before assembly, so that
+    // `struct validate` and `struct run` agree: every check below mirrors a
+    // refusal (or a former silent drop) in assemble_static_system.
+    for (idx, load) in scene.point_loads.iter().enumerate() {
+        if load.node >= scene.mesh.nodes.len() {
+            blockers.push(PreflightIssue {
+                code: "load_node_out_of_range".to_string(),
+                message: format!(
+                    "point_loads[{idx}] references node {} but the mesh has {} nodes; fix the node index",
+                    load.node,
+                    scene.mesh.nodes.len()
+                ),
+            });
+        }
+        if !load.force.iter().chain(load.moment.iter()).all(|v| v.is_finite()) {
+            blockers.push(PreflightIssue {
+                code: "load_not_finite".to_string(),
+                message: format!(
+                    "point_loads[{idx}] force {:?} moment {:?} must be finite",
+                    load.force, load.moment
+                ),
+            });
+        }
+        if dof_per_node != 6 && load.moment.iter().any(|m| *m != 0.0) {
+            blockers.push(PreflightIssue {
+                code: "load_moment_without_rotational_dofs".to_string(),
+                message: format!(
+                    "point_loads[{idx}] carries moment {:?} but this mesh has {dof_per_node} \
+                     DOFs per node (no rotational DOFs); use Beam2/Tri3 elements or drop the moment",
+                    load.moment
+                ),
+            });
+        }
+    }
+    for (idx, bl) in scene.beam_loads.iter().enumerate() {
+        match element_by_id(&scene.mesh, bl.element_id) {
+            Err(_) => blockers.push(PreflightIssue {
+                code: "load_element_unknown".to_string(),
+                message: format!(
+                    "beam_loads[{idx}] names element id {} but no element has that id \
+                     (loads name elements by id, not by position)",
+                    bl.element_id
+                ),
+            }),
+            Ok(elem) if elem.kind != ElementKind::Beam2 => blockers.push(PreflightIssue {
+                code: "load_on_wrong_element".to_string(),
+                message: format!(
+                    "beam_loads[{idx}] targets element {}, which is {:?}, not a Beam2 element",
+                    bl.element_id, elem.kind
+                ),
+            }),
+            Ok(_) => {}
+        }
+        if !bl.force_per_m.iter().all(|v| v.is_finite()) {
+            blockers.push(PreflightIssue {
+                code: "load_not_finite".to_string(),
+                message: format!(
+                    "beam_loads[{idx}].force_per_m {:?} must be finite",
+                    bl.force_per_m
+                ),
+            });
+        }
+    }
+    for (idx, fp) in scene.face_pressures.iter().enumerate() {
+        match element_by_id(&scene.mesh, fp.element_id) {
+            Err(_) => blockers.push(PreflightIssue {
+                code: "load_element_unknown".to_string(),
+                message: format!(
+                    "face_pressures[{idx}] names element id {} but no element has that id \
+                     (loads name elements by id, not by position)",
+                    fp.element_id
+                ),
+            }),
+            Ok(elem) if elem.kind != ElementKind::Tri3 => blockers.push(PreflightIssue {
+                code: "load_on_wrong_element".to_string(),
+                message: format!(
+                    "face_pressures[{idx}] targets element {}, which is {:?}, not a Tri3 element; \
+                     the pressure would be dropped",
+                    fp.element_id, elem.kind
+                ),
+            }),
+            Ok(_) => {}
+        }
+        if !fp.pressure_pa.is_finite() {
+            blockers.push(PreflightIssue {
+                code: "load_not_finite".to_string(),
+                message: format!(
+                    "face_pressures[{idx}].pressure_pa = {} must be finite",
+                    fp.pressure_pa
+                ),
+            });
+        }
+    }
+    if let Some(g) = scene.gravity_mps2 {
+        if !g.iter().all(|v| v.is_finite()) {
+            blockers.push(PreflightIssue {
+                code: "load_not_finite".to_string(),
+                message: format!("gravity_mps2 {g:?} must be finite"),
+            });
+        }
+    }
+    if let Some(cent) = &scene.centrifugal {
+        if !cent
+            .omega_rad_s
+            .iter()
+            .chain(cent.origin_m.iter())
+            .all(|v| v.is_finite())
+        {
+            blockers.push(PreflightIssue {
+                code: "load_not_finite".to_string(),
+                message: format!(
+                    "centrifugal omega_rad_s {:?} origin_m {:?} must be finite",
+                    cent.omega_rad_s, cent.origin_m
+                ),
+            });
+        }
+    }
+    if let Some(aero) = &scene.aero_field {
+        if aero.points.is_empty() {
+            blockers.push(PreflightIssue {
+                code: "aero_field_empty".to_string(),
+                message: "aero_field is present but carries no points, so it would apply zero \
+                          pressure to every shell; drop the field or supply its mapped pressures"
+                    .to_string(),
+            });
+        } else if let Some(bad) = aero.points.iter().position(|pt| {
+            !pt.pressure_pa.is_finite() || !pt.position_m.iter().all(|c| c.is_finite())
+        }) {
+            blockers.push(PreflightIssue {
+                code: "load_not_finite".to_string(),
+                message: format!(
+                    "aero_field point {bad} is not finite (position {:?}, pressure {} Pa)",
+                    aero.points[bad].position_m, aero.points[bad].pressure_pa
+                ),
+            });
+        }
+        if !scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Tri3) {
+            blockers.push(PreflightIssue {
+                code: "aero_field_no_shells".to_string(),
+                message: format!(
+                    "aero_field maps onto Tri3 shell elements, but this mesh has no Tri3 \
+                     elements ({} element(s) of other kinds); the pressure would be dropped",
+                    scene.mesh.elements.len()
+                ),
+            });
+        }
+    }
+
+    // Presence is not a load: a zero force, zero gravity or zero pressure
+    // used to satisfy this check and produce a completed all-zero result.
+    let has_effective_load = scene
+        .point_loads
+        .iter()
+        .any(|l| l.force.iter().chain(l.moment.iter()).any(|v| *v != 0.0))
+        || scene
+            .beam_loads
+            .iter()
+            .any(|l| l.force_per_m.iter().any(|v| *v != 0.0))
+        || scene.face_pressures.iter().any(|l| l.pressure_pa != 0.0)
+        || scene
+            .aero_field
+            .as_ref()
+            .is_some_and(|a| a.points.iter().any(|pt| pt.pressure_pa != 0.0))
+        || scene.gravity_mps2.is_some_and(|g| g.iter().any(|v| *v != 0.0))
+        || scene
+            .centrifugal
+            .as_ref()
+            .is_some_and(|c| c.omega_rad_s.iter().any(|v| *v != 0.0));
+    if !has_effective_load && all_bcs.iter().all(|b| b.value == 0.0) {
         blockers.push(PreflightIssue {
             code: "no_loads_or_prescribed_displacements".to_string(),
-            message: "scene has zero loads and zero non-zero prescribed displacements; add a load or prescribed BC".to_string(),
+            message: "scene has no non-zero load and no non-zero prescribed displacement; \
+                      add a load or prescribed BC (a zero force/gravity/pressure is not a load)"
+                .to_string(),
         });
     }
 
@@ -289,12 +455,24 @@ pub fn preflight_struct_scene(
             message: "bar_area_m2 must be finite and positive for Bar2 elements".to_string(),
         });
     }
-    if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Beam2) && sec.beam_section.is_none()
-    {
-        blockers.push(PreflightIssue {
-            code: "missing_beam_section".to_string(),
-            message: "sections.beam_section must be provided for Beam2 elements".to_string(),
-        });
+    if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Beam2) {
+        match &sec.beam_section {
+            None => blockers.push(PreflightIssue {
+                code: "missing_beam_section".to_string(),
+                message: "sections.beam_section must be provided for Beam2 elements".to_string(),
+            }),
+            // Presence alone used to pass: iy_m4 = 0 validated clean and
+            // failed only inside the solve, and cz_m < 0 never failed at
+            // all — it silently shrank the reported peak stress.
+            Some(beam_section) => {
+                if let Err(err) = beam_section.validate() {
+                    blockers.push(PreflightIssue {
+                        code: "invalid_beam_section".to_string(),
+                        message: format!("sections.beam_section: {err}"),
+                    });
+                }
+            }
+        }
     }
     if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Tri3)
         && sec
@@ -528,5 +706,119 @@ mod tests {
         );
         let report = preflight_struct_scene(&scene, Some(&materials_dir()));
         assert!(codes(&report).contains(&"insufficient_constraints"), "{:?}", codes(&report));
+    }
+
+    fn fixed_cantilever() -> StructScene {
+        let (nodes, elements) = beam_mesh(2);
+        scene_with(
+            nodes,
+            elements,
+            Vec::new(),
+            vec![ConstraintPreset::Fixed { nodes: vec![0] }],
+            beam_sections(),
+        )
+    }
+
+    #[test]
+    fn invalid_beam_section_values_are_blocked_by_field_name() {
+        // iy_m4 = 0 used to validate clean and fail only inside the solve;
+        // cz_m < 0 never failed at all and shrank the reported stress.
+        for mutate in [
+            (|s: &mut crate::element::BeamSection| s.iy_m4 = 0.0) as fn(&mut _),
+            |s: &mut crate::element::BeamSection| s.cz_m = -0.05,
+            |s: &mut crate::element::BeamSection| s.area_m2 = f64::NAN,
+        ] {
+            let mut scene = fixed_cantilever();
+            mutate(scene.sections.beam_section.as_mut().unwrap());
+            let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+            assert!(
+                codes(&report).contains(&"invalid_beam_section"),
+                "{:?}",
+                codes(&report)
+            );
+        }
+        let report = preflight_struct_scene(&fixed_cantilever(), Some(&materials_dir()));
+        assert!(report.ok, "valid cantilever blocked: {:?}", codes(&report));
+    }
+
+    #[test]
+    fn bad_load_targets_are_blocked_before_solving() {
+        // Point load on a node that does not exist.
+        let mut scene = fixed_cantilever();
+        scene.point_loads[0].node = 99;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"load_node_out_of_range"), "{:?}", codes(&report));
+
+        // Face pressure on a Beam2: used to be dropped silently, run
+        // completing with an all-zero result.
+        let mut scene = fixed_cantilever();
+        scene.point_loads.clear();
+        scene.face_pressures = vec![crate::assemble::FacePressureLoad {
+            element_id: 0,
+            pressure_pa: 1000.0,
+        }];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"load_on_wrong_element"), "{:?}", codes(&report));
+
+        // Beam load naming an id no element has.
+        let mut scene = fixed_cantilever();
+        scene.point_loads.clear();
+        scene.beam_loads = vec![crate::assemble::DistributedBeamLoad {
+            element_id: 105,
+            force_per_m: [0.0, 0.0, -100.0],
+        }];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(codes(&report).contains(&"load_element_unknown"), "{:?}", codes(&report));
+
+        // Moment on a translational (Bar2) mesh has no rotational DOF.
+        let mut scene = scene_with(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Bar2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            vec![
+                DirichletBc { node: 0, dof: 0, value: 0.0 },
+                DirichletBc { node: 0, dof: 1, value: 0.0 },
+                DirichletBc { node: 0, dof: 2, value: 0.0 },
+                DirichletBc { node: 1, dof: 1, value: 0.0 },
+                DirichletBc { node: 1, dof: 2, value: 0.0 },
+            ],
+            Vec::new(),
+            SectionConfig::default(),
+        );
+        scene.point_loads[0].moment = [0.0, 0.0, 10.0];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_moment_without_rotational_dofs"),
+            "{:?}",
+            codes(&report)
+        );
+    }
+
+    #[test]
+    fn a_zero_load_is_not_a_load() {
+        // Presence used to satisfy the load check: a zero force (or zero
+        // gravity) produced a completed all-zero result.
+        let mut scene = fixed_cantilever();
+        scene.point_loads[0].force = [0.0; 3];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"no_loads_or_prescribed_displacements"),
+            "{:?}",
+            codes(&report)
+        );
+
+        let mut scene = fixed_cantilever();
+        scene.point_loads.clear();
+        scene.gravity_mps2 = Some([0.0, 0.0, 0.0]);
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"no_loads_or_prescribed_displacements"),
+            "{:?}",
+            codes(&report)
+        );
     }
 }

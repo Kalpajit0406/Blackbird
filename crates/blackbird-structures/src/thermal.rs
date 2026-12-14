@@ -107,12 +107,14 @@ pub struct ModalResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TemperatureBc {
     pub node: usize,
     pub temperature_k: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ConvectionBc {
     pub node: usize,
     pub h_w_m2k: f64,
@@ -121,6 +123,7 @@ pub struct ConvectionBc {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RadiationBc {
     pub node: usize,
     pub emissivity: f64,
@@ -129,6 +132,9 @@ pub struct RadiationBc {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+// Unknown fields are refused, not dropped: a typo'd key beside the
+// correct one used to parse and solve as if it had never been written.
+#[serde(deny_unknown_fields)]
 pub struct ThermalScene {
     pub case_name: String,
     pub material: String,
@@ -721,7 +727,7 @@ pub fn run_bar_thermal_stress(
         applied_load_sum_n[2] += sys.f_global[i * sys.dof_per_node + 2];
     }
 
-    let min_safety_factor_yield = mat.strength.and_then(|s| {
+    let min_safety_factor_yield = mat.strength.as_ref().and_then(|s| {
         if max_stress > 0.0 {
             Some(s.yield_pa / max_stress)
         } else {

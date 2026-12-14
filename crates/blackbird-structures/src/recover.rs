@@ -53,6 +53,9 @@ pub enum StructAnalysisKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+// Unknown fields are refused, not dropped: a typo'd key beside the
+// correct one used to parse and solve as if it had never been written.
+#[serde(deny_unknown_fields)]
 pub struct StructScene {
     pub schema_version: String,
     pub case_name: String,
@@ -379,7 +382,7 @@ pub fn run_struct_scene(
     }
 
     let peak_stress = max_von_mises_pa.max(max_abs_axial_stress_pa);
-    let min_safety_factor_yield = mat.strength.and_then(|s| {
+    let min_safety_factor_yield = mat.strength.as_ref().and_then(|s| {
         if peak_stress > 0.0 {
             Some(s.yield_pa / peak_stress)
         } else {
@@ -487,4 +490,46 @@ pub fn export_struct_vtk_legacy(
         let _ = writeln!(out, "{:.8e}", es.von_mises_pa);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S1 acceptance: the checked-in cantilever case against beam theory
+    /// derived independently in cases/structures_cantilever/README.md
+    /// (L=1 m, b=0.05 m, h=0.10 m, P=1000 N in -z, E=200 GPa):
+    /// I_y = 0.05*0.10^3/12 = 4.1667e-6 m^4,
+    /// delta = P L^3/(3 E I_y) = 4.0e-4 m, sigma = P L c_z/I_y = 1.2e7 Pa.
+    /// Band 1%: Beam2 is Euler-Bernoulli with cubic shape functions, the
+    /// exact solution for a prismatic tip-loaded beam (no shear term), so
+    /// anything beyond rounding is a defect, not discretisation error.
+    /// The non-square section also pins the iy/iz and cy/cz axes: a swap
+    /// moves both numbers by 4x, which the square-section verify gate
+    /// cannot see.
+    #[test]
+    fn checked_in_cantilever_case_matches_independent_beam_theory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read_to_string(root.join("cases/structures_cantilever/scene.json"))
+            .expect("checked-in cantilever case");
+        let scene = StructScene::from_json_str(&raw).unwrap();
+        let out = run_struct_scene(&scene, Some(&root.join("materials"))).unwrap();
+
+        let tip_z = out.results.nodal_displacements_m[10][2];
+        let ref_delta = 4.0e-4_f64;
+        let ref_sigma = 1.2e7_f64;
+        assert!(
+            (tip_z.abs() - ref_delta).abs() / ref_delta < 0.01,
+            "tip deflection {tip_z:e} m vs beam theory -{ref_delta:e} m"
+        );
+        assert!(tip_z < 0.0, "tip must deflect in -z, got {tip_z:e}");
+        let sigma = out.results.max_abs_axial_stress_pa;
+        assert!(
+            (sigma - ref_sigma).abs() / ref_sigma < 0.01,
+            "peak stress {sigma:e} Pa vs beam theory {ref_sigma:e} Pa"
+        );
+        // Equilibrium: reactions balance the applied -1000 N in z.
+        assert!((out.results.reaction_sum_n[2] - 1000.0).abs() < 1e-6);
+        assert!((out.results.applied_load_sum_n[2] + 1000.0).abs() < 1e-9);
+    }
 }

@@ -215,6 +215,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dolly_clamps_at_the_near_and_far_stops() {
+        // `dolly` clamps to [0.25, 0.9*far] but no test ever scrolled past
+        // a stop: an unbounded zoom would put the eye inside the model
+        // or past the far plane with no way back except reset.
+        let mut cam = OrbitCamera::default();
+        cam.dolly(-10000.0);
+        assert!((cam.distance - 0.9 * cam.far).abs() < 1e-6, "distance = {}", cam.distance);
+        cam.dolly(10000.0);
+        assert!((cam.distance - 0.25).abs() < 1e-6, "distance = {}", cam.distance);
+    }
+
+    #[test]
+    fn orbit_clamps_elevation_at_the_poles() {
+        // Elevation clamps to +/-1.52 rad (~87 deg): past that the
+        // forward vector is vertical and the view matrix degenerates.
+        let mut cam = OrbitCamera::default();
+        cam.orbit(0.0, 10000.0);
+        assert!((cam.elevation_rad - 1.52).abs() < 1e-6, "elevation = {}", cam.elevation_rad);
+        cam.orbit(0.0, -10000.0);
+        assert!((cam.elevation_rad + 1.52).abs() < 1e-6, "elevation = {}", cam.elevation_rad);
+        // Azimuth is free: a full turn still gives a finite eye.
+        cam.orbit(10000.0, 0.0);
+        assert!(cam.eye().is_finite(), "eye = {:?}", cam.eye());
+    }
+
+    #[test]
+    fn frame_bounds_on_a_point_does_not_collapse_the_view() {
+        // A zero-size box (a single point) floors the radius at 0.2 m
+        // and floors the distance at CAMERA_MIN_DISTANCE_M: the camera must end
+        // up somewhere sane, not on top of the point.
+        let mut cam = OrbitCamera::default();
+        cam.frame_bounds(Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(cam.target, Vec3::new(1.0, 2.0, 3.0));
+        assert!(
+            cam.distance >= CAMERA_MIN_DISTANCE_M,
+            "distance = {}",
+            cam.distance
+        );
+        assert!(cam.eye().is_finite(), "eye = {:?}", cam.eye());
+    }
+
+    #[test]
+    fn rays_from_the_screen_corners_are_finite_and_unit() {
+        // Every corner of the screen must unproject to a usable pick
+        // ray: finite origin, finite unit direction. A NaN here would
+        // make picking silently pick nothing (or everything).
+        let cam = OrbitCamera::default();
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
+            let (origin, dir) = cam.ray_from_uv(u, v, 16.0 / 9.0);
+            assert!(origin.is_finite() && dir.is_finite(), "u={u} v={v}");
+            assert!(
+                (dir.length() - 1.0).abs() < 1e-5,
+                "ray direction must be unit, got {}",
+                dir.length()
+            );
+        }
+    }
+
+    #[test]
+    fn projection_with_a_degenerate_aspect_stays_finite() {
+        // `proj_matrix` clamps the aspect to >= 0.1: a zero-width window
+        // (or a negative aspect from a bad resize) must not produce an
+        // infinite projection.
+        let cam = OrbitCamera::default();
+        for aspect in [0.0, -3.0] {
+            let m = cam.proj_matrix(aspect);
+            assert!(
+                m.to_cols_array().iter().all(|x| x.is_finite()),
+                "aspect {aspect}: {m:?}"
+            );
+        }
+    }
     /// A framed sphere must fit inside the vertical FOV, and terrain past the
     /// frame must not be clipped away.
     ///
