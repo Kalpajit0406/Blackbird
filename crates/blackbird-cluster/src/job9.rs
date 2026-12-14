@@ -202,6 +202,147 @@ pub fn parse_field_vtk_scalars(text: &str) -> Result<Vec<f64>, String> {
     Ok(vals)
 }
 
+/// What a VTK legacy reader learned from one file (item 12).
+///
+/// Header version and title, the dataset kind, the point/cell count the
+/// header declares, and the extrema of the scalar values actually present
+/// in the file. `None` extrema mean the scalar block carried no parseable
+/// value at all, which is reported rather than dressed as a zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VtkFileInfo {
+    pub version: String,
+    pub title: String,
+    pub dataset: String,
+    /// Points declared by `POINT_DATA` (or cell count for unstructured
+    /// grids), as stated in the header.
+    pub point_count: usize,
+    /// Scalar values parsed from the `LOOKUP_TABLE` block.
+    pub scalar_count: usize,
+    pub scalar_min: Option<f64>,
+    pub scalar_max: Option<f64>,
+}
+
+/// Read a VTK legacy ASCII file far enough to report its header, its
+/// declared point/cell count, and the extrema of its scalar block.
+///
+/// Refusals are by name: a missing or malformed `# vtk DataFile Version`
+/// header line, a `BINARY` body (this reader takes ASCII, and guessing at
+/// binary layout would corrupt the extrema), a missing `DATASET` line, or
+/// a scalar block whose values are not numbers. The declared count is
+/// *not* trusted silently: when the parsed scalar count disagrees with a
+/// `SCALARS` block that declares a tuple count, the mismatch is named in
+/// the returned error rather than averaged over.
+pub fn parse_field_vtk_file(text: &str) -> Result<VtkFileInfo, ClusterError> {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("").trim();
+    let version = first
+        .strip_prefix("# vtk DataFile Version")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            ClusterError::VtkParse(format!(
+                "first line {first:?} is not a '# vtk DataFile Version <n>' header"
+            ))
+        })?
+        .to_string();
+    let title = lines.next().unwrap_or("").to_string();
+    let encoding = lines.next().unwrap_or("").trim().to_ascii_uppercase();
+    if encoding != "ASCII" {
+        return Err(ClusterError::VtkParse(format!(
+            "encoding line is {encoding:?}; only ASCII VTK legacy files are read here \
+             (binary layout is never guessed)"
+        )));
+    }
+    let mut dataset: Option<String> = None;
+    let mut point_count: Option<usize> = None;
+    let mut scalar_name: Option<String> = None;
+    let mut scalar_tuples: Option<usize> = None;
+    let mut values: Vec<f64> = Vec::new();
+    let mut in_scalars = false;
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_scalars {
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let key = parts.next().unwrap_or("").to_ascii_uppercase();
+            let rest = parts.next().map(str::trim).unwrap_or("");
+            match key.as_str() {
+                "DATASET" => {
+                    if rest.is_empty() {
+                        return Err(ClusterError::VtkParse(
+                            "DATASET line carries no dataset kind".to_string(),
+                        ));
+                    }
+                    dataset = Some(rest.to_string());
+                }
+                "POINT_DATA" | "CELL_DATA" => {
+                    let n: usize = rest.parse().map_err(|_| {
+                        ClusterError::VtkParse(format!("{key} count {rest:?} is not a number"))
+                    })?;
+                    point_count = Some(n);
+                }
+                "SCALARS" => {
+                    let name = rest.split_whitespace().next().unwrap_or("");
+                    let tuples = rest.split_whitespace().nth(2);
+                    scalar_name = Some(name.to_string());
+                    scalar_tuples = match tuples {
+                        Some(t) => Some(t.parse().map_err(|_| {
+                            ClusterError::VtkParse(format!(
+                                "SCALARS {scalar_name:?} tuple count {t:?} is not a number"
+                            ))
+                        })?),
+                        None => None,
+                    };
+                }
+                "LOOKUP_TABLE" => {
+                    if scalar_name.is_none() {
+                        return Err(ClusterError::VtkParse(
+                            "LOOKUP_TABLE line appears before any SCALARS line".to_string(),
+                        ));
+                    }
+                    in_scalars = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            let v: f64 = tok.parse().map_err(|_| {
+                ClusterError::VtkParse(format!("scalar token {tok:?} is not a number"))
+            })?;
+            values.push(v);
+        }
+    }
+    let dataset = dataset.ok_or_else(|| {
+        ClusterError::VtkParse("no DATASET line in the VTK header".to_string())
+    })?;
+    if let (Some(want), Some(name)) = (scalar_tuples, scalar_name.as_deref()) {
+        if want > 0 && values.len() != want {
+            return Err(ClusterError::VtkParse(format!(
+                "SCALARS {name:?} declares {want} tuples but the file carries {} values",
+                values.len()
+            )));
+        }
+    }
+    let scalar_min = values.iter().copied().fold(None::<f64>, |acc, v| {
+        Some(acc.map_or(v, |a: f64| a.min(v)))
+    });
+    let scalar_max = values.iter().copied().fold(None::<f64>, |acc, v| {
+        Some(acc.map_or(v, |a: f64| a.max(v)))
+    });
+    Ok(VtkFileInfo {
+        version,
+        title,
+        dataset,
+        point_count: point_count.unwrap_or(0),
+        scalar_count: values.len(),
+        scalar_min,
+        scalar_max,
+    })
+}
+
 /// Full Job 9 report data (no GPU kernel runs; threads + text only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job9Report {
@@ -349,5 +490,46 @@ mod tests {
         );
         assert!(r.su2_cfg_present);
         assert_eq!(r.slab.slab_cell_counts.iter().sum::<usize>(), r.slab.nx);
+    }
+
+    #[test]
+    fn vtk_file_reader_reports_header_count_and_extrema() {
+        let text = export_field_vtk(
+            "read me back",
+            2,
+            2,
+            1,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            "rho",
+            &[-1.5, 2.0, 0.25, 7.0],
+        )
+        .expect("write vtk");
+        let info = parse_field_vtk_file(&text).expect("read written vtk");
+        assert_eq!(info.version, "3.0");
+        assert_eq!(info.title, "read me back");
+        assert_eq!(info.dataset, "STRUCTURED_POINTS");
+        assert_eq!(info.point_count, 4, "declared POINT_DATA count");
+        assert_eq!(info.scalar_count, 4);
+        assert_eq!(info.scalar_min, Some(-1.5));
+        assert_eq!(info.scalar_max, Some(7.0));
+    }
+
+    #[test]
+    fn vtk_file_reader_refuses_bad_headers_by_name() {
+        // No VTK header line at all.
+        let err = parse_field_vtk_file("not a vtk file\nASCII\n").expect_err("bad header");
+        assert!(err.to_string().contains("DataFile Version"), "{err}");
+        // A binary body is refused, never guessed at.
+        let binary = "# vtk DataFile Version 3.0\nt\nBINARY\nDATASET STRUCTURED_POINTS\n";
+        let err = parse_field_vtk_file(binary).expect_err("binary must refuse");
+        assert!(err.to_string().contains("ASCII"), "{err}");
+        // Truncated scalar block: the header declares 4 tuples, the file
+        // carries 3 values.
+        let truncated = "# vtk DataFile Version 3.0\nt\nASCII\nDATASET STRUCTURED_POINTS\n\
+                         POINT_DATA 4\nSCALARS rho float 1\nLOOKUP_TABLE default\n\
+                         1.0 2.0 3.0\n";
+        let err = parse_field_vtk_file(truncated).expect_err("truncated scalars must refuse");
+        assert!(err.to_string().contains("declares 4 tuples"), "{err}");
     }
 }
