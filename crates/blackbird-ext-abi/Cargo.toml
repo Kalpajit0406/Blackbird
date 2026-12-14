@@ -1,0 +1,18 @@
+[package]
+name = "blackbird-ext-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# `sdk` enables `export_extension!`, the entrypoint macro a native `.dll` /
+# WASM `cdylib` extension links against. A host build never enables it; an
+# extension crate enables it and nothing else. Keeping it off the host path
+# is what lets this crate stay three dependencies deep.
+sdk = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
