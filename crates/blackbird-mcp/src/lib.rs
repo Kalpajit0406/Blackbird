@@ -2,6 +2,7 @@
 //! - `run.submit`, `run.status`, `run.results`, `run.cancel` (via `PersistentJobQueue`)
 //! - `script.run`, `script.check` (via `blackbird-script`, path-scoped)
 //! - `aircraft.build`, `aircraft.list` (via `blackbird-cad`, path-scoped)
+ //! - `vehicle.build`, `vehicle.report`, `cad.validate` (via `blackbird-cad`, path-scoped)
 //! - `vlm.avl` (via `blackbird-solvers`, path-scoped): parse an AVL
 //!   `.avl` geometry file and solve its first lifting surface with the VLM
 
@@ -980,6 +981,9 @@ fn known_arg_keys(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
             _ => &["kind", "source", "path", "seed"],
         },
         "aircraft.build" => &["assembly_path", "out_dir"],
+        "vehicle.build" => &["kind", "params", "out_dir", "drawing", "step"],
+        "vehicle.report" => &["kind", "params"],
+        "cad.validate" => &["path", "units"],
         "aircraft.list" => &["assembly_path"],
         "selection.list" => &["scene"],
         "vlm.avl" => &["avl_path", "alpha_deg", "mach"],
@@ -1015,8 +1019,108 @@ fn known_arg_keys(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
         "cad.sketch" => &["leg_a", "leg_b"],
         "cad.feature_tree" => &["pattern_count", "pitch_m"],
         "cad.mates" => &["gap_m", "bend_angle_deg"],
+        // `ext.*` names the extension host, never a physics shortcut. The
+        // dynamic `ext.<mod_id>.<tool>` names an extension advertises are
+        // deliberately absent: they fall through to `None` here and are
+        // validated against the capability's own `params_schema` instead.
+        "ext.list" => &[],
+        "ext.inspect" => &["id"],
+        "ext.scaffold" => &[
+            "id",
+            "out_dir",
+            "backend",
+            "kind",
+            "mode",
+            "target",
+            "name",
+            "description",
+            "force",
+            "abi_path",
+        ],
+        "ext.build" => &[
+            "dir",
+            "id",
+            "debug",
+            "cargo",
+            "target_dir",
+            "wasm_target",
+            "offline",
+            "no_pins",
+        ],
+        "ext.validate" => &["id"],
+        "ext.load" | "ext.unload" | "ext.reload" => &["id"],
+        "ext.test" => &["id", "capability", "args", "scene"],
         _ => return None,
     })
+}
+
+/// Checks a dynamic `ext.<mod_id>.<tool>` call against the capability's own
+/// `params_schema`.
+///
+/// Only the JSON-Schema subset a manifest realistically writes is enforced:
+/// `required` keys must be present, and a property with a `type` (`number`,
+/// `integer`, `string`, `boolean`, `object`, `array`, `null`) must have that
+/// type. `additionalProperties: false` refuses an undeclared key by name.
+/// A schema without those keywords passes every object through unchanged.
+fn check_extension_args(tool: &str, schema: &Value, args: &Value) -> Result<(), String> {
+    let empty = serde_json::Map::new();
+    let obj = match args {
+        Value::Null => &empty,
+        Value::Object(obj) => obj,
+        other => {
+            return Err(format!(
+                "'arguments' for tool '{tool}' must be an object of named arguments, got {}",
+                value_kind(other)
+            ));
+        }
+    };
+    if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
+        for key in required.iter().filter_map(|k| k.as_str()) {
+            if !obj.contains_key(key) {
+                return Err(format!(
+                    "missing required argument '{key}' for tool '{tool}' (declared in the \
+                     extension's params_schema)"
+                ));
+            }
+        }
+    }
+    if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+        let closed = schema
+            .get("additionalProperties")
+            .and_then(|a| a.as_bool())
+            == Some(false);
+        for (key, value) in obj {
+            let Some(prop_schema) = props.get(key) else {
+                if closed {
+                    return Err(format!(
+                        "unknown argument '{key}' for tool '{tool}' (the extension's \
+                         params_schema sets additionalProperties: false)"
+                    ));
+                }
+                continue;
+            };
+            let Some(want) = prop_schema.get("type").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            let ok = match want {
+                "number" => value.is_number(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "string" => value.is_string(),
+                "boolean" => value.is_boolean(),
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "null" => value.is_null(),
+                _ => true,
+            };
+            if !ok {
+                return Err(format!(
+                    "argument '{key}' for tool '{tool}' must be of type {want}, got {}",
+                    value_kind(value)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses argument keys the tool does not declare.
@@ -1178,6 +1282,138 @@ pub fn mcp_aircraft_list(project_root: &Path, assembly_rel: &str) -> Result<Valu
         })
         .collect();
     Ok(json!(components))
+}
+
+/// Build a full vehicle (drone / airplane / blueprint-airplane) from
+/// strict params JSON into a project-relative output directory.
+/// Writes the same GLB + per-part STLs + mass_report.json as the CLI
+/// (density/appearance from `density`/`appearance` callables, or none:
+/// parts without a density are named missing, never guessed), plus an
+/// optional three-view drawing SVG and/or an external-FreeCAD STEP
+/// export when requested. Returns the report JSON with file paths.
+pub fn mcp_vehicle_build(
+    project_root: &Path,
+    kind: &str,
+    params: Value,
+    out_rel: &str,
+    want_drawing: bool,
+    want_step: bool,
+    density: &dyn Fn(&str) -> Option<f64>,
+    appearance: &blackbird_cad::vehicles::AppearanceLookup<'_>,
+) -> Result<Value, String> {
+    let out_dir = resolve_project_script_path(project_root, out_rel)?;
+    let (parts, kind_for_report, params_json) = build_vehicle_parts(kind, params)?;
+    let report = blackbird_cad::write_vehicle_output(&kind_for_report, &params_json, &parts, &out_dir, density, appearance)
+        .map_err(|e| e.to_string())?;
+    let mut payload = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    let obj = payload.as_object_mut().expect("report object");
+    obj.insert("kind".to_string(), json!(kind));
+    obj.insert("out_dir".to_string(), json!(out_rel));
+    obj.insert("model_glb".to_string(), json!("model.glb"));
+    let mut stls: Vec<String> = parts.iter().map(|p| format!("{}.stl", p.name)).collect();
+    stls.sort();
+    obj.insert("part_stls".to_string(), json!(stls));
+    if want_drawing {
+        let svg = blackbird_cad::vehicles::vehicle_drawing_svg(&parts);
+        let rel = "drawing.svg";
+        std::fs::write(out_dir.join(rel), &svg).map_err(|e| format!("writing drawing.svg: {e}"))?;
+        obj.insert("drawing".to_string(), json!(rel));
+        obj.insert("drawing_svg".to_string(), json!(svg));
+    }
+    if want_step {
+        match mcp_step_export(&out_dir, &parts) {
+            Ok(rel) => { obj.insert("step".to_string(), json!(rel)); }
+            Err(e) => { obj.insert("step_error".to_string(), json!(e)); }
+        }
+    }
+    Ok(payload)
+}
+
+fn mcp_step_export(out_dir: &Path, parts: &[blackbird_cad::VehiclePart]) -> Result<String, String> {
+    let part_stls: Vec<(String, String)> = parts.iter().map(|p| (p.name.clone(), out_dir.join(format!("{}.stl", p.name)).display().to_string())).collect();
+    let out_step = out_dir.join("model.step");
+    blackbird_cad::export_step_external(&part_stls, &out_step).map_err(|e| e.to_string())?;
+    // Round-trip check: tessellate the STEP back through the external
+    // importer and compare total volume with the STL sum (1% gate is
+    // asserted by the caller/test when FreeCAD is present).
+    let back_stl = out_dir.join("model_from_step.stl");
+    let mesh = blackbird_cad::import_step_external(&out_step, &back_stl, blackbird_cad::CadUnits::Meters, blackbird_cad::StepConverter::FreeCadCmd)
+        .map_err(|e| e.to_string())?;
+    let stl_vol: f64 = parts.iter().map(|p| p.mesh.report.volume_m3).sum();
+    let step_vol = mesh.report.volume_m3;
+    if stl_vol > 0.0 {
+        let rel = (step_vol - stl_vol).abs() / stl_vol;
+        if rel > 0.01 {
+            return Err(format!("STEP round-trip volume {step_vol:.6} m3 differs from STL total {stl_vol:.6} m3 by {:.2}% (>1%)", rel * 100.0));
+        }
+    }
+    Ok("model.step".to_string())
+}
+
+/// Parse + build parts for a vehicle kind from strict params JSON.
+/// Shared by `vehicle.build` and `vehicle.report` so both refuse the
+/// same bad numbers by name.
+
+fn params_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn build_vehicle_parts(kind: &str, params: Value) -> Result<(Vec<blackbird_cad::VehiclePart>, String, Value), String> {
+    use blackbird_cad::{AirplaneParams, BlueprintParams, DroneParams};
+    if !params.is_object() {
+        return Err(format!("params for kind '{kind}' must be a JSON object of named numbers (got {}); wrap the numbers in {{ }} with field names", params_type_name(&params)));
+    }
+    match kind {
+        "drone" => {
+            let p: DroneParams = serde_json::from_value(params).map_err(|e| format!("drone params: {e}"))?;
+            let parts = blackbird_cad::build_drone(&p).map_err(|e| e.to_string())?;
+            Ok((parts, "drone".to_string(), serde_json::to_value(&p).map_err(|e| e.to_string())?))
+        }
+        "airplane" => {
+            let p: AirplaneParams = serde_json::from_value(params).map_err(|e| format!("airplane params: {e}"))?;
+            let parts = blackbird_cad::build_airplane(&p).map_err(|e| e.to_string())?;
+            Ok((parts, "airplane".to_string(), serde_json::to_value(&p).map_err(|e| e.to_string())?))
+        }
+        "blueprint-airplane" | "blueprint_airplane" => {
+            let p: BlueprintParams = serde_json::from_value(params).map_err(|e| format!("blueprint-airplane params: {e}"))?;
+            let parts = blackbird_cad::build_blueprint_airplane(&p).map_err(|e| e.to_string())?;
+            Ok((parts, "blueprint-airplane".to_string(), serde_json::to_value(&p).map_err(|e| e.to_string())?))
+        }
+        other => Err(format!("kind must be drone, airplane or blueprint-airplane (got '{other}')")),
+    }
+}
+
+/// Metrics-only vehicle report: builds the parts in memory and returns
+/// the report (no files written). Density is caller-supplied; parts
+/// without one are named missing.
+pub fn mcp_vehicle_report(
+    kind: &str,
+    params: Value,
+    density: &dyn Fn(&str) -> Option<f64>,
+) -> Result<Value, String> {
+    let (parts, kind_for_report, params_json) = build_vehicle_parts(kind, params)?;
+    let mut report = blackbird_cad::vehicle_report(&parts, density);
+    report.expected_bbox_m = blackbird_cad::vehicles::expected_bbox(&kind_for_report, &params_json).map_err(|e| e.to_string())?;
+    report.bbox_difference_m = blackbird_cad::vehicles::bbox_difference_m(&parts, report.expected_bbox_m);
+    let mut payload = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    payload.as_object_mut().expect("object").insert("kind".to_string(), json!(kind));
+    Ok(payload)
+}
+
+/// Validate one project-relative mesh file (STL/PLY/OBJ/3MF) with
+/// explicit units. Returns the `load_and_validate_mesh` report JSON.
+pub fn mcp_cad_validate(project_root: &Path, rel: &str, units: &str) -> Result<Value, String> {
+    let full = resolve_project_script_path(project_root, rel)?;
+    let units = blackbird_cad::CadUnits::from_flag(units).map_err(|e| e.to_string())?;
+    let mesh = blackbird_cad::load_and_validate_mesh(&full, units).map_err(|e| e.to_string())?;
+    serde_json::to_value(&mesh.report).map_err(|e| e.to_string())
 }
 
 /// Lists the named selections of a project-relative scene file, with
@@ -1633,6 +1869,15 @@ pub struct McpServer {
     /// process, by task id. In-memory only: a recovered task has no
     /// worker and reports `interrupted`, never `cancelling`.
     pub lbm_cancel_tokens: Arc<Mutex<HashMap<String, CancelToken>>>,
+    /// The extension host, booted once when the server starts and kept for
+    /// the process lifetime so `ext.load` / `ext.unload` / `ext.reload` act on
+    /// what later calls and `tools/list` queries see. Behind a mutex because
+    /// loading a backend takes `&mut` the registry and JSON-RPC handlers take
+    /// `&self` (the stdio loop is single-threaded, so this never contends).
+    pub extensions: Arc<Mutex<blackbird_ext_host::ExtensionRegistry>>,
+    /// What the boot pass did: refused loads and rejected manifests. Kept so
+    /// `ext.list` reports the same shape the CLI does.
+    pub extension_boot: blackbird_ext_host::BootReport,
 }
 
 /// Wraps a tool result as MCP `content` text.
@@ -1671,6 +1916,15 @@ impl McpServer {
             .join(".blackbird")
             .join("lbm_external_tasks.json");
         let (lbm_tasks, lbm_next_seq) = load_lbm_external_task_store(&lbm_store_file)?;
+        // The extension host boots with the standard profile, like the CLI
+        // and the UI: extensions under `extensions/` are discovered and loaded
+        // before the first request. A refused extension is recorded in
+        // `extension_boot`, never fatal to the server: a broken mod must not
+        // take the tool server down with it.
+        let mut extensions = blackbird_ext_host::ExtensionRegistry::new(project_root.clone());
+        let extension_boot = extensions
+            .boot()
+            .map_err(|e| format!("extension registry boot failed: {e}"))?;
         let server = Self {
             project_root,
             daemon_cfg,
@@ -1682,6 +1936,8 @@ impl McpServer {
             lbm_store_file,
             lbm_seq: Arc::new(AtomicU64::new(lbm_next_seq)),
             lbm_cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
+            extensions: Arc::new(Mutex::new(extensions)),
+            extension_boot,
         };
         // Write the recovered store back so `interrupted` recoveries (and
         // a migrated legacy file) are on disk, not only in memory. A
@@ -1751,7 +2007,8 @@ impl McpServer {
                 "serverInfo": { "name": "blackbird-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": { "tools": {} }
             })),
-            "tools/list" => Ok(json!({
+            "tools/list" => {
+                let mut payload = json!({
                 "tools": [
                     { "name": "run.submit", "description": "Submit a scene JSON to the persistent daemon queue (returns task_id immediately)" },
                     { "name": "run.status", "description": "Poll run, script, or async external-LBM status by task_id (script tasks from script.run and async cfd.lbm_external tasks are answered here too)" },
@@ -1761,6 +2018,9 @@ impl McpServer {
                     { "name": "script.run", "description": "Submit a Rune script as an async task (returns task_id immediately; poll it with run.status / run.results; outcomes persist in .blackbird/script_tasks.json across server restarts, and a task running at shutdown is recovered as interrupted, never left running)" },
                     { "name": "aircraft.build", "description": "Build every component of a project-relative aircraft assembly JSON into validated STL meshes (returns the build report; no mass — materials resolution is CLI-only)" },
                     { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" },
+                    { "name": "vehicle.build", "description": "Build a full vehicle (drone/airplane/blueprint-airplane from strict params JSON) into a project-relative out_dir: GLB + per-part STLs + mass_report.json, optional three-view drawing.svg and external-FreeCAD STEP export (step_error named when FreeCAD is absent)" },
+                    { "name": "vehicle.report", "description": "Metrics-only report for a vehicle built in memory from params JSON (no files written): overall length/span/height, wing area, mean chord, aspect ratio, per-part volume/mass, centre of mass, not_modelled; uncomputable metrics named in metrics_missing" },
+                    { "name": "cad.validate", "description": "Validate a project-relative mesh file (STL/PLY/OBJ/3MF) with explicit units; returns the validation report (watertight, volume, bbox, valid_for_solver)" },
                     { "name": "selection.list", "description": "List the named selections of a project-relative scene JSON with resolved flags and material assignments (same JSON as `blackbird selection list`; read-only, no materials resolution)" },
                     { "name": "vlm.avl", "description": "Parse a project-relative AVL .avl geometry file and solve its first lifting surface with the VLM (returns the same JSON as `blackbird vlm --avl`)" },
                     { "name": "cfd.rans_unstructured", "description": "Run unstructured Gmsh .msh v2 FVM RANS (project-relative msh_path or built-in channel)" },
@@ -1775,8 +2035,20 @@ impl McpServer {
                     { "name": "cad.sketch", "description": "Solve a 2D parametric constraint sketch" },
                     { "name": "cad.feature_tree", "description": "Evaluate a parametric SolidWorks-style feature tree" },
                     { "name": "cad.mates", "description": "Solve 3D assembly mates, interference, sheet metal bend allowance, and 2D SVG drawing" },
+                    { "name": "ext.list", "description": "List every discovered extension: state (loaded/discovered/disabled), backend, declared capabilities, live edits, the resolution table, and any manifests discovery refused. The server boots the standard profile at startup" },
+                    { "name": "ext.inspect", "description": "Show one extension in full: manifest, digest, slots, shadow copies, disabled marker (does not load it)" },
+                    { "name": "ext.scaffold", "description": "Write a new extension directory that builds and loads (backend: declarative | rune | wasm | native | process), with a namespaced id like user.my_mod" },
+                    { "name": "ext.build", "description": "Run the backend's build (cargo for native/wasm) and refresh extension.json files[] pins; pass an id or a project-relative directory" },
+                    { "name": "ext.validate", "description": "Check one extension (or every discovered one) without loading: manifest parses and validates and every files[] pin matches the bytes on disk" },
+                    { "name": "ext.load", "description": "Load an extension into this server process; its capabilities and edits become active for later calls and its mcp_tool capabilities appear in tools/list" },
+                    { "name": "ext.unload", "description": "Unload an extension, restoring the base implementation and releasing any mapped library" },
+                    { "name": "ext.reload", "description": "Unload then load an extension, for a rebuilt artefact (the manifest is re-read from disk first)" },
+                    { "name": "ext.test", "description": "Test an extension: with scene, load it (if needed) and solve the project-relative scene through the extension host, returning receipt and results (MODDED flagged); without scene, invoke one capability (capability defaults to the extension's first declared one) with args and return its answer" },
                 ]
-            })),
+                });
+                self.merge_extension_tools(&mut payload);
+                Ok(payload)
+            }
             "tools/call" => self.call_tool(&params),
             _ => Err(format!("unknown method '{method}'")),
         };
@@ -1788,6 +2060,139 @@ impl McpServer {
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } })
             }
         })
+    }
+
+    /// Appends the `mcp_tool` capabilities of loaded extensions to a
+    /// `tools/list` payload.
+    ///
+    /// Rebuilt on every call, so a hot-loaded extension's tools appear at the
+    /// next query and an unloaded one's disappear. A name that collides with
+    /// one already listed is skipped rather than shadowing it.
+    fn merge_extension_tools(&self, payload: &mut Value) {
+        let Ok(registry) = self.extensions.lock() else {
+            return;
+        };
+        let Some(tools) = payload.get_mut("tools").and_then(|t| t.as_array_mut()) else {
+            return;
+        };
+        for binding in registry.mcp_tools() {
+            if tools.iter().any(|t| {
+                t.get("name").and_then(|n| n.as_str()) == Some(binding.tool_name.as_str())
+            }) {
+                continue;
+            }
+            let schema = binding
+                .params_schema
+                .clone()
+                .unwrap_or_else(|| json!({ "type": "object" }));
+            tools.push(json!({
+                "name": binding.tool_name,
+                "description": binding.description.clone().unwrap_or_else(|| format!(
+                    "Capability {} from extension {}",
+                    binding.address, binding.extension
+                )),
+                "inputSchema": schema,
+            }));
+        }
+    }
+
+    /// Locks the server's extension registry, naming a poisoned lock as a
+    /// refusal instead of panicking the JSON-RPC loop.
+    fn ext_lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, blackbird_ext_host::ExtensionRegistry>, String> {
+        self.extensions
+            .lock()
+            .map_err(|_| "extension registry lock is poisoned: a previous call panicked while \
+                          holding it; restart the server"
+                .to_string())
+    }
+
+    /// Resolves `ext.build`'s target: a project-relative directory holding
+    /// `extension.json`, or an extension id discovery found.
+    fn resolve_ext_dir(
+        &self,
+        registry: &blackbird_ext_host::ExtensionRegistry,
+        arg: &str,
+    ) -> Result<PathBuf, String> {
+        let path = resolve_project_script_path(&self.project_root, arg)?;
+        if path
+            .join(blackbird_ext_host::builder::MANIFEST_NAME)
+            .is_file()
+        {
+            return Ok(path);
+        }
+        if path.is_dir() {
+            return Err(format!(
+                "'{arg}' is a directory but holds no `{}`: point at the extension's own directory \
+                 (the one with its manifest)",
+                blackbird_ext_host::builder::MANIFEST_NAME
+            ));
+        }
+        if let Some(summary) = registry.list(&[]).into_iter().find(|s| s.id == arg) {
+            return Ok(PathBuf::from(summary.dir));
+        }
+        Err(format!(
+            "`{arg}` is neither a project-relative directory with `{}` nor an extension id that \
+             discovery found; call `ext.list` to see the ids and the roots searched",
+            blackbird_ext_host::builder::MANIFEST_NAME
+        ))
+    }
+
+    /// Dispatches a `tools/call` name the static match did not know.
+    ///
+    /// Only `ext.<mod_id>.<tool>` names of **loaded** `mcp_tool` capabilities
+    /// answer; everything else is the same `unknown tool` error as before.
+    /// The argument contract stays strict: a capability that declared a
+    /// `params_schema` is checked against its required keys and property
+    /// types before the module sees the bytes.
+    fn call_extension_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
+        if !name.starts_with("ext.") {
+            return Err(format!("unknown tool '{name}'"));
+        }
+        let mut registry = self.ext_lock()?;
+        let Some(binding) = registry
+            .mcp_tools()
+            .into_iter()
+            .find(|binding| binding.tool_name == name)
+        else {
+            return Err(format!(
+                "unknown tool '{name}': no loaded extension declares an `mcp_tool` with that \
+                 name ({} extension(s) loaded; `ext.list` shows capabilities, and `ext.load` \
+                 loads the extension that declares it)",
+                registry.loaded_count()
+            ));
+        };
+        if let Some(schema) = &binding.params_schema {
+            check_extension_args(name, schema, args)?;
+        }
+        let text = match args {
+            Value::Null => "{}".to_string(),
+            other => serde_json::to_string(other)
+                .map_err(|e| format!("serializing arguments failed: {e}"))?,
+        };
+        let answer = registry
+            .invoke(&binding.address, text.as_bytes(), &CancelToken::never())
+            .map_err(|e| e.to_string())?;
+        match serde_json::from_slice::<Value>(&answer) {
+            Ok(value) => text_content(&json!({
+                "tool": name,
+                "extension": binding.extension,
+                "address": binding.address,
+                "answer": value,
+                "modded": registry.has_edits(),
+            })),
+            Err(_) => text_content(&json!({
+                "tool": name,
+                "extension": binding.extension,
+                "address": binding.address,
+                "answer_bytes": answer.len(),
+                "answer_hex": answer.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "note": "the capability answered bytes that are not JSON; `answer_hex` is the \
+                         raw payload",
+                "modded": registry.has_edits(),
+            })),
+        }
     }
 
     /// Whether `task_id` is a script task this server (or a previous
@@ -2327,6 +2732,29 @@ impl McpServer {
                 let rep = mcp_aircraft_build(&self.project_root, assembly_path, out_dir)?;
                 text_content(&rep)
             }
+            "vehicle.build" => {
+                let kind = req_str(&args, "kind")?.to_string();
+                let out_dir = req_str(&args, "out_dir")?.to_string();
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                let want_drawing = args.get("drawing").and_then(|v| v.as_bool()).unwrap_or(false);
+                let want_step = args.get("step").and_then(|v| v.as_bool()).unwrap_or(false);
+                // No materials database on the MCP path: report parts by
+                // name as missing density rather than guessing one.
+                let rep = mcp_vehicle_build(&self.project_root, &kind, params, &out_dir, want_drawing, want_step, &|_| None, &|_| None)?;
+                text_content(&rep)
+            }
+            "vehicle.report" => {
+                let kind = req_str(&args, "kind")?.to_string();
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                let rep = mcp_vehicle_report(&kind, params, &|_| None)?;
+                text_content(&rep)
+            }
+            "cad.validate" => {
+                let path = req_str(&args, "path")?;
+                let units = args.get("units").and_then(|v| v.as_str()).unwrap_or("m");
+                let rep = mcp_cad_validate(&self.project_root, path, units)?;
+                text_content(&rep)
+            }
             "aircraft.list" => {
                 let assembly_path = req_str(&args, "assembly_path")?;
                 let list = mcp_aircraft_list(&self.project_root, assembly_path)?;
@@ -2774,7 +3202,320 @@ impl McpServer {
                     "geometry_source": "built-in spar/rib boxes + one triangle for the drawing, not caller geometry",
                 }).to_string() }] }))
             }
-            other => Err(format!("unknown tool '{other}'")),
+            "ext.list" => {
+                let registry = self.ext_lock()?;
+                let extensions = registry.list(&[]);
+                let out = json!({
+                    "profile": registry.profile().as_str(),
+                    "booted": true,
+                    "modded": registry.has_edits(),
+                    "loaded_count": registry.loaded_count(),
+                    "discovered_count": extensions.len(),
+                    "roots": registry.roots_json(),
+                    "extensions": extensions,
+                    "capabilities": registry.slots_json(),
+                    "edits": registry.edit_report(),
+                    "refused_loads": &self.extension_boot.refused,
+                    "rejected_manifests": &self.extension_boot.rejected_manifests,
+                    "note": "the server boots the standard profile at startup; `state` is the \
+                             live state in this process, so a hot-load or unload is reflected on \
+                             the next ext.list or tools/list",
+                });
+                text_content(&out)
+            }
+            "ext.inspect" => {
+                let id = req_str(&args, "id")?;
+                let registry = self.ext_lock()?;
+                let detail = registry.inspect(id).map_err(|e| e.to_string())?;
+                let entry = registry.entry(id);
+                let out = json!({
+                    "detail": detail,
+                    "root": entry.map(|e| e.root_label.clone()),
+                    "disabled_marker": entry.map(|e| {
+                        e.dir.join(blackbird_ext_host::DISABLED_MARKER)
+                            .display()
+                            .to_string()
+                    }),
+                    "note": "inspect reads the manifest and the resolution table; it does not \
+                             load the extension. `ext.validate` checks every `files[]` pin too",
+                });
+                text_content(&out)
+            }
+            "ext.scaffold" => {
+                let id = req_str(&args, "id")?;
+                let backend = blackbird_ext_host::BackendKind::parse(
+                    str_arg(&args, "backend")?.unwrap_or("declarative"),
+                )
+                .map_err(|e| e.to_string())?;
+                let kind = blackbird_ext_host::CapabilityKind::parse(
+                    str_arg(&args, "kind")?.unwrap_or("solver"),
+                )
+                .map_err(|e| e.to_string())?;
+                let mode = blackbird_ext_host::CapabilityMode::parse(
+                    str_arg(&args, "mode")?.unwrap_or("add"),
+                )
+                .map_err(|e| e.to_string())?;
+                let out_dir = match str_arg(&args, "out_dir")? {
+                    Some(rel) => resolve_project_script_path(&self.project_root, rel)?,
+                    None => self.project_root.join("extensions").join(id),
+                };
+                let force = bool_arg(&args, "force", false)?;
+                let manifest_path =
+                    out_dir.join(blackbird_ext_host::builder::MANIFEST_NAME);
+                if manifest_path.is_file() && !force {
+                    return Err(format!(
+                        "{} already holds an extension; pass 'force': true to overwrite it, or \
+                         choose another 'out_dir'",
+                        out_dir.display()
+                    ));
+                }
+                let req = blackbird_ext_host::ScaffoldRequest {
+                    id: id.to_string(),
+                    name: str_arg(&args, "name")?.map(str::to_string),
+                    backend,
+                    kind,
+                    mode,
+                    target: str_arg(&args, "target")?.map(str::to_string),
+                    out_dir,
+                    description: str_arg(&args, "description")?.map(str::to_string),
+                    abi_path: str_arg(&args, "abi_path")?.map(str::to_string),
+                };
+                let report =
+                    blackbird_ext_host::scaffold_extension(&req).map_err(|e| e.to_string())?;
+                text_content(&report)
+            }
+            "ext.build" => {
+                let dir_arg = match (str_arg(&args, "dir")?, str_arg(&args, "id")?) {
+                    (Some(dir), _) => dir.to_string(),
+                    (None, Some(id)) => id.to_string(),
+                    (None, None) => return Err("missing 'dir' (or 'id')".to_string()),
+                };
+                let dir = {
+                    let registry = self.ext_lock()?;
+                    self.resolve_ext_dir(&registry, &dir_arg)?
+                };
+                let debug = bool_arg(&args, "debug", false)?;
+                let opts = blackbird_ext_host::BuildOptions {
+                    release: !debug,
+                    cargo: str_arg(&args, "cargo")?.map(PathBuf::from),
+                    target_dir: match str_arg(&args, "target_dir")? {
+                        Some(rel) => Some(resolve_project_script_path(&self.project_root, rel)?),
+                        None => None,
+                    },
+                    wasm_target: str_arg(&args, "wasm_target")?
+                        .unwrap_or(blackbird_ext_host::builder::DEFAULT_WASM_TARGET)
+                        .to_string(),
+                    offline: bool_arg(&args, "offline", false)?,
+                    record_pins: !bool_arg(&args, "no_pins", false)?,
+                };
+                let report = blackbird_ext_host::build_extension(&dir, &opts)
+                    .map_err(|e| e.to_string())?;
+                let mut value =
+                    serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "note".to_string(),
+                        json!(
+                            "the manifest's files[] pins are recomputed from the new artefact; \
+                             if the extension is loaded, call ext.reload to map the new bytes"
+                        ),
+                    );
+                }
+                text_content(&value)
+            }
+            "ext.validate" => {
+                let registry = self.ext_lock()?;
+                let targets: Vec<(String, PathBuf)> = match str_arg(&args, "id")? {
+                    Some(name) => {
+                        let path = resolve_project_script_path(&self.project_root, name)?;
+                        if path
+                            .join(blackbird_ext_host::builder::MANIFEST_NAME)
+                            .is_file()
+                        {
+                            vec![(name.to_string(), path)]
+                        } else {
+                            match registry.list(&[]).into_iter().find(|s| s.id == name) {
+                                Some(summary) => vec![(summary.id, PathBuf::from(summary.dir))],
+                                None => {
+                                    return Err(format!(
+                                        "`{name}` is neither a project-relative directory \
+                                         holding `{}` nor an extension id that discovery found; \
+                                         call `ext.list`",
+                                        blackbird_ext_host::builder::MANIFEST_NAME
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    None => registry
+                        .list(&[])
+                        .into_iter()
+                        .map(|s| (s.id, PathBuf::from(s.dir)))
+                        .collect(),
+                };
+                drop(registry);
+                if targets.is_empty() {
+                    return Err(format!(
+                        "discovery found no extensions under {}",
+                        self.project_root.join("extensions").display()
+                    ));
+                }
+                let mut rows = Vec::new();
+                let mut all_valid = true;
+                for (name, dir) in &targets {
+                    match blackbird_ext_host::validate_extension_dir(dir) {
+                        Ok(manifest) => rows.push(json!({
+                            "id": manifest.id,
+                            "dir": dir.display().to_string(),
+                            "valid": true,
+                            "backend": manifest.backend,
+                            "entry": manifest.entry,
+                            "capabilities": manifest.capabilities.iter()
+                                .map(|c| format!("{}:{}", c.kind.as_str(), c.id))
+                                .collect::<Vec<_>>(),
+                            "pins": manifest.files.len(),
+                        })),
+                        Err(e) => {
+                            all_valid = false;
+                            rows.push(json!({
+                                "id": name,
+                                "dir": dir.display().to_string(),
+                                "valid": false,
+                                "error": e.to_string(),
+                            }));
+                        }
+                    }
+                }
+                let out = json!({
+                    "valid": all_valid,
+                    "checked": rows.len(),
+                    "extensions": rows,
+                });
+                text_content(&out)
+            }
+            "ext.load" | "ext.unload" | "ext.reload" => {
+                let id = req_str(&args, "id")?;
+                let mut registry = self.ext_lock()?;
+                let action = match name {
+                    "ext.load" => {
+                        registry.load(id).map_err(|e| e.to_string())?;
+                        "load"
+                    }
+                    "ext.unload" => {
+                        registry.unload(id).map_err(|e| e.to_string())?;
+                        "unload"
+                    }
+                    _ => {
+                        registry.reload(id).map_err(|e| e.to_string())?;
+                        "reload"
+                    }
+                };
+                let summary = registry
+                    .list(&[])
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| {
+                        format!("`{id}` disappeared from the registry after `{action}`")
+                    })?;
+                let out = json!({
+                    "action": action,
+                    "id": id,
+                    "extension": summary,
+                    "loaded_count": registry.loaded_count(),
+                    "loaded": registry.loaded_ids(),
+                    "modded": registry.has_edits(),
+                    "edits": registry.edit_report(),
+                    "capabilities": registry.slots_json(),
+                    "note": "the registry lives for the server process: a loaded extension stays \
+                             active for later tools/call and appears in tools/list until unloaded",
+                });
+                text_content(&out)
+            }
+            "ext.test" => {
+                let id = req_str(&args, "id")?;
+                if let Some(scene_rel) = str_arg(&args, "scene")? {
+                    let scene_path =
+                        resolve_project_script_path(&self.project_root, scene_rel)?;
+                    let raw = std::fs::read_to_string(&scene_path).map_err(|e| {
+                        format!("reading scene '{}': {e}", scene_path.display())
+                    })?;
+                    let scene = CaseScene::from_json_str(&raw).map_err(|e| {
+                        format!("parsing scene '{}': {e}", scene_path.display())
+                    })?;
+                    let base_dir = scene_path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| self.project_root.clone());
+                    let mut registry = self.ext_lock()?;
+                    // `load` is idempotent: already-loaded is a no-op, and a
+                    // refused load reports why instead of solving without it.
+                    registry.load(id).map_err(|e| e.to_string())?;
+                    let out = blackbird_ext_host::run_scene_with_extensions(
+                        &mut registry,
+                        &scene,
+                        &base_dir,
+                        &CancelToken::never(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let payload = json!({
+                        "scene_hash": out.receipt.scene_hash,
+                        "receipt": out.receipt,
+                        "results": out.results,
+                        "modded": registry.has_edits(),
+                        "loaded_count": registry.loaded_count(),
+                    });
+                    text_content(&payload)
+                } else {
+                    let mut registry = self.ext_lock()?;
+                    registry.load(id).map_err(|e| e.to_string())?;
+                    let address = match str_arg(&args, "capability")? {
+                        Some(cap) => cap.to_string(),
+                        None => {
+                            let entry = registry.entry(id).ok_or_else(|| {
+                                format!("unknown extension `{id}`")
+                            })?;
+                            let first = entry.manifest.capabilities.first().ok_or_else(
+                                || {
+                                    format!(
+                                        "`{id}` declares no capabilities, so there is nothing \
+                                         to test; add one to extension.json"
+                                    )
+                                },
+                            )?;
+                            first.address()
+                        }
+                    };
+                    let text = match args.get("args") {
+                        None | Some(Value::Null) => "{}".to_string(),
+                        Some(v) => serde_json::to_string(v)
+                            .map_err(|e| format!("serializing 'args': {e}"))?,
+                    };
+                    let answer = registry
+                        .invoke(&address, text.as_bytes(), &CancelToken::never())
+                        .map_err(|e| e.to_string())?;
+                    match serde_json::from_slice::<Value>(&answer) {
+                        Ok(value) => text_content(&json!({
+                            "id": id,
+                            "address": address,
+                            "answer": value,
+                            "loaded_count": registry.loaded_count(),
+                            "modded": registry.has_edits(),
+                        })),
+                        Err(_) => text_content(&json!({
+                            "id": id,
+                            "address": address,
+                            "answer_bytes": answer.len(),
+                            "answer_hex": answer.iter().map(|b| format!("{b:02x}"))
+                                .collect::<String>(),
+                            "note": "the capability answered bytes that are not JSON; \
+                                     `answer_hex` is the raw payload",
+                            "loaded_count": registry.loaded_count(),
+                            "modded": registry.has_edits(),
+                        })),
+                    }
+                }
+            }
+            other => self.call_extension_tool(other, &args),
         }
     }
 }
@@ -2995,6 +3736,232 @@ mod tests {
         assert!(names.contains(&"aircraft.list"), "tools: {names:?}");
         assert!(names.contains(&"selection.list"), "tools: {names:?}");
         assert!(names.contains(&"vlm.avl"), "tools: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temporary project root under the workspace `target/tmp`, not the OS
+    /// temp directory: the build tree is on `F:` and the system temp is on
+    /// `C:`, and these tests write extension directories the host boots.
+    fn ext_root(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("tmp")
+            .join(format!("bb-mcp-ext-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("extensions")).unwrap();
+        dir
+    }
+
+    fn mcp_write(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn tools_list_includes_extension_tools() {
+        let dir = ext_root("list");
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let resp = srv
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for tool in [
+            "ext.list",
+            "ext.inspect",
+            "ext.scaffold",
+            "ext.build",
+            "ext.validate",
+            "ext.load",
+            "ext.unload",
+            "ext.reload",
+            "ext.test",
+        ] {
+            assert!(names.contains(&tool), "{tool} missing from {names:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gate (`Mods.md` §5, MCP): a loaded `mcp_tool` capability is advertised
+    /// as `ext.<mod_id>.<tool>`, callable, argument-checked against its own
+    /// `params_schema`, and gone from `tools/list` after `ext.unload`.
+    ///
+    /// This is the dynamic half of `tools/list`: the static table never
+    /// mentions `ext.user.mcptest.echo`, and the extension is loaded by the
+    /// server's standard boot.
+    #[test]
+    fn a_loaded_mcp_tool_appears_is_callable_and_disappears_on_unload() {
+        let dir = ext_root("mcp_tool");
+        let ext_dir = dir.join("extensions").join("user.mcptest");
+        mcp_write(
+            &ext_dir.join("extension.json"),
+            r#"{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "user.mcptest",
+  "name": "MCP Test Extension",
+  "version": "0.1.0",
+  "description": "Declares one mcp_tool capability for the MCP gate",
+  "backend": "rune",
+  "entry": "mod.rn",
+  "capabilities": [
+    {
+      "kind": "mcp_tool",
+      "id": "user.mcptest.echo",
+      "mode": "add",
+      "description": "Echo the caller's arguments back",
+      "params_schema": {
+        "type": "object",
+        "required": ["value"],
+        "properties": { "value": { "type": "number" } },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "license": "MIT OR Apache-2.0"
+}"#,
+        );
+        mcp_write(
+            &ext_dir.join("mod.rn"),
+            "pub fn main() {\n    #{ \"ok\": true, \"echo\": BB_EXT_ARGS }\n}\n",
+        );
+        // The server boots the standard profile, so the extension is loaded
+        // before the first request.
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let list = srv
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "ext.user.mcptest.echo")
+            .expect("the loaded mcp_tool is advertised");
+        assert_eq!(tool["inputSchema"]["required"][0], "value");
+
+        // A call with the declared shape reaches the module.
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"ext.user.mcptest.echo","arguments":{"value": 1.5}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&call).unwrap();
+        assert!(resp.get("error").is_none(), "response: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["answer"]["ok"], true);
+        assert!(out["answer"]["echo"].as_str().unwrap().contains("1.5"));
+
+        // The params_schema is enforced: a wrong type and a missing required
+        // key are refused before the module runs.
+        let wrong_type = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"ext.user.mcptest.echo","arguments":{"value": "one"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&wrong_type).unwrap();
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("must be of type number"), "{msg}");
+        let missing = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "name":"ext.user.mcptest.echo","arguments":{}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&missing).unwrap();
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("missing required argument 'value'"), "{msg}");
+
+        // Unload, and the tool disappears from the next tools/list and refuses
+        // a call by name.
+        let unload = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"ext.unload","arguments":{"id":"user.mcptest"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&unload).unwrap();
+        assert!(resp.get("error").is_none(), "unload: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["loaded_count"], 0);
+        let list = srv
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#)
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"ext.user.mcptest.echo"), "tools: {names:?}");
+        let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{
+            "name":"ext.user.mcptest.echo","arguments":{"value": 1.0}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&call).unwrap();
+        assert!(resp.get("error").is_some(), "{resp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ext.scaffold` writes a working extension; a fresh server discovers and
+    /// loads it; `ext.validate` checks its pins; `ext.test` invokes its first
+    /// capability without a scene.
+    #[test]
+    fn ext_scaffold_validate_and_test_round_trip_through_mcp() {
+        let dir = ext_root("scaffold");
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let scaffold = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"ext.scaffold","arguments":{
+                "id":"user.mcp.scaffold","backend":"declarative","kind":"solver",
+                "mode":"add","description":"MCP scaffold gate"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&scaffold).unwrap();
+        assert!(resp.get("error").is_none(), "scaffold: {resp}");
+        assert!(dir
+            .join("extensions")
+            .join("user.mcp.scaffold")
+            .join("extension.json")
+            .is_file());
+
+        // Validation never loads: the directory is valid on its own terms.
+        // The server booted before the scaffold, so it names the directory
+        // rather than an id discovery has not seen in this process.
+        let validate = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"ext.validate",
+            "arguments":{"id":"extensions/user.mcp.scaffold"}}}).to_string();
+        let resp = srv.handle_jsonrpc_line(&validate).unwrap();
+        assert!(resp.get("error").is_none(), "validate: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["valid"], true, "{out}");
+        assert_eq!(out["checked"], 1);
+
+        // A new server sees the scaffolded extension and loads it at boot.
+        let srv2 = McpServer::new(dir.clone()).unwrap();
+        let list = srv2
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"ext.list"), "{names:?}");
+
+        let ext_list = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "name":"ext.list","arguments":{}}}).to_string();
+        let resp = srv2.handle_jsonrpc_line(&ext_list).unwrap();
+        assert!(resp.get("error").is_none(), "ext.list: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert!(out["discovered_count"].as_u64().unwrap() >= 1, "{out}");
+        let listed = out["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "user.mcp.scaffold")
+            .expect("the scaffolded extension is discovered");
+        assert_eq!(listed["state"], "loaded");
+
+        // `ext.test` invokes the first declared capability (the scaffold's
+        // declarative `pack.json`) with the caller's arguments.
+        let test = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"ext.test","arguments":{"id":"user.mcp.scaffold","args":{"alpha": 4.0}}}})
+        .to_string();
+        let resp = srv2.handle_jsonrpc_line(&test).unwrap();
+        assert!(resp.get("error").is_none(), "ext.test: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["address"], "solver:user.mcp.scaffold.main");
+        assert_eq!(out["answer"]["args"]["alpha"], 4.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4906,4 +5873,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn vehicle_build_mcp_gate_default_airplane_and_refusals() {
+        let dir = std::env::temp_dir().join(format!("bb_mcp_vehicle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_rel = dir.to_string_lossy().replace('\\', "/");
+        // resolve_project_script_path requires a project-relative path: use a subdir of the project.
+        let _ = std::fs::remove_dir_all("target_bb_mcp_gate");
+        let rep = mcp_vehicle_build(Path::new("."), "airplane", json!({}), "target_bb_mcp_gate/out", true, false, &|_| None, &|_| None).unwrap();
+        let glb = Path::new("target_bb_mcp_gate/out/model.glb");
+        assert!(glb.exists(), "GLB missing");
+        let stls: Vec<&std::path::Path> = vec![];
+        let _ = stls; let _ = out_rel;
+        let parts = rep["parts"].as_array().expect("parts array");
+        for part in parts {
+            let name = part["name"].as_str().unwrap();
+            assert!(Path::new(&format!("target_bb_mcp_gate/out/{name}.stl")).exists(), "{name}.stl missing");
+        }
+        let span = rep["overall_span_m"].as_f64().expect("span");
+        let length = rep["overall_length_m"].as_f64().expect("length");
+        let wing_area = rep["wing_area_m2"].as_f64().expect("wing area");
+        let all_valid = parts.iter().all(|x| x["valid_for_solver"].as_bool() == Some(true));
+        eprintln!("MCP VEHICLE GATE parts={} all_valid={all_valid} span={span:.6} length={length:.6} wing_area={wing_area:.6} aspect={:?}", parts.len(), rep["aspect_ratio"]);
+        assert!(all_valid);
+        // Default AirplaneParams span is 10 m nominal; winglet tips/dihedral extend measured span slightly.
+        assert!((span - 10.0).abs() < 0.06, "span {span}");
+        assert!(Path::new("target_bb_mcp_gate/out/drawing.svg").exists());
+        // report tool agrees
+        let rep2 = mcp_vehicle_report("airplane", json!({}), &|_| None).unwrap();
+        assert_eq!(rep2["overall_span_m"], rep["overall_span_m"]);
+        // refusal by name: unknown param key
+        let e = mcp_vehicle_report("airplane", json!({"wing_spna_m": 9.0}), &|_| None).unwrap_err();
+        assert!(e.contains("wing_spna_m") || e.contains("unknown"), "{e}");
+        // refusal by name: negative wing span via valid key
+        let e2 = mcp_vehicle_build(Path::new("."), "airplane", json!({"wing_span_m": -1.0}), "target_bb_mcp_gate/bad", false, false, &|_| None, &|_| None).unwrap_err();
+        assert!(e2.contains("wing_span_m"), "{e2}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all("target_bb_mcp_gate");
+    }
+
 }
