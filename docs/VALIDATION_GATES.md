@@ -2997,6 +2997,83 @@ property of the scheme, not an error. **S2/S3 stay measured, NOT met.**
 The 5-count band still needs the resolution the observed first-order rate
 demands, and no coefficient was touched to close it.
 
+> Superseded as a *measurement*, not as an argument: the non-orthogonal face
+> split (next section) moves the same 80x40 point to `cd` 0.032767, +246.8
+> counts, and the viscous part from 0.0014 to 0.007502. The least-squares
+> gradient is unchanged and is still the one gradient authority; it is what
+> feeds the split's explicit term.
+
+### Non-orthogonal diffusion is a face split (2026-12-14)
+
+Every diffusion term used `gamma * area / dist`. That coefficient is right
+only when the face vector is parallel to the line joining the two cell
+centres, because a two-point difference measures the derivative **along that
+line**:
+
+```text
+grad(phi) . S_f = (phi_N - phi_P)/dist * (S_f . d_hat)  +  grad_face . S_tan
+```
+
+`face_diffusion_parts(face, d, dist)` returns both parts: `orth = S_f . d_hat`
+and `S_tan = S_f - orth * d_hat`. The orthogonal part is the implicit
+coefficient (so the matrix stays an M-matrix); the tangential part is added
+to the right-hand side as a deferred correction, exactly like the
+second-order convection reconstruction.
+
+Applied at four sites - `transport_sweep` interior and boundary faces (shared
+by SA `nu_tilde`, `k` and `omega`) and the SIMPLE momentum assembly's interior
+and boundary faces (all three components) - pinned by
+`the_face_split_is_wired_into_every_diffusion_term`, which counts the sites in
+the solver source (not in its own test module) and names each implicit
+coefficient and each explicit term. A face whose `S_f . d_hat` is not
+positive is refused as `InvertedFaceCoupling { index, dot }` rather than used
+as a negative diffusion coefficient.
+
+Gates, on a sheared parallelogram channel (`sheared_channel_msh2`, the one
+fixture whose interior side faces are not normal to the centroid line), with
+an exactly linear field and its exact gradient:
+
+| construction | worst error over 82 skewed interior faces |
+|---|---|
+| face split (shipped) | 1.887e-15 |
+| two-point `area / dist` | 3.472 relative (347 %) |
+
+`an_orthogonal_mesh_gets_no_non_orthogonal_correction` asserts the tangential
+part is **exactly** `0.0` on the structured channel and that the implicit
+coefficient equals the face area to 1e-12, so every structured case in the
+repository solves the same bits it did before this change.
+`a_sheared_channel_solves_and_reports_a_positive_drag` is an end-to-end smoke
+gate on a 128-cell sheared mesh (`cd` 0.206946, momentum residual 1.645e-3,
+continuity 1.815e-4), not a validation: it exists so the boundary faces' own
+skew is exercised, since a correction applied only to interior faces passes
+the exactness gate and still leaves every boundary layer wrong.
+
+**Measured effect on the Ladson case** (same 80x40 = 3,200-cell mesh, SA,
+400 iterations, wall function active on 80 faces, max wall y+ 112.91): `cd`
+0.027085 -> **0.032767** (+246.8 counts against Ladson's 0.00809), pressure
+part 0.025265, **viscous part 0.007502** (was 0.0014), `cl` -0.010067, `cm`
+0.009239. The correction moves the term it should: the viscous part was an
+order of magnitude too small because a two-point coefficient under-reads the
+wall-normal gradient on an O-grid, and now it is physically plausible. The
+pressure drag carries the whole remaining miss. **S2/S3 stay measured, NOT
+met**, and no coefficient was tuned.
+
+**Shear consistency, measured A/B** (24x12 channel, SST, 200 iterations, `cd`
+at shear 0.0 / 0.2 / 0.4 / 0.6):
+
+| shear | face split (shipped) | two-point (old) |
+|---|---|---|
+| 0.00 | 0.06601524 | 0.06601524 |
+| 0.20 | 0.06506215 | 0.06500319 |
+| 0.40 | 0.06262514 | 0.06241718 |
+| 0.60 | 0.05920687 | 0.05881968 |
+
+Drift across the sweep is 10.3 % with the split and 10.9 % without it, so the
+residual shear sensitivity is **not** the diffusion operator: it is the
+boundary geometry (a parallelogram's wall and top faces move as the shear
+changes, so the same nominal channel is not the same problem). Recorded so a
+later reader does not chase the operator for it again.
+
 ### The drag: measured, and the error is a grid error with a measured order
 
 NACA 0012, Re 6e6, alpha 0, 1200-2000 iterations, one wall-function run per grid:
