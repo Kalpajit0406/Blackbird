@@ -33,10 +33,21 @@ use thiserror::Error;
 
 use crate::rans::RansModel;
 
+use blackbird_core::CancelToken;
+
 #[derive(Debug, Error)]
 pub enum UnstructuredRansError {
     #[error("Gmsh .msh parse error: {0}")]
     MshParse(String),
+    /// The caller's `CancelToken` fired; the SIMPLE loop stopped at a sweep
+    /// boundary and no partial coefficients are returned. A half-converged
+    /// cd is not a measurement of the scene, so it is refused rather than
+    /// reported beside a cancellation status.
+    #[error(
+        "unstructured RANS solve cancelled after {iterations_done} sweeps; no coefficients are \
+         returned for a partial solve"
+    )]
+    Cancelled { iterations_done: usize },
     #[error("unstructured mesh has no volume cells")]
     EmptyCells,
     #[error("mesh generator parameter {field} = {value} is not usable: {reason}")]
@@ -543,6 +554,8 @@ impl UnstructuredFluidMesh {
     /// assumes the face centre is the midpoint of the two cell centroids, and
     /// geometric stretching breaks that by `O(h)`. A uniformly spaced or
     /// affinely sheared mesh keeps it, so neither can test the difference.
+    // Test-only fixtures: the solver never builds these itself.
+    #[allow(dead_code)]
     fn stretched_channel_msh2(
         nx: usize,
         ny: usize,
@@ -555,6 +568,8 @@ impl UnstructuredFluidMesh {
 
     /// A channel sheared in `x` by `shear` metres per metre of `y`: the one
     /// fixture whose interior side faces are not normal to the centroid line.
+    // Test-only fixtures: the solver never builds these itself.
+    #[allow(dead_code)]
     fn sheared_channel_msh2(nx: usize, ny: usize, length: f64, height: f64, shear: f64) -> String {
         channel_msh2_text(nx, ny, length, height, None, 1.0, shear)
     }
@@ -2468,6 +2483,17 @@ pub fn solve_unstructured_rans(
     mesh: &UnstructuredFluidMesh,
     cfg: &UnstructuredRansConfig,
 ) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    solve_unstructured_rans_cancellable(mesh, cfg, &CancelToken::never())
+}
+
+/// [`solve_unstructured_rans`] with cooperative cancellation: the token is
+/// polled at every SIMPLE sweep boundary, so a long imported-mesh solve stops
+/// about one sweep after the caller asks it to.
+pub fn solve_unstructured_rans_cancellable(
+    mesh: &UnstructuredFluidMesh,
+    cfg: &UnstructuredRansConfig,
+    cancel: &CancelToken,
+) -> Result<UnstructuredRansResult, UnstructuredRansError> {
     let n = mesh.cells.len();
     if n == 0 {
         return Err(UnstructuredRansError::EmptyCells);
@@ -2574,6 +2600,15 @@ pub fn solve_unstructured_rans(
     };
     let mut converged_to_tolerance = false;
     for _iter in 0..sweep_cap {
+        // Cooperative cancellation: the sweep boundary is the only safe place
+        // to stop, because every derived field (face fluxes, momentum
+        // coefficients, pressure correction) is rebuilt at the top of a sweep.
+        // Stopping mid-sweep would return a state no solver would ever hold.
+        if cancel.is_cancelled() {
+            return Err(UnstructuredRansError::Cancelled {
+                iterations_done: _iter,
+            });
+        }
         wall_diag_stats = WallDiag::default();
         // Face velocities (for upwinding) and the corrected face flux.
         let face_vel: Vec<[f64; 3]> = mesh
