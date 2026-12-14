@@ -91,6 +91,22 @@ pub struct StyledPlotConfig {
     /// to the panel width and covers nothing. A single-series chart needs no
     /// key at all: its readout names the series.
     pub legend_inside: bool,
+    /// Draw the x axis on a log10 scale: series points are plotted at
+    /// `log10(x)` and the tick formatter prints the decade value (`1`,
+    /// `10`, `100`, …), so an S-N curve reads on the axis it is defined on.
+    ///
+    /// `egui_plot` 0.39 has no logarithmic scale transform of its own —
+    /// only a log *grid* spacer, which spaces linear gridlines
+    /// logarithmically while the data axis stays linear — so a genuinely
+    /// logarithmic axis is drawn by transforming the coordinates here and
+    /// labelling the transformed ticks with their decade values.
+    /// Points with `x <= 0` cannot be shown on a log axis and are dropped
+    /// by [`log_points`]; a chart that loses points to the transform must
+    /// say so, and the callers that offer a mode do (see
+    /// [`sn_chart_readout`]).
+    pub log_x: bool,
+    /// Draw the y axis on a log10 scale, like [`Self::log_x`].
+    pub log_y: bool,
 }
 
 impl Default for StyledPlotConfig {
@@ -105,6 +121,8 @@ impl Default for StyledPlotConfig {
             x_unit: "",
             y_unit: "",
             legend_inside: false,
+            log_x: false,
+            log_y: false,
         }
     }
 }
@@ -297,7 +315,163 @@ fn base_plot<'a>(id: &'a str, x_label: &str, y_label: &str, cfg: &StyledPlotConf
     if cfg.include_zero_y {
         plot = plot.include_y(0.0);
     }
+    if cfg.log_x {
+        plot = plot.x_axis_formatter(log10_decade_formatter);
+    }
+    if cfg.log_y {
+        plot = plot.y_axis_formatter(log10_decade_formatter);
+    }
     plot
+}
+
+/// Transform series points for a log10 axis: `(x, y)` becomes
+/// `(log10 x, log10 y)` on whichever axes the config selects.
+///
+/// A point whose coordinate on a selected log axis is not finite-positive
+/// (zero, negative, NaN, infinite) has no logarithmic image and is
+/// dropped; the count of dropped points is returned so the caller can
+/// state the loss instead of hiding it. Points on unselected axes pass
+/// through unchanged in that coordinate.
+pub fn log_points(
+    points: &[(f64, f64)],
+    log_x: bool,
+    log_y: bool,
+) -> (Vec<(f64, f64)>, usize) {
+    let mut out = Vec::with_capacity(points.len());
+    let mut dropped = 0usize;
+    for &(x, y) in points {
+        let tx = if log_x {
+            if x > 0.0 && x.is_finite() {
+                x.log10()
+            } else {
+                dropped += 1;
+                continue;
+            }
+        } else {
+            x
+        };
+        let ty = if log_y {
+            if y > 0.0 && y.is_finite() {
+                y.log10()
+            } else {
+                dropped += 1;
+                continue;
+            }
+        } else {
+            y
+        };
+        out.push((tx, ty));
+    }
+    (out, dropped)
+}
+
+/// Axis formatter for a log10-transformed axis: the tick value held by
+/// the plot is `log10(v)`, and the label printed is the decade value
+/// itself (`1`, `10`, `100`, … for whole decades, the value exponentiated
+/// otherwise). Sub-decade ticks therefore still read as their true
+/// numbers, never as the transform.
+pub fn log10_decade_formatter(
+    mark: egui_plot::GridMark,
+    _range: &std::ops::RangeInclusive<f64>,
+) -> String {
+    let v = 10f64.powf(mark.value);
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    let decades = mark.value.round();
+    if (mark.value - decades).abs() < 1e-9 {
+        if decades >= 0.0 && decades <= 15.0 {
+            format!("{:.0}", v)
+        } else if decades < 0.0 && decades >= -6.0 {
+            format!("{v:.0e}")
+        } else {
+            format!("{v:.3e}")
+        }
+    } else if v >= 100.0 {
+        format!("{v:.0}")
+    } else if v >= 1.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3e}")
+    }
+}
+
+/// Decade tick values inside `[lo, hi]` for a log axis: `1, 10, 100, …`
+/// (and `0.1, 0.01, …` below one), the ticks a log axis is read by.
+pub fn log10_decade_ticks(lo: f64, hi: f64) -> Vec<f64> {
+    if !(lo > 0.0 && hi > lo && lo.is_finite() && hi.is_finite()) {
+        return Vec::new();
+    }
+    let first = lo.log10().ceil() as i32;
+    let last = hi.log10().floor() as i32;
+    (first..=last).map(|k| 10f64.powi(k)).collect()
+}
+
+/// Basquin exponent of an S-N curve, `b` in `sigma_a = sigma_f' * N^b`.
+///
+/// On log-log axes the curve is the straight line
+/// `log10(sigma) = log10(sigma_f') + b * log10(N)`, whose slope is `b`
+/// (negative for a falling S-N curve). The slope between the first and
+/// last recorded points is reported — the endpoints are the curve's own
+/// stated range, so no fit invents points outside it. Returns `None`
+/// when fewer than two finite-positive points exist, rather than a
+/// fabricated slope.
+pub fn sn_slope_b(sn: &[(f64, f64)]) -> Option<f64> {
+    let mut first: Option<(f64, f64)> = None;
+    let mut last: Option<(f64, f64)> = None;
+    let mut count = 0usize;
+    for &(n, s) in sn {
+        if n > 0.0 && s > 0.0 && n.is_finite() && s.is_finite() {
+            if first.is_none() {
+                first = Some((n, s));
+            }
+            last = Some((n, s));
+            count += 1;
+        }
+    }
+    if count < 2 {
+        return None;
+    }
+    let (n1, s1) = first?;
+    let (n2, s2) = last?;
+    if n2 <= n1 {
+        return None;
+    }
+    let b = (s2 / s1).log10() / (n2 / n1).log10();
+    if b.is_finite() { Some(b) } else { None }
+}
+
+/// Readout text for an S-N chart: the Basquin slope and the `-1/b` form,
+/// or the named reason no slope exists.
+///
+/// Basquin's law is usually written `sigma_a = sigma_f' * (2N_f)^b`; the
+/// slope of `log10(sigma)` against `log10(N)` is `b`. Both `b` and `-1/b`
+/// are stated so the number on the chart cannot be misread as the other.
+pub fn sn_chart_readout(sn: &[(f64, f64)], dropped: usize) -> String {
+    let usable: Vec<(f64, f64)> = sn
+        .iter()
+        .copied()
+        .filter(|&(n, s)| n > 0.0 && s > 0.0 && n.is_finite() && s.is_finite())
+        .collect();
+    let dropped_note = if dropped > 0 {
+        format!(" {dropped} point(s) off the positive axes were not drawn")
+    } else {
+        String::new()
+    };
+    match sn_slope_b(&usable) {
+        Some(b) if b != 0.0 => format!(
+            "S-N: {} pts on log-log axes; Basquin slope b = {b:.4} (log10 stress per \
+             log10 cycle), -1/b = {:.4};{dropped_note}",
+            usable.len(),
+            -1.0 / b,
+        ),
+        Some(_) => "S-N: slope b = 0 (flat curve); -1/b is undefined and is not reported".to_string(),
+        None => format!(
+            "S-N: no slope reported — 2 usable (cycles, stress) points with both values \
+             positive are needed to define one, got {}",
+            usable.len()
+        ),
+    }
 }
 
 /// Draw a single-series line plot. Returns the readout text, also drawn under
@@ -873,6 +1047,40 @@ pub fn styled_points_plot(
     readout
 }
 
+/// Draw an S-N curve on log-log axes — the axes an S-N curve is defined
+/// on. `sn` holds `(cycles, stress amplitude)` pairs.
+///
+/// The curve is drawn through [`log_points`] with both axes logarithmic
+/// (`log_x` and `log_y` forced on regardless of `cfg`), so the plotted
+/// line is straight exactly when the data follows Basquin's law, and the
+/// readout states the measured slope `b` and `-1/b`. Points that cannot
+/// appear on a log axis are counted and named in the readout, never
+/// silently dropped.
+pub fn sn_curve_plot(
+    ui: &mut egui::Ui,
+    id: &str,
+    sn: &[(f64, f64)],
+    cfg: &StyledPlotConfig,
+) -> String {
+    let mut local = *cfg;
+    local.log_x = true;
+    local.log_y = true;
+    local.show_peak = false;
+    local.include_zero_y = false;
+    let (pts, dropped) = log_points(sn, true, true);
+    legend_key(
+        ui,
+        &[StyledLegendRow::new("S-N curve (log-log)", STYLED_LINE, false)],
+    );
+    let plot_points: PlotPoints = pts.iter().copied().map(|p| [p.0, p.1]).collect();
+    base_plot(id, "cycles to failure N", "stress amplitude", &local).show(ui, |plot_ui| {
+        plot_ui.line(Line::new("S-N", plot_points).color(STYLED_LINE).width(2.0));
+    });
+    let readout = sn_chart_readout(sn, dropped);
+    ui.label(&readout);
+    readout
+}
+
 /// Stress dashboard readout: peak von Mises stress, the element that carries
 /// it, the material yield reference, and the factor of safety (the smaller of
 /// the yield and ultimate margins, since a ductile part can be past yield and
@@ -1346,5 +1554,47 @@ mod tests {
         assert_eq!(format_coord(0.000123, ""), "1.230e-4");
         assert_eq!(format_coord(f64::NAN, ""), "NaN");
         assert_eq!(format_coord(12.5, "mm"), "12.50 mm");
+    }
+
+    /// Item 11 (log axes): a log10 transform carries points to their
+    /// log10 images, the decade ticks are exactly 1/10/100/…, and the
+    /// formatter prints the decade value — not the transform — for a
+    /// whole-decade tick.
+    #[test]
+    fn log_axes_transform_points_and_label_decades() {
+        let pts = [(1.0, 10.0), (100.0, 1000.0), (10000.0, 1.0e5)];
+        let (mapped, dropped) = log_points(&pts, true, true);
+        assert_eq!(dropped, 0);
+        assert_eq!(mapped, vec![(0.0, 1.0), (2.0, 3.0), (4.0, 5.0)]);
+        assert_eq!(log10_decade_ticks(1.0, 1000.0), vec![1.0, 10.0, 100.0, 1000.0]);
+        assert_eq!(log10_decade_ticks(0.05, 50.0), vec![0.1, 1.0, 10.0]);
+        let one = log10_decade_formatter(egui_plot::GridMark { value: 0.0, step_size: 1.0 }, &(0.0_f64..=4.0_f64));
+        assert_eq!(one, "1", "the 10^0 tick must read 1, got {one}");
+        let hundred = log10_decade_formatter(egui_plot::GridMark { value: 2.0, step_size: 1.0 }, &(0.0_f64..=4.0_f64));
+        assert_eq!(hundred, "100", "the 10^2 tick must read 100, got {hundred}");
+        // Non-positive points cannot appear on a log axis and are counted.
+        let (_, dropped) = log_points(&[(0.0, 1.0), (-5.0, 2.0), (10.0, 1.0)], true, false);
+        assert_eq!(dropped, 2, "two points off the positive x axis");
+    }
+
+    /// Item 11 (S-N slope): for data following Basquin's law
+    /// `sigma = sigma_f' * N^b` with b = -0.1, the endpoint slope on
+    /// log-log axes recovers b, and `-1/b` is the stated reciprocal.
+    #[test]
+    fn sn_slope_recovers_the_basquin_exponent() {
+        let b_true = -0.1_f64;
+        let sn: Vec<(f64, f64)> = [1.0e3_f64, 1.0e4, 1.0e5, 1.0e6]
+            .iter()
+            .map(|&n| (n, 900e6 * n.powf(b_true)))
+            .collect();
+        let b = sn_slope_b(&sn).expect("four points define a slope");
+        assert!((b - b_true).abs() < 1e-9, "b {b} vs {b_true}");
+        assert!((-1.0 / b - 10.0).abs() < 1e-7, "-1/b must be 10");
+        let readout = sn_chart_readout(&sn, 0);
+        assert!(readout.contains("-1/b = 10.0000"), "{readout}");
+        // One point defines no slope, and the refusal names why.
+        assert!(sn_slope_b(&[(1.0e5, 200e6)]).is_none());
+        let readout = sn_chart_readout(&[(1.0e5, 200e6)], 0);
+        assert!(readout.contains("no slope reported"), "{readout}");
     }
 }
