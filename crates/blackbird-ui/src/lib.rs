@@ -2,6 +2,7 @@
 //! Client of `blackbird-core` & `blackbird-solvers`; no solver logic inside UI.
 
 pub mod camera;
+pub mod extensions_manager;
 pub mod gizmo;
 pub mod measures;
 pub mod lbm_panel;
