@@ -24,6 +24,7 @@ use crate::aircraft::{
     assembly_freestream_m_s, assembly_mean_chord_m, assembly_wing_angles,
     propeller_engine_names,
 };
+use crate::extension::{parse_solver_answer, SceneExtensionHost};
 use crate::neuralfoil::NeuralFoilSurrogate;
 use crate::panel_2d::{Panel2dConfig, solve_airfoil_2d};
 use crate::propulsion::{PropellerConfig, solve_propwash_vlm};
@@ -125,6 +126,18 @@ pub enum SceneRunError {
          first-party one"
     )]
     ExtensionNotHosted { address: String },
+    /// The extension *host* could not resolve the scene's request: the
+    /// named extension is not loaded, declares no solver, declares several,
+    /// or its answer was refused at the ABI boundary. The host writes the
+    /// sentence; this variant carries it without losing the address.
+    #[error("extension `{address}` could not answer this scene: {reason}")]
+    ExtensionRefused { address: String, reason: String },
+    /// The extension ran and answered with something this crate cannot
+    /// receipt: a malformed object, a misspelled coefficient, or a
+    /// non-finite number. Distinct from [`Self::ExtensionRefused`] because
+    /// the mod is the one that has to change.
+    #[error("extension `{address}` gave an unusable answer: {reason}")]
+    ExtensionOutput { address: String, reason: String },
     #[error("rigid scene failed validation: {0}")]
     Rigid(String),
     #[error("result serialization failed: {0}")]
@@ -160,6 +173,36 @@ pub struct SceneRunOutput {
     pub results: Value,
     /// Real residual where the solver gives one (RANS). `0.0` means not tracked.
     pub residual: f64,
+}
+
+/// The address a scene *asked for*, for a refusal that names it.
+///
+/// An `Extension` solver names an extension id, and only the host's manifests
+/// say which capability answers it, so before resolution the label is the
+/// id the scene stated. That is still the useful thing to print: it is what
+/// the author typed.
+fn extension_request_label(solver: &SolverChoice) -> String {
+    match solver {
+        SolverChoice::Extension {
+            extension,
+            capability,
+            ..
+        } => match capability {
+            Some(capability) => format!("solver:{capability}"),
+            None => format!("solver:{extension}"),
+        },
+        other => crate::extension::builtin_solver_address(other)
+            .unwrap_or("solver:builtin.?")
+            .to_string(),
+    }
+}
+
+/// The opaque payload the scene attached to an extension solver.
+fn extension_params(solver: &SolverChoice) -> Value {
+    match solver {
+        SolverChoice::Extension { params, .. } => params.clone(),
+        _ => Value::Null,
+    }
 }
 
 /// The sweep and dihedral to report beside a solve, in degrees.
@@ -669,7 +712,30 @@ pub fn run_scene(
     scene: &CaseScene,
     project_root: &Path,
 ) -> Result<SceneRunOutput, SceneRunError> {
-    run_scene_with_events(scene, project_root, |_| {})
+    run_scene_inner(
+        scene,
+        project_root,
+        &blackbird_core::CancelToken::never(),
+        |_| {},
+        None,
+    )
+}
+
+/// [`run_scene_cancellable`], with a loaded extension host.
+///
+/// This is the one entry point that can answer a `SolverChoice::Extension`
+/// scene and the one that records `extensions_applied` in the receipt. A
+/// host that reports no edits and resolves no interception produces exactly
+/// the run [`run_scene`] produces — the direct path is not a second copy of
+/// the solvers, it is the same code with nothing to ask.
+pub fn run_scene_with_host(
+    scene: &CaseScene,
+    project_root: &Path,
+    cancel: &blackbird_core::CancelToken,
+    host: &mut dyn SceneExtensionHost,
+    sink: impl FnMut(ProgressEvent),
+) -> Result<SceneRunOutput, SceneRunError> {
+    run_scene_inner(scene, project_root, cancel, sink, Some(host))
 }
 
 /// [`run_scene`] with cooperative cancellation. The token is polled
@@ -683,7 +749,7 @@ pub fn run_scene_cancellable(
     project_root: &Path,
     cancel: &blackbird_core::CancelToken,
 ) -> Result<SceneRunOutput, SceneRunError> {
-    run_scene_inner(scene, project_root, cancel, |_| {})
+    run_scene_inner(scene, project_root, cancel, |_| {}, None)
 }
 
 /// Runs one scene through its selected CPU solver, streaming ephemeral `ProgressEvent`s
@@ -696,7 +762,13 @@ pub fn run_scene_with_events<F>(
 where
     F: FnMut(ProgressEvent),
 {
-    run_scene_inner(scene, project_root, &blackbird_core::CancelToken::never(), sink)
+    run_scene_inner(
+        scene,
+        project_root,
+        &blackbird_core::CancelToken::never(),
+        sink,
+        None,
+    )
 }
 
 /// Results-level honesty notes for declared input the solver did not
@@ -895,6 +967,7 @@ fn run_scene_inner<F>(
     project_root: &Path,
     cancel: &blackbird_core::CancelToken,
     mut sink: F,
+    mut host: Option<&mut dyn SceneExtensionHost>,
 ) -> Result<SceneRunOutput, SceneRunError>
 where
     F: FnMut(ProgressEvent),
@@ -937,7 +1010,78 @@ where
         tier: "cpu".to_string(),
     });
 
-    let (mut results, headline, residual) = match &scene.solver {
+    // Who answers this solve? A scene may name an extension, and a loaded
+    // extension may override a first-party solver's address. The host owns
+    // both answers (manifests live there); this crate only asks. With no
+    // host, or a host that resolves nothing, `extension_answer` is `None` and
+    // the built-in match below runs exactly as it did before.
+    let intercept = match host.as_deref() {
+        None => None,
+        Some(h) => h
+            .intercept_for(&scene.solver)
+            .map_err(|reason| SceneRunError::ExtensionRefused {
+                address: extension_request_label(&scene.solver),
+                reason,
+            })?,
+    };
+    let extension_answer = match &intercept {
+        None => None,
+        Some(address) => {
+            let Some(h) = host.as_deref_mut() else {
+                // Unreachable: `intercept` is only `Some` when a host
+                // resolved it. Refuse rather than solve the wrong solver.
+                return Err(SceneRunError::ExtensionNotHosted {
+                    address: address.clone(),
+                });
+            };
+            if cancel.is_cancelled() {
+                return Err(SceneRunError::Cancelled(format!(
+                    "cancelled before `{address}` was called"
+                )));
+            }
+            // A solver extension receives the whole scene, not a paraphrase
+            // of it: the receipt's hash is over that scene, and a mod that
+            // read a reduced payload would be answering a different case.
+            let args = serde_json::to_vec(&json!({
+                "address": address,
+                "solver": scene.solver.label(),
+                "scene": scene,
+                "params": extension_params(&scene.solver),
+            }))
+            .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
+            let answer = h.answer(address, &args, cancel).map_err(|reason| {
+                SceneRunError::ExtensionRefused {
+                    address: address.clone(),
+                    reason,
+                }
+            })?;
+            if cancel.is_cancelled() {
+                return Err(SceneRunError::Cancelled(format!(
+                    "`{address}` answered after cancellation was requested; its result is \
+                     discarded"
+                )));
+            }
+            Some(parse_solver_answer(address, &answer)?)
+        }
+    };
+
+    let (mut results, headline, residual) = if let Some(answer) = extension_answer {
+        // The mod's own numbers, namespaced under one key so a mod cannot
+        // overwrite `scene_hash`, `solver`, or a first-party result block.
+        let mut r = base(&scene.solver);
+        r["extension_solver"] = json!({
+            "address": intercept,
+            "requested": extension_request_label(&scene.solver),
+            "cl": answer.cl,
+            "cd": answer.cd,
+            "cm": answer.cm,
+            "attached_flow": answer.attached_flow,
+            "note": answer.note,
+            "data": answer.data,
+        });
+        (r, answer.headline(), answer.residual)
+    } else {
+        match &scene.solver {
         SolverChoice::Panel2d => {
             let source = scene
                 .airfoil
@@ -1527,17 +1671,16 @@ where
             (r, headline, 0.0)
         }
         SolverChoice::GpuLbmBench { .. } => return Err(SceneRunError::GpuHandledByAdapter),
-        SolverChoice::Extension { extension, capability, .. } => {
+        SolverChoice::Extension { .. } => {
             // An extension solver is implemented by a *loaded* extension, and
             // `run_scene` holds no registry: the host that booted one calls
-            // `run_scene_with_extensions`, which intercepts this arm before
-            // the solve. Reaching here means the scene asked for a mod that
-            // is not in this process, and inventing an answer would be worse
-            // than refusing by name.
-            let address = capability
-                .clone()
-                .unwrap_or_else(|| format!("solver:{extension}"));
-            return Err(SceneRunError::ExtensionNotHosted { address });
+            // `run_scene_with_host`, which answers this arm before the solve.
+            // Reaching here means the scene asked for a mod that is not in
+            // this process, and inventing an answer would be worse than
+            // refusing by name.
+            return Err(SceneRunError::ExtensionNotHosted {
+                address: extension_request_label(&scene.solver),
+            });
         }
         SolverChoice::Rigid { rigid } => {
             // R3: the XPBD evolution actually solves the scene
@@ -1566,6 +1709,7 @@ where
                 "rigid-body XPBD evolution: headline cl/cd/cm are 0.0 because this solver produces no aero coefficients, not because the bodies are force-free. The measured result is rigid.bodies (final positions/velocities) with steps, dt, contact and energy summary."
             );
             (r, headline, 0.0)
+        }
         }
     };
 
@@ -1606,13 +1750,20 @@ where
         cm: headline.cm,
     });
 
-    let receipt = build_receipt(
+    // Provenance: what touched this run. Empty for an unmodded run, and the
+    // receipt then serializes exactly as it did before extensions existed.
+    let extensions = host
+        .as_deref()
+        .map(|h| h.applied_for_scene(scene))
+        .unwrap_or_default();
+    let receipt = build_receipt_with_extensions(
         scene,
         &scene_hash,
         format!("run-{}", &scene_hash[..12.min(scene_hash.len())]),
         "cpu".to_string(),
         &results,
         headline,
+        extensions,
     )?;
     results["results_hash"] = Value::String(receipt.results_hash.clone());
     sink(ProgressEvent::Done {
