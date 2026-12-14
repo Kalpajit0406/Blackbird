@@ -4,13 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Same split as the CLI: `all-builtins` ships the first-party slot table,
+# `core-only` boots the loader with none. Feature unification means a normal
+# workspace build gets the builtins because every adapter asks for them.
+default = ["all-builtins"]
+all-builtins = ["blackbird-ext-host/builtins"]
+core-only = []
+
 [dependencies]
 blackbird-cad = { path = "../blackbird-cad" }
 blackbird-cluster = { path = "../blackbird-cluster" }
 blackbird-core = { path = "../blackbird-core" }
 blackbird-daemon = { path = "../blackbird-daemon" }
 blackbird-emag = { path = "../blackbird-emag" }
-blackbird-ext-host = { path = "../blackbird-ext-host" }
+blackbird-ext-host = { path = "../blackbird-ext-host", default-features = false, features = ["wasm-wasmi", "native-dll"] }
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-live = { path = "../blackbird-live" }
 blackbird-opt = { path = "../blackbird-opt" }
