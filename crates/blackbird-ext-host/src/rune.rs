@@ -88,7 +88,22 @@ impl RuneBackend {
         // Admission compiles the module *without* running it. Refusing here
         // means `ext load` cannot succeed for a module that could never run,
         // which is the difference between "loaded" and "will fail at call".
-        let report = check_script(&source).map_err(|e| ExtHostError::Backend {
+        //
+        // The unit admitted is the one the host will run: the module with the
+        // two injected constants in front of it. Checking the bare module
+        // instead rejected every extension that reads `BB_EXT_CAPABILITY` —
+        // which is the documented way to write one.
+        let default_capability = manifest
+            .capabilities
+            .first()
+            .map(|c| c.id.clone())
+            .ok_or_else(|| ExtHostError::Backend {
+                id: manifest.id.clone(),
+                backend: "rune".to_string(),
+                reason: "no capabilities declared: a Rune module answers at least one".to_string(),
+            })?;
+        let admission_source = composed_source(&default_capability, "{}", &source);
+        let report = check_script(&admission_source).map_err(|e| ExtHostError::Backend {
             id: manifest.id.clone(),
             backend: "rune".to_string(),
             reason: format!("{}: {e}", entry.display()),
@@ -104,15 +119,6 @@ impl RuneBackend {
                 ),
             });
         }
-        let default_capability = manifest
-            .capabilities
-            .first()
-            .map(|c| c.id.clone())
-            .ok_or_else(|| ExtHostError::Backend {
-                id: manifest.id.clone(),
-                backend: "rune".to_string(),
-                reason: "no capabilities declared: a Rune module answers at least one".to_string(),
-            })?;
         let dir = entry
             .parent()
             .map(Path::to_path_buf)
@@ -173,12 +179,7 @@ impl ExtensionBackend for RuneBackend {
             });
         }
         let args = String::from_utf8_lossy(args_json).to_string();
-        let source = format!(
-            "const BB_EXT_CAPABILITY = {};\nconst BB_EXT_ARGS = {};\n\n{}\n",
-            rune_string_literal(&capability),
-            rune_string_literal(&args),
-            self.source
-        );
+        let source = composed_source(&capability, &args, &self.source);
         if source.len() > MAX_RUNE_EXT_BYTES + 64 * 1024 {
             return Err(ExtHostError::Invoke {
                 address: capability,
@@ -216,8 +217,21 @@ impl ExtensionBackend for RuneBackend {
     }
 }
 
-/// Escapes a string as a Rune string literal.
+/// The unit the host compiles: two injected constants, then the module.
 ///
+/// One function for both admission and execution, so `ext load` validates
+/// exactly the program `ext call` runs. Checking the bare module instead
+/// rejected every extension that reads `BB_EXT_CAPABILITY`.
+fn composed_source(capability: &str, args: &str, module: &str) -> String {
+    format!(
+        "const BB_EXT_CAPABILITY = {};\nconst BB_EXT_ARGS = {};\n\n{}\n",
+        rune_string_literal(capability),
+        rune_string_literal(args),
+        module
+    )
+}
+
+/// Escapes a string as a Rune string literal.///
 /// Backslash first, then the quote, then the control characters a JSON
 /// payload can carry. Rune's string escapes match Rust's for these, so a
 /// JSON document survives the round trip byte for byte.
