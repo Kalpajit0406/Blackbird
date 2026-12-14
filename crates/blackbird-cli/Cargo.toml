@@ -8,6 +8,20 @@ license.workspace = true
 name = "blackbird"
 path = "src/main.rs"
 
+[features]
+# `all-builtins` is the shipped binary: the extension host carries the
+# first-party capability slot table, so a mod can override or wrap a solver,
+# a CAD body, a live stepper, a kernel, a connector, an asset pack or a gate.
+#
+# `core-only` is the microkernel: `--no-default-features --features core-only`
+# builds the same loader with **no** first-party slots. You can still load,
+# run, reload and unload a `.dll`, `.wasm`, `.rn`, subprocess or declarative
+# mod; what you cannot do is edit a first-party capability you were never
+# told about. `Mods.md` §5 gate 4 measures exactly this.
+default = ["all-builtins"]
+all-builtins = ["blackbird-ext-host/builtins"]
+core-only = []
+
 [dependencies]
 anyhow.workspace = true
 blackbird-cad = { path = "../blackbird-cad" }
@@ -16,7 +30,7 @@ blackbird-cluster = { path = "../blackbird-cluster" }
 blackbird-core = { path = "../blackbird-core" }
 blackbird-data = { path = "../blackbird-data" }
 blackbird-emag = { path = "../blackbird-emag" }
-blackbird-ext-host = { path = "../blackbird-ext-host" }
+blackbird-ext-host = { path = "../blackbird-ext-host", default-features = false, features = ["wasm-wasmi", "native-dll"] }
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-live = { path = "../blackbird-live" }
 blackbird-opt = { path = "../blackbird-opt" }
