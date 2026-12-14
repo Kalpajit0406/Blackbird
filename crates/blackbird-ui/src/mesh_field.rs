@@ -2842,6 +2842,113 @@ fn ray_intersects_aabb(ro: Vec3, rd: Vec3, bmin: Vec3, bmax: Vec3) -> bool {
     tmax >= tmin.max(0.0)
 }
 
+/// One surface probe answer (item 19): where the ray landed, on which
+/// triangle, on which component class, and the chordwise position x/c of
+/// the hit within that component's own streamwise extent.
+///
+/// `x_over_c` is measured from the hit body's bounding box along the
+/// scene's streamwise axis: a wing's box runs from its leading edge at
+/// `x_min` to its trailing edge at `x_max`, so `x_over_c` is the fraction
+/// of chord the hit point sits at — 0 at the leading edge, 1 at the
+/// trailing edge. It is the raw fraction: a hit point outside the box
+/// (possible only through float error on a grazing ray) reports a value
+/// outside `[0, 1]` as measured, never a clamped sticker. `class` is the
+/// component kind under the hit, or `None` for a section-only view with
+/// no assembly. `triangle_id` indexes `DisplaySnapshot::pick_tris`, so
+/// the answer is traceable to the exact drawn triangle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeHit {
+    pub point: Vec3,
+    pub triangle_id: usize,
+    pub class: Option<ComponentKind>,
+    pub component: Option<String>,
+    /// Streamwise fraction along the hit body's extent: 0 at `bbox_min.x`,
+    /// 1 at `bbox_max.x`. `None` when the body has no streamwise extent
+    /// (a degenerate box), because a fraction of nothing is not a number.
+    pub x_over_c: Option<f64>,
+    /// Scalar at the hit (Cp or the field scalar of the snapshot).
+    pub value: f32,
+    pub quantity: PickQuantity,
+}
+
+/// Probe the drawn surface at a ray: the nearest hit triangle, its
+/// component class, and the chordwise fraction of the hit.
+///
+/// A miss returns `None` — a ray that touches nothing has no probe
+/// answer, and inventing one (snapping to the nearest point, reporting
+/// the ray origin) would put a sticker on a place the cursor never
+/// touched. A hit on a body whose streamwise extent is zero reports
+/// `x_over_c: None` for the same reason.
+///
+/// Axis convention: the scene's streamwise axis is `x` (nose at smaller
+/// `x`, trailing edge at larger `x`), matching `VlmStation::x_le_m`
+/// positivity ("positive is aft"). The fraction is taken from the hit
+/// body's own box, so a wing, a fuselage and a nacelle each report x/c
+/// against their own length rather than the whole aircraft's.
+pub fn probe_mesh(
+    snap: &DisplaySnapshot,
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+) -> Option<ProbeHit> {
+    if !ray_intersects_aabb(ray_origin, ray_dir, snap.bbox_min - Vec3::splat(0.1), snap.bbox_max + Vec3::splat(0.1)) {
+        return None;
+    }
+    let mut best_t = f32::INFINITY;
+    let mut best: Option<ProbeHit> = None;
+    for (tri_idx, &[i0, i1, i2]) in snap.pick_tris.iter().enumerate() {
+        let (Some(p0), Some(p1), Some(p2)) = (
+            snap.pick_positions.get(i0 as usize),
+            snap.pick_positions.get(i1 as usize),
+            snap.pick_positions.get(i2 as usize),
+        ) else {
+            return None;
+        };
+        let a = Vec3::from_array(*p0);
+        let b = Vec3::from_array(*p1);
+        let c = Vec3::from_array(*p2);
+        if let Some((t, u, v)) = moller_trumbore(ray_origin, ray_dir, a, b, c) {
+            if t < best_t {
+                best_t = t;
+                let w = 1.0 - u - v;
+                let at = |i: u32| snap.pick_cp.get(i as usize).copied().unwrap_or(0.0);
+                let value = w * at(i0) + u * at(i1) + v * at(i2);
+                let body = snap
+                    .pick_body
+                    .get(i0 as usize)
+                    .copied()
+                    .flatten()
+                    .and_then(|idx| snap.bodies.get(idx as usize));
+                let point = ray_origin + ray_dir * t;
+                let (lo, hi) = match body {
+                    Some(b) => (b.bbox_min.x, b.bbox_max.x),
+                    None => (snap.bbox_min.x, snap.bbox_max.x),
+                };
+                let extent = (hi - lo) as f64;
+                let x_over_c = if extent > 0.0 && extent.is_finite() {
+                    Some((point.x - lo) as f64 / extent)
+                } else {
+                    None
+                };
+                let is_field_body = body.is_none_or(|b| b.kind == ComponentKind::Wing);
+                best = Some(ProbeHit {
+                    point,
+                    triangle_id: tri_idx,
+                    class: body.map(|b| b.kind),
+                    component: body.map(|b| b.name.clone()),
+                    x_over_c,
+                    value: if is_field_body { value } else { 0.0 },
+                    quantity: if is_field_body {
+                        snap.pick_quantity
+                    } else {
+                        PickQuantity::Scalar
+                    },
+                });
+            }
+        }
+    }
+    best
+}
+
 fn moller_trumbore(ro: Vec3, rd: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f32)> {
     let e1 = b - a;
     let e2 = c - a;
@@ -3599,6 +3706,65 @@ mod tests {
         let mut v: Vec<(f64, f64)> = (0..n).map(|i| (i as f64 / n as f64, -0.2)).collect();
         v[8] = (v[8].0, -1.2);
         v
+    }
+
+    /// Item 19 (probe fields): on a known plane — a flat wing plate whose
+    /// streamwise extent is exactly [0, 2] m — a downward ray at x = 0.5 m
+    /// reports class `Wing`, x/c = 0.25, and the hit triangle; a ray that
+    /// misses the plate reports `None` rather than a clamped sticker.
+    #[test]
+    fn probe_reports_xc_class_and_miss_on_a_known_plane() {
+        // A known wing: chord 2 m along x (0..2), span 4 m along y
+        // (-2..2), flat at z = 0. Its body box is that extent exactly.
+        let positions: Vec<[f64; 3]> = vec![
+            [0.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let triangles: Vec<[usize; 3]> = vec![[0, 1, 2], [0, 2, 3]];
+        let scalars = vec![0.0_f64; 4];
+        let (mut snap, _) = build_triangle_mesh_snapshot(
+            7,
+            &positions,
+            &triangles,
+            Some(&scalars),
+            "known wing",
+            ColorMap::Viridis,
+        );
+        // Name it a wing body carrying the pick triangles, as an assembly
+        // snapshot does.
+        snap.bodies = vec![DisplayBody {
+            name: "wing".to_string(),
+            kind: ComponentKind::Wing,
+            material: None,
+            placement: PlacementSource::Reference,
+            bbox_min: Vec3::new(0.0, -2.0, 0.0),
+            bbox_max: Vec3::new(2.0, 2.0, 0.0),
+            vertex_range: 0..4,
+            index_range: 0..6,
+            pick_tri_range: 0..2,
+        }];
+        snap.pick_body = vec![Some(0); 4];
+        snap.bbox_min = Vec3::new(0.0, -2.0, 0.0);
+        snap.bbox_max = Vec3::new(2.0, 2.0, 0.0);
+
+        // Downward rays at three known chord fractions.
+        for (x, want_xc) in [(0.5_f32, 0.25_f64), (1.0, 0.5), (1.9, 0.95)] {
+            let hit = probe_mesh(&snap, Vec3::new(x, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0))
+                .expect("a ray through the plate must hit");
+            assert_eq!(hit.class, Some(ComponentKind::Wing), "class at x={x}");
+            assert_eq!(hit.component.as_deref(), Some("wing"));
+            let xc = hit.x_over_c.expect("the plate has a streamwise extent");
+            assert!(
+                (xc - want_xc).abs() < 1e-6,
+                "x/c at x={x} m must be {want_xc}, got {xc}"
+            );
+            assert!(hit.triangle_id < 2, "triangle id {} out of range", hit.triangle_id);
+        }
+        // A ray off the plate misses, and a miss is `None`, not a sticker.
+        let miss = probe_mesh(&snap, Vec3::new(5.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+        assert!(miss.is_none(), "a ray through empty air must miss, got {miss:?}");
     }
 
     /// Turbo must be the published map, not an impression of it.
