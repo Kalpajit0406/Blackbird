@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "user.demo",
+  "name": "user.demo",
+  "version": "0.1.0",
+  "description": "Written by `blackbird ext scaffold` (rune)",
+  "backend": "rune",
+  "entry": "mod.rn",
+  "capabilities": [
+    {
+      "kind": "solver",
+      "id": "user.demo.main",
+      "mode": "add",
+      "priority": 0,
+      "description": "Generated capability"
+    }
+  ],
+  "license": "MIT OR Apache-2.0"
+}
