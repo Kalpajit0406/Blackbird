@@ -35,7 +35,9 @@ pub use named_selection::{
     selection_list_json, selection_target_problem, MaterialAssignment, NamedSelection,
     SelectionTarget,
 };
-pub use preflight::{preflight, PreflightIssue, PreflightReport};
+pub use preflight::{
+    preflight, preflight_with_extensions, PreflightHook, PreflightIssue, PreflightReport,
+};
 pub use project::{
     Project, ProjectError, ProjectLoadReport, ProjectRunRef, ProjectSettings, UiState,
 };
@@ -46,12 +48,16 @@ pub use reference_data::{
     ReferenceLibraryReport, ReferenceManifest, XfoilRefPoint, XfoilRefTable,
 };
 pub use scene::{sha256_hex, AirfoilSource};
+// The receipt carries these, so anyone who holds a `RunReceipt` can read
+// what edited a run's numbers without taking a dependency on the ABI crate
+// themselves. `blackbird-solvers` builds the receipt and uses these names.
+pub use blackbird_ext_abi::{AppliedCapability, AppliedExtension};
 pub use scene::{
     CaseScene, GateNote, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup,
     MeshSizeField, LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry,
     RansModelChoice, RansParams, RansWallFunction, RigidBodySpec, RigidParams, RigidShapeSpec,
     RunReceipt,
-    SceneError, SolverChoice, TerrainSpec, UnsteadyParams, WindSpec, WingConfig,
+    SceneError, SceneExtensionPin, SolverChoice, TerrainSpec, UnsteadyParams, WindSpec, WingConfig,
     WIND_MAX_TURBULENCE_INTENSITY, ATTACHED_FLOW_BAND_DEG,
 };
 pub use verify_groups::VerifyGroup;
