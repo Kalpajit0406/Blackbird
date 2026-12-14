@@ -33,6 +33,7 @@ const LM_MAX_DAMPING_TRIES: usize = 40;
 const MIN_RELATIVE_PIVOT_TOL: f64 = 1e-12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SketchPoint {
     pub id: usize,
     pub x: f64,
@@ -41,7 +42,7 @@ pub struct SketchPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SketchConstraint {
     Coincident { a: usize, b: usize },
     Distance { a: usize, b: usize, dist: f64 },
@@ -53,6 +54,7 @@ pub enum SketchConstraint {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sketch2d {
     pub points: Vec<SketchPoint>,
     pub constraints: Vec<SketchConstraint>,
@@ -96,7 +98,11 @@ impl Sketch2d {
             }
         }
         let n_vars = var_map.len();
-        let n_eq = self.constraints.len();
+        // Residual rows, not constraints: Coincident contributes two
+        // rows (dx and dy), every other constraint one. Counting
+        // constraints here truncated the Jacobian's second Coincident
+        // row out of the normal equations.
+        let n_eq = self.eval_residuals()?.len();
         if n_vars == 0 || n_eq == 0 {
             let res = self.max_abs_residual()?;
             let rank = if n_eq == 0 { 0 } else { self.jacobian_rank(&var_map, tol)? };
@@ -340,13 +346,21 @@ impl Sketch2d {
     }
 
     fn eval_residuals(&self) -> Result<Vec<f64>, SketchError> {
-        let mut res = Vec::with_capacity(self.constraints.len());
+        let mut res = Vec::with_capacity(self.constraints.len() + 1);
         for c in &self.constraints {
             match *c {
                 SketchConstraint::Coincident { a, b } => {
+                    // Two rows, dx and dy: coincidence removes two
+                    // degrees of freedom. The old single distance row
+                    // had rank 1, so `free_dofs` reported 3 for two
+                    // free coincident points where the geometry leaves
+                    // 2 (the pair translating together), and its
+                    // gradient vanished at the solution, which is the
+                    // worst place for a least-squares row to go flat.
                     let pa = &self.points[self.index_of(a)?];
                     let pb = &self.points[self.index_of(b)?];
-                    res.push(((pa.x - pb.x).powi(2) + (pa.y - pb.y).powi(2)).sqrt());
+                    res.push(pa.x - pb.x);
+                    res.push(pa.y - pb.y);
                 }
                 SketchConstraint::Distance { a, b, dist } => {
                     if !dist.is_finite() || dist <= 0.0 {
@@ -555,5 +569,94 @@ mod tests {
         let d01 = (sk.points[1].x - sk.points[0].x).abs();
         assert!((d01 - 1.0).abs() < 1e-6, "|P0P1| = {d01}");
         assert!(sk.points[1].y.abs() < 1e-6, "horizontal: y = {}", sk.points[1].y);
+    }
+
+    #[test]
+    fn coincident_pins_two_points_together() {
+        // Coincident is two residual rows (dx, dy), so it removes two
+        // degrees of freedom: two free points (4 coordinates) keep
+        // exactly the 2 DOF of the pair translating together. The old
+        // single distance row reported free_dofs = 3 — a mobility the
+        // geometry does not have (refresh cycle 1, pipeline-gaps §3.6).
+        let mut sk = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: false },
+                SketchPoint { id: 1, x: 0.7, y: -0.4, fixed: false },
+            ],
+            constraints: vec![SketchConstraint::Coincident { a: 0, b: 1 }],
+        };
+        let rep = sk.solve(200, 1e-9).expect("coincident solves");
+        assert!(rep.converged, "report: {rep:?}");
+        assert_eq!(rep.free_dofs, 2, "two rows over 4 coordinates: {rep:?}");
+        assert!((sk.points[0].x - sk.points[1].x).abs() < 1e-9);
+        assert!((sk.points[0].y - sk.points[1].y).abs() < 1e-9);
+
+        // Coincident to a fixed point fully constrains the free point:
+        // 2 coordinates, 2 independent rows, no mobility left, and the
+        // point lands on the fixed one.
+        let mut pinned = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 1.5, y: -2.0, fixed: true },
+                SketchPoint { id: 1, x: 0.7, y: -0.4, fixed: false },
+            ],
+            constraints: vec![SketchConstraint::Coincident { a: 0, b: 1 }],
+        };
+        let rep = pinned.solve(200, 1e-9).expect("pinned coincident solves");
+        assert!(rep.converged, "report: {rep:?}");
+        assert_eq!(rep.free_dofs, 0, "report: {rep:?}");
+        assert!((pinned.points[1].x - 1.5).abs() < 1e-9, "x = {}", pinned.points[1].x);
+        assert!((pinned.points[1].y + 2.0).abs() < 1e-9, "y = {}", pinned.points[1].y);
+    }
+
+    #[test]
+    fn perpendicular_makes_a_right_angle() {
+        // Two segments sharing point 0: one pinned horizontal by fixing
+        // its far end on the x-axis, the other constrained perpendicular
+        // to it. The free end must land on the y-axis.
+        let mut sk = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+                SketchPoint { id: 1, x: 3.0, y: 0.0, fixed: true },
+                SketchPoint { id: 2, x: 1.0, y: 1.0, fixed: false },
+            ],
+            constraints: vec![SketchConstraint::Perpendicular {
+                a1: 0,
+                a2: 1,
+                b1: 0,
+                b2: 2,
+            }],
+        };
+        let rep = sk.solve(200, 1e-9).expect("perpendicular solves");
+        assert!(rep.converged, "report: {rep:?}");
+        // P2 must lie on the line through P0 perpendicular to P0->P1,
+        // i.e. the y-axis.
+        assert!(sk.points[2].x.abs() < 1e-6, "x = {}", sk.points[2].x);
+    }
+
+    #[test]
+    fn equal_length_matches_two_segments() {
+        // One segment fixed at length 2, a second free segment must be
+        // pulled to the same length. The free end keeps its direction
+        // only in the least-squares sense, so assert the length, not
+        // the position.
+        let mut sk = Sketch2d {
+            points: vec![
+                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
+                SketchPoint { id: 1, x: 2.0, y: 0.0, fixed: true },
+                SketchPoint { id: 2, x: 0.0, y: 0.0, fixed: true },
+                SketchPoint { id: 3, x: 0.3, y: 0.9, fixed: false },
+            ],
+            constraints: vec![SketchConstraint::EqualLength {
+                a1: 0,
+                a2: 1,
+                b1: 2,
+                b2: 3,
+            }],
+        };
+        let rep = sk.solve(200, 1e-9).expect("equal-length solves");
+        assert!(rep.converged, "report: {rep:?}");
+        let len = (sk.points[3].x - sk.points[2].x)
+            .hypot(sk.points[3].y - sk.points[2].y);
+        assert!((len - 2.0).abs() < 1e-6, "length = {len}");
     }
 }

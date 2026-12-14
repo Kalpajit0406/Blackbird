@@ -53,6 +53,8 @@ pub enum CadError {
     },
     #[error("units must be explicitly specified (m, mm, or in); never guessed")]
     MissingUnits,
+    #[error("unknown mesh units '{0}'; use m, mm, or in (units are never guessed)")]
+    UnknownUnits(String),
     #[error("unsupported mesh format '{0}'; supported extensions: stl, ply, obj, 3mf")]
     UnsupportedFormat(String),
     #[error("could not parse mesh file '{path}': {message}")]
@@ -75,7 +77,7 @@ impl CadUnits {
             "m" | "meter" | "meters" => Ok(Self::Meters),
             "mm" | "millimeter" | "millimeters" => Ok(Self::Millimeters),
             "in" | "inch" | "inches" => Ok(Self::Inches),
-            _ => Err(CadError::MissingUnits),
+            other => Err(CadError::UnknownUnits(other.to_string())),
         }
     }
 
@@ -721,19 +723,47 @@ fn zip_model_entry(path: &Path, raw: &[u8]) -> Result<(String, Vec<u8>), CadErro
     Ok((name, data))
 }
 
-/// Reads vertices and triangles out of a 3MF core model document.
-/// All meshes in the document are merged as stored; object/component
-/// transforms are not applied (a warning records that).
+/// Reads a 3MF core model document in build coordinates.
+///
+/// Objects hold either a mesh or components referencing other objects;
+/// `<build><item>` elements place objects, and both items and
+/// components may carry a `transform` (12 numbers, row-vector matrix:
+/// `x' = m00*x + m10*y + m20*z + m30`, and so on). Transforms are
+/// applied, each placed instance gets its own vertex offset (triangle
+/// indices in a 3MF mesh are local to that mesh, so merging without
+/// offsets silently welds later objects onto the first one's
+/// vertices), and a mirrored instance (negative determinant) has its
+/// winding flipped back so the volume stays positive. An item or
+/// component naming an unknown object, a malformed transform, and a
+/// component cycle are refused by name. Objects the build never
+/// references are not merged; the report notes how many were left
+/// out. A document with no `<build>` items falls back to merging
+/// every object as stored, with a note saying so.
 fn parse_3mf_model_xml(path: &Path, xml: &str) -> Result<RawMesh, CadError> {
     fn attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-        // Attributes are whitespace-separated tokens: key="value".
+        // key="value" / key='value'; the value may contain spaces
+        // (a transform is 12 numbers), so scan for the quoted span
+        // instead of splitting the tag on whitespace. The key must
+        // start at a word boundary so `id` does not match `objectid`.
         let pat = format!("{key}=");
-        tag.split_whitespace()
-            .find_map(|tok| tok.strip_prefix(&pat))
-            .map(|v| {
-                v.trim_start_matches(['"', '\''])
-                    .trim_end_matches(['"', '\'', '/', '>'])
-            })
+        let mut from = 0;
+        while let Some(at) = tag[from..].find(&pat).map(|i| from + i) {
+            let boundary = at == 0
+                || !tag.as_bytes()[at - 1].is_ascii_alphanumeric()
+                    && tag.as_bytes()[at - 1] != b'_';
+            let rest = &tag[at + pat.len()..];
+            if boundary {
+                if let Some(quoted) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+                    let quote = rest.as_bytes()[0] as char;
+                    if let Some(end) = quoted.find(quote) {
+                        return Some(&quoted[..end]);
+                    }
+                }
+                return None;
+            }
+            from = at + pat.len();
+        }
+        None
     }
     fn attr_f64(path: &Path, tag: &str, key: &str) -> Result<f64, CadError> {
         attr(tag, key)
@@ -748,7 +778,73 @@ fn parse_3mf_model_xml(path: &Path, xml: &str) -> Result<RawMesh, CadError> {
             .map_err(|_| parse_err(path, format!("bad 3MF integer for '{key}'")))
     }
 
-    let mut mesh = RawMesh::default();
+    /// Row-vector affine transform, 3MF order m00..m32.
+    type Mat = [f64; 12];
+    const IDENTITY: Mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    fn parse_transform(path: &Path, tag: &str, owner: &str) -> Result<Option<Mat>, CadError> {
+        let Some(raw) = attr(tag, "transform") else {
+            return Ok(None);
+        };
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        if parts.len() != 12 {
+            return Err(parse_err(
+                path,
+                format!(
+                    "3MF {owner} transform has {} number(s), expected 12: '{raw}'",
+                    parts.len()
+                ),
+            ));
+        }
+        let mut m = [0.0; 12];
+        for (slot, part) in m.iter_mut().zip(&parts) {
+            *slot = part.parse::<f64>().map_err(|_| {
+                parse_err(path, format!("3MF {owner} transform is not a number: '{part}'"))
+            })?;
+            if !slot.is_finite() {
+                return Err(parse_err(
+                    path,
+                    format!("3MF {owner} transform is not finite: '{part}'"),
+                ));
+            }
+        }
+        Ok(Some(m))
+    }
+    fn apply(m: &Mat, v: [f64; 3]) -> [f64; 3] {
+        [
+            m[0] * v[0] + m[3] * v[1] + m[6] * v[2] + m[9],
+            m[1] * v[0] + m[4] * v[1] + m[7] * v[2] + m[10],
+            m[2] * v[0] + m[5] * v[1] + m[8] * v[2] + m[11],
+        ]
+    }
+    /// `outer` after `inner`: a point is placed by the component
+    /// transform first, then by the build item's.
+    fn compose(outer: &Mat, inner: &Mat) -> Mat {
+        let mut m = [0.0; 12];
+        for col in 0..3 {
+            for row in 0..3 {
+                m[row * 3 + col] = (0..3).map(|k| inner[row * 3 + k] * outer[k * 3 + col]).sum();
+            }
+            m[9 + col] = (0..3).map(|k| inner[9 + k] * outer[k * 3 + col]).sum::<f64>()
+                + outer[9 + col];
+        }
+        m
+    }
+    fn determinant(m: &Mat) -> f64 {
+        m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+            + m[2] * (m[3] * m[7] - m[4] * m[6])
+    }
+
+    #[derive(Default)]
+    struct Object3mf {
+        vertices: Vec<[f64; 3]>,
+        triangles: Vec<[usize; 3]>,
+        components: Vec<(String, Option<Mat>)>,
+    }
+
+    let mut objects: Vec<(String, Object3mf)> = Vec::new();
+    let mut items: Vec<(String, Option<Mat>)> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut in_build = false;
     let mut pos = 0usize;
     while let Some(start) = xml[pos..].find('<').map(|i| pos + i) {
         let end = match xml[start..].find('>') {
@@ -757,34 +853,194 @@ fn parse_3mf_model_xml(path: &Path, xml: &str) -> Result<RawMesh, CadError> {
         };
         let tag = &xml[start..=end];
         let body = tag.trim_start_matches('<').trim();
+        let closing = body.starts_with('/');
         let name = body
+            .trim_start_matches('/')
             .split_whitespace()
             .next()
             .unwrap_or("")
-            .trim_end_matches('/');
-        match name {
-            "vertex" => {
-                mesh.vertices.push([
+            .trim_end_matches(['/', '>']);
+        match (name, closing) {
+            ("object", false) => {
+                let id = attr(tag, "id")
+                    .ok_or_else(|| parse_err(path, "3MF <object> is missing 'id' attribute"))?
+                    .to_string();
+                if objects.iter().any(|(existing, _)| *existing == id) {
+                    return Err(parse_err(path, format!("3MF object id '{id}' is defined twice")));
+                }
+                objects.push((id, Object3mf::default()));
+                current = Some(objects.len() - 1);
+            }
+            ("object", true) => current = None,
+            ("build", false) => in_build = true,
+            ("build", true) => in_build = false,
+            ("vertex", false) => {
+                let Some(at) = current else {
+                    return Err(parse_err(path, "3MF <vertex> outside any <object>"));
+                };
+                let v = [
                     attr_f64(path, tag, "x")?,
                     attr_f64(path, tag, "y")?,
                     attr_f64(path, tag, "z")?,
-                ]);
+                ];
+                objects[at].1.vertices.push(v);
             }
-            "triangle" => {
-                mesh.triangles.push([
+            ("triangle", false) => {
+                let Some(at) = current else {
+                    return Err(parse_err(path, "3MF <triangle> outside any <object>"));
+                };
+                let t = [
                     attr_usize(path, tag, "v1")?,
                     attr_usize(path, tag, "v2")?,
                     attr_usize(path, tag, "v3")?,
-                ]);
+                ];
+                objects[at].1.triangles.push(t);
+            }
+            ("component", false) => {
+                let Some(at) = current else {
+                    return Err(parse_err(path, "3MF <component> outside any <object>"));
+                };
+                let objectid = attr(tag, "objectid")
+                    .ok_or_else(|| {
+                        parse_err(path, "3MF <component> is missing 'objectid' attribute")
+                    })?
+                    .to_string();
+                let owner = format!("component of object '{}'", objects[at].0);
+                let transform = parse_transform(path, tag, &owner)?;
+                objects[at].1.components.push((objectid, transform));
+            }
+            ("item", false) if in_build => {
+                let objectid = attr(tag, "objectid")
+                    .ok_or_else(|| parse_err(path, "3MF <item> is missing 'objectid' attribute"))?
+                    .to_string();
+                let owner = format!("build item for object '{objectid}'");
+                let transform = parse_transform(path, tag, &owner)?;
+                items.push((objectid, transform));
             }
             _ => {}
         }
         pos = end + 1;
     }
-    mesh.notes.push(
-        "3MF object/component transforms are not applied; all meshes are merged as stored"
-            .to_string(),
-    );
+
+    if objects.is_empty() {
+        return Err(parse_err(path, "3MF model has no <object> elements"));
+    }
+
+    let mut mesh = RawMesh::default();
+    let mut transforms_applied = 0usize;
+    // Recursive placement; a component cycle would otherwise recurse
+    // until the stack gives out instead of naming the loop.
+    fn place(
+        path: &Path,
+        objects: &[(String, Object3mf)],
+        id: &str,
+        transform: &Mat,
+        stack: &mut Vec<String>,
+        mesh: &mut RawMesh,
+    ) -> Result<(), CadError> {
+        if stack.iter().any(|seen| seen == id) {
+            return Err(parse_err(
+                path,
+                format!("3MF component cycle: {} -> {id}", stack.join(" -> ")),
+            ));
+        }
+        let Some((_, object)) = objects.iter().find(|(existing, _)| existing == id) else {
+            return Err(parse_err(
+                path,
+                format!("3MF references object id '{id}', which the model does not define"),
+            ));
+        };
+        if !object.vertices.is_empty() || !object.triangles.is_empty() {
+            let offset = mesh.vertices.len();
+            for v in &object.vertices {
+                mesh.vertices.push(apply(transform, *v));
+            }
+            let mirrored = determinant(transform) < 0.0;
+            for t in &object.triangles {
+                let placed = [t[0] + offset, t[1] + offset, t[2] + offset];
+                mesh.triangles.push(if mirrored {
+                    [placed[0], placed[2], placed[1]]
+                } else {
+                    placed
+                });
+            }
+        }
+        stack.push(id.to_string());
+        for (child, child_transform) in &object.components {
+            let combined = match child_transform {
+                Some(inner) => compose(transform, inner),
+                None => *transform,
+            };
+            place(path, objects, child, &combined, stack, mesh)?;
+        }
+        stack.pop();
+        Ok(())
+    }
+
+    if items.is_empty() {
+        mesh.notes.push(
+            "3MF model has no <build> items; every object was merged as stored".to_string(),
+        );
+        for (id, _) in &objects {
+            place(path, &objects, id, &IDENTITY, &mut Vec::new(), &mut mesh)?;
+        }
+    } else {
+        let mut referenced: Vec<&str> = Vec::new();
+        for (id, transform) in &items {
+            if transform.is_some_and(|m| m != IDENTITY) {
+                transforms_applied += 1;
+            }
+            referenced.push(id.as_str());
+            place(
+                path,
+                &objects,
+                id,
+                &transform.unwrap_or(IDENTITY),
+                &mut Vec::new(),
+                &mut mesh,
+            )?;
+        }
+        // Component transforms count too; walk the definitions once.
+        transforms_applied += objects
+            .iter()
+            .flat_map(|(_, o)| &o.components)
+            .filter(|(_, t)| t.is_some_and(|m| m != IDENTITY))
+            .count();
+        let mut reachable: Vec<&str> = referenced.clone();
+        let mut frontier: Vec<&str> = referenced;
+        while let Some(id) = frontier.pop() {
+            if let Some((_, object)) = objects.iter().find(|(existing, _)| existing == id) {
+                for (child, _) in &object.components {
+                    if !reachable.contains(&child.as_str()) {
+                        reachable.push(child.as_str());
+                        frontier.push(child.as_str());
+                    }
+                }
+            }
+        }
+        let unreferenced = objects
+            .iter()
+            .filter(|(id, _)| !reachable.contains(&id.as_str()))
+            .count();
+        if unreferenced > 0 {
+            mesh.notes.push(format!(
+                "3MF build does not reference {unreferenced} object(s); \
+                 only build items were merged"
+            ));
+        }
+    }
+    if transforms_applied > 0 {
+        mesh.notes.push(format!(
+            "3MF transform(s) applied: {transforms_applied} build item/component \
+             transform(s); geometry is in build coordinates"
+        ));
+    }
+    if mesh.vertices.is_empty() || mesh.triangles.is_empty() {
+        return Err(parse_err(
+            path,
+            "3MF build places no mesh geometry (no vertices/triangles)",
+        ));
+    }
     Ok(mesh)
 }
 
@@ -1198,6 +1454,7 @@ fn undirected_edge_counts(triangles: &[[usize; 3]]) -> HashMap<(usize, usize), u
 /// leading edge (x = 0) to the trailing edge (x = chord), and
 /// thickness along Z.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WingParams {
     /// Total span along Y, in metres. Must be positive.
     pub span_m: f64,
@@ -1256,6 +1513,7 @@ pub const WING_SWEEP_LOFT_BAND_DEG: (f64, f64) = (-89.0, 89.0);
 /// (x = 0) to the tail (x = length). Each ring is a circle in the
 /// YZ plane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FuselageParams {
     /// Total length along X, in metres. Must be positive.
     pub length_m: f64,
@@ -1272,6 +1530,7 @@ pub struct FuselageParams {
 /// and a rounded lip at the front. It is a solid ring, not an open
 /// duct, so the mesh stays watertight with no extra caps.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NacelleParams {
     /// Total length along X, in metres. Must be positive.
     pub length_m: f64,
@@ -1736,8 +1995,34 @@ fn validate_generated<P: Serialize>(
     ))
 }
 
+/// Unit facet normal from a triangle's winding, for ASCII/binary STL export.
+///
+/// The normal is the unit cross product `(b-a) x (c-a)`. A degenerate
+/// triangle (zero area) has no direction, so it gets `[0.0, 0.0, 0.0]`:
+/// the STL convention for "compute the normal from the winding", the same
+/// rule the CLI terrain writer uses. Never a floored length, which would
+/// invent a direction the triangle does not have.
+pub fn facet_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f32; 3] {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len > 0.0 && len.is_finite() {
+        [(n[0] / len) as f32, (n[1] / len) as f32, (n[2] / len) as f32]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
 /// Writes a validated mesh as a binary STL file. The mesh must have
-/// passed validation first; an invalid mesh is refused.
+/// passed validation first; an invalid mesh is refused. Facet normals
+/// are the real unit normals from the winding (see [`facet_normal`]),
+/// so downstream tools that trust the normal field shade the part
+/// correctly instead of receiving a zero placeholder.
 pub fn write_stl(path: &Path, mesh: &ValidatedMesh) -> Result<(), CadError> {
     if !mesh.report.valid_for_solver {
         return Err(CadError::InvalidBody(format!(
@@ -1757,8 +2042,17 @@ pub fn write_stl(path: &Path, mesh: &ValidatedMesh) -> Result<(), CadError> {
                     mesh.vertices_m[i][2] as f32,
                 ])
             };
+            // Real normals from the winding, not a zero placeholder: a
+            // downstream reader that trusts the normal field must see the
+            // face's direction. (A validated mesh has no degenerate
+            // triangles, so the fallback never fires here.)
+            let n = facet_normal(
+                mesh.vertices_m[t[0]],
+                mesh.vertices_m[t[1]],
+                mesh.vertices_m[t[2]],
+            );
             stl_io::Triangle {
-                normal: stl_io::Vertex::new([0.0, 0.0, 0.0]),
+                normal: stl_io::Vertex::new(n),
                 vertices: [p(t[0]), p(t[1]), p(t[2])],
             }
         })
@@ -1924,8 +2218,7 @@ mod tests {
     /// passes for a chevron, so this checks both ends and that they are level.
     #[test]
     fn a_swept_wing_lofts_both_tips_aft_and_a_dihedral_wing_raises_them() {
-        let mut params = WingParams::default();
-        params.sweep_deg = 30.0;
+        let params = WingParams { sweep_deg: 30.0, ..WingParams::default() };
 
         // The leading-edge x of the ring at span station `y`: the ring's first
         // point is the shared leading-edge point of the section.
@@ -1985,8 +2278,7 @@ mod tests {
         assert!(left_le[2].abs() < 1e-12 && right_le[2].abs() < 1e-12);
 
         // Dihedral raises both tips by the same amount.
-        let mut d = WingParams::default();
-        d.dihedral_deg = 5.0;
+        let d = WingParams { dihedral_deg: 5.0, ..WingParams::default() };
         let raised = build_wing(&d).unwrap();
         assert!(raised.report.valid_for_solver, "errors: {:?}", raised.report.errors);
         let expected_z = half * d.dihedral_deg.to_radians().tan();
@@ -2029,12 +2321,10 @@ mod tests {
         }
 
         // A planform that cannot be lofted is refused by name.
-        let mut bad = WingParams::default();
-        bad.sweep_deg = f64::NAN;
+        let bad = WingParams { sweep_deg: f64::NAN, ..WingParams::default() };
         let err = build_wing(&bad).expect_err("a NaN sweep is not a wing");
         assert!(format!("{err}").contains("sweep_deg"), "{err}");
-        let mut bad = WingParams::default();
-        bad.dihedral_deg = 95.0;
+        let bad = WingParams { dihedral_deg: 95.0, ..WingParams::default() };
         let err = build_wing(&bad).expect_err("a 95 deg dihedral is not a loft");
         assert!(format!("{err}").contains("dihedral_deg"), "{err}");
     }
@@ -2149,6 +2439,179 @@ mod tests {
             "revalidated volume {} vs built {}",
             reloaded.report.volume_m3,
             built.report.volume_m3
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stl_export_writes_unit_facet_normals_from_the_winding() {
+        // `write_stl` used to emit `normal 0 0 0` on every facet: legal
+        // STL (readers fall back to the winding) but wrong for any tool
+        // that trusts the normal field. Every exported facet must now
+        // carry the unit normal of its own winding.
+        let built = build_wing(&WingParams::default()).unwrap();
+        let path = temp_path("wing_normals.stl");
+        write_stl(&path, &built).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let mut cursor = std::io::Cursor::new(raw);
+        let mesh = stl_io::read_stl(&mut cursor).unwrap();
+        assert_eq!(mesh.faces.len(), built.triangles.len());
+        for (face, tri) in mesh.faces.iter().zip(built.triangles.iter()) {
+            let n = face.normal;
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "facet normal must be unit length, got {n:?}");
+            // And it must agree with the winding, not just be unit: the
+            // dot product with the cross product of the same triangle.
+            let expected = facet_normal(
+                built.vertices_m[tri[0]],
+                built.vertices_m[tri[1]],
+                built.vertices_m[tri[2]],
+            );
+            let dot = n[0] * expected[0] + n[1] * expected[1] + n[2] * expected[2];
+            assert!(dot > 0.99, "facet normal {n:?} disagrees with winding {expected:?}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn facet_normal_is_unit_or_zero_for_a_degenerate_triangle() {
+        let n = facet_normal([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(n, [0.0, 0.0, 1.0]);
+        // Reversed winding flips the normal; a collinear triangle has no
+        // direction and keeps the STL zero convention instead of a
+        // floored length pointing somewhere the triangle does not face.
+        let flipped = facet_normal([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(flipped, [0.0, 0.0, -1.0]);
+        assert_eq!(facet_normal([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn ascii_stl_parses_and_validates_like_the_binary_form() {
+        // The binary STL path is covered by the cube test; the ASCII
+        // branch of `parse_stl` had no test at all.
+        let path = temp_path("cube_ascii.stl");
+        let mut text = String::from("solid cube\n");
+        for t in &CUBE_TRIANGLES {
+            text.push_str("  facet normal 0 0 0\n    outer loop\n");
+            for &i in t {
+                let v = CUBE_VERTICES[i];
+                text.push_str(&format!("      vertex {} {} {}\n", v[0], v[1], v[2]));
+            }
+            text.push_str("    endloop\n  endfacet\n");
+        }
+        text.push_str("endsolid cube\n");
+        std::fs::write(&path, &text).unwrap();
+        let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
+        assert_valid_cube(&res);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn degenerate_triangles_are_refused_with_a_named_count() {
+        // One cube face collapsed to a line (two vertices shared): the
+        // mesh is still closed, so only the degenerate-triangle error
+        // must fire, and it must name the count a user can act on.
+        let path = temp_path("degenerate.obj");
+        let mut text = String::new();
+        for v in &CUBE_VERTICES {
+            text.push_str(&format!("v {} {} {}\n", v[0], v[1], v[2]));
+        }
+        for t in &CUBE_TRIANGLES {
+            text.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
+        }
+        // Extra face on the bottom (z=0) plane with two identical
+        // vertices: zero area, and it shares edges so the cube stays
+        // watertight in the boundary sense (its edges become
+        // non-manifold instead — assert the degenerate error, which is
+        // the actionable one).
+        text.push_str("f 1 1 2\n");
+        std::fs::write(&path, &text).unwrap();
+        let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
+        assert!(!res.report.valid_for_solver);
+        assert_eq!(res.report.degenerate_triangles, 1, "report: {:?}", res.report);
+        assert!(
+            res.report.errors.iter().any(|e| e.contains("found 1 degenerate triangles")),
+            "errors: {:?}",
+            res.report.errors
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn non_finite_coordinates_are_refused_by_name() {
+        let path = temp_path("nan.obj");
+        let mut text = String::new();
+        for v in &CUBE_VERTICES {
+            text.push_str(&format!("v {} {} {}\n", v[0], v[1], v[2]));
+        }
+        for t in &CUBE_TRIANGLES {
+            text.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
+        }
+        std::fs::write(&path, &text).unwrap();
+        // NaN cannot be written as an OBJ number, so patch the file
+        // text: vertex 1 becomes NaN.
+        let text = text.replacen("v 0 0 0", "v NaN 0 0", 1);
+        std::fs::write(&path, &text).unwrap();
+        let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
+        assert!(!res.report.valid_for_solver);
+        assert!(
+            res.report.errors.iter().any(|e| e.contains("non-finite vertex coordinates")),
+            "errors: {:?}",
+            res.report.errors
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_flat_mesh_is_refused_for_zero_volume_not_silently_kept() {
+        // A cube flattened to z=0: closed in the edge sense, but with no
+        // volume it is not a solid body. The volume error must fire by
+        // name; a zero-volume "body" must never reach the solver.
+        let path = temp_path("flat.obj");
+        let mut text = String::new();
+        for v in &CUBE_VERTICES {
+            text.push_str(&format!("v {} {} 0\n", v[0], v[1]));
+        }
+        for t in &CUBE_TRIANGLES {
+            text.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
+        assert!(!res.report.valid_for_solver);
+        assert!(
+            res.report
+                .errors
+                .iter()
+                .any(|e| e.contains("mesh volume must be positive and finite")),
+            "errors: {:?}",
+            res.report.errors
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_duplicated_face_is_refused_as_non_manifold() {
+        // One face written twice: its three edges are then shared by
+        // three triangles each. The report must name the non-manifold
+        // edges, not just say "not watertight".
+        let path = temp_path("nonmanifold.obj");
+        let mut text = String::new();
+        for v in &CUBE_VERTICES {
+            text.push_str(&format!("v {} {} {}\n", v[0], v[1], v[2]));
+        }
+        for t in &CUBE_TRIANGLES {
+            text.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
+        }
+        let t = CUBE_TRIANGLES[0];
+        text.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
+        std::fs::write(&path, &text).unwrap();
+        let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
+        assert!(!res.report.valid_for_solver);
+        assert_eq!(res.report.non_manifold_edges, 3, "report: {:?}", res.report);
+        assert!(
+            res.report.errors.iter().any(|e| e.contains("non_manifold_edges=3")),
+            "errors: {:?}",
+            res.report.errors
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -2344,15 +2807,149 @@ mod tests {
             let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
             assert_valid_cube(&res);
             assert!(
-                res.report
+                !res.report
                     .warnings
                     .iter()
-                    .any(|w| w.contains("transforms are not applied")),
-                "warnings: {:?}",
+                    .any(|w| w.contains("transform")),
+                "an untransformed item needs no transform note: {:?}",
                 res.report.warnings
             );
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+
+    fn cube_object_xml(id: u32) -> String {
+        let mut vertices_xml = String::new();
+        for v in &CUBE_VERTICES {
+            vertices_xml.push_str(&format!(
+                "<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n",
+                v[0], v[1], v[2]
+            ));
+        }
+        let mut triangles_xml = String::new();
+        for t in &CUBE_TRIANGLES {
+            triangles_xml.push_str(&format!(
+                "<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
+                t[0], t[1], t[2]
+            ));
+        }
+        format!(
+            "<object id=\"{id}\" type=\"model\"><mesh><vertices>\n{vertices_xml}</vertices>\n\
+             <triangles>\n{triangles_xml}</triangles></mesh></object>"
+        )
+    }
+
+    fn load_3mf_model(tag: &str, model: &str) -> Result<ValidatedMesh, CadError> {
+        let path = temp_path(&format!("{tag}.3mf"));
+        std::fs::write(&path, build_test_zip(model, 0)).unwrap();
+        let res = load_and_validate_mesh(&path, CadUnits::Meters);
+        let _ = std::fs::remove_file(&path);
+        res
+    }
+
+    #[test]
+    fn a_3mf_build_transform_moves_the_geometry_and_says_so() {
+        // Translate +10 in x and scale x2: the unit cube must land at
+        // x in [10, 12] with volume 2, not at the origin with a
+        // warning that the transform was dropped.
+        let model = format!(
+            "<model><resources>{}</resources>\
+             <build><item objectid=\"1\" transform=\"2 0 0 0 1 0 0 0 1 10 0 0\"/></build></model>",
+            cube_object_xml(1)
+        );
+        let res = load_3mf_model("cube_transformed", &model).unwrap();
+        assert!(res.report.valid_for_solver, "{:?}", res.report.errors);
+        assert!((res.report.volume_m3 - 2.0).abs() < 1e-9, "{}", res.report.volume_m3);
+        assert_eq!(res.report.bbox_min_m, [10.0, 0.0, 0.0]);
+        assert_eq!(res.report.bbox_max_m, [12.0, 1.0, 1.0]);
+        assert!(
+            res.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("transform(s) applied")),
+            "warnings: {:?}",
+            res.report.warnings
+        );
+    }
+
+    #[test]
+    fn a_3mf_second_object_is_not_welded_onto_the_first() {
+        // Triangle indices are local to each mesh. Merging without a
+        // vertex offset used to draw object 2 with object 1's
+        // vertices: one cube's worth of volume from two cubes.
+        let model = format!(
+            "<model><resources>{}{}</resources>\
+             <build><item objectid=\"1\"/>\
+             <item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 5 0 0\"/></build></model>",
+            cube_object_xml(1),
+            cube_object_xml(2)
+        );
+        let res = load_3mf_model("two_cubes", &model).unwrap();
+        assert!(res.report.valid_for_solver, "{:?}", res.report.errors);
+        assert_eq!(res.report.vertex_count, 16);
+        assert!((res.report.volume_m3 - 2.0).abs() < 1e-9, "{}", res.report.volume_m3);
+        assert_eq!(res.report.bbox_max_m[0], 6.0);
+    }
+
+    #[test]
+    fn a_3mf_component_transform_composes_with_the_item_transform() {
+        // Component shifts +1 in y, item shifts +10 in x: the cube
+        // lands at x in [10, 11], y in [1, 2].
+        let model = format!(
+            "<model><resources>{}\
+             <object id=\"2\" type=\"model\"><components>\
+             <component objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 0 1 0\"/>\
+             </components></object></resources>\
+             <build><item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 10 0 0\"/></build></model>",
+            cube_object_xml(1)
+        );
+        let res = load_3mf_model("component_cube", &model).unwrap();
+        assert!(res.report.valid_for_solver, "{:?}", res.report.errors);
+        assert_eq!(res.report.bbox_min_m, [10.0, 1.0, 0.0]);
+        assert_eq!(res.report.bbox_max_m, [11.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn a_3mf_mirrored_item_keeps_a_positive_volume() {
+        // Mirror in x (determinant -1): winding flips back, volume
+        // stays +1 instead of validating as inward normals.
+        let model = format!(
+            "<model><resources>{}</resources>\
+             <build><item objectid=\"1\" transform=\"-1 0 0 0 1 0 0 0 1 0 0 0\"/></build></model>",
+            cube_object_xml(1)
+        );
+        let res = load_3mf_model("mirrored_cube", &model).unwrap();
+        assert!(res.report.valid_for_solver, "{:?}", res.report.errors);
+        assert!((res.report.volume_m3 - 1.0).abs() < 1e-9, "{}", res.report.volume_m3);
+        assert_eq!(res.report.bbox_min_m[0], -1.0);
+        assert!(!res.report.normals_auto_flipped);
+    }
+
+    #[test]
+    fn a_3mf_bad_reference_or_transform_is_refused_by_name() {
+        let unknown = format!(
+            "<model><resources>{}</resources>\
+             <build><item objectid=\"9\"/></build></model>",
+            cube_object_xml(1)
+        );
+        let err = load_3mf_model("unknown_object", &unknown).unwrap_err();
+        assert!(err.to_string().contains("object id '9'"), "{err}");
+
+        let short = format!(
+            "<model><resources>{}</resources>\
+             <build><item objectid=\"1\" transform=\"1 0 0 0 1 0\"/></build></model>",
+            cube_object_xml(1)
+        );
+        let err = load_3mf_model("short_transform", &short).unwrap_err();
+        assert!(err.to_string().contains("expected 12"), "{err}");
+
+        let cycle = "<model><resources>\
+            <object id=\"1\"><components><component objectid=\"2\"/></components></object>\
+            <object id=\"2\"><components><component objectid=\"1\"/></components></object>\
+            </resources><build><item objectid=\"1\"/></build></model>";
+        let err = load_3mf_model("component_cycle", cycle).unwrap_err();
+        assert!(err.to_string().contains("component cycle"), "{err}");
     }
 
     fn write_cube_obj(name: &str, vertices: &[[f64; 3]], faces: &[String]) -> std::path::PathBuf {
@@ -2565,5 +3162,79 @@ mod tests {
         zip.extend_from_slice(&cd_offset.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes()); // comment len
         zip
+    }
+    /// Cycle 7: parametric-body params refuse typo'd fields by name
+    /// (they used to be dropped on the `cad build --params` re-parse),
+    /// sweep/dihedral are applied to the loft instead of dropped, and an
+    /// unknown units flag names the value it was given.
+    #[test]
+    fn body_params_refuse_typos_and_apply_sweep_dihedral() {
+        for (kind, mut params, typo) in [
+            (
+                "wing",
+                serde_json::to_value(WingParams::default()).unwrap(),
+                "span_mm",
+            ),
+            (
+                "fuselage",
+                serde_json::to_value(FuselageParams::default()).unwrap(),
+                "length_mm",
+            ),
+            (
+                "nacelle",
+                serde_json::to_value(NacelleParams::default()).unwrap(),
+                "outer_radius_mm",
+            ),
+        ] {
+            params[typo] = serde_json::json!(1.0);
+            let err = build_and_write_body(kind, &params, &temp_path("typo_body.stl"))
+                .expect_err("typo'd body params must refuse");
+            assert!(err.to_string().contains(typo), "{kind}: {err}");
+        }
+
+        // Unswept default: leading edge at x = 0, tips at z = 0.
+        let flat = build_wing(&WingParams::default()).unwrap();
+        assert!(flat.report.bbox_min_m[0].abs() < 1e-9, "{:?}", flat.report);
+        // 30 deg sweep on a 10 m span moves the tip leading edge aft by
+        // 5 * tan(30) = 2.887 m, so bbox_max x grows by that much over
+        // the tip chord; 10 deg dihedral raises tips by 5 * tan(10).
+        let swept = build_wing(&WingParams {
+            sweep_deg: 30.0,
+            dihedral_deg: 10.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(swept.report.valid_for_solver, "{:?}", swept.report.errors);
+        let expected_x_max = 5.0 * 30.0_f64.to_radians().tan() + 1.0;
+        assert!(
+            (swept.report.bbox_max_m[0] - expected_x_max).abs() < 0.05,
+            "swept bbox_max x {} vs {expected_x_max}",
+            swept.report.bbox_max_m[0]
+        );
+        let expected_z_max = 5.0 * 10.0_f64.to_radians().tan() + 0.09;
+        assert!(
+            (swept.report.bbox_max_m[2] - expected_z_max).abs() < 0.05,
+            "dihedral bbox_max z {} vs {expected_z_max}",
+            swept.report.bbox_max_m[2]
+        );
+        assert_ne!(flat.report.sha256, swept.report.sha256);
+        // Zero sweep/dihedral serialise as absent, so old hashes hold.
+        let json = serde_json::to_value(WingParams::default()).unwrap();
+        assert!(json.get("sweep_deg").is_none(), "{json}");
+        assert!(json.get("dihedral_deg").is_none(), "{json}");
+        // Singular angles refuse by field name.
+        let err = build_wing(&WingParams {
+            sweep_deg: 90.0,
+            ..Default::default()
+        })
+        .expect_err("90 deg sweep must refuse");
+        assert!(err.to_string().contains("sweep_deg"), "{err}");
+
+        let err = CadUnits::from_flag("furlongs").expect_err("unknown units must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("furlongs") && msg.contains("m, mm, or in"),
+            "{msg}"
+        );
     }
 }

@@ -282,6 +282,7 @@ fn loft_airfoil(
 
 /// Numbers for a rotor blade set: one hub, `blades` blades in one plane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RotorParams {
     pub radius_m: f64,
     pub blades: usize,
@@ -871,6 +872,7 @@ fn control_surface(spec: ControlSurfaceSpec<'_>) -> Result<ValidatedMesh, crate:
 
 /// Numbers for a quad-rotor drone. All lengths in metres.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DroneParams {
     pub body_length_m: f64,
     pub body_radius_m: f64,
@@ -1064,6 +1066,7 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
 
 /// Numbers for a complete airplane. Lengths in metres.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AirplaneParams {
     pub fuselage_length_m: f64,
     pub fuselage_radius_m: f64,
@@ -2618,5 +2621,34 @@ mod tests {
         assert!(report.total_mass_kg > 0.0);
         // Clean up.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotor_builder_refuses_bad_numbers_by_name() {
+        // The checks in `build_rotor_blades_dir` name every field they
+        // refuse, but no test ever triggered them — only the valid rotor
+        // was built. Each refusal must name the field, so a user holding
+        // a bad parameter block knows which number to fix.
+        fn err_for(p: RotorParams) -> String {
+            build_rotor_blades(&p)
+                .expect_err("the rotor builder must refuse the bad numbers")
+                .to_string()
+        }
+        // Struct-update initialisers, not `Default` + reassignment:
+        // clippy::field_reassign_with_default is a hard error here.
+        let e = err_for(RotorParams { blades: 1, ..Default::default() });
+        assert!(e.contains("blades must be 2..=8"), "{e}");
+        let e = err_for(RotorParams { blades: 9, ..Default::default() });
+        assert!(e.contains("blades must be 2..=8"), "{e}");
+        let e = err_for(RotorParams { pitch_deg: 46.0, ..Default::default() });
+        assert!(e.contains("pitch_deg must be within -45..45"), "{e}");
+        let e = err_for(RotorParams { radius_m: 0.015, ..Default::default() });
+        assert!(e.contains("must exceed hub_radius_m*1.5"), "{e}");
+        let e = err_for(RotorParams { radial_points: 3, ..Default::default() });
+        assert!(e.contains("radial_points must be at least 4"), "{e}");
+        let e = err_for(RotorParams { chord_points: 5, ..Default::default() });
+        assert!(e.contains("chord_points must be at least 6"), "{e}");
+        let e = err_for(RotorParams { chord_m: 0.0, ..Default::default() });
+        assert!(e.contains("chord_m must be finite and positive"), "{e}");
     }
 }
