@@ -437,6 +437,88 @@ fn a_scene_naming_an_unloaded_extension_is_refused_with_the_remedy() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Gate 4 (`Mods.md` §5, lean core build): the microkernel has **no**
+/// first-party capability slots, and it still loads a mod, answers it, and
+/// returns to zero on unload.
+///
+/// This is the gate that keeps `--no-default-features --features core-only`
+/// honest. The CLI flag is a Cargo feature, so a unit test cannot build the
+/// binary twice; what it *can* pin is the difference the feature makes. The
+/// scripted half of the gate is `scripts/lean-build-gate.ps1`, which builds
+/// both configurations and asserts `ext list` reports 0 slots in the lean one.
+#[test]
+fn a_core_only_registry_has_no_first_party_slots_and_still_runs_a_mod() {
+    let root = test_root("core-only");
+
+    // A full registry carries the slot table, and `builtin.core` is one of
+    // the sealed preflight slots a mod must never be able to override.
+    let full = ExtensionRegistry::new(&root);
+    let full_slots: Vec<String> = full.slots().map(|s| s.address.clone()).collect();
+    assert!(
+        full_slots.len() > 20,
+        "a full build registers the first-party table, got {}",
+        full_slots.len()
+    );
+    assert!(
+        full_slots.iter().any(|a| a == "preflight:builtin.core"),
+        "the sealed preflight slot must exist in a full build"
+    );
+
+    // The microkernel has none of them. It is not broken; it simply has no
+    // first-party capability to offer, and says so by having no slot.
+    let mut registry = ExtensionRegistry::new_core_only(&root);
+    assert_eq!(
+        registry.slots().count(),
+        0,
+        "a core-only registry must carry no first-party slot"
+    );
+    registry.set_profile(BootProfile::CoreOnly);
+
+    // A `.rn` mod adds its own capability. Nothing about the lean path may
+    // make that harder: the loader, the sandbox and the lifecycle are the
+    // same code the full build runs.
+    let id = "user.coreonly.answer";
+    let dir = root.join("extensions").join(id);
+    write(
+        &dir.join("extension.json"),
+        &manifest_json(
+            id,
+            "rune",
+            "mod.rn",
+            r#"{"kind":"mcp_tool","id":"user.coreonly.answer.echo","mode":"add",
+                "description":"answers what it was asked"}"#,
+        ),
+    );
+    write(
+        &dir.join("mod.rn"),
+        "pub fn main() {\n    #{ \"capability\": BB_EXT_CAPABILITY, \"args\": BB_EXT_ARGS }\n}\n",
+    );
+
+    registry.discover();
+    assert_eq!(registry.loaded_count(), 0, "discovery loads nothing");
+    registry.load(id).expect("a core-only registry loads a rune mod");
+    assert_eq!(registry.loaded_count(), 1);
+
+    let answer = registry
+        .invoke(
+            "mcp_tool:user.coreonly.answer.echo",
+            br#"{"alpha":4}"#,
+            &CancelToken::never(),
+        )
+        .expect("the mod answers");
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.contains("user.coreonly.answer.echo"), "{text}");
+    assert!(text.contains("alpha"), "{text}");
+
+    registry.unload(id).expect("unload");
+    assert_eq!(
+        registry.loaded_count(),
+        0,
+        "unload must return the lean build to zero"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 fn walk_files(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(read) = std::fs::read_dir(dir) else {
