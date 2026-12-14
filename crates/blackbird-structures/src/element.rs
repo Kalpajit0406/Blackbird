@@ -21,6 +21,7 @@ pub type Beam2Stiffness = ([[f64; 12]; 12], f64, [[f64; 3]; 3]);
 pub type Tet4Stiffness = ([[f64; 12]; 12], [[f64; 12]; 6], f64);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct BeamSection {
     pub area_m2: f64,
     pub iy_m4: f64,
@@ -31,6 +32,29 @@ pub struct BeamSection {
 }
 
 impl BeamSection {
+    /// Every field must be finite and positive. `area_m2`/`iy_m4`/`iz_m4`/
+    /// `j_m4` enter the stiffness; `cy_m`/`cz_m` are the extreme-fibre
+    /// distances stress recovery multiplies curvature by, so a negative
+    /// `cz_m` used to pass every check and silently shrink the reported
+    /// peak stress (measured: 10.8 MPa reported for a 12.0 MPa cantilever).
+    pub fn validate(&self) -> Result<(), ElementError> {
+        for (field, value) in [
+            ("area_m2", self.area_m2),
+            ("iy_m4", self.iy_m4),
+            ("iz_m4", self.iz_m4),
+            ("j_m4", self.j_m4),
+            ("cy_m", self.cy_m),
+            ("cz_m", self.cz_m),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(ElementError::InvalidProperty(format!(
+                    "beam section {field} must be finite and positive, got {value}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn rectangular(width_y_m: f64, height_z_m: f64) -> Self {
         let area_m2 = width_y_m * height_z_m;
         let iy_m4 = width_y_m * height_z_m.powi(3) / 12.0;
@@ -140,11 +164,9 @@ pub fn beam2_stiffness_3d(
     nu: f64,
     sec: BeamSection,
 ) -> Result<Beam2Stiffness, ElementError> {
-    if sec.area_m2 <= 0.0 || sec.iy_m4 <= 0.0 || sec.iz_m4 <= 0.0 || sec.j_m4 <= 0.0 {
-        return Err(ElementError::InvalidProperty(
-            "beam section area, I, and J must be positive".into(),
-        ));
-    }
+    // `<= 0.0` alone let NaN/inf through (both comparisons are false);
+    // validate() also covers cy_m/cz_m, which only stress recovery reads.
+    sec.validate()?;
     let (l, r) = beam_local_frame(p0, p1)?;
     let g_pa = e_pa / (2.0 * (1.0 + nu));
     let l2 = l * l;
