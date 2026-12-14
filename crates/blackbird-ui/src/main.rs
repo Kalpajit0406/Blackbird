@@ -176,11 +176,11 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
 /// Stored XFoil reference `(ref_cl, ref_cd, source_label)` for an open
 /// panel run, if one exists.
 ///
-/// Returns `None` — and the receipt lines say "no stored reference" —
+/// Returns `None` â€” and the receipt lines say "no stored reference" â€”
 /// unless ALL of these hold: the run's solver is `panel_2d`; the matched
 /// scene has a NACA 4-digit airfoil with code `0012` or `2412`; a stored
 /// reference table is found; and the table has a point at the run's alpha
-/// (exact within 0.01 deg — `xfoil_point_at_alpha`; no nearest-point
+/// (exact within 0.01 deg â€” `xfoil_point_at_alpha`; no nearest-point
 /// fallback, so a missing alpha says "no stored reference at this alpha").
 /// Table search order: `<current_dir>/cases/naca{code}_re1e6/xfoil_ref.json`,
 /// then `<matched scene base dir>/cases/naca{code}_re1e6/xfoil_ref.json`.
@@ -189,7 +189,7 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
 ///
 /// Note: the spec names this helper with `Option<&CaseScene>`, but the
 /// second search path needs the matched scene's `base_dir`, which only
-/// `MatchedScene` carries — hence `Option<&MatchedScene>`.
+/// `MatchedScene` carries â€” hence `Option<&MatchedScene>`.
 fn xfoil_reference_for_run(
     run: &SavedRun,
     matched: Option<&MatchedScene>,
@@ -218,7 +218,7 @@ fn xfoil_reference_for_run(
     for path in candidates {
         if let Ok(table) = load_xfoil_ref(&path) {
             // A table was found: no fallback to the other path, and no
-            // nearest-point fallback — a missing alpha is "no reference".
+            // nearest-point fallback â€” a missing alpha is "no reference".
             return xfoil_point_at_alpha(&table, alpha).map(|pt| {
                 (
                     pt.cl,
@@ -377,7 +377,7 @@ fn display_wing(
     colormap: ColorMap,
 ) -> (blackbird_ui::mesh_field::WingDisplay, Option<String>) {
     /// Panels for a span: one per `DISPLAY_SPAN_SEGMENT_M`, within the mesher's
-    /// range. A solver panel count is the wrong number here — the trainer's
+    /// range. A solver panel count is the wrong number here â€” the trainer's
     /// 9 VLM panels across 10 m rendered as nine 1.1 m strips.
     fn panels_for(span_m: f32) -> usize {
         let n = (span_m / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round();
@@ -490,7 +490,7 @@ fn display_wing(
 ///
 /// A trainer scene carries a wing, a fuselage, two nacelles and two engines.
 /// Drawing only the wing showed a flying plank, and the screenshot that exposed
-/// it is `docs/VALIDATION_GATES.md` §11. The parts come from
+/// it is `docs/VALIDATION_GATES.md` Â§11. The parts come from
 /// `blackbird_cad::build_fuselage` / `build_nacelle` - the same functions
 /// `aircraft build` runs, on the same numbers, so each body is validated before it
 /// is drawn and the view cannot show geometry the CAD side refused.
@@ -833,7 +833,7 @@ mod display_wing_tests {
 /// A scene that states `wind` moves its clouds at that wind's speed. The two used
 /// to be unrelated: `scene_run` solved the turbulence the scene declared, and the
 /// shadow overhead drifted at whatever `lighting.cloud_advection_m_s` happened to
-/// be — default 10 m/s, or nothing at all — so the view showed weather the solve
+/// be â€” default 10 m/s, or nothing at all â€” so the view showed weather the solve
 /// was not using. The stated `lighting.cloud_advection_m_s` still wins, because a
 /// render override is a decision the case made on purpose; with no override the
 /// mean wind at the flight height is used, which is the number
@@ -1182,7 +1182,7 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
                     Some(true) => (TestStatus::Passed, format!("banner: {banner}")),
                     Some(false) => (
                         TestStatus::Failed,
-                        format!("banner: {banner} — a tier check failed"),
+                        format!("banner: {banner} â€” a tier check failed"),
                     ),
                     None => (
                         TestStatus::Failed,
@@ -1207,12 +1207,12 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
                     if passed {
                         format!("MLUPS {:.1}", b.mlups)
                     } else {
-                        format!("MLUPS {:.1} — the bench reported no throughput", b.mlups)
+                        format!("MLUPS {:.1} â€” the bench reported no throughput", b.mlups)
                     },
                 )
             }
             Err(blackbird_gpu::GpuError::NoAdapter) => {
-                (TestStatus::Skipped, "skipped — no adapter".to_string())
+                (TestStatus::Skipped, "skipped â€” no adapter".to_string())
             }
             Err(e) => (TestStatus::Failed, format!("GPU bench failed: {e}")),
         },
@@ -1279,7 +1279,7 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
     }
 }
 
-/// Fresh-app test-group selection: all groups except Live (slow —
+/// Fresh-app test-group selection: all groups except Live (slow â€”
 /// minutes in release). Shared by the app default and by project
 /// load when a project stores an empty `test_groups` list.
 const DEFAULT_TEST_SELECTED: [bool; 10] =
@@ -1328,6 +1328,10 @@ struct BlackbirdApp {
     last_frame_ms: f32,
     render_scale: f32,
     screenshot_out: Option<PathBuf>,
+    /// Requested capture size from `--screenshot-size` (item 20): the
+    /// capture path resizes the viewport to this before the screenshot,
+    /// so the picture is taken at the stated size.
+    screenshot_size: Option<(u32, u32)>,
     frames_rendered: u32,
     screenshot_requested: bool,
     /// Text field for the run-file path (Open Run box).
@@ -1415,6 +1419,19 @@ struct BlackbirdApp {
     rigid_running: bool,
     /// Where the rigid scene came from (scene block vs demo).
     rigid_source: String,
+    /// Extensions Manager window open. The manager boots the extension host
+    /// lazily the first time it opens, so a view of a saved run never loads a
+    /// mod unless the user asks for the window.
+    extensions_dialog: bool,
+    /// The manager itself: the registry, the loaded panels, the 3D overlays.
+    extensions: blackbird_ui::extensions_manager::ExtensionsManager,
+    /// The snapshot as the scene built it, before any mod overlay was
+    /// composited. Kept so an unload restores the unmodded picture exactly
+    /// instead of accumulating one overlay on top of the last.
+    base_snapshot: Arc<DisplaySnapshot>,
+    /// The overlay set the current `snapshot` was composed from, so a frame
+    /// does not re-compose what it already shows.
+    overlay_drawn: Option<u64>,
 }
 
 /// What the binary was asked to start with.
@@ -1435,15 +1452,34 @@ struct StartArgs {
     ///
     /// Every shipped view looks *down* at the model: the default elevation is
     /// 24 deg and the half-FOV is 22.5 deg, so the horizon never enters a
-    /// screenshot. That meant no picture could verify the sky at all — the
+    /// screenshot. That meant no picture could verify the sky at all â€” the
     /// cloud deck, the below-horizon gradient and the sun's aureole were
     /// unreachable from `--screenshot-out`. An angle is a stated number, so it
     /// is parsed and refused by name rather than nudged.
     camera_deg: Option<(f32, f32)>,
     rigid_live_flag: bool,
+    /// Requested capture size `(width_px, height_px)` from
+    /// `--screenshot-size WxH` (item 20).
+    ///
+    /// The capture path sizes the viewport to this before frame 4, so the
+    /// screenshot is taken at the stated size rather than whatever the
+    /// window manager chose. `None` keeps the default 1000x650 window.
+    screenshot_size: Option<(u32, u32)>,
 }
 
 impl BlackbirdApp {
+    /// Installs a scene snapshot, remembering the unmodded picture.
+    ///
+    /// Every geometry path goes through here so a mod overlay is always
+    /// composed on top of the *scene*, never on top of the previous frame's
+    /// composite: an unload that returned to the old snapshot would otherwise
+    /// leave one overlay's vertices behind.
+    fn adopt_snapshot(&mut self, snap: Arc<DisplaySnapshot>) {
+        self.base_snapshot = Arc::clone(&snap);
+        self.snapshot = snap;
+        self.overlay_drawn = None;
+    }
+
     fn new(cc: &eframe::CreationContext<'_>, start: StartArgs) -> Self {
         let StartArgs {
             screenshot_out,
@@ -1454,6 +1490,7 @@ impl BlackbirdApp {
             select_material,
             camera_deg,
             rigid_live_flag,
+            screenshot_size,
         } = start;
         if mode_probe.is_some() {
             cc.egui_ctx.add_plugin(ProbePlugin {
@@ -1486,6 +1523,10 @@ impl BlackbirdApp {
             .display()
             .to_string();
         let (snap, demo_scene, demo_range) = first_flight_snapshot(colormap);
+        // The unmodded picture, kept apart from `snapshot`: a mod overlay is
+        // composed on top of this every time the set changes, so an unload
+        // restores exactly the scene and never stacks one overlay on another.
+        let base_snapshot = Arc::clone(&snap);
         let mut app = Self {
             run: None,
             matched_scene: None,
@@ -1523,6 +1564,7 @@ impl BlackbirdApp {
             last_frame_ms: 16.0,
             render_scale: 1.0,
             screenshot_out,
+            screenshot_size,
             frames_rendered: 0,
             screenshot_requested: false,
             run_path_text: run_path
@@ -1566,7 +1608,7 @@ impl BlackbirdApp {
             workbench_dialog: false,
             workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
             tests_tab: TestsTab::What,
-            // All groups selected except Live (slow — minutes in release).
+            // All groups selected except Live (slow â€” minutes in release).
             test_selected: DEFAULT_TEST_SELECTED,
             stop_on_first_failure: false,
             tests_running: false,
@@ -1577,8 +1619,13 @@ impl BlackbirdApp {
             rigid_dialog: false,
             rigid_running: false,
             rigid_source: String::new(),
+            extensions_dialog: false,
+            extensions: blackbird_ui::extensions_manager::ExtensionsManager::new(
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            ),
+            base_snapshot,
+            overlay_drawn: None,
         };
-
         if let Some(warning) = prefs_warning {
             app.logs.push(warning);
         }
@@ -1695,7 +1742,7 @@ impl BlackbirdApp {
             let (lo, hi) = snap.framing_bounds();
             self.camera.frame_bounds(lo, hi);
         }
-        self.snapshot = snap;
+        self.adopt_snapshot(snap);
         self.scalar_range = range;
         self.geometry_is_demo = false;
         for note in planform_note
@@ -1887,7 +1934,7 @@ impl BlackbirdApp {
             let (lo, hi) = snap.framing_bounds();
             self.camera.frame_bounds(lo, hi);
         }
-                    self.snapshot = snap;
+                    self.adopt_snapshot(snap);
                     self.scalar_range = range;
                     self.geometry_is_demo = false;
                     if let Some(note) = planform_note {
@@ -1934,7 +1981,7 @@ impl BlackbirdApp {
         project.ui_state = self.current_ui_state();
         // The test selection is stored as group names; an empty vec
         // means the fresh-app default (all groups except Live). Only
-        // a selection equal to the default is stored as empty — any
+        // a selection equal to the default is stored as empty â€” any
         // other selection is stored explicitly, so "all groups
         // selected" (Live on) survives a save/load round-trip instead
         // of silently dropping Live on load.
@@ -2047,7 +2094,7 @@ impl BlackbirdApp {
                                 clicked = Some(rec.name.clone());
                             }
                             ui.label(&rec.category);
-                            ui.label(format!("{:.0} kg/m³", rec.rho_kg_m3));
+                            ui.label(format!("{:.0} kg/mÂ³", rec.rho_kg_m3));
                             ui.label(material_stiffness_line(rec));
                             ui.label(material_strength_line(rec));
                         });
@@ -2072,7 +2119,7 @@ impl BlackbirdApp {
                     ui.heading(&rec.name);
                     ui.label(format!("Category: {}", rec.category));
                     ui.label(format!("Source: {}", rec.source));
-                    ui.label(format!("Density: {:.0} kg/m³", rec.rho_kg_m3));
+                    ui.label(format!("Density: {:.0} kg/mÂ³", rec.rho_kg_m3));
                     ui.label(material_stiffness_line(rec));
                     ui.label(material_strength_line(rec));
                     // The chart goes directly under the two numbers it plots, and
@@ -2153,7 +2200,7 @@ impl BlackbirdApp {
 
     /// Named Selections window (F12): one row per named selection of
     /// the currently loaded scene (the matched scene for an open run,
-    /// else the first-flight demo scene) — name, target kind + target
+    /// else the first-flight demo scene) â€” name, target kind + target
     /// name, resolved status, and any material assignment. Read-only:
     /// editing is via the CLI (`blackbird selection add/remove`).
     fn show_named_selections_window(&mut self, ui: &mut egui::Ui) {
@@ -2206,7 +2253,7 @@ impl BlackbirdApp {
         });
     }
 
-    /// Tests window (F3): three tabs — What to test (one checkbox per
+    /// Tests window (F3): three tabs â€” What to test (one checkbox per
     /// verify group), How to test (detected tier, run options, the
     /// equivalent CLI command), When to test (Run now only; scheduling
     /// is a later slice). The run happens on a worker thread via mpsc,
@@ -2236,7 +2283,7 @@ impl BlackbirdApp {
                     for (idx, group) in VerifyGroup::all().iter().enumerate() {
                         let mut note = String::new();
                         if *group == VerifyGroup::Live {
-                            note = " (slow — minutes in release)".to_string();
+                            note = " (slow â€” minutes in release)".to_string();
                         } else if *group == VerifyGroup::GpuLbmBench {
                             note = " (skipped on machines without a GPU adapter)".to_string();
                         }
@@ -2292,7 +2339,7 @@ impl BlackbirdApp {
                         TestStatus::Skipped => "SKIPPED",
                     };
                     ui.label(format!(
-                        "  [{}] {} — {} ({:.0} ms)",
+                        "  [{}] {} â€” {} ({:.0} ms)",
                         mark,
                         result.group.name(),
                         result.summary,
@@ -2355,7 +2402,7 @@ impl BlackbirdApp {
             let (lo, hi) = snap.framing_bounds();
             self.camera.frame_bounds(lo, hi);
         }
-                        self.snapshot = snap;
+                        self.adopt_snapshot(snap);
                         self.scalar_range = range;
                         built_run_geometry = true;
                         let mut note = if n > 0 {
@@ -2409,7 +2456,7 @@ impl BlackbirdApp {
             let (lo, hi) = snap.framing_bounds();
             self.camera.frame_bounds(lo, hi);
         }
-            self.snapshot = snap;
+            self.adopt_snapshot(snap);
             self.scalar_range = range;
         }
         self.geometry_is_demo = !built_run_geometry;
@@ -2466,7 +2513,7 @@ impl BlackbirdApp {
 
     /// Project root for a verify test run, resolved before the worker
     /// thread spawns so the groups run from the open project's root
-    /// and find its `cases/` — not from the process CWD, which is
+    /// and find its `cases/` â€” not from the process CWD, which is
     /// wherever the UI happened to be launched from. Chain, in order:
     /// the directory containing the loaded project file (when
     /// `project_path_text` names an existing file), the preferred
@@ -2825,7 +2872,7 @@ impl BlackbirdApp {
                 self.camera.frame_bounds(snap.bbox_min, snap.bbox_max);
             }
         }
-        self.snapshot = Arc::new(snap);
+        self.adopt_snapshot(Arc::new(snap));
         self.scalar_range = range;
     }
 
@@ -2901,7 +2948,7 @@ impl BlackbirdApp {
                     ui.separator();
                     for joint in &summary.joints {
                         ui.label(format!(
-                            "joint {} ({}) broken={} force {:.1} N torque {:.1} N·m",
+                            "joint {} ({}) broken={} force {:.1} N torque {:.1} NÂ·m",
                             joint.name, joint.kind, joint.broken, joint.force_n,
                             joint.torque_nm
                         ));
@@ -3142,6 +3189,25 @@ impl eframe::App for BlackbirdApp {
                         ui.close();
                     }
                 });
+                ui.menu_button("Extensions", |ui| {
+                    if ui.button("Extensions Manager...").clicked() {
+                        // The host boots the first time the window opens, so a
+                        // user who never opens it never loads a mod.
+                        self.extensions.ensure_booted();
+                        self.extensions_dialog = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label(if self.extensions.modded() {
+                        "MODDED: an override or wrap is active"
+                    } else {
+                        "No capability is overridden or wrapped"
+                    });
+                    ui.label(format!(
+                        "{} extension(s) loaded",
+                        self.extensions.loaded_count()
+                    ));
+                });
             });
         });
 
@@ -3311,7 +3377,7 @@ impl eframe::App for BlackbirdApp {
             let (lo, hi) = snap.framing_bounds();
             self.camera.frame_bounds(lo, hi);
         }
-            self.snapshot = Arc::new(snap);
+            self.adopt_snapshot(Arc::new(snap));
             self.scalar_range = range;
             self.geometry_is_demo = false;
             ctx.request_repaint();
@@ -3334,6 +3400,31 @@ impl eframe::App for BlackbirdApp {
         }
         if self.rigid_dialog {
             self.show_rigid_window(ui);
+        }
+
+        // Extensions Manager (Mods.md §3.5): lifecycle, override stacks,
+        // declarative `UiSpec` panels and the 3D overlay host. The window holds
+        // no simulation logic; it drives `blackbird-ext-host`'s public API.
+        if self.extensions_dialog {
+            self.extensions.show(&ctx, &mut self.extensions_dialog);
+        }
+        // Recompose the viewport when the overlay set changed. A manager with
+        // no overlays restores the base snapshot exactly, so unloading a mod
+        // that drew something leaves the scene as it was.
+        let want_overlay = self.extensions.overlay_key();
+        if want_overlay != self.overlay_drawn {
+            self.overlay_drawn = want_overlay;
+            self.snapshot_version += 1;
+            self.snapshot = match want_overlay {
+                Some(_) => Arc::new(blackbird_ui::extensions_manager::compose_overlays(
+                    &self.base_snapshot,
+                    self.extensions.overlays(),
+                    self.colormap,
+                    self.snapshot_version,
+                )),
+                None => Arc::clone(&self.base_snapshot),
+            };
+            ctx.request_repaint();
         }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
@@ -3365,7 +3456,7 @@ impl eframe::App for BlackbirdApp {
         }
                     self.live_frame_needs_camera = false;
                 }
-                self.snapshot = Arc::new(snap);
+                self.adopt_snapshot(Arc::new(snap));
                 self.scalar_range = range;
                 self.live_latest_frame = Some(f);
             }
@@ -3462,6 +3553,20 @@ impl eframe::App for BlackbirdApp {
         egui::Panel::left("controls_panel").default_size(285.0).show(ui, |ui| {
             ui.heading("Blackbird Live & Case");
             ui.colored_label(egui::Color32::LIGHT_BLUE, &self.tier_banner_text);
+            // `MODDED` (Mods.md §3.4): an active `override` or `wrap` means the
+            // numbers on screen did not come from the code the core gates
+            // measured. The badge reads the same registry call the receipt's
+            // `gate_note` is built from, so HUD and receipt cannot disagree.
+            if self.extensions.modded() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 176, 32),
+                    blackbird_ext_abi::MODDED_MARKER,
+                );
+                ui.small(format!(
+                    "{} extension(s) loaded; an override or wrap is active",
+                    self.extensions.loaded_count()
+                ));
+            }
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite")).clicked() {
                     self.start_demo_suite();
@@ -3610,7 +3715,7 @@ impl eframe::App for BlackbirdApp {
                         "primary metric",
                         &blackbird_ui::styled_plot::StyledPlotConfig { height: 105.0, ..Default::default() },
                     );
-                    ui.label("Live trace (primary metric vs sim time). No reference — live values are not gated.");
+                    ui.label("Live trace (primary metric vs sim time). No reference â€” live values are not gated.");
                 }
             }
             ui.separator();
@@ -3723,7 +3828,7 @@ impl eframe::App for BlackbirdApp {
             // Both budgets report themselves. The wireframe note used to be the
             // only one, and it is gated on the wireframe toggle, so a surface cut
             // by the display budget said nothing at all when the wireframe was
-            // off — and its own total was the already-cut surface count.
+            // off â€” and its own total was the already-cut surface count.
             if let Some(note) = self.snapshot.surface_note() {
                 ui.label(
                     egui::RichText::new(note)
@@ -3853,12 +3958,12 @@ impl eframe::App for BlackbirdApp {
                             // checked against XFoil in Results.
                             cols[0].label(if split {
                                 format!(
-                                    "Cp from saved run ({} points, upper and lower surface). No stored Cp reference curve exists — Cl/Cd are checked against XFoil in Results.",
+                                    "Cp from saved run ({} points, upper and lower surface). No stored Cp reference curve exists â€” Cl/Cd are checked against XFoil in Results.",
                                     run.cp_surface.len()
                                 )
                             } else {
                                 format!(
-                                    "Cp from saved run ({} points; the two halves are indistinguishable, so one line is drawn). No stored Cp reference curve exists — Cl/Cd are checked against XFoil in Results.",
+                                    "Cp from saved run ({} points; the two halves are indistinguishable, so one line is drawn). No stored Cp reference curve exists â€” Cl/Cd are checked against XFoil in Results.",
                                     run.cp_surface.len()
                                 )
                             });
@@ -4086,6 +4191,16 @@ impl eframe::App for BlackbirdApp {
         if let Some(out_path) = self.screenshot_out.clone() {
             if !self.screenshot_requested && self.frames_rendered >= 4 {
                 self.screenshot_requested = true;
+                // Item 20: honour the stated capture size. The window was
+                // already sized at startup from `--screenshot-size`; this
+                // resize is the belt to that brace, because a window
+                // manager that ignored the initial size would otherwise
+                // hand back a picture at a size nobody asked for.
+                if let Some((w, h)) = self.screenshot_size {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        w as f32, h as f32,
+                    )));
+                }
                 let ctx_c = ctx.clone();
                 let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
                     if let Some(parent) = out_path.parent() {
@@ -4175,6 +4290,39 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Parse a `--screenshot-size` value of the form `WxH` (item 20).
+///
+/// Both dimensions must be positive integers; anything else is refused
+/// by name with an exit code 2, because a capture at a guessed size is
+/// not the capture the caller asked for. A square size is allowed â€” the
+/// non-uniformity of a gate's size is the gate's choice, not this
+/// parser's to police.
+fn parse_screenshot_size(text: &str) -> (u32, u32) {
+    let refuse = |why: &str| -> ! {
+        eprintln!(
+            "blackbird-ui: --screenshot-size {text:?} is not usable: {why}; \
+             expected a positive size like 320x200"
+        );
+        std::process::exit(2);
+    };
+    let mut parts = text.splitn(2, 'x');
+    let (Some(w_raw), Some(h_raw)) = (parts.next(), parts.next()) else {
+        refuse("wanted WxH");
+    };
+    if w_raw.trim().is_empty() || h_raw.trim().is_empty() || h_raw.contains('x') {
+        refuse("wanted exactly one '<width>x<height>' pair");
+    }
+    let parse_dim = |raw: &str, name: &str| -> u32 {
+        let raw = raw.trim();
+        match raw.parse::<u32>() {
+            Ok(0) => refuse(&format!("{name} must be positive, not 0")),
+            Ok(v) => v,
+            Err(_) => refuse(&format!("{name} {raw:?} is not a positive integer")),
+        }
+    };
+    (parse_dim(w_raw, "width"), parse_dim(h_raw, "height"))
+}
+
 fn main() -> eframe::Result<()> {
     let mut screenshot_out = None;
     let mut run_path = None;
@@ -4237,9 +4385,23 @@ fn main() -> eframe::Result<()> {
     }
     let rigid_live_flag = args.iter().any(|a| a == "--rigid-live");
 
+    // Item 20: an explicit capture size, so a screenshot gate can state
+    // `320x200` and get a 320x200 picture. A size that cannot be read as
+    // two positive integers cannot be a capture size, and silently
+    // starting at the default window would produce a picture nobody
+    // asked for â€” refuse by name, like the camera angles above.
+    let mut screenshot_size: Option<(u32, u32)> = None;
+    if let Some(pos) = args.iter().position(|a| a == "--screenshot-size") {
+        let Some(text) = args.get(pos + 1) else {
+            eprintln!("blackbird-ui: --screenshot-size needs a size like 320x200");
+            std::process::exit(2);
+        };
+        screenshot_size = Some(parse_screenshot_size(text));
+    }
+
     // The two verification paths cannot both run. `--screenshot-out` closes the
     // app at frame 4; the probe does not start until frame 20, so it never
-    // wrote a line and the run still exited 0 — a harness that silently does
+    // wrote a line and the run still exited 0 â€” a harness that silently does
     // nothing is worse than one that is missing. It writes its own pictures
     // (`ui_live.png`, `ui_after-live.png`) and a `probe.done` marker.
     if mode_probe.is_some() && screenshot_out.is_some() {
@@ -4259,12 +4421,15 @@ fn main() -> eframe::Result<()> {
         select_material = args.get(pos + 1).cloned();
     }
 
+    let inner = screenshot_size
+        .map(|(w, h)| [w as f32, h as f32])
+        .unwrap_or([1000.0, 650.0]);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 650.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size(inner),
         ..Default::default()
     };
     eframe::run_native(
-        "Project Blackbird — 3D Aerodynamics Viewport",
+        "Project Blackbird â€” 3D Aerodynamics Viewport",
         options,
         Box::new(move |cc| {
             Ok(Box::new(BlackbirdApp::new(
@@ -4278,6 +4443,7 @@ fn main() -> eframe::Result<()> {
                     select_material: select_material.clone(),
                     camera_deg,
                     rigid_live_flag,
+                    screenshot_size,
                 },
             )))
         }),
@@ -4298,6 +4464,7 @@ const WEATHER_FRAME_MS: u64 = 60;
 #[cfg(test)]
 fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> BlackbirdApp {
     let (snap, demo_scene, demo_range) = first_flight_snapshot(ColorMap::Viridis);
+    let snap_base = Arc::clone(&snap);
     let mut app = BlackbirdApp {
         run: None,
         matched_scene: None,
@@ -4325,6 +4492,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         last_frame_ms: 16.0,
         render_scale: 1.0,
         screenshot_out,
+        screenshot_size: None,
         frames_rendered: 0,
         screenshot_requested: false,
         run_path_text: String::new(),
@@ -4367,7 +4535,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         workbench_dialog: false,
         workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
         tests_tab: TestsTab::What,
-        // All groups selected except Live (slow — minutes in release).
+        // All groups selected except Live (slow â€” minutes in release).
         test_selected: [true, true, true, true, false, true, true, true, true, true],
         stop_on_first_failure: false,
         tests_running: false,
@@ -4378,6 +4546,10 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         rigid_dialog: false,
         rigid_running: false,
         rigid_source: String::new(),
+        extensions_dialog: false,
+        extensions: blackbird_ui::extensions_manager::ExtensionsManager::new("."),
+        base_snapshot: Arc::clone(&snap_base),
+        overlay_drawn: None,
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
@@ -4505,8 +4677,8 @@ fn xfoil_reference_lookup_returns_none_without_match() {
 }
 
 /// F3 nit (b): a project load with an empty stored `test_groups` list
-/// applies exactly the fresh-app default — all groups except Live
-/// (index 4, slow in release) — so loading a project can never
+/// applies exactly the fresh-app default â€” all groups except Live
+/// (index 4, slow in release) â€” so loading a project can never
 /// silently re-enable Live. Both paths share `DEFAULT_TEST_SELECTED`.
 #[test]
 fn empty_test_groups_apply_fresh_app_default_live_off() {
@@ -4536,7 +4708,7 @@ fn empty_test_groups_apply_fresh_app_default_live_off() {
 
 /// F3 nit (b) save side: only a selection equal to the fresh-app
 /// default is stored as an empty `test_groups`; any other selection
-/// — in particular all ten groups with Live on — is stored
+/// â€” in particular all ten groups with Live on â€” is stored
 /// explicitly, so a save/load round-trip preserves it.
 #[test]
 fn test_groups_save_load_round_trip_preserves_selection() {
@@ -4822,7 +4994,7 @@ mod aircraft_geometry_tests {
     ///
     /// The trainer scene carries a fuselage and two engine housings beside the
     /// wing, and the view drew the wing alone - a flying plank, captured as
-    /// `docs/VALIDATION_GATES.md` §11. The bodies now come from the CAD
+    /// `docs/VALIDATION_GATES.md` Â§11. The bodies now come from the CAD
     /// builders. What this gate holds:
     ///
     /// - the wing is not duplicated as a body (it is `display_wing`'s job);
@@ -5138,7 +5310,7 @@ mod aircraft_geometry_tests {
     fn the_display_resolution_follows_the_span_not_the_solver_panel_count() {
         // The trainer solves nine VLM panels across 10 m. Those panels are a
         // solver count, and drawing them as the display's span segments gave
-        // nine 1.11 m strips — the faceted wing. The display now targets a
+        // nine 1.11 m strips â€” the faceted wing. The display now targets a
         // segment length instead, so two wings with very different panel
         // counts come out equally smooth and the same size comes out the same.
         let make = |stations: usize, span_m: f64| {
@@ -5216,8 +5388,8 @@ mod aircraft_geometry_tests {
     #[test]
     fn project_save_load_round_trip_through_the_app() {
         // F1 at the UI layer: core `Project` has its own tests, but
-        // `open_project_file` / `save_project_file` — the methods the
-        // Project menu actually calls — had none. The round trip must
+        // `open_project_file` / `save_project_file` â€” the methods the
+        // Project menu actually calls â€” had none. The round trip must
         // preserve the scene and the view state, and a missing file
         // must log an actionable error instead of crashing or
         // silently keeping the demo scene.
@@ -5321,5 +5493,43 @@ mod png_tests {
         assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
         assert_eq!(&bytes[12..16], b"IHDR");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod screenshot_size_tests {
+    use super::*;
+
+    /// Item 20 (screenshot size + legend): the stated size is parsed as
+    /// the non-uniform size it claims to be (320x200 is not square), and
+    /// it round-trips through the same parser the CLI uses.
+    #[test]
+    fn screenshot_size_parses_a_non_uniform_size() {
+        let (w, h) = parse_screenshot_size("320x200");
+        assert_eq!((w, h), (320, 200));
+        assert_ne!(w, h, "the gate size must be non-uniform");
+        assert_eq!(parse_screenshot_size(" 1024 x 768 "), (1024, 768));
+        assert_eq!(parse_screenshot_size("640x640"), (640, 640), "a square size is the caller's choice");
+    }
+
+    /// The legend text a capture carries: on the screenshot path the
+    /// stress-strain chart's key is drawn above the axes, so the rows
+    /// exist as data before any pixel is taken. This pins that the
+    /// chart the materials panel shows on the capture path produces
+    /// non-empty legend labels including the yield and ultimate rows —
+    /// the two rows a reader needs to interpret the picture.
+    #[test]
+    fn capture_chart_carries_legend_text() {
+        use blackbird_ui::styled_plot::stress_strain_chart;
+        use blackbird_structures::StressStrainCurve;
+        let curve =
+            StressStrainCurve::from_numbers(71.7e9, 503e6, 572e6, Some(0.11), 120).unwrap();
+        let chart = stress_strain_chart(&curve);
+        let rows = chart.legend_data();
+        assert!(!rows.is_empty(), "a capture without legend rows loses its key");
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert!(labels.contains(&"yield"), "legend must name yield: {labels:?}");
+        assert!(labels.contains(&"ultimate"), "legend must name ultimate: {labels:?}");
+        assert!(labels.iter().all(|l| !l.is_empty()), "no empty legend label");
     }
 }
