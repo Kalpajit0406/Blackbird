@@ -215,6 +215,54 @@ pub fn import_step_external(
     load_and_validate_mesh(out_stl, units)
 }
 
+
+/// FreeCAD Python script exporting each part STL as one STEP solid:
+/// every part is imported as a mesh, converted to a shape, named, and
+/// all shapes written as one AP214 STEP compound. Paths are quoted
+/// with `py_string_literal`.
+pub fn build_step_export_script(part_stls: &[(String, String)], out_step: &Path) -> String {
+    let mut s = String::new();
+    s.push_str("import Part, Mesh\n");
+    s.push_str("shapes = []\n");
+    for (name, stl) in part_stls {
+        s.push_str(&format!("__m = Mesh.Mesh({})\n", py_string_literal(stl)));
+        s.push_str(&format!("__s = __m.toShape()\n__s.Label = {}\nshapes.append(__s)\n", py_string_literal(name)));
+    }
+    s.push_str("import Part as _P\n_comp = _P.Compound(shapes)\n_comp.exportStep(");
+    s.push_str(&py_string_literal(&out_step.display().to_string()));
+    s.push_str(")\n");
+    s
+}
+
+/// Export STL parts to STEP via external `freecadcmd` (never linked).
+/// Returns Err naming the missing external tool when freecadcmd is
+/// absent; never writes a fake STEP file. On success the STEP-derived
+/// mesh is reloaded and validated by the caller (see
+/// `import_step_external`).
+pub fn export_step_external(part_stls: &[(String, String)], out_step: &Path) -> Result<(), CadError> {
+    if part_stls.is_empty() {
+        return Err(CadError::Parse { path: out_step.display().to_string(), message: "STEP export refused: no parts to export".to_string() });
+    }
+    for (name, stl) in part_stls {
+        if !Path::new(stl).exists() {
+            return Err(CadError::Parse { path: stl.clone(), message: format!("STEP export refused: part '{name}' STL does not exist") });
+        }
+    }
+    let script_path = out_step.with_extension("export.py");
+    let py = build_step_export_script(part_stls, out_step);
+    std::fs::write(&script_path, py).map_err(|source| CadError::Io { path: script_path.display().to_string(), source })?;
+    let out = Command::new("freecadcmd").arg(&script_path).output()
+        .map_err(|e| CadError::Parse { path: out_step.display().to_string(), message: format!("external 'freecadcmd' CLI unavailable ({e}); install FreeCAD and add to PATH (script kept at {})", script_path.display()) })?;
+    if !out.status.success() {
+        return Err(CadError::Parse { path: out_step.display().to_string(), message: format!("freecadcmd STEP export failed (script {}): {}", script_path.display(), String::from_utf8_lossy(&out.stderr)) });
+    }
+    if !out_step.exists() {
+        return Err(CadError::Parse { path: out_step.display().to_string(), message: format!("freecadcmd exited 0 but wrote no STEP file (script {})", script_path.display()) });
+    }
+    let _ = validate_step_header(out_step)?;
+    Ok(())
+}
+
 /// Builds the external FreeCAD Python script for a C6 B-rep editing operation
 /// after validating parameters.
 pub fn build_brep_edit_script(
