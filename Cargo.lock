@@ -550,6 +550,8 @@ dependencies = [
  "blackbird-cluster",
  "blackbird-core",
  "blackbird-emag",
+ "blackbird-ext-abi",
+ "blackbird-ext-host",
  "blackbird-gpu",
  "blackbird-live",
  "blackbird-opt",
