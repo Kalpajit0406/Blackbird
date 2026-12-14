@@ -12,7 +12,8 @@ use std::path::Path;
 
 use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, SolverChoice, sha256_hex};
 use blackbird_core::{
-    Airfoil, CaseScene, LbmParams, RansModelChoice, RansWallFunction, RunReceipt, WindField,
+    Airfoil, CaseScene, ComponentKind, ComponentParams, EngineKind, LbmParams, RansModelChoice,
+    RansWallFunction, RunReceipt, WindField,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,13 +22,17 @@ use thiserror::Error;
 use crate::aircraft::{
     aircraft_to_propeller_config, aircraft_to_vlm_config, aircraft_wing_stations,
     assembly_freestream_m_s, assembly_mean_chord_m, assembly_wing_angles,
+    propeller_engine_names,
 };
 use crate::neuralfoil::NeuralFoilSurrogate;
 use crate::panel_2d::{Panel2dConfig, solve_airfoil_2d};
 use crate::propulsion::{PropellerConfig, solve_propwash_vlm};
-use crate::rans::{RansConfig, RansModel, solve_rans_3d};
+use crate::rans::{RansConfig, RansError, RansModel, solve_rans_3d_cancellable};
 use crate::unsteady::{UnsteadyPitchConfig, solve_unsteady_pitch_gust};
-use crate::unstructured_rans::{UnstructuredFluidMesh, UnstructuredRansConfig, solve_unstructured_rans};
+use crate::unstructured_rans::{
+    UnstructuredFluidMesh, UnstructuredRansConfig, UnstructuredRansError,
+    solve_unstructured_rans_cancellable,
+};
 use crate::vlm::{
     VlmWingConfig, solve_vlm_wing, solve_vlm_wing_with_station_incidence,
     solve_vlm_wing_with_stations,
@@ -112,8 +117,33 @@ pub enum SceneRunError {
     },
     #[error("gpu_lbm_bench is handled by the adapter (blackbird-gpu), not by run_scene")]
     GpuHandledByAdapter,
+    #[error("rigid scene failed validation: {0}")]
+    Rigid(String),
     #[error("result serialization failed: {0}")]
     Serialize(String),
+    #[error(
+        "solver '{solver}' produced non-finite headline coefficients (cl {cl}, cd {cd}, \
+         cm {cm}): the stated geometry/operating point overflowed f64, so no finite \
+         result exists and returning it would serialize the coefficients as JSON \
+         nulls beside a success receipt. Bring the wing dimensions and operating \
+         point back to physical scales"
+    )]
+    NonFiniteHeadline {
+        solver: String,
+        cl: f64,
+        cd: f64,
+        cm: f64,
+    },
+    /// The caller's `CancelToken` fired. Solvers with an iteration/step
+    /// loop (structured and unstructured RANS, CPU LBM) stop at the next
+    /// boundary; the short direct solvers (panel, VLM, propwash,
+    /// unsteady) finish their solve first and the result is discarded
+    /// here instead of being receipted. Either way no coefficients are
+    /// returned for a cancelled run.
+    #[error("run cancelled: {0}")]
+    Cancelled(String),
+    #[error("demo selection refused: {0}")]
+    DemoSelection(String),
 }
 
 #[derive(Debug, Clone)]
@@ -597,16 +627,238 @@ pub fn run_scene(
     run_scene_with_events(scene, project_root, |_| {})
 }
 
+/// [`run_scene`] with cooperative cancellation. The token is polled
+/// inside the long solvers (RANS SIMPLE loops, CPU LBM step loop) and
+/// checked before dispatch and before the receipt is built, so a cancel
+/// that lands during a short direct solve discards its result rather
+/// than reporting it. CLI and other non-cancelling callers keep using
+/// [`run_scene`], which passes a never-cancelled token.
+pub fn run_scene_cancellable(
+    scene: &CaseScene,
+    project_root: &Path,
+    cancel: &blackbird_core::CancelToken,
+) -> Result<SceneRunOutput, SceneRunError> {
+    run_scene_inner(scene, project_root, cancel, |_| {})
+}
+
 /// Runs one scene through its selected CPU solver, streaming ephemeral `ProgressEvent`s
 /// to `sink` without altering receipts, results, or hashes.
 pub fn run_scene_with_events<F>(
     scene: &CaseScene,
     project_root: &Path,
+    sink: F,
+) -> Result<SceneRunOutput, SceneRunError>
+where
+    F: FnMut(ProgressEvent),
+{
+    run_scene_inner(scene, project_root, &blackbird_core::CancelToken::never(), sink)
+}
+
+/// Results-level honesty notes for declared input the solver did not
+/// consume (adversarial cycles 4-5). Preflight warns about the same
+/// facts at `scene validate`, but a results file is what gets read
+/// beside the coefficients, and preflight warnings never reached it:
+/// a VLM run over a full trainer assembly returned wing-only
+/// coefficients with no note that the fuselage, nacelles, and engines
+/// were unmodelled, and an unknown material assignment aero-ran clean
+/// because no scene solver consumes materials. The notes name every
+/// unmodelled component / unconsumed material; scenes without an
+/// assembly or materials get no new keys, so their results (and
+/// results hashes) are unchanged.
+fn add_unconsumed_input_notes(scene: &CaseScene, results: &mut Value) {
+    if let Some(aircraft) = &scene.aircraft {
+        let kind_name = |kind: ComponentKind| match kind {
+            ComponentKind::Wing => "wing",
+            ComponentKind::Fuselage => "fuselage",
+            ComponentKind::Nacelle => "nacelle",
+            ComponentKind::Engine => "engine",
+        };
+        match &scene.solver {
+            SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {
+                let propwash = matches!(scene.solver, SolverChoice::Propwash { .. });
+                let mut wing_seen = false;
+                let mut engine_seen = false;
+                let mut modelled: Vec<Value> = Vec::new();
+                let mut unmodelled: Vec<Value> = Vec::new();
+                for component in &aircraft.components {
+                    let is_modelled = match &component.params {
+                        ComponentParams::Wing { .. } if !wing_seen => {
+                            wing_seen = true;
+                            true
+                        }
+                        ComponentParams::Engine {
+                            engine_kind: EngineKind::Propeller,
+                            ..
+                        } if propwash && !engine_seen => {
+                            engine_seen = true;
+                            true
+                        }
+                        _ => false,
+                    };
+                    let entry = json!({
+                        "name": component.name,
+                        "kind": kind_name(component.kind),
+                    });
+                    if is_modelled {
+                        modelled.push(entry);
+                    } else {
+                        unmodelled.push(entry);
+                    }
+                }
+                if !unmodelled.is_empty() {
+                    results["aircraft_not_modelled"] = json!({
+                        "aircraft": aircraft.name,
+                        "modelled_components": modelled,
+                        "unmodelled_components": unmodelled,
+                        "note": format!(
+                            "solver '{}' models {} only; the unmodelled components do not \
+                             change the coefficients. Fuselage/nacelle/engine interference \
+                             and jet thrust are not in this solve, so the coefficients are \
+                             not the whole aircraft's",
+                            scene.solver.name(),
+                            if propwash {
+                                "the first wing and the first propeller engine's slipstream"
+                            } else {
+                                "the first wing component"
+                            }
+                        ),
+                    });
+                }
+            }
+            _ => {
+                results["aircraft_not_consumed"] = json!({
+                    "aircraft": aircraft.name,
+                    "components": aircraft.components.iter().map(|c| json!({
+                        "name": c.name,
+                        "kind": kind_name(c.kind),
+                    })).collect::<Vec<_>>(),
+                    "note": format!(
+                        "solver '{}' does not read the aircraft assembly: this is the \
+                         no-aircraft answer. The solvers that consume an assembly are \
+                         vlm (first wing) and propwash (first wing + first propeller \
+                         engine)",
+                        scene.solver.name()
+                    ),
+                });
+            }
+        }
+    }
+    let assignments: Vec<Value> = scene
+        .material_assignments
+        .iter()
+        .map(|a| json!({"selection": a.selection, "material": a.material}))
+        .collect();
+    let component_materials: Vec<Value> = scene
+        .aircraft
+        .as_ref()
+        .map(|aircraft| {
+            aircraft
+                .components
+                .iter()
+                .filter_map(|c| {
+                    c.material
+                        .as_ref()
+                        .map(|m| json!({"component": c.name, "material": m}))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !assignments.is_empty() || !component_materials.is_empty() {
+        results["materials_not_consumed"] = json!({
+            "material_assignments": assignments,
+            "component_materials": component_materials,
+            "note": format!(
+                "solver '{}' does not consume materials: they do not change the result \
+                 and their names were not checked against the materials library by \
+                 this run. Materials are consumed by `aircraft build` (mass \
+                 reporting), which is where an unknown material name fails",
+                scene.solver.name()
+            ),
+        });
+    }
+    // Adversarial cycle 8: preflight warned `wind_not_consumed` /
+    // `terrain_not_consumed` at validate, but the results file — the
+    // thing read beside the coefficients — carried no such note, and
+    // a mesh spec / named selections were silent at both stages. A
+    // rigid run over a scene stating wind, hills, a mesh spec and
+    // selections returned still-air flat-ground numbers whose results
+    // named only the unconsumed aircraft and materials. Mirror the
+    // preflight verdicts here; scenes without these inputs get no new
+    // keys, so their hashes are unchanged.
+    if scene.wind.is_some() && !matches!(scene.solver, SolverChoice::Vlm { .. }) {
+        results["wind_not_consumed"] = json!({
+            "note": format!(
+                "solver '{}' does not read the stated wind: this is the still-air \
+                 answer. The solver that consumes wind is vlm (frozen gust as a \
+                 per-station incidence)",
+                scene.solver.name()
+            ),
+        });
+    }
+    if let Some(terrain) = &scene.terrain {
+        if terrain.hill_amplitude_m.abs() > 0.0 {
+            if matches!(scene.solver, SolverChoice::Vlm { .. }) {
+                results["terrain_partially_consumed"] = json!({
+                    "hill_amplitude_m": terrain.hill_amplitude_m,
+                    "note": "solver 'vlm' reads the terrain slope as a per-station \
+                             upwash decayed with flight height; the ground surface \
+                             itself is not solved and the flow near it is not computed",
+                });
+            } else {
+                results["terrain_not_consumed"] = json!({
+                    "hill_amplitude_m": terrain.hill_amplitude_m,
+                    "note": format!(
+                        "solver '{}' does not read the stated terrain: this is the \
+                         flat-ground answer. The solver that consumes terrain is \
+                         vlm (orographic upwash from the slope at each span station)",
+                        scene.solver.name()
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(mesh) = &scene.mesh {
+        results["mesh_not_consumed"] = json!({
+            "physical_groups": mesh.physical_groups.iter().map(|g| json!({
+                "name": g.name,
+                "dimension": g.dimension,
+            })).collect::<Vec<_>>(),
+            "note": format!(
+                "solver '{}' does not read the mesh spec: it does not change the \
+                 result. The mesh spec is consumed by `mesh generate`, not by a \
+                 scene solver",
+                scene.solver.name()
+            ),
+        });
+    }
+    if !scene.named_selections.is_empty() {
+        results["selections_not_consumed"] = json!({
+            "selections": scene.named_selections.iter()
+                .map(|sel| sel.name.clone()).collect::<Vec<_>>(),
+            "note": format!(
+                "solver '{}' does not read named selections: they do not change \
+                 the result. Selections are resolved by `selection list` and \
+                 referenced by material assignments",
+                scene.solver.name()
+            ),
+        });
+    }
+}
+
+fn run_scene_inner<F>(
+    scene: &CaseScene,
+    project_root: &Path,
+    cancel: &blackbird_core::CancelToken,
     mut sink: F,
 ) -> Result<SceneRunOutput, SceneRunError>
 where
     F: FnMut(ProgressEvent),
 {
+    if cancel.is_cancelled() {
+        return Err(SceneRunError::Cancelled(
+            "cancelled before the solve started".to_string(),
+        ));
+    }
     let report = blackbird_core::preflight(scene);
     if !report.ok {
         let first = report
@@ -879,17 +1131,41 @@ where
                 }
                 None => (to_vlm_config(wing, scene), to_propeller_config(propeller)),
             };
-            let res = solve_propwash_vlm(&prop_cfg, &wing_cfg)
+            let mut res = solve_propwash_vlm(&prop_cfg, &wing_cfg)
                 .map_err(|e| SceneRunError::Propwash(e.to_string()))?;
+            // The slipstream is one engine's, not the aircraft's: name it.
+            // A twin-engine assembly solves only its first propeller engine,
+            // and a result that did not say so was read as the twin's answer.
+            if let Some(assembly) = &scene.aircraft {
+                let mut names = propeller_engine_names(assembly);
+                if !names.is_empty() {
+                    res.engine_name = Some(names.remove(0));
+                    res.unmodelled_propeller_engines = names;
+                }
+            }
+            // The propwash solver models lift and thrust, not drag or moment:
+            // the flat lattice has no drag polar and no moment integration, so
+            // `cd`/`cm` are unproduced and stay zeroed — and the headline must
+            // NOT claim attached flow for them. This used to read
+            // `attached_flow: true` beside `cd: 0.0, cm: 0.0`, i.e. a
+            // drag-free, moment-free wing presented as a measurement. The rule
+            // the RANS channel, the Poiseuille channel and the GPU bench all
+            // follow is that zeroed headline coefficients pair with
+            // `attached_flow: false`; the measured numbers live in the
+            // results: thrust, power, efficiency and the clean -> propwash
+            // lift.
             let headline = HeadlineCoefficients {
                 cl: res.propwash_cl,
                 cd: 0.0,
                 cm: 0.0,
-                attached_flow: true,
+                attached_flow: false,
             };
             let mut r = base(&scene.solver);
             r["propwash"] = serde_json::to_value(&res)
                 .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
+            r["propwash_headline_note"] = json!(
+                "drag and moment are not modelled by the propwash solver: headline cd/cm are 0.0 because no drag or moment is produced, not because the wing is drag-free, and attached_flow is false for that reason. The measured numbers are propwash.bemt.thrust_n / power_w / efficiency and the clean_cl -> propwash_cl lift."
+            );
             (r, headline, 0.0)
         }
         SolverChoice::Unsteady { unsteady } => {
@@ -1024,8 +1300,13 @@ where
                     };
                     ucfg.validate()
                         .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
-                    let res = solve_unstructured_rans(&mesh, &ucfg)
-                        .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
+                    let res = solve_unstructured_rans_cancellable(&mesh, &ucfg, cancel)
+                        .map_err(|e| match e {
+                            UnstructuredRansError::Cancelled { .. } => {
+                                SceneRunError::Cancelled(e.to_string())
+                            }
+                            other => SceneRunError::RansSolve(other.to_string()),
+                        })?;
                     let headline = HeadlineCoefficients {
                         cl: res.cl,
                         cd: res.cd,
@@ -1103,8 +1384,13 @@ where
                     .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
                     let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh2)
                         .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
-                    let res = solve_unstructured_rans(&mesh, &ucfg)
-                        .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
+                    let res = solve_unstructured_rans_cancellable(&mesh, &ucfg, cancel)
+                        .map_err(|e| match e {
+                            UnstructuredRansError::Cancelled { .. } => {
+                                SceneRunError::Cancelled(e.to_string())
+                            }
+                            other => SceneRunError::RansSolve(other.to_string()),
+                        })?;
                     // Attached flow is not claimed: this solver has no stall
                     // model, so the flag stays false and the results carry the
                     // residual the coefficients came with.
@@ -1121,8 +1407,13 @@ where
                     (r, headline, residual)
                 }
                 blackbird_core::RansGeometry::Step => {
-                    let res = solve_rans_3d(&cfg, rans.nx, rans.ny, rans.nz)
-                        .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
+                    let res = solve_rans_3d_cancellable(&cfg, rans.nx, rans.ny, rans.nz, cancel)
+                        .map_err(|e| match e {
+                            RansError::Cancelled { .. } => {
+                                SceneRunError::Cancelled(e.to_string())
+                            }
+                            other => SceneRunError::RansSolve(other.to_string()),
+                        })?;
                     // The block-channel solver integrates no body: drag only.
                     let headline = HeadlineCoefficients {
                         cl: 0.0,
@@ -1150,15 +1441,21 @@ where
             }
             // A diverged lattice has no profile: it used to come back as
             // whatever the collapse produced and was written to results.
-            let profile = crate::lbm::solve_lbm_poiseuille_cpu(
+            let profile = crate::lbm::solve_lbm_poiseuille_cpu_cancellable(
                 lbm.nx as usize,
                 lbm.ny as usize,
                 lbm.nz as usize,
                 lbm.steps as usize,
                 lbm.omega as f64,
                 lbm.body_fx as f64,
+                cancel,
             )
-            .map_err(|e| SceneRunError::LbmSolve(e.to_string()))?;
+            .map_err(|e| match e {
+                crate::lbm::LbmError::Cancelled { .. } => {
+                    SceneRunError::Cancelled(e.to_string())
+                }
+                other => SceneRunError::LbmSolve(other.to_string()),
+            })?;
             let u_max = profile.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             // A periodic Poiseuille channel has no body and no angle of attack,
             // so it has no lift, drag or moment. This used to report
@@ -1185,7 +1482,60 @@ where
             (r, headline, 0.0)
         }
         SolverChoice::GpuLbmBench { .. } => return Err(SceneRunError::GpuHandledByAdapter),
+        SolverChoice::Rigid { rigid } => {
+            // R3: the XPBD evolution actually solves the scene
+            // (preflight above refused every incomplete rigid input).
+            // The result is the labelled rigid state summary — final
+            // body positions/velocities, steps, dt, energy — and the
+            // headline aero coefficients stay zero with
+            // attached_flow false: this solver computes no lift, drag,
+            // or moment, and zero here means "not produced", never a
+            // measured coefficient (the LBM-bench rule).
+            let mut rigid_scene = blackbird_rigid::RigidScene::from_params(rigid)
+                .map_err(|e| SceneRunError::Rigid(e.to_string()))?;
+            let report = blackbird_rigid::RigidSolver::default()
+                .run(&mut rigid_scene)
+                .map_err(|e| SceneRunError::Rigid(e.to_string()))?;
+            let headline = HeadlineCoefficients {
+                cl: 0.0,
+                cd: 0.0,
+                cm: 0.0,
+                attached_flow: false,
+            };
+            let mut r = base(&scene.solver);
+            r["rigid"] = serde_json::to_value(&report)
+                .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
+            r["rigid_headline_note"] = json!(
+                "rigid-body XPBD evolution: headline cl/cd/cm are 0.0 because this solver produces no aero coefficients, not because the bodies are force-free. The measured result is rigid.bodies (final positions/velocities) with steps, dt, contact and energy summary."
+            );
+            (r, headline, 0.0)
+        }
     };
+
+    // A non-finite headline would serialize as JSON nulls beside a
+    // success receipt (span 1e308 m did exactly that, adversarial
+    // cycle 5). Refuse by name instead; preflight caps the known
+    // overflow inputs, this is the backstop for the rest.
+    if !headline.cl.is_finite() || !headline.cd.is_finite() || !headline.cm.is_finite() {
+        return Err(SceneRunError::NonFiniteHeadline {
+            solver: scene.solver.name().to_string(),
+            cl: headline.cl,
+            cd: headline.cd,
+            cm: headline.cm,
+        });
+    }
+
+    add_unconsumed_input_notes(scene, &mut results);
+
+    // A cancel that landed during a solver with no polling loop (panel,
+    // VLM, propwash, unsteady — all short direct solves) discards the
+    // result here: no receipt, no coefficients for a cancelled run.
+    if cancel.is_cancelled() {
+        return Err(SceneRunError::Cancelled(format!(
+            "{} solve finished after cancellation was requested; its result is discarded",
+            scene.solver.name()
+        )));
+    }
 
     sink(ProgressEvent::IterationResidual {
         solver: scene.solver.name().to_string(),
@@ -1766,6 +2116,40 @@ mod tests {
             out.results["propwash"]["propwash_cl"].as_f64().unwrap()
                 > out.results["propwash"]["clean_cl"].as_f64().unwrap()
         );
+        // The trainer is a twin: the slipstream is engine_left's only, and
+        // the result must say so instead of reading as the twin's answer.
+        assert_eq!(
+            out.results["propwash"]["engine_name"].as_str(),
+            Some("engine_left"),
+            "results: {}",
+            out.results["propwash"]
+        );
+        assert_eq!(
+            out.results["propwash"]["unmodelled_propeller_engines"],
+            serde_json::json!(["engine_right"]),
+            "results: {}",
+            out.results["propwash"]
+        );
+        // A5: the propwash solver produces lift and thrust, not drag or
+        // moment, so the headline must not present cd/cm as measurements:
+        // zeroed coefficients pair with `attached_flow: false` (the RANS
+        // channel / Poiseuille / bench rule), and the results carry a note
+        // naming where the measured numbers live.
+        let h = &out.receipt.headline_coefficients;
+        assert!(h.cl > 0.2, "headline cl: {}", h.cl);
+        assert_eq!(h.cd, 0.0);
+        assert_eq!(h.cm, 0.0);
+        assert!(
+            !h.attached_flow,
+            "headline claims attached flow beside unproduced cd/cm: {:?}",
+            h
+        );
+        assert_eq!(
+            out.results["propwash_headline_note"].as_str(),
+            Some("drag and moment are not modelled by the propwash solver: headline cd/cm are 0.0 because no drag or moment is produced, not because the wing is drag-free, and attached_flow is false for that reason. The measured numbers are propwash.bemt.thrust_n / power_w / efficiency and the clean_cl -> propwash_cl lift."),
+            "results: {}",
+            out.results
+        );
     }
 
     #[test]
@@ -1823,6 +2207,47 @@ mod tests {
             matches!(&err, SceneRunError::Preflight { code, .. } if code.as_str() == "missing_airfoil"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn dispatch_rigid_without_bodies_fails_at_preflight() {
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"rigid-empty","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"rigid","rigid":{"bodies":[]}}}"#,
+        )
+        .unwrap();
+        let err = run_scene(&scene, &root()).unwrap_err();
+        assert!(
+            matches!(&err, SceneRunError::Preflight { code, .. } if code.as_str() == "rigid_no_bodies"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dispatch_rigid_valid_scene_solves_without_fabricated_coefficients() {
+        // R3+R5: a complete rigid scene actually solves — the crate
+        // drops 0.5 m onto the plane and rests there — and the
+        // headline aero coefficients stay zero because none are
+        // produced, with the rigid state summary as the result.
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"rigid-box-drop","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"rigid","rigid":{"gravity_m_s2":[0.0,-9.81,0.0],"dt_s":0.0166667,"steps":60,"bodies":[{"name":"ground","mass_kg":0.0,"position_m":[0.0,0.0,0.0],"is_static":true,"shape":{"kind":"plane","normal":[0.0,1.0,0.0],"offset_m":0.0}},{"name":"crate","mass_kg":2.0,"position_m":[0.0,1.0,0.0],"shape":{"kind":"box","half_extents_m":[0.5,0.5,0.5]}}]}}}"#,
+        )
+        .unwrap();
+        let out = run_scene(&scene, &root()).unwrap();
+        assert_eq!(out.receipt.solver, "rigid");
+        let headline = out.receipt.headline_coefficients;
+        assert_eq!((headline.cl, headline.cd, headline.cm), (0.0, 0.0, 0.0));
+        assert!(!headline.attached_flow);
+        let rigid = &out.results["rigid"];
+        assert_eq!(rigid["steps"].as_u64(), Some(60));
+        let crate_y = rigid["bodies"][1]["position_m"][1].as_f64().unwrap();
+        assert!(
+            (crate_y - 0.5).abs() < 0.02,
+            "crate rests on the plane at y {crate_y}"
+        );
+        assert!(out.results["rigid_headline_note"]
+            .as_str()
+            .unwrap()
+            .contains("no aero coefficients"));
     }
 
     #[test]
@@ -1888,7 +2313,14 @@ mod tests {
         )
         .unwrap();
         let err = run_scene(&scene, &root()).unwrap_err();
-        assert!(matches!(err, SceneRunError::RansInvalidGrid { .. }), "{err}");
+        // Cycle 5 adversarial: the zero grid is refused by name at
+        // preflight (rans_grid_budget) before dispatch, so validate
+        // and run agree; the solver-side RansInvalidGrid remains as
+        // the backstop for callers that bypass preflight.
+        assert!(
+            matches!(&err, SceneRunError::Preflight { code, .. } if code == "rans_grid_budget"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2258,4 +2690,140 @@ mod tests {
         assert!(msg.contains("ref_chord_m"), "{msg}");
         assert!(msg.contains("bounding box"), "the message must name the alternative it refuses: {msg}");
     }
+
+    /// Adversarial cycle 5, remaining-broken 2+3: a VLM run over a
+    /// trainer assembly returned wing-only coefficients with no
+    /// results note naming the unmodelled fuselage/nacelles/engines,
+    /// and material assignments (even an unknown material) were
+    /// silently unconsumed. Results now name both; the headline is
+    /// the wing-only answer, unchanged.
+    #[test]
+    fn vlm_results_name_unmodelled_components_and_unconsumed_materials() {
+        let components = r#"{"name":"main_wing","kind":"wing","material":"Al 7075-T6","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}},{"name":"fuselage","kind":"fuselage","params":{"kind":"fuselage","length_m":6.0,"max_radius_m":0.8,"axial_stations":13,"radial_points":24}},{"name":"engine_left","kind":"engine","params":{"kind":"engine","engine_kind":"propeller","housing":{"length_m":2.0,"outer_radius_m":0.6,"inner_radius_m":0.45,"axial_stations":6,"radial_points":24},"position":[0.5,1000.0,0.0],"propeller":{"radius_m":0.45,"num_blades":2,"rpm":4500.0}}}"#;
+        let scene = |components: &str, extra: &str| {
+            CaseScene::from_json_str(&format!(
+                r#"{{"schema_version":"0.1.0","case_name":"adv5-vlm","operating_point":{{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0}},"solver":{{"kind":"vlm"}},"aircraft":{{"name":"trainer","components":[{components}]}}{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let extra = r#","named_selections":[{"name":"wing_sel","target":{"kind":"aircraft_component","component":"main_wing"}}],"material_assignments":[{"selection":"wing_sel","material":"Unobtainium-9000"}]"#;
+        let out = run_scene(&scene(components, extra), &root()).unwrap();
+        let note = &out.results["aircraft_not_modelled"];
+        let unmodelled: Vec<&str> = note["unmodelled_components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(unmodelled, ["fuselage", "engine_left"]);
+        assert_eq!(note["modelled_components"][0]["name"], "main_wing");
+        let materials = &out.results["materials_not_consumed"];
+        assert_eq!(materials["material_assignments"][0]["material"], "Unobtainium-9000");
+        assert_eq!(materials["component_materials"][0]["material"], "Al 7075-T6");
+        // Headline is exactly the wing-only assembly's headline: the
+        // notes label the answer, they do not change it.
+        let wing_only = components.split("},{").next().unwrap().to_string() + "}";
+        let wing_out = run_scene(&scene(&wing_only, ""), &root()).unwrap();
+        assert_eq!(
+            out.receipt.headline_coefficients.cl,
+            wing_out.receipt.headline_coefficients.cl
+        );
+        assert!(wing_out.results.get("aircraft_not_modelled").is_none());
+        // The wing-only scene still carries its component material,
+        // so that note fires; a scene with neither gets no keys.
+        assert!(wing_out.results.get("materials_not_consumed").is_some());
+        let plain = run_scene(&panel_scene(), &root()).unwrap();
+        assert!(plain.results.get("aircraft_not_modelled").is_none());
+        assert!(plain.results.get("aircraft_not_consumed").is_none());
+        assert!(plain.results.get("materials_not_consumed").is_none());
+    }
+
+    /// Adversarial cycle 5 loop: a panel scene carrying an aircraft
+    /// assembly ignored it whole. Results say so by name.
+    #[test]
+    fn panel_results_name_unconsumed_aircraft() {
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"adv5-panel","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"reynolds_number":1000000.0},"solver":{"kind":"panel2d"},"aircraft":{"name":"trainer","components":[{"name":"main_wing","kind":"wing","params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]}}"#,
+        )
+        .unwrap();
+        let out = run_scene(&scene, &root()).unwrap();
+        let note = &out.results["aircraft_not_consumed"];
+        assert_eq!(note["aircraft"], "trainer");
+        assert_eq!(note["components"][0]["name"], "main_wing");
+        assert!(note["note"].as_str().unwrap().contains("does not read"));
+    }
+
+    /// Adversarial cycle 8: validate warned wind/terrain not
+    /// consumed but results said nothing, and a mesh spec / named
+    /// selections were silent at both stages. A rigid scene stating
+    /// all four now names all four in results; headline unchanged.
+    #[test]
+    fn rigid_results_name_unconsumed_wind_terrain_mesh_selections() {
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"adv8-rigid",
+                "operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},
+                "wind":{"mean_speed_m_s":12.0,"direction_deg":30.0,"flight_height_m":50.0},
+                "terrain":{"extent_m":1000.0,"nx":33,"ny":33,"hill_amplitude_m":20.0,"hill_wavelength_m":400.0},
+                "mesh":{"size_field":{"kind":"uniform","h_max":0.5},"physical_groups":[{"name":"solid","dimension":3}]},
+                "named_selections":[{"name":"solid_sel","target":{"kind":"physical_group","group":"solid"}}],
+                "solver":{"kind":"rigid","rigid":{"steps":5,"bodies":[
+                    {"name":"ground","mass_kg":0.0,"position_m":[0.0,0.0,0.0],"is_static":true,
+                     "shape":{"kind":"plane","normal":[0.0,1.0,0.0],"offset_m":0.0}},
+                    {"name":"crate","mass_kg":1.0,"position_m":[0.0,0.5,0.0],
+                     "shape":{"kind":"box","half_extents_m":[0.5,0.5,0.5]}}]}}}"#,
+        )
+        .unwrap();
+        // Validate and run agree on the four codes.
+        let report = blackbird_core::preflight(&scene);
+        assert!(report.ok, "blockers: {:?}", report.blockers);
+        for code in [
+            "wind_not_consumed",
+            "terrain_not_consumed",
+            "mesh_not_consumed",
+            "selections_not_consumed",
+        ] {
+            assert!(
+                report.warnings.iter().any(|w| w.code == code),
+                "preflight must warn {code}: {:?}",
+                report.warnings
+            );
+        }
+        let out = run_scene(&scene, &root()).unwrap();
+        for key in [
+            "wind_not_consumed",
+            "terrain_not_consumed",
+            "mesh_not_consumed",
+            "selections_not_consumed",
+        ] {
+            assert!(
+                out.results[key]["note"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("does not read"),
+                "results must name {key}: {}",
+                out.results
+            );
+        }
+        assert_eq!(
+            out.results["mesh_not_consumed"]["physical_groups"][0]["name"],
+            "solid"
+        );
+        assert_eq!(
+            out.results["selections_not_consumed"]["selections"][0],
+            "solid_sel"
+        );
+        assert_eq!(out.receipt.headline_coefficients.cl, 0.0);
+        // A plain scene gains none of the keys (hash unchanged there).
+        let plain = run_scene(&panel_scene(), &root()).unwrap();
+        for key in [
+            "wind_not_consumed",
+            "terrain_not_consumed",
+            "terrain_partially_consumed",
+            "mesh_not_consumed",
+            "selections_not_consumed",
+        ] {
+            assert!(plain.results.get(key).is_none(), "plain scene gained {key}");
+        }
+    }
 }
+

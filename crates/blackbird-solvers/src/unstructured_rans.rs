@@ -1,6 +1,8 @@
 //! Phase P4c (S1–S3, S6–S7): Cell-centred unstructured FVM RANS solver
-//! importing Gmsh `.msh` v2 meshes with named boundary conditions (`inlet`,
-//! `outlet`, `wall`, `symmetry`, `farfield`), SIMPLE pressure-velocity coupling
+//! importing Gmsh `.msh` v2 meshes with named boundary conditions (exact
+//! group names: `inlet`, `pressure_inlet`, `outlet`, `mass_flow_outlet`,
+//! `wall`, `wall_block`, `wall_airfoil`, `symmetry`, `farfield`, `fluid`;
+//! see `FluidBcKind::from_group_name`), SIMPLE pressure-velocity coupling
 //! (`SIMPLE` pressure-correction, sparse Gauss-Seidel), a Spalart-Allmaras or k-omega SST
 //! *transport* closure on the unstructured cells, surface force/moment
 //! integration (`S2`), 3-grid convergence study (`S3`), and Legacy VTK +
@@ -31,12 +33,18 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use blackbird_core::CancelToken;
+
 use crate::rans::RansModel;
 
 #[derive(Debug, Error)]
 pub enum UnstructuredRansError {
     #[error("Gmsh .msh parse error: {0}")]
     MshParse(String),
+    /// The caller's `CancelToken` fired; the SIMPLE loop stopped at a
+    /// sweep boundary and no partial coefficients are returned.
+    #[error("unstructured RANS solve cancelled after {iterations_done} sweeps; no coefficients are returned for a partial solve")]
+    Cancelled { iterations_done: usize },
     #[error("unstructured mesh has no volume cells")]
     EmptyCells,
     #[error("mesh generator parameter {field} = {value} is not usable: {reason}")]
@@ -45,8 +53,19 @@ pub enum UnstructuredRansError {
         value: f64,
         reason: &'static str,
     },
-    #[error("boundary group '{0}' not found in mesh")]
-    MissingBoundary(String),
+    #[error(
+        "required boundary group '{missing}' not found in mesh (accepted names for it: {accepted}); \
+         boundary groups present: {available}"
+    )]
+    MissingBoundary {
+        /// Canonical name of the required boundary that is absent
+        /// (`inlet`, `outlet`, or `wall`).
+        missing: String,
+        /// Exact group names that would satisfy the requirement.
+        accepted: String,
+        /// Boundary group names actually present on the mesh, sorted.
+        available: String,
+    },
     #[error(
         "cell {index} has non-positive volume {volume:.3e} m^3 (degenerate or inverted element)"
     )]
@@ -59,7 +78,7 @@ pub enum UnstructuredRansError {
     },
     #[error("boundary face {index} (nodes {nodes:?}) matches no boundary element, so it has no boundary condition; the mesh is not closed or its boundary elements are missing")]
     UnmappedBoundaryFace { index: usize, nodes: Vec<usize> },
-    #[error("boundary face {index} (nodes {nodes:?}) is covered by a boundary element with no physical group, so it has no boundary condition; put it in a named group (inlet, outlet, wall, symmetry, farfield)")]
+    #[error("boundary face {index} (nodes {nodes:?}) is covered by a boundary element with no physical group, so it has no boundary condition; put it in a group named exactly one of inlet, pressure_inlet, outlet, mass_flow_outlet, wall, wall_block, wall_airfoil, symmetry, farfield, fluid")]
     BoundaryFaceWithoutGroup { index: usize, nodes: Vec<usize> },
     #[error("face {index} has zero area (coincident nodes)")]
     ZeroAreaFace { index: usize },
@@ -89,8 +108,6 @@ pub enum UnstructuredRansError {
     MassFlowOutletWithoutTarget { index: usize },
     #[error("mesh has no wall boundary faces, so a wall distance cannot be defined for the turbulence closure")]
     NoWallFaces,
-    #[error("cell {0} has no set of neighbour centroids spanning enough directions to fit a least-squares gradient: its neighbourhood is degenerate or one-dimensional, so a reconstructed face value there would be invented")]
-    UnspannedGradient(usize),
     #[error("cell {0} has no faces, so its momentum equation has no diagonal; the mesh has a disconnected cell")]
     DisconnectedCell(usize),
     #[error("cell {0} has no momentum coefficient (it is bounded only by zero-flux boundaries); add an inlet or a wall, or the velocity there is not determined")]
@@ -115,33 +132,69 @@ pub enum FluidBcKind {
 }
 
 impl FluidBcKind {
+    /// Every physical-group name the importer accepts, in canonical form.
+    /// `wall_block` / `wall_airfoil` are the body-surface names the mesh
+    /// generators in this module emit (force integration keys on them);
+    /// `fluid` is the volume group those generators emit.
+    pub const ACCEPTED_GROUP_NAMES: [&'static str; 11] = [
+        "inlet",
+        "pressure_inlet",
+        "outlet",
+        "mass_flow_outlet",
+        "wall",
+        "wall_block",
+        "wall_airfoil",
+        "symmetry",
+        "farfield",
+        "fluid",
+        "fluid_volume",
+    ];
+
     /// Maps the name of a physical group on a boundary element to a boundary
-    /// condition kind.
+    /// condition kind, by **exact** match.
     ///
-    /// Returns `None` for a name that carries no recognised keyword. A mis-typed
-    /// or absent group is then reported by the importer, instead of being
-    /// silently treated as a free-slip surface.
+    /// Normalisation is only: trim surrounding whitespace, ASCII-lowercase,
+    /// and map `-` / space to `_` (so `Pressure-Inlet` and `pressure inlet`
+    /// both name `pressure_inlet`). The normalised name must then equal one
+    /// of [`Self::ACCEPTED_GROUP_NAMES`] in full. This used to be substring
+    /// matching, under which `farfield_inlet` became an inlet, `winglet`
+    /// and `wall2` became walls, and `my_inlet` silently drove the flow —
+    /// a plausibly-named wrong group fabricated physics. Those names now
+    /// return `None` and the importer refuses them, naming the accepted
+    /// list, instead of guessing.
     pub fn from_group_name(name: &str) -> Option<Self> {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("pressure") && lower.contains("inlet") {
-            Some(Self::PressureInlet)
-        } else if (lower.contains("mass") && lower.contains("outlet")) || lower.contains("massflow") {
-            Some(Self::MassFlowOutlet)
-        } else if lower.contains("inlet") {
-            Some(Self::Inlet)
-        } else if lower.contains("outlet") {
-            Some(Self::Outlet)
-        } else if lower.contains("wall") || lower.contains("airfoil") || lower.contains("wing") {
-            Some(Self::Wall)
-        } else if lower.contains("sym") {
-            Some(Self::Symmetry)
-        } else if lower.contains("far") {
-            Some(Self::Farfield)
-        } else if lower.contains("fluid") || lower.contains("volume") || lower.contains("interior")
-        {
-            Some(Self::FluidVolume)
-        } else {
-            None
+        let normalised: String = name
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '-' | ' ' => '_',
+                c => c.to_ascii_lowercase(),
+            })
+            .collect();
+        match normalised.as_str() {
+            "inlet" => Some(Self::Inlet),
+            "pressure_inlet" => Some(Self::PressureInlet),
+            "outlet" => Some(Self::Outlet),
+            "mass_flow_outlet" => Some(Self::MassFlowOutlet),
+            "wall" | "wall_block" | "wall_airfoil" => Some(Self::Wall),
+            "symmetry" => Some(Self::Symmetry),
+            "farfield" => Some(Self::Farfield),
+            "fluid" | "fluid_volume" => Some(Self::FluidVolume),
+            _ => None,
+        }
+    }
+
+    /// Canonical group name for this kind (the name error messages use).
+    fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Inlet => "inlet",
+            Self::PressureInlet => "pressure_inlet",
+            Self::Outlet => "outlet",
+            Self::MassFlowOutlet => "mass_flow_outlet",
+            Self::Wall => "wall",
+            Self::Symmetry => "symmetry",
+            Self::Farfield => "farfield",
+            Self::FluidVolume => "fluid",
         }
     }
 }
@@ -360,7 +413,10 @@ impl UnstructuredFluidMesh {
                     Some(gname) => {
                         let kind = FluidBcKind::from_group_name(gname).ok_or_else(|| {
                             UnstructuredRansError::MshParse(format!(
-                                "boundary group '{gname}' is not a recognised boundary condition; name it with one of inlet, outlet, wall, symmetry, farfield"
+                                "boundary group '{gname}' is not a recognised boundary condition; \
+                                 group names match exactly (after trimming, lower-casing, and \
+                                 mapping '-'/' ' to '_'), so rename it to one of: {}",
+                                FluidBcKind::ACCEPTED_GROUP_NAMES.join(", ")
                             ))
                         })?;
                         bc_lookup.insert(key, (kind, gname.clone()));
@@ -519,32 +575,14 @@ impl UnstructuredFluidMesh {
     /// Generates an in-memory Gmsh `.msh` v2 ASCII 2D quad channel around an obstacle/wall
     /// so tests and grid studies can exercise the exact `.msh` import path.
     pub fn generate_channel_msh2(nx: usize, ny: usize, length: f64, height: f64) -> String {
-        channel_msh2_text(nx, ny, length, height, None, 1.0)
+        channel_msh2_text(nx, ny, length, height, None)
     }
 
     /// The S2/S3 body case only: a square block centred in a 2.0 m x 0.5 m
     /// channel. Private on purpose; the gate calls it with three fixed sizes.
     fn block_channel_msh2(nx: usize, ny: usize) -> String {
         let block = (7 * nx / 16, 9 * nx / 16, ny / 4, 3 * ny / 4);
-        channel_msh2_text(nx, ny, 2.0, 0.5, Some(block), 1.0)
-    }
-
-    /// A channel stretched geometrically in `y` (`ratio` is the height ratio
-    /// between neighbouring rows), which is what a boundary-layer mesh does.
-    ///
-    /// It exists because it is the **one** condition under which the
-    /// Green-Gauss gradient of a linear field is not exact: the construction
-    /// assumes the face centre is the midpoint of the two cell centroids, and
-    /// geometric stretching breaks that by `O(h)`. A uniformly spaced or
-    /// affinely sheared mesh keeps it, so neither can test the difference.
-    fn stretched_channel_msh2(
-        nx: usize,
-        ny: usize,
-        length: f64,
-        height: f64,
-        ratio: f64,
-    ) -> String {
-        channel_msh2_text(nx, ny, length, height, None, ratio)
+        channel_msh2_text(nx, ny, 2.0, 0.5, Some(block))
     }
 
     /// Generates a body-fitted O-grid Gmsh `.msh` v2 mesh around a NACA 0012
@@ -604,7 +642,6 @@ fn channel_msh2_text(
     length: f64,
     height: f64,
     block: Option<(usize, usize, usize, usize)>,
-    stretch: f64,
 ) -> String {
     let node_id = |ix: usize, iy: usize| iy * (nx + 1) + ix + 1;
     let mut s = String::new();
@@ -620,11 +657,7 @@ fn channel_msh2_text(
     let _ = writeln!(s, "$EndPhysicalNames");
     let _ = writeln!(s, "$Nodes\n{}", (nx + 1) * (ny + 1));
     for iy in 0..=ny {
-        let y = if (stretch - 1.0).abs() < 1e-12 {
-            height * (iy as f64) / (ny as f64)
-        } else {
-            height * (stretch.powi(iy as i32) - 1.0) / (stretch.powi(ny as i32) - 1.0)
-        };
+        let y = height * (iy as f64) / (ny as f64);
         for ix in 0..=nx {
             let x = length * (ix as f64) / (nx as f64);
             let _ = writeln!(s, "{} {x:.8} {y:.8} 0.0", node_id(ix, iy));
@@ -1691,169 +1724,62 @@ fn relative_gap(value: f64, reference: f64) -> f64 {
     (value - reference).abs() / reference.abs()
 }
 
-/// A pivot below this fraction of the neighbourhood matrix's own largest
-/// diagonal means the neighbouring cell centres do not span that direction at
-/// all, so there is no gradient there to recover.
-///
-/// It is a linear-algebra tolerance, not a physics floor: no physical quantity
-/// is being clamped. A cell it rejects keeps its Green-Gauss gradient and is
-/// counted, so a mesh whose cells are all like that is visible.
-const LSQ_PIVOT_RTOL: f64 = 1e-12;
-
-/// Solves an `n x n` (n = 2 or 3) dense system by Gauss-Jordan elimination with
-/// partial pivoting. `None` means the matrix does not determine its answer.
-fn solve_small(mut a: [[f64; 3]; 3], mut b: [f64; 3], n: usize) -> Option<[f64; 3]> {
-    let scale = (0..n).map(|i| a[i][i].abs()).fold(0.0_f64, f64::max);
-    if !(scale > 0.0) || !scale.is_finite() {
-        return None;
-    }
-    for col in 0..n {
-        let mut piv = col;
-        for r in (col + 1)..n {
-            if a[r][col].abs() > a[piv][col].abs() {
-                piv = r;
-            }
-        }
-        if a[piv][col].abs() <= LSQ_PIVOT_RTOL * scale {
-            return None;
-        }
-        if piv != col {
-            a.swap(piv, col);
-            b.swap(piv, col);
-        }
-        let d = a[col][col];
-        for c in col..n {
-            a[col][c] /= d;
-        }
-        b[col] /= d;
-        for r in 0..n {
-            if r == col {
-                continue;
-            }
-            let factor = a[r][col];
-            if factor == 0.0 {
-                continue;
-            }
-            for c in col..n {
-                a[r][c] -= factor * a[col][c];
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-    Some(b)
-}
-
-/// The least-squares gradient of a cell-centred scalar field: the `G` that
-/// minimises `sum_f (phi_n - phi_c - G . d_f)^2` over the cell's face
-/// neighbours, with `d_f` the offset between the two cell centroids.
-///
-/// `scalar_gradients` is Green-Gauss, which is **exact for a linear field only
-/// where the face centre is the midpoint of the two cell centroids**. A uniform
-/// lattice and an affinely sheared one both satisfy that; a geometrically
-/// stretched one does not, and on it Green-Gauss carries an `O(h)` error in the
-/// gradient of a field that is exactly linear. This construction is exact for a
-/// linear field on any mesh, because `phi_n - phi_c = G . d_f` holds exactly
-/// there whatever the geometry.
-///
-/// Returns the gradient per cell. A cell whose neighbourhood does not span the
-/// solve is refused by index rather than quietly given a worse gradient.
-///
-/// The direction count comes from the mesh's own `dimension`: an extruded 2D
-/// mesh has no third direction, and asking for a `z` gradient there would be
-/// inventing data out of a zero-width neighbourhood.
-fn least_squares_gradients(
+/// Green–Gauss gradient of a cell-centred scalar field.
+fn scalar_gradients(
     mesh: &UnstructuredFluidMesh,
     cell_faces: &[Vec<usize>],
     field: &[f64],
-) -> Result<Vec<[f64; 3]>, UnstructuredRansError> {
+) -> Vec<[f64; 3]> {
     let n = mesh.cells.len();
-    let dims = if mesh.dimension >= 3 { 3 } else { 2 };
     let mut out = vec![[0.0_f64; 3]; n];
     for (i, slot) in out.iter_mut().enumerate() {
-        let xi = mesh.cells[i].centroid;
-        let phi_i = field[i];
-        let mut a = [[0.0_f64; 3]; 3];
-        let mut b = [0.0_f64; 3];
         for &fid in &cell_faces[i] {
             let f = &mesh.faces[fid];
-            // A face is stored once. The cell at the other end is the
-            // neighbour when this cell owns the face, and the owner when this
-            // cell is the neighbour; reading only `f.neighbor` would drop half
-            // of every neighbourhood and leave corner cells with none.
-            let other = if f.owner == i { f.neighbor } else { Some(f.owner) };
-            let Some(nbr) = other else { continue };
-            if nbr == i {
-                continue;
-            }
-            let xj = mesh.cells[nbr].centroid;
-            let d = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
-            let dphi = field[nbr] - phi_i;
-            for r in 0..dims {
-                b[r] += d[r] * dphi;
-                for c in 0..dims {
-                    a[r][c] += d[r] * d[c];
-                }
+            let phi_face = match f.neighbor {
+                Some(nb) => 0.5 * (field[f.owner] + field[nb]),
+                None => field[f.owner],
+            };
+            let sign = if f.owner == i { 1.0 } else { -1.0 };
+            for (dir, slot_dir) in slot.iter_mut().enumerate() {
+                *slot_dir += sign * phi_face * f.normal_area[dir];
             }
         }
-        match solve_small(a, b, dims) {
-            Some(g) => *slot = g,
-            None => return Err(UnstructuredRansError::UnspannedGradient(i)),
+        let inv = 1.0 / mesh.cells[i].volume;
+        for d in slot.iter_mut() {
+            *d *= inv;
         }
     }
-    Ok(out)
+    out
 }
 
-/// The least-squares velocity gradient tensor per cell, `du_i/dx_j`: the same
-/// neighbourhood solve as `least_squares_gradients`, with the three velocity
-/// components sharing one normal-equations matrix.
-fn least_squares_velocity_gradients(
+/// Velocity gradient tensor per cell, `du_i/dx_j`.
+fn velocity_gradients(
     mesh: &UnstructuredFluidMesh,
     cell_faces: &[Vec<usize>],
     face_vel: &[[f64; 3]],
-) -> Result<Vec<[[f64; 3]; 3]>, UnstructuredRansError> {
+) -> Vec<[[f64; 3]; 3]> {
     let n = mesh.cells.len();
-    let dims = if mesh.dimension >= 3 { 3 } else { 2 };
     let mut out = vec![[[0.0_f64; 3]; 3]; n];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let xi = mesh.cells[i].centroid;
-        let vc = face_vel[i];
-        let mut a = [[0.0_f64; 3]; 3];
-        let mut offsets: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for (i, g) in out.iter_mut().enumerate() {
         for &fid in &cell_faces[i] {
             let f = &mesh.faces[fid];
-            // Same walk as `least_squares_gradients`: the other cell can be
-            // either end of the face.
-            let other = if f.owner == i { f.neighbor } else { Some(f.owner) };
-            let Some(nbr) = other else { continue };
-            if nbr == i {
-                continue;
-            }
-            let xj = mesh.cells[nbr].centroid;
-            let d = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
-            let vn = face_vel[nbr];
-            let dv = [vn[0] - vc[0], vn[1] - vc[1], vn[2] - vc[2]];
-            for r in 0..dims {
-                for c in 0..dims {
-                    a[r][c] += d[r] * d[c];
+            let sign = if f.owner == i { 1.0 } else { -1.0 };
+            let vf = face_vel[fid];
+            for (dir, na) in f.normal_area.iter().enumerate() {
+                let na = sign * na;
+                for (comp, row) in g.iter_mut().enumerate() {
+                    row[dir] += vf[comp] * na;
                 }
             }
-            offsets.push((d, dv));
         }
-        // One solve per velocity component, reusing the same matrix.
-        for comp in 0..3 {
-            let mut b = [0.0_f64; 3];
-            for (d, dv) in &offsets {
-                for r in 0..dims {
-                    b[r] += d[r] * dv[comp];
-                }
-            }
-            match solve_small(a, b, dims) {
-                Some(g) => slot[comp] = g,
-                None => return Err(UnstructuredRansError::UnspannedGradient(i)),
+        let inv = 1.0 / mesh.cells[i].volume;
+        for row in g.iter_mut() {
+            for val in row.iter_mut() {
+                *val *= inv;
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Strain-rate and vorticity magnitudes, `|S| = sqrt(2 S:S)` and
@@ -1872,28 +1798,6 @@ fn strain_vorticity(g: &[[f64; 3]; 3]) -> (f64, f64) {
     ((2.0 * s2).sqrt(), (2.0 * o2).sqrt())
 }
 
-/// A bounded second-order face value: the upwind cell value plus a
-/// normal-gradient correction that cannot leave `[up, dn]`.
-///
-/// The correction is the upstream cell's gradient projected onto a half-cell
-/// step toward the face. It is used as a **deferred** term: the matrix stays the
-/// first-order upwind one (so the diagonal dominance and the measured mean flow
-/// are those of the first-order scheme) and only the right-hand side carries the
-/// correction. A correction that points the wrong way, or past the downwind
-/// cell, is clamped, so the convective flux can never create a new extremum -
-/// which is what makes it safe to switch on.
-fn bounded_face_value(up: f64, dn: f64, raw_correction: f64) -> f64 {
-    let span = dn - up;
-    let corr = if raw_correction * span <= 0.0 {
-        0.0
-    } else if raw_correction.abs() < span.abs() {
-        raw_correction
-    } else {
-        span
-    };
-    up + corr
-}
-
 /// One cell-centred scalar transport solve on the unstructured faces:
 /// upwind convection, central diffusion, implicit sink, explicit source.
 #[allow(clippy::too_many_arguments)]
@@ -1909,8 +1813,6 @@ fn transport_sweep(
     wall_value: f64,
     alpha: f64,
     sweeps: usize,
-    // Current scalar gradient per cell, or `None` for first-order upwind.
-    grad: Option<&[[f64; 3]]>,
 ) {
     let n = mesh.cells.len();
     let mut ap = vec![0.0_f64; n];
@@ -1930,42 +1832,8 @@ fn transport_sweep(
                     let to_nbr = c + flux.max(0.0);
                     ap[own] += to_own;
                     ap[nbr] += to_nbr;
-                    // Diffusion stays a two-point term. Convection is
-                    // assembled as upwind plus an explicit, bounded
-                    // reconstruction of the face value; with `grad == None`
-                    // the face value is the upwind cell value and this is
-                    // bit-identical to the first-order assembly.
-                    let up = if flux >= 0.0 { own } else { nbr };
-                    let face_phi = match grad {
-                        Some(g) => {
-                            let dn = if flux >= 0.0 { nbr } else { own };
-                            let n_area = face.normal_area;
-                            let mag = dot(n_area, n_area).sqrt();
-                            // Half a cell from the upwind cell centre toward
-                            // the face; the owner's normal points outward, so
-                            // it is negated when the neighbour is upstream.
-                            let half = 0.5 * face_dist[fid];
-                            let sign = if up == own { 1.0 } else { -1.0 };
-                            let step = if mag > 0.0 {
-                                [
-                                    sign * n_area[0] / mag * half,
-                                    sign * n_area[1] / mag * half,
-                                    sign * n_area[2] / mag * half,
-                                ]
-                            } else {
-                                [0.0; 3]
-                            };
-                            bounded_face_value(old[up], old[dn], dot(g[up], step))
-                        }
-                        None => old[up],
-                    };
-                    if flux >= 0.0 {
-                        b[own] += c * old[nbr];
-                        b[nbr] += c * old[own] + flux * face_phi;
-                    } else {
-                        b[own] += c * old[nbr] + (-flux) * face_phi;
-                        b[nbr] += c * old[own];
-                    }
+                    b[own] += to_own * old[nbr];
+                    b[nbr] += to_nbr * old[own];
                 }
                 None => {
                     let c = diff[own] * face.area / face_dist[fid];
@@ -2016,11 +1884,10 @@ fn advance_turbulence(
     freestream: f64,
     alpha: f64,
     sweeps: usize,
-    second_order: bool,
     turb: &mut TurbulenceState,
-) -> Result<(), UnstructuredRansError> {
+) {
     let n = mesh.cells.len();
-    let gradients = least_squares_velocity_gradients(mesh, cell_faces, face_vel)?;
+    let gradients = velocity_gradients(mesh, cell_faces, face_vel);
     let mut strain = vec![0.0_f64; n];
     let mut vorticity = vec![0.0_f64; n];
     for (i, g) in gradients.iter().enumerate() {
@@ -2058,11 +1925,6 @@ fn advance_turbulence(
                 sink[i] = SA_CW1 * fw * turb.nu_tilde[i] / d2;
                 diff[i] = (nu + turb.nu_tilde[i]) / SA_SIGMA;
             }
-            let grad_sa = if second_order {
-                Some(least_squares_gradients(mesh, cell_faces, &turb.nu_tilde)?)
-            } else {
-                None
-            };
             transport_sweep(
                 mesh,
                 face_flux,
@@ -2075,7 +1937,6 @@ fn advance_turbulence(
                 0.0,
                 alpha,
                 sweeps,
-                grad_sa.as_deref(),
             );
             let bound = MAX_EDDY_VISCOSITY_RATIO * nu;
             turb.nu_tilde
@@ -2083,8 +1944,8 @@ fn advance_turbulence(
                 .for_each(|v| *v = v.clamp(0.0, bound));
         }
         RansModel::KOmegaSst => {
-            let grad_k = least_squares_gradients(mesh, cell_faces, &turb.k)?;
-            let grad_w = least_squares_gradients(mesh, cell_faces, &turb.omega)?;
+            let grad_k = scalar_gradients(mesh, cell_faces, &turb.k);
+            let grad_w = scalar_gradients(mesh, cell_faces, &turb.omega);
             let d_min = wall_dist.iter().cloned().fold(f64::INFINITY, f64::min);
             let omega_wall =
                 (6.0 * nu / (SST_BETA_STAR * (0.5 * d_min).powi(2))).clamp(1e-3, OMEGA_CEILING); // floor: Menter's omega far-field lower bound, not a divisor guard; d_min > 0
@@ -2116,7 +1977,6 @@ fn advance_turbulence(
                 0.0,
                 alpha,
                 sweeps,
-                if second_order { Some(grad_k.as_slice()) } else { None },
             );
             turb.k.iter_mut().for_each(|v| *v = v.max(K_FLOOR));
 
@@ -2147,7 +2007,6 @@ fn advance_turbulence(
                 omega_wall,
                 alpha,
                 sweeps,
-                if second_order { Some(grad_w.as_slice()) } else { None },
             );
             turb.omega
                 .iter_mut()
@@ -2155,7 +2014,6 @@ fn advance_turbulence(
         }
     }
     turb.refresh_nu_t(nu, &strain, wall_dist);
-    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2202,14 +2060,8 @@ pub struct UnstructuredRansConfig {
     /// Default `false`, so every existing scene keeps its measured numbers.
     #[serde(default)]
     pub scalable_wall_function: bool,
-    /// Second-order (limited gradient) convection for momentum **and the
-    /// turbulence scalars** (SA `nu_tilde`; SST `k` and `omega`).
-    ///
-    /// The reconstruction is a bounded, deferred correction: the matrix stays
-    /// the first-order upwind one, so the diagonal dominance is unchanged, and
-    /// the face value is the upwind cell value plus a normal-gradient half-step
-    /// clamped to the downwind value. Off keeps the original first-order scheme
-    /// and its measured numbers.
+    /// Second-order (limited gradient) convection for momentum. Off keeps
+    /// the original first-order upwind scheme and its measured numbers.
     #[serde(default)]
     pub use_second_order_convection: bool,
     /// Stop the outer loop once the velocity-change residual falls below
@@ -2390,6 +2242,16 @@ pub fn solve_unstructured_rans(
     mesh: &UnstructuredFluidMesh,
     cfg: &UnstructuredRansConfig,
 ) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    solve_unstructured_rans_cancellable(mesh, cfg, &CancelToken::never())
+}
+
+/// [`solve_unstructured_rans`] with cooperative cancellation: the token
+/// is polled at every SIMPLE sweep boundary.
+pub fn solve_unstructured_rans_cancellable(
+    mesh: &UnstructuredFluidMesh,
+    cfg: &UnstructuredRansConfig,
+    cancel: &CancelToken,
+) -> Result<UnstructuredRansResult, UnstructuredRansError> {
     let n = mesh.cells.len();
     if n == 0 {
         return Err(UnstructuredRansError::EmptyCells);
@@ -2420,6 +2282,72 @@ pub fn solve_unstructured_rans(
                 index: fid,
                 nodes: f.nodes.clone(),
             });
+        }
+    }
+    // The external-flow solve needs an inflow, an outflow, and a wall (the
+    // turbulence closure's wall distance is undefined without one). A mesh
+    // missing any of them used to run anyway — freestream initialisation
+    // decaying in a closed box, pressure pinned to cell 0 — and report
+    // numbers for a flow nothing drove. Refuse by name instead, listing
+    // the groups that are present so the rename is obvious. A farfield
+    // boundary counts as both inflow and outflow (external aero); a
+    // pressure inlet is an inflow but still needs somewhere for the mass
+    // to leave.
+    {
+        let has = |kinds: &[FluidBcKind]| {
+            mesh.faces
+                .iter()
+                .any(|f| f.neighbor.is_none() && f.bc.is_some_and(|bc| kinds.contains(&bc)))
+        };
+        let required: [(&str, &str, &[FluidBcKind]); 3] = [
+            (
+                "inlet",
+                "inlet, pressure_inlet, farfield",
+                &[
+                    FluidBcKind::Inlet,
+                    FluidBcKind::PressureInlet,
+                    FluidBcKind::Farfield,
+                ],
+            ),
+            (
+                "outlet",
+                "outlet, mass_flow_outlet, farfield",
+                &[
+                    FluidBcKind::Outlet,
+                    FluidBcKind::MassFlowOutlet,
+                    FluidBcKind::Farfield,
+                ],
+            ),
+            (
+                "wall",
+                "wall, wall_block, wall_airfoil",
+                &[FluidBcKind::Wall],
+            ),
+        ];
+        for (missing, accepted, kinds) in required {
+            if !has(kinds) {
+                let mut available: Vec<String> = mesh
+                    .faces
+                    .iter()
+                    .filter(|f| f.neighbor.is_none())
+                    .filter_map(|f| {
+                        f.bc_name
+                            .clone()
+                            .or_else(|| f.bc.map(|bc| bc.canonical_name().to_string()))
+                    })
+                    .collect();
+                available.sort();
+                available.dedup();
+                return Err(UnstructuredRansError::MissingBoundary {
+                    missing: missing.to_string(),
+                    accepted: accepted.to_string(),
+                    available: if available.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        available.join(", ")
+                    },
+                });
+            }
         }
     }
     // A boundary *kind* whose driving value comes from the config must have that
@@ -2496,6 +2424,9 @@ pub fn solve_unstructured_rans(
     };
     let mut converged_to_tolerance = false;
     for _iter in 0..sweep_cap {
+        if cancel.is_cancelled() {
+            return Err(UnstructuredRansError::Cancelled { iterations_done: _iter });
+        }
         wall_diag_stats = WallDiag::default();
         // Face velocities (for upwinding) and the corrected face flux.
         let face_vel: Vec<[f64; 3]> = mesh
@@ -2507,9 +2438,9 @@ pub fn solve_unstructured_rans(
         // (second-order) convection. Limited per face below (Venkatakrishnan
         // style): the face correction is capped so the reconstructed face
         // value cannot overshoot the neighbour difference.
-        let grad_u = least_squares_gradients(mesh, &cell_faces, &u)?;
-        let grad_v = least_squares_gradients(mesh, &cell_faces, &v)?;
-        let grad_w = least_squares_gradients(mesh, &cell_faces, &w)?;
+        let grad_u = scalar_gradients(mesh, &cell_faces, &u);
+        let grad_v = scalar_gradients(mesh, &cell_faces, &v);
+        let grad_w = scalar_gradients(mesh, &cell_faces, &w);
 
         let mut ap_diag = vec![0.0_f64; n];
         let mut rhs_u = vec![0.0_f64; n];
@@ -2704,7 +2635,7 @@ pub fn solve_unstructured_rans(
         let d_cell: Vec<f64> = (0..n)
             .map(|i| alpha_u * mesh.cells[i].volume / ap_diag[i])
             .collect();
-        let grad_p_cell = least_squares_gradients(mesh, &cell_faces, &p)?;
+        let grad_p_cell = scalar_gradients(mesh, &cell_faces, &p);
         let mut face_flux_star = Vec::with_capacity(mesh.faces.len());
         for (fid, f) in mesh.faces.iter().enumerate() {
             let own = f.owner;
@@ -2961,9 +2892,8 @@ pub fn solve_unstructured_rans(
             freestream,
             alpha_t,
             TURBULENCE_SWEEPS,
-            cfg.use_second_order_convection,
             &mut turb,
-        )?;
+        );
 
         residual_history.push(velocity_change / freestream);
         continuity_history.push(continuity / mass_scale);
@@ -3803,6 +3733,112 @@ mod tests {
         );
     }
 
+    /// Substring matching used to map `farfield_inlet` to Inlet, `winglet`
+    /// and `wall2` to Wall, and `my_inlet` to a driving inlet. Exact
+    /// matching must refuse every name that merely contains a keyword,
+    /// while the canonical names (and the documented normalisation) keep
+    /// working.
+    #[test]
+    fn boundary_group_names_match_exactly_not_by_substring() {
+        for trap in [
+            "inlet_extra",
+            "my_inlet",
+            "farfield_inlet",
+            "symmetry_inlet",
+            "wall2",
+            "winglet",
+            "wing",
+            "airfoil",
+            "sym",
+            "far",
+            "massflow",
+            "pressureinlet",
+            "inlet1",
+            "outlet_old",
+            "interior",
+            "volume",
+        ] {
+            assert_eq!(
+                FluidBcKind::from_group_name(trap),
+                None,
+                "'{trap}' must not match by substring"
+            );
+        }
+        for (name, kind) in [
+            ("inlet", FluidBcKind::Inlet),
+            ("pressure_inlet", FluidBcKind::PressureInlet),
+            ("outlet", FluidBcKind::Outlet),
+            ("mass_flow_outlet", FluidBcKind::MassFlowOutlet),
+            ("wall", FluidBcKind::Wall),
+            ("wall_block", FluidBcKind::Wall),
+            ("wall_airfoil", FluidBcKind::Wall),
+            ("symmetry", FluidBcKind::Symmetry),
+            ("farfield", FluidBcKind::Farfield),
+            ("fluid", FluidBcKind::FluidVolume),
+            ("fluid_volume", FluidBcKind::FluidVolume),
+            // Documented normalisation only: trim, case, '-'/' ' -> '_'.
+            ("  Inlet ", FluidBcKind::Inlet),
+            ("Pressure-Inlet", FluidBcKind::PressureInlet),
+            ("mass flow outlet", FluidBcKind::MassFlowOutlet),
+            ("WALL_AIRFOIL", FluidBcKind::Wall),
+        ] {
+            assert_eq!(FluidBcKind::from_group_name(name), Some(kind), "'{name}'");
+        }
+        // The refusal reaches the importer with the accepted list in it.
+        let msh = UnstructuredFluidMesh::generate_channel_msh2(4, 2, 1.0, 0.5)
+            .replace("\"inlet\"", "\"my_inlet\"");
+        let err = UnstructuredFluidMesh::from_gmsh_msh2(&msh).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("'my_inlet'"), "{msg}");
+        assert!(msg.contains("pressure_inlet"), "{msg}");
+        assert!(msg.contains("match exactly"), "{msg}");
+    }
+
+    /// A mesh with no inflow, no outflow, or no wall must fail with
+    /// `MissingBoundary` naming the missing group and the groups present,
+    /// not run a flow nothing drives.
+    #[test]
+    fn a_missing_required_boundary_is_named_with_the_groups_present() {
+        let cfg = channel_cfg(RansModel::KOmegaSst);
+        for (rename_from, rename_to, missing) in [
+            ("\"inlet\"", "\"symmetry\"", "inlet"),
+            ("\"outlet\"", "\"symmetry\"", "outlet"),
+            ("\"wall\"", "\"symmetry\"", "wall"),
+        ] {
+            // The channel generator also declares a `symmetry` group with
+            // no elements; renaming onto it keeps every face mapped.
+            let msh = UnstructuredFluidMesh::generate_channel_msh2(4, 2, 1.0, 0.5)
+                .replace(rename_from, rename_to);
+            let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).unwrap();
+            let err = solve_unstructured_rans(&mesh, &cfg)
+                .expect_err("a required boundary is absent");
+            match &err {
+                UnstructuredRansError::MissingBoundary {
+                    missing: got,
+                    accepted,
+                    available,
+                } => {
+                    assert_eq!(got, missing, "{err}");
+                    assert!(accepted.contains(missing), "{err}");
+                    assert!(available.contains("symmetry"), "{err}");
+                }
+                other => panic!("expected MissingBoundary for {missing}, got {other:?}"),
+            }
+            assert!(
+                err.to_string().contains(&format!("'{missing}'")),
+                "{err}"
+            );
+        }
+        // The unrenamed channel still solves: exact names break nothing.
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::generate_channel_msh2(4, 2, 1.0, 0.5),
+        )
+        .unwrap();
+        let mut cfg = channel_cfg(RansModel::KOmegaSst);
+        cfg.iterations = 2;
+        assert!(solve_unstructured_rans(&mesh, &cfg).is_ok());
+    }
+
     #[test]
     fn mesh_parser_rejects_a_boundary_face_with_no_group() {
         // A closed quad with no physical names: every face is a boundary face and
@@ -4308,340 +4344,5 @@ mod tests {
             }
             other => panic!("expected BadConfigField for the contradictory switch: {other:?}"),
         }
-    }
-
-    /// The deferred-correction limiter is bounded, so it cannot create a new
-    /// extremum: the reconstructed face value always lies between the two cell
-    /// values that produced it.
-    #[test]
-    fn the_second_order_face_value_never_leaves_the_two_cells_it_bridges() {
-        // A correction along the upwind direction is kept as stated.
-        assert!((bounded_face_value(1.0, 3.0, 0.5) - 1.5).abs() < 1e-15);
-        // Overshooting past the downwind value is clamped to it.
-        assert!((bounded_face_value(1.0, 3.0, 9.0) - 3.0).abs() < 1e-15);
-        // Pointing back upwind is dropped entirely (no anti-diffusion).
-        assert!((bounded_face_value(1.0, 3.0, -0.25) - 1.0).abs() < 1e-15);
-        // The same, with the flow going the other way.
-        assert!((bounded_face_value(3.0, 1.0, -0.5) - 2.5).abs() < 1e-15);
-        assert!((bounded_face_value(3.0, 1.0, -9.0) - 1.0).abs() < 1e-15);
-        assert!((bounded_face_value(3.0, 1.0, 0.25) - 3.0).abs() < 1e-15);
-        // A monotone cell pair stays monotone for every correction admitted.
-        for &(a, b, c) in &[
-            (0.0, 0.0, 1.0),
-            (2.0, 2.0, -1.0),
-            (0.0, 1.0, 0.0),
-            (-4.0, 4.0, 3.0),
-            (-4.0, 4.0, -3.0),
-        ] {
-            let v = bounded_face_value(a, b, c);
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            assert!(
-                v >= lo - 1e-15 && v <= hi + 1e-15,
-                "face value {v} escaped [{lo}, {hi}] for ({a}, {b}, {c})"
-            );
-        }
-    }
-
-    /// The second-order flag reaches the **turbulence scalars**, not only the
-    /// momentum equation.
-    ///
-    /// `max_eddy_viscosity_ratio` is `max(nu_t)/nu`, which is produced by the
-    /// closure's own transport equations: if switching the flag on changes it,
-    /// the scalars were reconstructed too. Both runs must stay physical, and the
-    /// first-order run must keep the numbers it had before the flag existed.
-    #[test]
-    fn second_order_convection_reaches_the_turbulence_scalars() {
-        let msh = UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5);
-        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("channel mesh");
-        let mut cfg = channel_cfg(RansModel::KOmegaSst);
-
-        let first = solve_unstructured_rans(&mesh, &cfg).expect("first order");
-        assert!(!cfg.use_second_order_convection);
-        let off = first.max_eddy_viscosity_ratio;
-
-        cfg.use_second_order_convection = true;
-        let second = solve_unstructured_rans(&mesh, &cfg).expect("second order");
-        let on = second.max_eddy_viscosity_ratio;
-
-        println!(
-            "second order: nu_t/nu max {off:.10} -> {on:.10} (delta {:.3e}); cd {:.6} -> {:.6};              residual {:.3e} -> {:.3e}",
-            (on - off).abs(),
-            first.cd,
-            second.cd,
-            first.final_residual,
-            second.final_residual
-        );
-
-        for (name, v) in [("first", off), ("second", on)] {
-            assert!(
-                v.is_finite() && v > 0.0,
-                "{name}-order closure produced nu_t/nu = {v}"
-            );
-        }
-        assert!(
-            (on - off).abs() > 1e-6,
-            "the flag did not reach the turbulence scalars: nu_t/nu {off} vs {on}"
-        );
-        // A bounded limiter is monotone: no scalar may go negative, and the
-        // solve must still be a solve.
-        for r in [&first, &second] {
-            assert!(r.cd.is_finite() && r.cd > 0.0, "cd {}", r.cd);
-            assert!(r.final_residual.is_finite(), "residual {}", r.final_residual);
-            // The label is the closure's own name, so a run that silently
-            // switched models would not pass by coincidence.
-            assert!(
-                r.turbulence_closure.contains("k-omega SST"),
-                "closure label: {}",
-                r.turbulence_closure
-            );
-        }
-    }
-
-    /// The Green-Gauss gradient, kept here as the **reference** the shipped
-    /// construction is measured against. It is not called by the solver: one
-    /// gradient authority in the code, and the test states what it replaced.
-    fn green_gauss_reference(
-        mesh: &UnstructuredFluidMesh,
-        cell_faces: &[Vec<usize>],
-        field: &[f64],
-    ) -> Vec<[f64; 3]> {
-        let mut out = vec![[0.0_f64; 3]; mesh.cells.len()];
-        for (i, slot) in out.iter_mut().enumerate() {
-            for &fid in &cell_faces[i] {
-                let f = &mesh.faces[fid];
-                let phi_face = match f.neighbor {
-                    Some(nb) => 0.5 * (field[f.owner] + field[nb]),
-                    None => field[f.owner],
-                };
-                let sign = if f.owner == i { 1.0 } else { -1.0 };
-                for (dir, slot_dir) in slot.iter_mut().enumerate() {
-                    *slot_dir += sign * phi_face * f.normal_area[dir];
-                }
-            }
-            let inv = 1.0 / mesh.cells[i].volume;
-            for d in slot.iter_mut() {
-                *d *= inv;
-            }
-        }
-        out
-    }
-
-    fn cell_faces_of(mesh: &UnstructuredFluidMesh) -> Vec<Vec<usize>> {
-        let mut cf = vec![Vec::new(); mesh.cells.len()];
-        for (fid, f) in mesh.faces.iter().enumerate() {
-            cf[f.owner].push(fid);
-            if let Some(nb) = f.neighbor {
-                cf[nb].push(fid);
-            }
-        }
-        cf
-    }
-
-    /// The least-squares gradient is **exact for a linear field on any mesh**;
-    /// Green-Gauss is exact only where the face centre is the midpoint of the
-    /// two cell centroids.
-    ///
-    /// A geometrically stretched mesh - what a boundary-layer mesh is - breaks
-    /// that midpoint identity by `O(h)`, so it is the one fixture that can tell
-    /// the two constructions apart. The field is exactly linear in the cell
-    /// centroids, so the exact gradient is known.
-    #[test]
-    fn the_least_squares_gradient_is_exact_where_green_gauss_is_not() {
-        let msh = UnstructuredFluidMesh::stretched_channel_msh2(8, 6, 2.0, 0.5, 1.3);
-        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("stretched channel");
-        let cell_faces = cell_faces_of(&mesh);
-
-        // Same on a uniform mesh, as a control.
-        let uniform_msh = UnstructuredFluidMesh::generate_channel_msh2(8, 6, 2.0, 0.5);
-        let uniform = UnstructuredFluidMesh::from_gmsh_msh2(&uniform_msh).expect("uniform");
-        let uniform_faces = cell_faces_of(&uniform);
-
-        assert_eq!(mesh.dimension, 2);
-        let exact = [2.0_f64, 3.0, 0.0];
-        let field: Vec<f64> = mesh
-            .cells
-            .iter()
-            .map(|c| 1.0 + exact[0] * c.centroid[0] + exact[1] * c.centroid[1])
-            .collect();
-        let field_uniform: Vec<f64> = uniform
-            .cells
-            .iter()
-            .map(|c| 1.0 + exact[0] * c.centroid[0] + exact[1] * c.centroid[1])
-            .collect();
-
-        let lsq = least_squares_gradients(&mesh, &cell_faces, &field).expect("stretched spans");
-        let gg = green_gauss_reference(&mesh, &cell_faces, &field);
-        let gg_uniform = green_gauss_reference(&uniform, &uniform_faces, &field_uniform);
-
-        let err_of = |v: &[f64; 3]| ((v[0] - exact[0]).powi(2) + (v[1] - exact[1]).powi(2)).sqrt();
-        let max_err = |g: &[[f64; 3]], keep: &dyn Fn(usize) -> bool| {
-            g.iter()
-                .enumerate()
-                .filter(|(i, _)| keep(*i))
-                .map(|(_, v)| err_of(v))
-                .fold(0.0_f64, f64::max)
-        };
-        // Cells all of whose faces are interior: the only Green-Gauss error
-        // left there is the midpoint assumption, which is what this gate is
-        // about. Boundary cells have a second, separate error - the code used
-        // the *cell* value on a boundary face - so mixing them would hide the
-        // midpoint effect behind that one.
-        let interior = |m: &UnstructuredFluidMesh, cf: &[Vec<usize>]| -> Vec<bool> {
-            (0..m.cells.len())
-                .map(|i| cf[i].iter().all(|&fid| m.faces[fid].neighbor.is_some()))
-                .collect()
-        };
-        let int_stretched = interior(&mesh, &cell_faces);
-        let int_uniform = interior(&uniform, &uniform_faces);
-        let n_int = int_stretched.iter().filter(|x| **x).count();
-        assert!(n_int > 4, "fixture has only {n_int} interior cells");
-
-        let lsq_err = max_err(&lsq, &|_| true);
-        let lsq_err_interior = max_err(&lsq, &|i| int_stretched[i]);
-        let gg_err = max_err(&gg, &|i| int_stretched[i]);
-        let gg_uniform_err = max_err(&gg_uniform, &|i| int_uniform[i]);
-        let gg_all_err = max_err(&gg, &|_| true);
-        println!(
-            "linear field, {} interior cells: least-squares {lsq_err:.3e} (all cells), \
-             {lsq_err_interior:.3e} (interior); Green-Gauss interior {gg_err:.3e} on the \
-             stretched mesh and {gg_uniform_err:.3e} on the uniform one; Green-Gauss on every \
-             cell of the stretched mesh {gg_all_err:.3e}",
-            n_int
-        );
-
-        // Exact to round-off on **every** cell, boundary cells included: the
-        // neighbour values alone determine the gradient when the field is
-        // linear, whatever the geometry.
-        assert!(
-            lsq_err < 1e-12,
-            "least-squares gradient of a linear field is off by {lsq_err:.3e}"
-        );
-        // The control: with all-interior faces a uniform mesh satisfies the
-        // midpoint identity, so Green-Gauss is exact there up to the mesh's
-        // own precision - the `.msh` writer stores coordinates to 8 decimals,
-        // so 1e-7 is the file, not the scheme.
-        assert!(
-            gg_uniform_err < 1e-5,
-            "uniform-mesh interior Green-Gauss should be exact to the mesh precision, got \
-             {gg_uniform_err:.3e}"
-        );
-        // And the fixture really is the case Green-Gauss gets wrong.
-        assert!(
-            gg_err > 1e-3,
-            "Green-Gauss interior error on a stretched mesh should be O(h), got {gg_err:.3e}"
-        );
-        assert!(
-            gg_err > 1e3 * lsq_err_interior.max(1e-16),
-            "the stretched mesh did not separate the two constructions: Green-Gauss \
-             {gg_err:.3e} vs least-squares {lsq_err_interior:.3e}"
-        );
-        // Boundary cells are where Green-Gauss is worst of all, which is why
-        // the shipped solver no longer uses it.
-        assert!(
-            gg_all_err >= gg_err,
-            "boundary cells should not be better than interior ones: {gg_all_err:.3e} vs              {gg_err:.3e}"
-        );
-    }
-
-    /// The velocity tensor is three scalar solves sharing one matrix, so it has
-    /// to reproduce a linear velocity field component by component - including
-    /// the cross terms, which is what the strain-rate and vorticity magnitudes
-    /// downstream actually consume.
-    #[test]
-    fn the_least_squares_velocity_gradient_recovers_a_linear_field() {
-        let msh = UnstructuredFluidMesh::stretched_channel_msh2(8, 6, 2.0, 0.5, 1.25);
-        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("stretched channel");
-        let cell_faces = cell_faces_of(&mesh);
-
-        // u = 1 + a x + b y, v = -2 + c x + d y: g[comp][dir] as written.
-        let a = 2.0_f64;
-        let b = -0.5_f64;
-        let c = 0.75_f64;
-        let d = 3.0_f64;
-        let vel: Vec<[f64; 3]> = mesh
-            .cells
-            .iter()
-            .map(|cell| {
-                let [x, y, _] = cell.centroid;
-                [1.0 + a * x + b * y, -2.0 + c * x + d * y, 0.0]
-            })
-            .collect();
-
-        let g = least_squares_velocity_gradients(&mesh, &cell_faces, &vel).expect("spans");
-        for (i, cell_g) in g.iter().enumerate() {
-            assert!(
-                (cell_g[0][0] - a).abs() < 1e-12
-                    && (cell_g[0][1] - b).abs() < 1e-12
-                    && (cell_g[1][0] - c).abs() < 1e-12
-                    && (cell_g[1][1] - d).abs() < 1e-12,
-                "cell {i}: du/dx {:.6} (want {a}), du/dy {:.6} (want {b}), \
-                 dv/dx {:.6} (want {c}), dv/dy {:.6} (want {d})",
-                cell_g[0][0],
-                cell_g[0][1],
-                cell_g[1][0],
-                cell_g[1][1]
-            );
-            // An extruded 2D mesh has no third direction, so it must not
-            // invent a z gradient out of a zero-width neighbourhood.
-            assert!(
-                cell_g[0][2] == 0.0 && cell_g[1][2] == 0.0 && cell_g[2][0] == 0.0,
-                "cell {i} produced an out-of-plane gradient on a 2D mesh"
-            );
-        }
-    }
-
-    /// A neighbourhood that cannot span the solve is refused **by name**, never
-    /// degraded to a worse gradient that a caller cannot see.
-    ///
-    /// A one-column channel has cells whose only neighbours are above and below,
-    /// so there is one independent direction and no `x` gradient to fit.
-    #[test]
-    fn a_neighbourhood_that_does_not_span_the_solve_is_refused_by_name() {
-        let msh = UnstructuredFluidMesh::generate_channel_msh2(1, 4, 2.0, 0.5);
-        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("one column");
-        let cell_faces = cell_faces_of(&mesh);
-        let field: Vec<f64> = mesh
-            .cells
-            .iter()
-            .map(|c| 1.0 + 3.0 * c.centroid[1])
-            .collect();
-
-        let err = least_squares_gradients(&mesh, &cell_faces, &field)
-            .expect_err("a one-column mesh has no x neighbourhood");
-        assert!(
-            matches!(err, UnstructuredRansError::UnspannedGradient(_)),
-            "wrong refusal: {err}"
-        );
-        // The message has to say what is wrong, not just that something is.
-        let text = err.to_string();
-        assert!(
-            text.contains("neighbour centroids"),
-            "message does not name the cause: {text}"
-        );
-
-        // The solver refuses through the same path, so an assembled scene sees
-        // it as an error rather than a plausible number.
-        let cfg = UnstructuredRansConfig {
-            model: RansModel::SpalartAllmaras,
-            reynolds: 1000.0,
-            freestream_u: 1.0,
-            ref_area: 1.0,
-            ref_chord: 0.5,
-            iterations: 2,
-            moment_ref_m: [0.0; 3],
-            inlet_pressure_pa: None,
-            target_mass_flow: None,
-            use_wall_function: false,
-            scalable_wall_function: false,
-            use_second_order_convection: true,
-            momentum_residual_tol: 0.0,
-            max_iterations: 0,
-        };
-        let solve_err = solve_unstructured_rans(&mesh, &cfg)
-            .expect_err("the solver must not paper over an unspanned neighbourhood");
-        assert!(
-            matches!(solve_err, UnstructuredRansError::UnspannedGradient(_)),
-            "solver returned {solve_err}"
-        );
     }
 }
