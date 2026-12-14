@@ -7,7 +7,13 @@ license.workspace = true
 [features]
 # `wasm-wasmi` is the default WASM backend: a pure-Rust interpreter with no
 # C++ toolchain, no JIT page permissions and the same answer on every host.
-default = ["wasm-wasmi", "native-dll"]
+#
+# `builtins` is the first-party capability slot table: one slot per solver,
+# closure hook, CAD body, mesh reader, live stepper, kernel, connector, asset
+# pack and verify gate. Turning it off is what a `core-only` build gets: the
+# same loader with no first-party slot for a mod to override.
+default = ["wasm-wasmi", "native-dll", "builtins"]
+builtins = []
 wasm-wasmi = ["dep:wasmi"]
 # Cranelift JIT for a mod whose kernels dominate a run. Declared, pinned in
 # the workspace, and **not wired in this cycle**: enabling it still runs
