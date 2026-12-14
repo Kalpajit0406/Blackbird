@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use blackbird_ext_abi::AppliedExtension;
+
 use crate::aircraft::AircraftAssembly;
 use crate::atmosphere::AtmosphereCondition;
 use crate::named_selection::{MaterialAssignment, NamedSelection};
@@ -958,11 +960,35 @@ pub enum SolverChoice {
         #[serde(default)]
         rigid: RigidParams,
     },
+    /// A solver contributed by a loaded extension.
+    ///
+    /// The core knows nothing about the physics behind `extension`: it
+    /// dispatches to the extension host, which either finds the capability
+    /// or refuses the run naming the id. `params` is opaque to the core and
+    /// belongs to the extension's own schema — the enclosing enum keeps
+    /// `deny_unknown_fields`, so a typo in `kind`, `extension` or
+    /// `capability` still fails loudly, but the extension's payload is
+    /// validated by the extension, not by a schema the core cannot know.
+    ///
+    /// This variant is never written for a core solver, and never selected
+    /// by the demo: a mod solver needs its mod loaded.
+    Extension {
+        extension: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability: Option<String>,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
 }
 
 impl SolverChoice {
     pub fn is_panel_2d(&self) -> bool {
         matches!(self, SolverChoice::Panel2d)
+    }
+
+    /// Whether this scene runs a solver contributed by an extension.
+    pub fn is_extension(&self) -> bool {
+        matches!(self, SolverChoice::Extension { .. })
     }
 
     /// Whether this scene solves a 3D wing with the vortex lattice method.
@@ -978,10 +1004,14 @@ impl SolverChoice {
     /// benchmark, not a case type, so the demo never auto-selects it.
     /// `rigid` produces no aero coefficients, so the demo never
     /// auto-selects it either; the demo stays the 6 solved CPU solvers.
+    /// An `extension` solver needs its extension loaded, which the demo
+    /// cannot promise, so it is never auto-selected.
     pub fn is_demo_eligible(&self) -> bool {
         !matches!(
             self,
-            SolverChoice::GpuLbmBench { .. } | SolverChoice::Rigid { .. }
+            SolverChoice::GpuLbmBench { .. }
+                | SolverChoice::Rigid { .. }
+                | SolverChoice::Extension { .. }
         )
     }
 
@@ -1028,6 +1058,30 @@ impl SolverChoice {
             SolverChoice::LbmPoiseuilleCpu { .. } => "lbm_poiseuille_cpu",
             SolverChoice::GpuLbmBench { .. } => "gpu_lbm_bench",
             SolverChoice::Rigid { .. } => "rigid",
+            // The tag, not the identity: the id lives in the receipt's
+            // `solver` label, which is a `String`. `name()` is used where a
+            // fixed word is wanted (demo tables, error text).
+            SolverChoice::Extension { .. } => "extension",
+        }
+    }
+
+    /// The solver's full label, for a receipt or a log line.
+    ///
+    /// Core solvers answer their own name; an extension solver answers
+    /// `extension:<id>` (or `extension:<id>/<capability>`), because a
+    /// receipt that said only `extension` could not be told apart from any
+    /// other mod's run.
+    pub fn label(&self) -> String {
+        match self {
+            SolverChoice::Extension {
+                extension,
+                capability,
+                ..
+            } => match capability {
+                Some(cap) => format!("extension:{extension}/{cap}"),
+                None => format!("extension:{extension}"),
+            },
+            other => other.name().to_string(),
         }
     }
 }
@@ -1409,6 +1463,53 @@ impl LightingSpec {
     }
 }
 
+/// One extension a case was measured with (`Mods.md` §3.2).
+///
+/// A pin is a requirement, not a hint: `run` refuses when the id is not
+/// loaded, or when the loaded version differs from a stated one. The
+/// manifest hash is what makes a case reproducible across a mod author's
+/// edits — a version string is a claim, the hash is the bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SceneExtensionPin {
+    /// Namespaced extension id, for example `user.plasma_vlm`.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Lower-case hex SHA-256 of the extension's `extension.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    /// A capability the case relies on. `None` means the whole extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+}
+
+impl SceneExtensionPin {
+    /// Refuses a pin the host could never satisfy, naming the field.
+    pub fn validate(&self) -> Result<(), SceneError> {
+        if self.id.trim().is_empty() {
+            return Err(SceneError::Validation(
+                "extensions[].id is empty: pin an id like `user.plasma_vlm`".to_string(),
+            ));
+        }
+        if !self.id.contains('.') {
+            return Err(SceneError::Validation(format!(
+                "extensions[].id `{}` is not namespaced: use `<namespace>.<name>`",
+                self.id
+            )));
+        }
+        if let Some(h) = &self.manifest_sha256 {
+            if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(SceneError::Validation(format!(
+                    "extensions[].manifest_sha256 for `{}` is not 64 hex characters",
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CaseScene {
@@ -1474,6 +1575,16 @@ pub struct CaseScene {
     /// Material assignments by named selection (F12). Same rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_assignments: Vec<MaterialAssignment>,
+    /// Extensions this case pins (`Mods.md` §3.2).
+    ///
+    /// Optional in the JSON sense: absent or empty in every scene written
+    /// before the extension system existed, so an old scene parses
+    /// unchanged and keeps its `canonical_hash()`. A pin is a *requirement*
+    /// — "this case was measured with `user.plasma_vlm` 0.2.0" — so a run
+    /// whose registry cannot satisfy it refuses rather than quietly solving
+    /// the case with whatever is loaded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<SceneExtensionPin>,
 }
 
 impl CaseScene {
@@ -1625,6 +1736,15 @@ pub struct RunReceipt {
     /// before this field parses unchanged and reads as "no note recorded".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_note: Option<GateNote>,
+    /// Extensions that affected this run (`Mods.md` §2.2).
+    ///
+    /// Skipped when empty, so an unmodded receipt is byte-identical to the
+    /// one written before the extension system existed and its SHA-256 does
+    /// not move. An entry with an `override` or `wrap` capability means the
+    /// run's numbers came through mod code, and the receipt says `MODDED`
+    /// in `gate_note.gates_skipped` as well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions_applied: Vec<AppliedExtension>,
 }
 
 /// The gate bookkeeping a receipt carries (S7).
@@ -2275,6 +2395,7 @@ mod tests {
                 attached_flow: true,
             },
             gate_note: None,
+            extensions_applied: Vec::new(),
         };
         let back: RunReceipt =
             serde_json::from_str(&serde_json::to_string(&receipt).unwrap()).unwrap();
