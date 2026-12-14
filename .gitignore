@@ -3,3 +3,4 @@
 *.validation.json
 .DS_Store
 Thumbs.db
+*.bundle

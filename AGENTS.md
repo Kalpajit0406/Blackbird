@@ -142,9 +142,10 @@ blackbird-opt        → core
 blackbird-cluster    → core, gpu
 blackbird-live       → core, gpu, solvers, structures
 blackbird-script     → core, daemon, data, solvers
-blackbird-mcp        → core, cad, daemon, script, solvers
-blackbird-cli        → core, cad, solvers, gpu, data, script, structures, live
-blackbird-ui         → core, cad, cluster, emag, gpu, live, opt, solvers, structures (GUI; excluded from headless/CI builds)
+blackbird-rigid      → core, cad
+blackbird-mcp        → core, cad, cluster, daemon, emag, gpu, live, opt, script, solvers
+blackbird-cli        → core, cad, circuit, cluster, solvers, gpu, data, emag, opt, script, structures, live
+blackbird-ui         → core, cad, cluster, emag, gpu, live, opt, rigid, solvers, structures (GUI; excluded from headless/CI builds)
 ```
 
 Design rule: **library-first, thin adapters**. All simulation logic lives
@@ -208,6 +209,32 @@ only with the matching gate):
   then the solver block, then a labelled 2 m aid — so the view cannot show
   a planform the solve ignored. `propwash` wraps the flat sheet and refuses
   a planform it cannot consume.
+- Full-assembly viewport (Break #4): a scene with an `aircraft`
+  assembly draws every component as a named body
+  (`DisplaySnapshot::bodies`, identity + buffer ranges preserved),
+  not the wing alone. Fuselage/nacelle/engine-housing meshes come
+  from the `blackbird-cad` parametric builders in neutral material
+  colours (no fake Cp; picking a non-wing body reports the component,
+  not a Cp). Placement: display frame x aft from the root leading
+  edge, y up, z span; assembly origin at the wing root
+  quarter-chord; a declared engine `position` is the housing centre
+  in aircraft coords `[x_fwd, y_span, z_up]` from that origin (not
+  nose/inlet/mount: inlet and propeller-disk plane at
+  `position[0] + housing.length_m/2`, back face at
+  `position[0] - housing.length_m/2`; schema authority is the doc on
+  `ComponentParams::Engine::position`, propwash reads only
+  `position[1]` as its slipstream centre, `aircraft build` reports
+  it verbatim as `position_m` with housing/disk in local frames,
+  preflight blocker `bad_engine_position` refuses a non-finite
+  component);
+  fuselage (quarter-chord at 40% of nominal length from the nose)
+  and standalone nacelles (at the matching engine's position) are
+  derived defaults, named in `DisplaySnapshot::assembly_note`
+  together with skipped components. Propellers are static actuator
+  disks at the housing front — no blades, no spin. Bodies are
+  appended before wireframe/bounds/ground, so framing, picking,
+  wireframe and clip cover the whole assembly. No assembly = the
+  exact wing-only view.
 - `WingDisplay::height_m` is the case's flight height above the terrain's
   mean plane (`at_height`, `height_is_usable`), placed as
   `y*c + z*dihedral + height_m`. `main::display_wing` reads it from
@@ -309,19 +336,20 @@ only with the matching gate):
 | Crate | Contents |
 |---|---|
 | `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `suspension` (quarter car + half car + oleo gear; `Result` steppers, one-sided tyre, oleo bump stop, `SuspensionError`), `ground` (`Terrain::from_grid`, `Terrain::analytic -> Result`, `GroundMaterial::validate`, contact laws `bekker_pressure` / `sinkage_for_load` / `janosi_traction` / `evaluate_contact` all `Result<_, TerrainError>`, `MIN_PATCH_WIDTH_M`), `wind` (Dryden/von Kármán frozen-sample field; `WindConfig::validate`, `WindField::new -> Result<_, WindError>`, `sample -> Result`, `dt = 0` is "this instant") |
-| `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`); Phase P7 `sketch` (2D constraint solver: Levenberg–Marquardt with adaptive damping and `free_dofs = n_vars - rank(J)`), `feature_tree` (parametric SolidWorks-style features), `mates` (assembly mates, interference, sheet-metal bend allowance, 2D orthographic SVG); `vehicles` (quadrotor drone + airplane + rotor blades, analytic bbox check) |
-| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm` (+ viscous/compressible S5), `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `unstructured_rans` (S1-S3/S6/S7 Gmsh `.msh` v2 FVM RANS + VTK), `cht` (conjugate heat transfer), `acoustics` (FWH compact dipole + 1D Helmholtz duct modes), `scene_run` (one run path), `aircraft` (assembly → solver configs) |
+| `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`); Phase P7 `sketch` (2D constraint solver: Levenberg–Marquardt with adaptive damping and `free_dofs = n_vars - rank(J)`), `feature_tree` (parametric SolidWorks-style features), `mates` (assembly mates — `solve_mates_and_check_interference` returns `Result<_, MateError>`: every mate is validated before any part moves, so an out-of-range part index or non-finite distance errors naming mate/field/index/part count instead of being silently skipped — interference, sheet-metal bend allowance, 2D orthographic SVG); `vehicles` (quadrotor drone + airplane + rotor blades, analytic bbox check) |
+| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm` (+ viscous/compressible S5), `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `unstructured_rans` (S1-S3/S6/S7 Gmsh `.msh` v2 FVM RANS + VTK), `cht` (conjugate heat transfer), `acoustics` (FWH compact dipole + 1D Helmholtz duct modes), `scene_run` (one run path), `aircraft` (assembly → solver configs), `stubs` (design-only traits) |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + 2D dispatch WGSL), `external_lbm` (S4 GPU external-flow LBM with Smagorinsky LES & momentum-exchange force integration) |
 | `blackbird-cluster` | Phase P5 distributed scaling: `partition` (RCB + LBM slab decomposition), `comm` (`RankCommunicator`, `ThreadRankTeam`, `probe_multi_gpu_inventory`), `export` (`export_su2_case`) |
 | `blackbird-emag` | Phase P6.4 Maxwell-FEM: 2D Tri3 magnetostatics (`solve_magnetostatics_2d`, Dirichlet elimination, rejects a mesh with no constrained node), Lorentz `J x B` force, eddy-current skin depth & loss (`eddy_current_skin_depth_and_loss`, `Result` — bad inputs are refused, not clamped) |
 | `blackbird-circuit` | SPICE-style modified nodal analysis: DC operating point with Newton iteration, backward-Euler and trapezoidal transient (capacitor/inductor companion states), AC sweep linearised at the DC point, and level-1 devices (diode, Ebers–Moll BJT, Shichman–Hodges MOSFET, clamped op-amp, digital logic gates with delay). Independent sources carry a `SourceWave` (DC, sine, square) on both voltage and current sources. Transient entry points refuse a non-positive `dt` and a run over `MAX_TRANSIENT_STEPS`; `DigitalCircuit::validate`/`truth_table` refuse an undriven net, a double-driven net, a negative delay and a delay-free feedback loop (`truth_table` returns `Result<Vec<TruthRow>, CircuitError>`) |
 | `blackbird-opt` | Phase P6.5 parametric exploration: `latin_hypercube_sample`, `RbfSurrogate`, `nsga2_minimize` multi-objective Pareto optimizer |
+| `blackbird-rigid` | Rigid-body dynamics (R1 geometry + R2 GJK/EPA narrowphase + R4 static BVH broadphase + R3/R5 persistent-manifold evolution + R6 XPBD joints + R7 islands/full-island sleep + R8 CCD/terrain/mesh + R9 serialization/live built; R10 step-back ring landed with R9): `RigidBody` / `RigidScene` types, iteration-settings contract, validation, implicit sphere/box/capsule/plane geometry (phi/support/bounding box/inertia, core+margin), narrowphase signed-distance/penetration queries (analytic plane pairs; raycast deferred), BVH broadphase (brute force kept as gated reference, identical pair lists), accumulated-impulse contact solve (warm-started manifolds, Coulomb friction cone, restitution threshold, split-impulse positional correction, lost-time warning; dynamic plane refused by name), XPBD joints (ball/hinge/fixed/distance/rope/prismatic/six_dof masks over the 6 relative DOF, hinge/slide/per-axis limits + compliant drives, Coulomb joint friction, plasticity/permanent rest-state shift past a yield force/torque, compliance α̃=α/dt², force/torque break thresholds), constraint islands with opt-in full-island sleep (default off; partial sleep/colouring/parallel design-only; wake semantics cycles 7-8: an awake dynamic body jointed to a sleeping island member moving past the 1 mm/s jitter floor `SLEEP_WAKE_JOINTED_SPEED_M_S`, or in contact with it closing on the contact point past `SLEEP_WAKE_CONTACT_SPEED_M_S` (same floor), wakes the island even below the sleep threshold — a slow jointed drag or slow contact push no longer sticks forever — while exact rest, sub-floor drift/closing, a slack rope, and separating or purely tangential contact (even fast) do not jitter-wake; a separated approach wakes only on contact, gravity load transfer from an awake body resting on a sleeping one wakes by its closing, and a woken island may re-sleep after the stated delay so a persistent slow drag/push creeps in wake/sleep steps; sleeping joint endpoints count as can-move, so a jointed island that sleeps whole no longer refuses the next substep), conservative-advancement CCD (opt-in `ccd_enabled`, default off, dynamic-vs-dynamic and angular sweeps with remainder re-sweep up to 8 hits/substep, cycle 9 box/capsule and cycle 10 sphere-vs-terrain/mesh full rigid-motion sweeps over exact feature-pair separation against candidate triangles, capped at the bounding radius as a lower bound; cycle 10: motion out of an existing collider contact swept toward the obstacle ahead (separating-contact exclusion — sliding/separating bodies tunnelled walls with CCD on before), oracle branch-and-bound prune exact (identical hit, ~5-9x cheaper on dense grids shared-VM release), touching body pairs and rotation into a surface being left still clamp-caught; hulls, raycast design-only), static heightfield-terrain and triangle-mesh colliders (persistent-manifold contact points keyed by body/collider/feature — box corner/probe index — with coupled normal/friction impulse solve, torque/rolling/tipping, warm-started impulses retained decayed up to 8 missed substeps, positional point correction; cycle 9 manifold/collider coupling rounds in the velocity phase — the manifold solve cannot see collider support, so a terrain-only stack kept a common downward velocity removed only from the bottom body and toppled within ~4 s; alternating bounded residual-stopped rounds rest it, scenes without colliders or manifold contacts run one round bit-identical); cycle 10 vertex-in-face contacts (collider vertices/terrain nodes inside a box face, deepest per face features 8..14, or within a capsule radius of its core segment, deepest per segment third features 3..6; bounded scan 8192 mesh triangles/16384 terrain nodes per body/source, kept only when deeper than sampled contacts by 0.1 mm; edge-edge crossings with no vertex inside still missed, measured; snapshot identity space 0..14, pre-cycle-10 v2 snapshots restore bit-identical, v1 refused); coupling rounds scoped to coupled groups/bodies with contacts generated once per velocity phase, point-round work budget 4096, rounds/residual/degradation reported (8-crate terrain stack hits 24-round bound at residual 7.9e-3 m/s labelled, 16-crate rests ~22 mm sunk); schema additive/hash-safe, preflight `rigid_bad_terrain`/`rigid_bad_mesh`; cycle 8: a dynamic body spawned deeply overlapping terrain/mesh — deepest penetration past half its smallest dimension, the centre-inside line, shallow/resting spawn silent — is named `rigid_collider_spawn_deep_overlap` with body/collider/depth/remedy in both preflight and the run report, geometric probe/corner depth with the over-surface tangential guard (a body beside a distant open deck does not false-warn), preflight mesh scan budgeted with a named unchecked warning past it); world coordinates capped at `MAX_RIGID_POSITION_M = 1e6` m (body positions, terrain origin/heights, mesh vertices; terrain spacing within `MIN_RIGID_DIMENSION_M..=MAX_RIGID_DIMENSION_M`) in preflight and mirrored in the rigid constructors — 1e308 used to validate clean and invent drift/NaN state; valid rigid scenes solve via `run_scene` with zero headline coefficients and a labelled rigid summary; R9 serialization/live (`snapshot.rs`, cycle 8): versioned JSON full-state snapshot (body poses/velocities/sleep, joint runtime broken/plastic/λ, manifold + collider caches, sleep counters, accumulator, step index, settings installed on restore) bound by a SHA-256 scene-definition fingerprint — restore refuses version/scene mismatch or corrupt/non-finite fields by name, atomically; cycle 9: restored state must be reachable (only dynamic<->sleeping flips, static/sleeping carry no linear/angular velocity — a hand-edited static plane at 100 rad/s launched contacts at 56 km/s), magnitude budgets (position 1e12 m, velocity/angular 1e9, cached impulses 1e18, manifold points <=8/pair, collider entries bounded by the v2 identity space — 14 features per body per collider source, duplicates by identity or anchor refused — prev_dt must equal the scene dt or warm starts rescale), step_index u64::MAX refused, `max_substeps` <= `MAX_ADVANCE_SUBSTEPS = 100_000` and damping/friction/restitution-threshold <= 1e6 in settings validation, ring capacity <= `MAX_SNAPSHOT_RING_CAPACITY = 100_000`; cycle 10: cached friction must sit inside its Coulomb cone (2x slack plus 1 m/s-per-mass absolute slack for genuine unloading residuals) and cached impulses within `MAX_SNAPSHOT_IMPULSE_PER_MASS = 1e7` momentum per unit mass — cone-violating tangent/friction warm starts launched resting bodies at 58/~11 km/s and lambda_n 1e18 on 3 kg left a billions-of-metres residual — static bodies must restore at their scene pose, manifold pairs need a dynamic/sleeping body, and collider entries must belong to a dynamic/sleeping body with a feature index its shape generates (sphere 0, capsule probes/vertex 0..6, box corners/face-vertex 0..14, plane none); `LiveStepper` wraps `step`/`advance` (via `advance_observed`, accumulator pending-time exact at the hook, final remainder bit-identical) with a bounded snapshot ring for exact step-back and a labelled `LiveSummary` (counts/warnings, headline aero exactly 0.0); UI Rigid Bodies (Live) window + `rigid_view` triangulation display bodies in the viewport with no simulation logic in the UI (`--rigid-live` proof path pre-steps 120, logged); rigid verify group 15 gates incl. snapshot/restore bit-identity, terrain-stack rest, box CCD mesh wall; snapshot format version 2 (cycle 9: collider entries carry source/feature/missed-steps, version 1 refused by name) |
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
-| `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, 1 GPU job at a time, cancel flags, progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets); `open` recovers orphaned `queued`/`running` jobs as `Failed` with a reason; the GPU-bench branch reports zero headline coefficients (never MLUPS as `cl`). Binary `blackbird-d` (`src/main.rs`): stdio JSON-RPC by default (`health`, `jobs.submit`, `jobs.get`, `jobs.results`, `jobs.cancel`) or the blocking REST server with `--listen [addr]`. `JobStatus::as_str()` is the one wire spelling, and `/jobs/{id}/results` returns the same `{status, results, error}` shape with 200 or 202 |
+| `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, scene executions bounded by `DaemonConfig::max_concurrent_gpu_jobs` (default 1, validated 1..=`MAX_CONCURRENT_GPU_JOBS = 64`; every scene job counts against the bound so GPU concurrency never exceeds it, excess jobs stay `queued` as labelled backpressure, `open_with_config`/`McpServer::with_daemon_config`/`blackbird-d --max-concurrent-gpu-jobs N` wire it — before cycle 7 the field was declared but never consulted; live jobs capped at `MAX_LIVE_JOBS = 1024`, past which submit refuses `QueueFull` by name while dedupe of a live job still answers; `open` semantically validates the store — key/id/hash consistency, status/result/receipt agreement, `deny_unknown_fields` — and refuses a corrupt/hand-fabricated `jobs.json` with `CorruptStore` naming the move-aside remedy, consistency not authentication; cycle 9: store budgets 64 MiB file / 100_000 records refused by name at open and at submit of a new scene, completed results must be an object with progress/status and receipt solver/seed/results-hash-shape agreement, residuals <= 100_000; cycle 10: completed results must name the scene hash/solver and hash to the receipt results_hash (recomputed; empty/edited results refuse), residuals at most one on completed and none otherwise, per-record payload budgets (results 16 MiB, error 64 KiB, receipt strings 256 B, headline <= 1e6), and persist refuses to write a store past the 64 MiB byte budget — submitting a 70 MB case_name used to poison the whole queue for the next open — with submit rolling back its record on persist failure), cooperative cancellation (`blackbird_core::CancelToken` threaded through `run_scene_cancellable`: structured/unstructured RANS poll per SIMPLE iteration, CPU LBM per step, GPU bench/external LBM and the general LBM case runner (`run_lbm_case*_cancellable`) between bounded submitted chunks (~100 ms of steps per submission, adaptive `GpuChunkPlanner` in `blackbird-gpu::lbm`, so cancel latency is about one chunk on any device — one whole-bench submission was the cycle-3 sweep FAIL on llvmpipe); panel/VLM/propwash/unsteady finish first and their result is discarded — a running job reads `cancelling` until its worker exits, then `cancelled` with no receipt/results; queued jobs cancel immediately), progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets); `open` recovers orphaned `queued`/`running`/`cancelling` jobs as `Failed` with a reason; the GPU-bench branch reports zero headline coefficients (never MLUPS as `cl`). Binary `blackbird-d` (`src/main.rs`): stdio JSON-RPC by default (`health`, `jobs.submit`, `jobs.get`, `jobs.results`, `jobs.cancel`) or the blocking REST server with `--listen [addr]`. `JobStatus::as_str()` is the one wire spelling, and `/jobs/{id}/results` returns the same `{status, results, error}` shape with 200 or 202 |
 | `blackbird-script` | Sandboxed Rune 0.14.2 layer: `host.rs` (state, budgets, path scoping), `module.rs` (the script API), `check_script` / `format_script` / `run_script` |
 | `blackbird-mcp` | Hand-written stdio JSON-RPC MCP server (`src/lib.rs` dispatcher + `src/main.rs` loop); tools in Section 7 |
 | `blackbird-cli` | The `blackbird` binary; all subcommands in Section 7 |
-| `blackbird-ui` | `eframe`/`egui-wgpu` viewport: `camera.rs` (orbit/pan/dolly, pick rays), `mesh_field.rs` (display snapshots, RK2 streamlines, picking), `viewport.rs` (wgpu render callback), `workbench.rs` (Phase P8 unified CAD/Multiphysics/DOE/Cluster Studio), `shaders.wgsl`; binary `blackbird-ui` |
+| `blackbird-ui` | `eframe`/`egui-wgpu` viewport: `camera.rs` (orbit/pan/dolly, pick rays), `mesh_field.rs` (display snapshots, RK2 streamlines, picking), `viewport.rs` (wgpu render callback), `workbench.rs` (Phase P8 unified CAD/Multiphysics/DOE/Cluster Studio), `rigid_view.rs` (R9 rigid-body display triangulation + labelled demo scene; Rigid menu → Rigid Bodies (Live) window over `blackbird_rigid::LiveStepper`, `--rigid-live` flag), `shaders.wgsl`; binary `blackbird-ui` |
 
 ## 6. Solvers — what is real, and its limits
 
@@ -345,7 +373,12 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   through here. It runs `blackbird_core::preflight` first; a blocker
   stops the run with `SceneRunError::Preflight { code, message }`.
   Headline rules: panel/VLM/propwash/unsteady take lift from their
-  solver; RANS is drag only (headline cl and cm stay 0,
+  solver; propwash produces no drag or moment, so its headline cd/cm
+  stay 0 with `attached_flow=false` and the results carry a
+  `propwash_headline_note` naming the measured numbers (thrust, power,
+  efficiency, clean -> propwash lift) — a zeroed headline coefficient
+  beside `attached_flow=true` would read as a measured drag-free wing;
+  RANS is drag only (headline cl and cm stay 0,
   `attached_flow=false`); CPU LBM Poiseuille and the GPU bench report
   **all** headline coefficients as 0 with `attached_flow=false`, because
   a periodic channel and a benchmark have no body. The peak lattice
@@ -473,6 +506,9 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   (`run_mrt_channel`) channel runners, which also return `Result`.
 - **LBM GPU (`blackbird-gpu::run_lbm_gpu_bench` → `lbm-bench`)** — WGSL
   D3Q19 benchmark that reports measured MLUPS and enforces the governor.
+  Odd lattice dims run as requested: the FP16 `f_hi` buffer (18 B/cell)
+  is padded to wgpu's 4-byte alignment and the result reports
+  `f_hi_buffer_bytes` / `buffer_padding_bytes`; dims are never rounded.
   The general case runner (`run_lbm_case*`) supports host flags, Guo
   volume force, LES and inlet/outlet boundaries, and
   `external_lbm`/`voxelize_mesh_gpu` voxelize a validated mesh with
@@ -526,9 +562,13 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   argv/version — is the first step toward S1 mesh import; see Section 8.)
 - **Unstructured Gmsh RANS (`unstructured_rans::solve_unstructured_rans`,
   S1)** — cell-centred FVM SIMPLE on an imported ASCII `.msh` v2 mesh
-  (`from_gmsh_msh2`; v4 and binary refused). Named groups map to
-  inlet/outlet/wall/symmetry/farfield; an unmapped or ungrouped boundary
-  face is an error, never a silent wall. Rhie–Chow flux, Green–Gauss
+  (`from_gmsh_msh2`; v4 and binary refused). Boundary group names match
+  exactly (trim, lowercase, `-`/space → `_`) against inlet,
+  pressure_inlet, outlet, mass_flow_outlet, wall, wall_block,
+  wall_airfoil, symmetry, farfield, fluid — substring names such as
+  `my_inlet` or `wall2` are refused, as are unmapped/ungrouped boundary
+  faces; a solve with no inflow, outflow, or wall fails with
+  `MissingBoundary` naming the missing group and the groups present. Rhie–Chow flux, Green–Gauss
   gradients, upwind convection, `faer` LU pressure correction, SA or SST
   transport. The outlet is a fixed-pressure boundary (`p' = 0` on the
   face, Dirichlet coefficient in the correction matrix) and the corrected
@@ -577,26 +617,139 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
 
 ### CLI (`crates/blackbird-cli/src/main.rs`, binary `blackbird`)
 
-All output is pretty JSON on stdout; `tracing` logs go to stderr.
-Subcommands: `run <scene.json | script.rn> [--scene S] [--seed N]`,
-`polar --airfoil <4-digit code | UIUC .dat path> [--re 1e6] [--mach 0]
-[--ncrit 9] [--alpha-start -4] [--alpha-end 10] [--alpha-step 2]`,
-`scene validate <file>`, `cad validate <stl|ply|obj|3mf> --units <flag>` (required;
-units are never guessed), `aircraft build <assembly.json|scene.json> <out_dir> [--materials-dir <dir>]`,
-`aircraft list <assembly.json|scene.json>`, `aircraft test <scene.json>`, `mesh generate --scene <scene.json> --out <dir>` (scene `mesh` spec → `case.geo` + `case.msh` via external Gmsh, prints the `MeshReceipt`), `mesh info <file.msh>`, `mesh validate <file.msh>`, `selection list <scene.json>`, `selection add <scene.json> --name <N> (--target-group <G> | --target-component <C>) [--material <M>]`, `selection remove <scene.json> --name <N>`, `script check|fmt <file.rn>`,
-`gpu-info [--check-dims Nx,Ny,Nz] [--bytes-per-cell 55]`,
-`tier` (detect the hardware tier, print the one-line banner to stderr and JSON to stdout),
-`weather --lat .. --lon .. [--out-dir data]`, `vlm [--avl <file>] [--span ..] [--chord ..] [--alpha ..] [--mach ..] [--ground-height ..]` (`--avl` imports an AVL `.avl` geometry file and solves its first lifting surface; conflicts with `--span`/`--chord`), `propwash`,
-`lbm-bench [--dim 128] [--steps 40]`, `unsteady`, `live cylinder [--frames 3]`, and `verify`.
+All output is pretty JSON on stdout; `tracing` logs go to stderr
+(the one exception is `live cylinder`, which prints one JSON row per
+frame — JSON Lines, by design). Full subcommand inventory (cycle-5
+pipeline audit; `--help` is the authority for flags):
 
-`verify` is the gate harness. It runs three groups and prints one JSON
-report: the canonical suite (Poiseuille, Blasius, Ghia cavity); the
-NACA 0012/2412 XFoil gates (`Cl` within 3%, `Cd` within 10%, full sweep
-< 5 s); and 9 scene cases through `run_scene` (panel, VLM, propwash,
-unsteady, RANS, CPU LBM, plus contracts: `missing_airfoil`,
-`bad_reynolds`, repeat-hash). The report has `phase_0_all_green`
-(canonical + XFoil gates only, old meaning kept) and `all_green`
-(phase 0 + scene cases + GPU bench smoke check). GPU rule: no adapter
+- Core run: `run <scene.json | script.rn> [--scene S] [--seed N]
+  [--progress]`, `polar --airfoil <4-digit code | UIUC .dat path>
+  [--re 1e6] [--mach 0] [--ncrit 9] [--alpha-start -4] [--alpha-end 10]
+  [--alpha-step 2]`, `scene validate <file>`, `script check|fmt
+  [--check] <file.rn>` (`fmt` refuses an unparseable script and leaves
+  the file untouched), `project save|load`, `prefs show|set`,
+  `materials list|show|curve`, `reference list`.
+- CAD/aircraft/mesh: `cad validate <stl|ply|obj|3mf> --units <flag>`
+  (required; units are never guessed) `[--repair|--repair-all]`,
+  `cad build <wing|fuselage|nacelle> <out.stl> [--params <json>]`
+  (unknown params fields refused; wing params carry `sweep_deg` /
+  `dihedral_deg`, applied to the loft, absent = unswept/flat),
+  `cad import-step <file.step> --units <flag> [--tool freecad|gmsh]`,
+  `cad edit <in.step> <out.step> --op <op>`, `cad sketch`,
+  `cad feature-tree`, `cad mates`, `aircraft build
+  <assembly.json|scene.json> <out_dir> [--materials-dir <dir>]`,
+  `aircraft list <assembly.json|scene.json>`, `aircraft test
+  <scene.json>` (the scene must carry an embedded `aircraft`
+  assembly; without one it is refused, not solved on a default wing),
+  `vehicle <drone|airplane> <out_dir> [--materials-dir <dir>]
+  [--params <json>]` (unknown params fields are refused, not
+  dropped), `scenario <drone-gust|airplane-taxi|quarter-car-bump|
+  motor-esc> <out_dir> [--seed N] [--steps N]` (`--steps` bounds the
+  run at or below the scenario default — quarter-car keeps its 12 s
+  window and coarsens dt — refused outside its range, labelled
+  `bounded (--steps)` in the output), `mesh generate --scene
+  <scene.json> --out <dir>` (scene `mesh` spec → `case.geo` +
+  `case.msh` via external Gmsh, prints the `MeshReceipt`),
+  `mesh info <file.msh>`, `mesh validate <file.msh>`,
+  `selection list <scene.json>`, `selection add <scene.json> --name
+  <N> (--target-group <G> | --target-component <C>) [--material <M>]`,
+  `selection remove <scene.json> --name <N>`.
+- Solvers: `vlm [--avl <file>] [--span ..] [--chord ..] [--alpha ..]
+  [--mach ..] [--ground-height ..] [--gust-amp .. --gust-wavelength ..
+  --gust-phase ..]` (`--avl` imports an AVL `.avl` geometry file and
+  solves its first lifting surface; conflicts with `--span`/`--chord`),
+  `propwash [--rpm ..] [--airspeed ..]`, `unsteady [--k ..]
+  [--altitude ..] [--wind-20ft ..]`, `struct
+  run|validate|modal|thermal|buckling|fatigue|fracture <scene.json>`
+  and `struct optimize [--nx ..] [--ny ..] [--vol-frac ..]` (struct
+  scenes resolve materials from `materials/` beside the working
+  directory — there is no `--materials-dir` flag; unknown scene
+  fields, nested ones included — thermal BCs, `ConstraintPreset`
+  variants, material property blocks — are refused naming file and
+  field), `cfd rans-unstructured [--msh <file>] [--re ..]
+  [--iters ..] [--vtk-out <file>]`, `cfd lbm-external [--stl <file>
+  --units <flag>] [--res ..] [--re ..] [--steps ..]` (user meshes are
+  validated before solving — a degenerate/open mesh is refused naming
+  the file and validation errors; `--iters` below 25 or
+  `--res`/`--steps` below 20/30 label the output `bounded` with a
+  `size_label`, a user LBM mesh reports `input_mesh` size/units, and
+  cycle-8 parity: the output carries the same `reynolds_band` block
+  as MCP `cfd.lbm_external` — one shared `ReynoldsBand` in
+  `blackbird-gpu`, identical fields/values/remedy, `outside_band`
+  at extreme `--re` — plus `s4_gate_note`; defaults unchanged), `cfd
+  vlm-viscous [--span ..] [--chord ..] [--alpha ..] [--mach ..]
+  [--re ..] [--tc ..]`, `multiphysics cht|acoustics|emag|fsi`,
+  `opt doe-nsga2 [--samples ..] [--generations ..]`, `cluster
+  inventory`, `cluster partition [--nx ..] [--ny ..] [--nz ..]
+  [--ranks ..]`. Where a solver command has a built-in demo case
+  (cfd demo channel/cube, multiphysics demo geometry, opt demo
+  objective), the output labels it (`geometry_source` / `case` /
+  `objective`); a demo coefficient must never read as a user case.
+- GPU/live/gates: `gpu-info [--check-dims Nx,Ny,Nz]
+  [--bytes-per-cell 55]` (a governor refusal is reported in the JSON
+  with exit 0 — the command demonstrates the refusal), `tier`
+  (detect the hardware tier, print the one-line banner to stderr and
+  JSON to stdout), `weather --lat .. --lon .. [--out-dir data]
+  [--from-file <recorded.json>]` (live Open-Meteo fetch, frozen to
+  disk; `--from-file` replays a recorded response through the same
+  parser offline and labels itself a replay; out-of-range coordinates
+  are refused by flag before any file or network access; malformed
+  payloads are refused naming the field), `lbm-bench [--dim 128]
+  [--steps 40] [--collision srt|trt] [--force-fp32]`, the GPU proof
+  reports `lbm-cases`, `lbm-job4` … `lbm-job9`, `truth` (39-row
+  parity sweep; GPU gates named, not re-run), `live cylinder
+  [--frames 3]` (1..=10, outside refused not clamped), `demo
+  [--progress] [--solvers a,b,…]`, `report [--group a,b,…]`, `verify
+  [--group a,b,…] [--cases a,b,…] [--list-groups]`. Full `demo`/`report`/`verify`
+  and `lbm-cases`/`lbm-job4/5/7/8` take minutes in a debug build;
+  their bounded forms (`demo --solvers`, `report`/`verify --group`,
+  `verify --cases`, `lbm-cases`/`lbm-job4/5/7/8 --quick`) run the
+  same code paths at small sizes (or, for `--cases`, the same
+  full-size case code for the named canonical/scene/rigid cases
+  only) and label themselves subset/quick in the JSON — a
+  bounded pass is never the full gate. An explicitly empty
+  `--group ""`/`--solvers ""`/`--cases ""` is refused, not read as
+  "all"; unknown/duplicate case ids and cases from unselected
+  groups refuse by name (`--list-groups` lists the case ids).
+  Direct-command resource budgets (cycle 8): `cfd lbm-external`/
+  `lbm-bench --steps` ≤ 1e6, `cfd rans-unstructured --iters` ≤
+  `MAX_RANS_ITERATIONS`, `opt --samples` ≤ 4096 / `--generations`
+  ≤ 1e5, `multiphysics fsi --steps` ≤ 1e5, `cluster partition
+  --ranks` ≤ 1e5, `polar` ≤ 10001 points within ±180°, SIMP
+  `struct optimize` dense-DOF ≤ `MAX_SIMP_DENSE_DOF = 2048`, VLM
+  wing dimensions ≤ `MAX_VLM_DIMENSION_M = 1e6` m and
+  |alpha| ≤ 180° — absurd counts refuse by name before any solve
+  instead of running unbounded, aborting on allocation, or
+  returning null/wrapped coefficients. Cycle 9 parity: the same
+  budgets bind the MCP tools (`cfd.rans_unstructured` iters,
+  `multiphysics.fsi` n_speeds, `opt.doe_nsga2`
+  samples/generations, `cad.feature_tree` pattern_count <= 10000,
+  acoustics force history <= 1e6 samples) and CLI `materials
+  curve --samples` 1..=100000 / `struct modal|buckling --modes`
+  <= 10000. A Rune script returning a
+  non-finite number (at any nesting) refuses by name instead of
+  reporting `return_value: null`. Scene results name every
+  unconsumed input beside the coefficients (`aircraft_not_*`,
+  `materials_not_consumed`, `wind_not_consumed`,
+  `terrain_not_consumed`/`terrain_partially_consumed`,
+  `mesh_not_consumed`, `selections_not_consumed`), mirroring the
+  preflight warnings of the same codes. The CLI
+  integration suite pins the bounded forms; the integration gate
+  runs the full ones.
+
+`verify` is the gate harness. It runs ten groups (`verify
+--list-groups`: canonical, airfoil, scene, structures, live, tier,
+gpu_lbm_bench, demo, reference_library, rigid) and prints one JSON
+report. The canonical suite is Poiseuille, Blasius, and the Ghia
+cavity; the airfoil gates are the NACA 0012/2412 XFoil checks (`Cl`
+within 3%, `Cd` within 10%, full sweep < 5 s); the scene group runs
+9 cases through `run_scene` (panel, VLM, propwash, unsteady, RANS,
+CPU LBM, plus contracts: `missing_airfoil`, `bad_reynolds`,
+repeat-hash). `--group` runs a subset: unselected groups are
+labelled `checked=false, skipped=true, reason="not selected"` and
+`all_green` is computed over the selected groups only. The report
+has `phase_0_all_green` (canonical + XFoil gates only, old meaning
+kept) and `all_green` (every selected group). GPU rule: no adapter
 gives `checked=false, skipped=true` and does not block `all_green`;
 an adapter with a failed bench does block it. Exit is non-zero when
 `all_green` is false, and the error names the failing group.
@@ -642,12 +795,59 @@ Materials layout could only be checked by hand.
 Tools: `run.submit`, `run.status`, `run.results`, `run.cancel` (backed by
 `PersistentJobQueue`, state at `.blackbird/jobs.json` under the project
 root) and `script.check`, `script.run` (task-based, returns `task_id`
-immediately) and `aircraft.build`, `aircraft.list` (build report carries
+immediately; outcomes persist in `.blackbird/script_tasks.json` beside
+`jobs.json`, so `run.status` / `run.results` still answer after a server
+restart, the id sequence is never reissued, and a task left `running` at
+shutdown recovers as `interrupted` with a resubmit remedy — never stuck
+at `running`, never a fabricated outcome; a corrupt store refuses to
+start, naming the file, and since cycle 8 that includes semantic
+corruption — an outcome beside a non-completed status, an unknown
+status, an alien/mismatched task id or script hash, a completed
+record with no outcome, or a `next_seq` that would reissue an id —
+the same consistency validation the LBM (cycle 6) and daemon job
+(cycle 7) stores already had; cycle 9: all three stores carry
+64 MiB / 100_000-record budgets, a legacy script store at seq
+u64::MAX refuses instead of panicking, LBM completed results
+must carry finite cd + cd_status and non-completed errors must
+be non-empty, and script.run admits at most 4 concurrent
+workers like async LBM; cycle 10: per-record payload budgets
+and shape agreement in both task stores — LBM cd within 1e6
+with cd_status in {unconverged, settled_window} agreeing with
+cd_convergence, result 1 MiB / request-summary shape 64 KiB /
+error 64 KiB; script outcome 16 MiB with elapsed, run-id, and
+journal actor/operation/hash shapes checked — and persist
+refuses to write either store past the 64 MiB byte budget,
+script submit rolling back on persist failure) and `aircraft.build`, `aircraft.list` (build report carries
 no mass; materials resolution is CLI-only) and `selection.list`
 (same JSON as `blackbird selection list`; read-only, no materials
 resolution, no mutation tool) and `vlm.avl` (parse a
 project-relative `.avl` file and solve its first lifting surface; same
-JSON as `blackbird vlm --avl`). Script and scene paths are project-scoped:
+JSON as `blackbird vlm --avl`) and `cfd.lbm_external` (synchronous by
+default; `"async": true` returns a `task-lbm-external-<seq>` id immediately,
+polled/cancelled through `run.status` / `run.results` / `run.cancel`, with
+outcomes persisted in `.blackbird/lbm_external_tasks.json` on the script-task
+pattern — a task running at shutdown recovers as `interrupted`, a cancelled
+task reports the phase/step reached and no result, and a completed async
+result is the exact synchronous payload including `cd_status` labelling
+and the `reynolds_band` block (cycle 7, shared with the CLI since cycle 8; `within_band`/`outside_band` on
+the BGK omega band [`MIN_RELAXATION_RATE = 0.1`,
+`FRAGILE_RELAXATION_RATE = 1.95`]: at very low `re` the kernel omega
+floor means the lattice simulated a far higher effective Re — reported
+as `effective_re` — and past the fragile rate the run is LES-dominated;
+quoting cd needs `settled_window` AND `within_band`; the async submit
+summary carries `reynolds_band_status`; note the default re=1000 at
+res 8 is honestly `outside_band`, omega 1.9952); a user `mesh_path`
+failing mandatory validation (`valid_for_solver` false: degenerate
+triangles, open shell, non-positive volume) refuses at prepare naming
+the file and validation errors, sync and async identically — before
+cycle 7 this path voxelised and solved an open cube (cd -125) while
+the CLI refused it; the lattice memory budget is checked before voxelisation and `steps` is
+capped at 1e7, so absurd `res`/`steps` refuse at submit, at most 4 async
+tasks run concurrently, and a semantically corrupt store — a result beside
+a non-completed status, a non-JSON completed result, an unknown status, or
+a `next_seq` that would reissue an id — refuses to start naming the file,
+exactly like unparseable JSON).
+Script and scene paths are project-scoped:
 `resolve_project_script_path` rejects absolute paths and `..` escapes.
 This is a hand-written dispatcher, not the `rmcp` crate, and there is no
 HTTP transport yet.
@@ -669,7 +869,13 @@ Entry point is `pub fn main()`. Exposed modules: `scene` (`load`, `get`,
 (`min/max/clamp/lerp/ln`). Blocked at admission check: `std::fs`,
 `std::process`, `std::net`, env vars, FFI, raw GPU/WGSL. Defaults in
 `ScriptConfig`: 10,000,000 instructions, 16 MiB memory, 5,000 ms wall
-clock, seed 0. Rune's own sandbox is unfinished, so safety comes from
+clock, seed 0. Source size is capped at admission
+(`MAX_SCRIPT_SOURCE_BYTES = 1 MiB`, cycle 9); captured logs are
+capped at `MAX_SCRIPT_LOG_BYTES = 1 MiB` total per run and
+`sweep::polar` carries the CLI polar point/range caps
+(`MAX_SCRIPT_POLAR_POINTS = 10_001`, alpha -180..=180, cycle 10 —
+a log loop produced a 21.2 MB outcome and a 360_001-point sweep
+burned the full wall clock). Rune's own sandbox is unfinished, so safety comes from
 the admission check + budgets + path scoping together (see
 `docs/SCRIPTING.md`). Examples: `scripts/examples/polar_sweep.rn`,
 `refine_and_rerun.rn`, `custom_wind.rn`. Always run `script check`
@@ -731,12 +937,14 @@ before `run` on a new script. Integration tests live in
   `cases/wing_over_hills/scene.json`. Gate evidence in
   `docs/VALIDATION_GATES.md`.
   **Orographic upwash decays with height, and the decay is the Poisson
-  solution over the real ground.** `vlm`/`propwash` fly the terrain's
+  solution over the real ground.** `vlm` flies the terrain's
   slope as a per-station incidence, and the increment is
   `Terrain::orographic_incidence_rad(x, y, z)` - the boundary slope
   convolved with the half-space Poisson kernel
   `z / (2 pi (u^2 + v^2 + z^2)^(3/2))`, whose 2-D transform is
-  `exp(-|k| z)` per Fourier component - not `atan(dh/dx)`. The bare slope
+  `exp(-|k| z)` per Fourier component - not `atan(dh/dx)`. `propwash` does NOT read terrain: it wraps the flat
+  sheet, which has no station list, so a propwash case over hills gets
+  the `terrain_not_consumed` warning and the flat-ground answer. The bare slope
   is the `z = 0` contact limit and using it flew the wing at ground level:
   an 8 m / 90 m hill field asked for 36.4 deg of incidence and a 6 m / 40 m
   one for 45.75 deg at `alpha = 5`, and the lattice returned `cl 3.5976`
@@ -772,6 +980,25 @@ before `run` on a new script. Integration tests live in
   `SceneRunError::TerrainNeedsFlightHeight`; `bad_flight_height` refuses a
   negative one. Flat ground (`hill_amplitude_m == 0`) is the no-terrain
   solve bit for bit.
+  **The viewer flies the model at that height.** With a terrain, the
+  display lifts the whole model (mesh, pick, wireframe, streamlines,
+  slice, body bounds — one translation in
+  `build_display_snapshot_with_assembly`, ground appended after) so the
+  wing plane sits at the stated flight height above the y = 0 ground
+  datum, the datum the orographic decay is evaluated from; terrain
+  heights stay true. A stated height that intersects the hills is
+  drawn as stated and the terrain note
+  (`DisplaySnapshot::terrain_note`, View panel + log) says so. No
+  stated height over hills is a labelled derived display default
+  (lowest model point 1 m above the highest terrain point; level
+  terrain rests the model on the surface) — display-only, `run` still
+  refuses. A negative/non-finite height is named and refused, never
+  used. The ground grid becomes the y = 0 datum plane, initial
+  framing unions the ground under the model
+  (`initial_frame_bounds`; Frame Model still frames the aircraft
+  alone), and the shadow frustum unions that ground point so the
+  aircraft shadows the terrain. No terrain = byte-identical view
+  whatever height is passed (pinned by test).
 - **Wind contract**: a scene may carry an optional `wind` field
   (`WindSpec` in `blackbird-core::scene`, not written when absent, so an
   old scene parses unchanged and is solved in still air): `mean_speed_m_s`,
@@ -841,8 +1068,93 @@ before `run` on a new script. Integration tests live in
   higher-Mach alternative), `mach_above_vlm_limit` (`vlm`/`propwash`
   scene above `VLM_MACH_LIMIT = 0.70`, mirroring
   `vlm::VLM_PG_MACH_LIMIT`; the message names the viscous path as the
-  higher-Mach alternative), `bad_ncrit` (not positive), `bad_alpha` (not
-  finite). One warning: `alpha_outside_verified_band` (alpha outside
+  higher-Mach alternative), `bad_ncrit` (not positive), `bad_engine_position`
+  (non-finite engine housing-centre component, named by engine), `bad_alpha` (not
+  finite). Adversarial cycle 4 additions, each measured as a
+  validate/run disagreement first: `rigid_dynamic_plane`,
+  `rigid_static_velocity` (a static body's stated velocity dragged
+  contacts like a conveyor), `rigid_empty_body_name`,
+  `rigid_bad_dt`/`rigid_bad_steps`/`rigid_too_many_bodies` (named
+  budgets `MAX_RIGID_DT_S = 1.0`, `MAX_RIGID_STEPS = 1_000_000`,
+  `MAX_RIGID_BODIES = 1024` in `core::scene`), `bad_aircraft_assembly`
+  (the assembly's structural `validate()`), `bad_aircraft_wing` /
+  `bad_aircraft_component` (component numerics mirroring the CAD
+  builders, incl. the dense-panel budget `MAX_VLM_PANELS = 8192` —
+  `span_stations=100000` used to abort on a 1.28 TB allocation),
+  `bad_wing_geometry` (inline wing), `propwash_no_propeller_engine`,
+  and `propwash_wing_planform` now also for an aircraft wing; warning
+  `aircraft_extra_wings_not_modelled`. Unknown JSON fields are refused
+  by name (`deny_unknown_fields` on `CaseScene`, `OperatingPoint`,
+  `WingConfig`, `RigidParams`/`RigidBodySpec`/`RigidShapeSpec`) — a
+  typo'd `windd`/`veloctiy_m_s` used to be silently dropped. The rigid
+  report carries `warnings` (deep-overlap push-out past the smallest
+  body dimension) and the evolution refuses a non-finite state by
+  name instead of serializing JSON nulls. Adversarial cycle 5
+  additions, closing the cycle-4 remaining-broken list: warnings
+  `rigid_extreme_mass_ratio` (dynamic ratio at or past
+  `RIGID_MASS_RATIO_WARNING = 50` — the coupled contact solve holds
+  an aligned stack at rest 600 steps to 10^7:1 and yawed (5°,
+  to 1000:1) / pitched-heavy (1°, 10:1..1000:1) equal-box stacks
+  at rest 600 steps (cycle 8 face clipping + stick cone/beta;
+  cycle 9 coupled-friction regularisation also rests the
+  1° pitched-light stack 5:1..100:1, yaw+pitch heavy/light
+  stacks and unequal-size yaw/pitch stacks; alternating-yaw
+  towers rest at 8/9/16/24/32 boxes and (cycle 10 subset
+  selection) at 33/48 boxes past the 256-point support bound,
+  degrading at 64; the 16-box equal-mass tower's step-505
+  narrowphase hang — EPA face explosion at a
+  nanometre-penetration interface, faces wound from the
+  boundary-sitting origin — is fixed in cycle 10 by winding
+  from the seed centroid plus a named 512-face cap with
+  separating-axis fallback),
+  but sliding heavy-on-light still squirts, so the threshold is a naming
+  line, not a safety boundary; the rigid report repeats it, labels
+  the per-island partial coupled selection past 256 support-subset
+  points with selected/total counts (cycle 8: matrix-free iterative
+  coupled solve of the support subset past the 64-point dense cap,
+  residual labelled past 1e-6; cycle 9: subset widened to
+  the friction angle |cos|>0.89, tangential friction/stick coupled
+  iteratively on the final pass for subsets to 256 points
+  (regularised, shared 500k work budget); cycle 10: island size no
+  longer gates the iterative solve, subsets past 256 points are
+  decimated to four spread points per support manifold then
+  load-selected, and active-set seeding plus warm-started equality
+  solves make the 500k work cap sufficient for a 64-box aligned
+  tower at 100:1 — towers to 64 boxes rest, a 27-box pile rests
+  iteratively, a 64-box mixed-mass pile rests under partial
+  selection, a heavy-over-light layered 64-box pile degrades to
+  ~0.05 m displacement at 100:1 instead of collapsing, while a
+  96-box 100:1 tower and wide 6x6x2/8x8x2 layered piles at 100:1
+  still collapse there;
+  sliding heavy-on-light squirts the light body backward
+  metres at 10^4:1 with 0.017-0.042 m transient penetration
+  at 10:1..10^4:1 (cycle 10: dense coupled friction as a
+  cone QP + speculative contact past the manifold slop;
+  energy decreases, both bodies rest), a
+  pitched-interface tower tips about its ground edge and a
+  tilted-gravity stack shears — all labelled in the warning), and also warns on measured total-energy growth with no
+  kinematic work),
+  `rigid_plane_position_offset` (a plane is body-space: position and
+  `offset_m` add along the normal; the warning names the surface
+  actually placed), `aircraft_components_not_modelled` /
+  `aircraft_not_consumed` and `materials_not_consumed` (no scene
+  solver consumes materials; unknown names fail only at
+  `aircraft build`) — `run_scene` repeats all three in results as
+  `aircraft_not_modelled` / `aircraft_not_consumed` /
+  `materials_not_consumed`, and scenes without an assembly or
+  materials get no new results keys. Grid budgets
+  `rans_grid_budget`/`rans_iteration_budget`/`lbm_grid_budget`/
+  `unsteady_step_budget` plus a terrain sample cap
+  (`MAX_TERRAIN_SAMPLES`; a 100000x100000 terrain aborted
+  `scene validate` itself allocating 80 GB in preflight), component
+  tessellation caps, wing dimensions capped at
+  `MAX_WING_DIMENSION_M = 1e6`, solver-input mirrors
+  (`bad_unsteady_input`/`bad_rans_input`/`bad_lbm_input`, ground
+  height), `reynolds_outside_verified_band` (1e4..1e8) and
+  `inline_wing_not_consumed` warnings; `run_scene` refuses a
+  non-finite headline and rigid refuses non-finite total energy,
+  both by name instead of JSON nulls. One warning:
+  `alpha_outside_verified_band` (alpha outside
   -5..10 deg). Every message names the fix. `run_scene` fails with the
   first blocker as `SceneRunError::Preflight`. A panel `Panel2dConfig` is
   also validated in the solver: `NoViscousIterations(0)`, `BadRelaxation`
@@ -854,7 +1166,26 @@ before `run` on a new script. Integration tests live in
   (`rank == 6`), not a count of entries, so a collinear bar needs 5 and
   duplicate BCs on one DOF are caught. Blocker codes:
   `bc_node_out_of_range`, `bc_dof_out_of_range`, `bc_value_not_finite`,
-  `bad_symmetry_axis`, `conflicting_bc`, `unsupported_element`.
+  `bad_symmetry_axis`, `conflicting_bc`, `unsupported_element`,
+  `invalid_mesh` (incl. duplicate element ids — loads and results name
+  elements by `id`, never by position in `mesh.elements`),
+  `missing_material` / `missing_material_property`, `invalid_section`,
+  `missing_beam_section`, `invalid_beam_section` (every `BeamSection`
+  field finite and positive, `cy_m`/`cz_m` included — a negative `cz_m`
+  used to validate clean and silently shrink the reported peak stress),
+  `missing_shell_thickness`, `unconstrained_structure`,
+  `insufficient_constraints`, and the load codes `load_node_out_of_range`,
+  `load_element_unknown`, `load_on_wrong_element` (beam load off Beam2,
+  face pressure off Tri3 — the latter used to be dropped silently and
+  complete with an all-zero result), `load_not_finite`,
+  `load_moment_without_rotational_dofs`, `aero_field_empty`,
+  `aero_field_no_shells`, `no_loads_or_prescribed_displacements` (an
+  *effective* load: a zero force/gravity/pressure does not count).
+  `struct validate` and `struct run` therefore agree on bad input.
+  Worked case: `cases/structures_cantilever/` (non-square 50×100 mm
+  Beam2 cantilever, tip load in −z; independent beam-theory reference
+  δ = 4.0e-4 m, σ = 12.0 MPa derived in its README, pinned by
+  `checked_in_cantilever_case_matches_independent_beam_theory`).
 - **Suspension** (`blackbird_core::suspension`): `quarter_car_step`,
   `OleoGear::step` and the `at_rest*` constructors return
   `Result<_, SuspensionError>`; `half_car_step` returns
@@ -876,6 +1207,21 @@ before `run` on a new script. Integration tests live in
   `journal.jsonl`. Determinism is a feature: same scene + seed
   gives the same hash. The first-flight scene is tested for this
   (`first_flight_naca0012_template_runs_deterministically`).
+  Persisted floats round-trip bit-exactly: the workspace
+  `serde_json` dependency enables `float_roundtrip`
+  (correctly-rounded parsing; the default parser reloads some
+  values 1 ulp off, e.g. cd 1.9467321829381485), so
+  `.blackbird/jobs.json`, `script_tasks.json` and
+  `lbm_external_tasks.json` numbers — typed scene/receipt fields
+  and untyped results/outcome blobs alike — are identical before
+  and after a restart, a reloaded scene hashes to the id it was
+  submitted under, and a stored `results_hash` still verifies
+  against the reloaded results. Do not drop the feature; it is
+  pinned by round-trip tests in `blackbird-core` (scene),
+  `blackbird-daemon` and `blackbird-mcp`. The async-LBM `result`
+  additionally stays raw JSON text, spliced verbatim, so that
+  payload is byte-identical across restarts. Non-finite floats
+  still serialize as `null` (serde_json has no NaN/Infinity).
 - **Atmosphere**: ISA (`T0 288.15 K`, `p0 101325 Pa`, `rho0 1.225`,
   lapse `0.0065 K/m` to 11,000 m, isothermal to 20,000 m) plus
   `temperature_offset_k` (ΔISA). `geometric_altitude_m`,
@@ -888,8 +1234,11 @@ before `run` on a new script. Integration tests live in
   extension). Every format gets the same checks: finite coordinates,
   degenerate triangles, watertight/manifold edges, positive volume
   (inward normals are flipped with a warning), and centre of mass.
-  The 3MF reader merges all meshes as stored and does not apply
-  object transforms; the report says so. Triangle indices outside the
+  The 3MF reader places build items (and components) with their
+  transforms applied, each instance at its own vertex offset; the
+  report notes applied transforms and unreferenced objects, and an
+  unknown object id, malformed transform, or component cycle is
+  refused by name. Triangle indices outside the
   vertex range fail validation; they never panic. Every validation
   writes `*.validation.json` next to the file and refuses invalid
   meshes for the solver. Those reports are gitignored
@@ -981,7 +1330,7 @@ before `run` on a new script. Integration tests live in
   virtual > CPU > other, probes `SHADER_F16` at runtime, and can force
   the lavapipe fallback adapter.
 - Planning figure: `144 GB/s` (RTX 3050 6 GB Laptop GPU: 2,560 CUDA cores, 96-bit GDDR6, `0.14 TFLOPS` FP64); CPU `i5-13450HX` (10 physical cores / 16 threads, DDR5-4800 `76.8 GB/s`). Always measure Blackbird's own MLUPS on the Dell with `blackbird lbm-bench` and re-base live budgets on the measured number.
-- The daemon runs **one GPU job at a time** (`max_concurrent_gpu_jobs: 1`).
+- The daemon bounds concurrent scene executions by `max_concurrent_gpu_jobs` (default 1, validated 1..=64, wired cycle 7; excess jobs queue).
 
 ## 10. Known doc/code gaps — do not propagate them
 
@@ -1149,7 +1498,19 @@ deploy/systemd/blackbird-d.service  unit for the built `blackbird-d` binary (Sec
 - `CaseScene.solver` selects the solver. Default `panel_2d`; old scene
   files parse unchanged and keep their hash (the field is not written
   when default). Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`,
-  `rans`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`.
+  `rans`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`, `rigid` (R1 geometry +
+  R2 narrowphase + R4 BVH broadphase + R3/R5 persistent-manifold
+  evolution + R6 XPBD joints + R7 islands/sleep built: the scene validates
+  through preflight, then `run_scene` solves it and returns the
+  labelled rigid state summary with zero headline coefficients (none
+  produced, none fabricated); never demo-eligible). Rigid limits are
+  named refusals at validate, mirrored in the crate: dt in
+  [1e-9, 1] s, `(bodies + joints) × steps` ≤ 5e7 work budget, joint
+  anchor/rest/length magnitudes ≤ 1e6 m and compliances ≤ 1e6 (past
+  those the XPBD arithmetic overflows and a joint silently does
+  nothing), a hinge drive target inside its angle limits, and
+  distance/rope anchors that start coincident must state
+  `rest_length_m`.
 - `airfoil` is now optional. Panel scenes fail at preflight
   (`missing_airfoil`) when it is missing. VLM, RANS, and LBM scenes need no airfoil.
 - `RunReceipt.solver` names the solver. Old receipts default to
