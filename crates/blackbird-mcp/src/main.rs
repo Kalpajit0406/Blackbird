@@ -7,7 +7,15 @@ use blackbird_mcp::McpServer;
 
 fn main() {
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let server = McpServer::new(root).expect("failed to initialize blackbird-mcp server");
+    // A corrupt task store (or other startup refusal) is a named
+    // diagnostic with a remedy, not a panic backtrace.
+    let server = match McpServer::new(root) {
+        Ok(server) => server,
+        Err(e) => {
+            eprintln!("blackbird-mcp: failed to initialize server: {e}");
+            std::process::exit(1);
+        }
+    };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {

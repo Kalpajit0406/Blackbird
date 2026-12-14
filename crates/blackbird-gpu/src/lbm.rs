@@ -17,7 +17,7 @@ const MIN_MEASURED_INTERVAL_S: f64 = 1.0e-6;
 
 
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 
 
@@ -28,6 +28,148 @@ use wgpu::util::DeviceExt;
 
 
 use crate::{GpuError, block_on_ready, probe_gpu, request_compute_device, validate_lattice_budget};
+
+/// Byte size of a GPU buffer holding `n_elems` stored elements, padded up
+/// to wgpu's 4-byte buffer/copy alignment (`COPY_BUFFER_ALIGNMENT`).
+///
+/// The FP16 `f_hi` buffer holds 9 elements per cell at 2 bytes each, so an
+/// odd cell count (185^3, 63^3, 1^3, ...) gives 18*n bytes, 2 mod 4, and
+/// wgpu validation rejects the buffer creation / binding / copy — the
+/// cycle-10 odd-cell `lbm-bench` panic. Padding the tail by 2 bytes fixes
+/// every odd lattice without rounding the user's dims: the shader indexes
+/// by `q * n_cells + idx` from the params, never `arrayLength`, so the pad
+/// element is never read or written, and the reported lattice dims stay
+/// exactly the dims requested. FP32 buffers (4-byte elements) and `f_lo`
+/// (20*n bytes in FP16) are already multiples of 4 and get no padding.
+fn aligned_buffer_bytes(n_elems: u64, elem_bytes: u64) -> u64 {
+    (n_elems * elem_bytes).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+}
+
+/// Wall-time budget for one submitted chunk of GPU LBM steps.
+///
+/// Steps are encoded, submitted, and awaited in chunks sized to run
+/// about this long, with the cancel token polled between chunks, so
+/// cancel latency is bounded by roughly one chunk on any device. A
+/// fixed step count cannot do that: one 96^3 step measures ~0.4-0.6 s
+/// on llvmpipe (software Vulkan, shared VM CPU, release) but is
+/// sub-millisecond at the RTX 3050 MLUPS targets, so a chunk that is
+/// responsive on the software renderer would sync thousands of times
+/// per second on the real card and understate the MLUPS the bench
+/// exists to measure, while a chunk sized for the card would leave a
+/// software-renderer cancel waiting minutes (the cycle-3 sweep FAIL:
+/// all 200,000 steps in one submission). 100 ms keeps the sync cost
+/// (one submit + poll wait + re-encode per chunk) a negligible
+/// fraction of chunk time on a real GPU while bounding the wait
+/// after a cancel to about a tenth of a second plus at most one
+/// step, which no chunking can preempt.
+pub(crate) const GPU_CHUNK_TARGET: Duration = Duration::from_millis(100);
+
+/// Largest chunk the planner will grow to, however fast steps run.
+/// Bounds encoder size (one compute pass per step) and the work a
+/// single submission can hold if step cost suddenly drops.
+const GPU_CHUNK_MAX_STEPS: u32 = 4096;
+
+/// Adaptive chunk sizing for submitted GPU step ranges: start at one
+/// step (the first chunk is bounded by a single step's cost on an
+/// unknown device), then scale toward [`GPU_CHUNK_TARGET`] from the
+/// measured chunk wall time. Growth is capped at 4x per chunk so a
+/// noisy fast measurement (or a first chunk that ran before the
+/// device warmed up) cannot jump straight to an unbounded
+/// submission; shrinkage is uncapped so a slow chunk immediately
+/// returns to a bounded size.
+pub(crate) struct GpuChunkPlanner {
+    next_steps: u32,
+}
+
+impl GpuChunkPlanner {
+    pub(crate) fn new() -> Self {
+        Self { next_steps: 1 }
+    }
+
+    /// Steps to submit next, never more than `remaining`.
+    pub(crate) fn take(&self, remaining: u32) -> u32 {
+        self.next_steps.min(remaining)
+    }
+
+    /// Record a finished chunk's wall time (encode + submit + wait)
+    /// and size the next chunk toward the target.
+    pub(crate) fn observe(&mut self, chunk_steps: u32, elapsed: Duration) {
+        if elapsed.is_zero() {
+            // Below clock resolution: treat as very fast, grow at the cap.
+            self.next_steps = chunk_steps
+                .saturating_mul(4)
+                .clamp(1, GPU_CHUNK_MAX_STEPS);
+            return;
+        }
+        let scaled = (chunk_steps as f64 * GPU_CHUNK_TARGET.as_secs_f64()
+            / elapsed.as_secs_f64())
+        .round();
+        let growth_cap = chunk_steps.saturating_mul(4).max(1) as f64;
+        self.next_steps = scaled.clamp(1.0, growth_cap.min(GPU_CHUNK_MAX_STEPS as f64)) as u32;
+    }
+}
+
+/// Run steps `range` of a two-bind-group (even/odd parity) GPU LBM
+/// kernel in bounded submitted chunks, polling `cancel` before each
+/// chunk and while encoding it. Each chunk is awaited before the
+/// next is encoded, so a cancel that lands mid-chunk waits at most
+/// for that chunk (about [`GPU_CHUNK_TARGET`], or one step if a
+/// single step is slower) and no further work is submitted. The
+/// dispatch sequence is identical to one unchunked submission —
+/// same steps, same parity order — so results differ only in wall
+/// time. `what`/`total_steps` name the run in the cancellation
+/// message, whose step count is the global index reached.
+pub(crate) struct GpuStepRunner<'a> {
+    pub(crate) device: &'a wgpu::Device,
+    pub(crate) queue: &'a wgpu::Queue,
+    pub(crate) pipe: &'a wgpu::ComputePipeline,
+    pub(crate) bg_even: &'a wgpu::BindGroup,
+    pub(crate) bg_odd: &'a wgpu::BindGroup,
+    pub(crate) wg_x: u32,
+    pub(crate) wg_y: u32,
+}
+
+impl GpuStepRunner<'_> {
+    pub(crate) fn run_chunked(
+        &self,
+        range: std::ops::Range<u32>,
+        total_steps: u32,
+        what: &str,
+        cancel: &blackbird_core::CancelToken,
+        planner: &mut GpuChunkPlanner,
+    ) -> Result<(), GpuError> {
+        let (device, queue, pipe) = (self.device, self.queue, self.pipe);
+        let (bg_even, bg_odd, wg_x, wg_y) = (self.bg_even, self.bg_odd, self.wg_x, self.wg_y);
+        let mut step = range.start;
+        while step < range.end {
+            if cancel.is_cancelled() {
+                return Err(GpuError::Cancelled(format!(
+                    "{what} cancelled after step {step} of {total_steps}; submitted chunks finished on the device and no further work was submitted"
+                )));
+            }
+            let chunk = planner.take(range.end - step);
+            let chunk_start = Instant::now();
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            for s in step..step + chunk {
+                if cancel.is_cancelled() {
+                    // Dropping the encoder discards the unsubmitted chunk.
+                    return Err(GpuError::Cancelled(format!(
+                        "{what} cancelled after step {step} of {total_steps}; submitted chunks finished on the device and no further work was submitted"
+                    )));
+                }
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, if s % 2 == 0 { bg_even } else { bg_odd }, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            queue.submit([enc.finish()]);
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            planner.observe(chunk, chunk_start.elapsed());
+            step += chunk;
+        }
+        Ok(())
+    }
+}
 
 
 
@@ -265,6 +407,18 @@ pub struct LbmGpuBenchResult {
     pub elapsed_ms: f64,
 
     pub mlups: f64,
+
+    /// Allocated size of the `f_hi` storage buffer in bytes, including
+    /// alignment padding. The lattice dims above are the dims requested;
+    /// padding never changes them.
+    #[serde(default)]
+    pub f_hi_buffer_bytes: u64,
+
+    /// Alignment padding added to `f_hi_buffer_bytes` (2 for an odd cell
+    /// count in FP16, 0 otherwise), so a padded allocation is visible in
+    /// the output instead of silent.
+    #[serde(default)]
+    pub buffer_padding_bytes: u64,
 
 }
 
@@ -572,6 +726,46 @@ pub fn run_lbm_gpu_bench_opts(
 
 ) -> Result<LbmGpuBenchResult, GpuError> {
 
+    run_lbm_gpu_bench_impl(nx, ny, nz, steps, force_fp32, collision, &blackbird_core::CancelToken::never())
+
+}
+
+/// [`run_lbm_gpu_bench`] with cooperative cancellation. Steps are
+/// submitted in bounded chunks (see [`GpuChunkPlanner`]: ~100 ms of
+/// work per submission, awaited before the next chunk is encoded),
+/// with the token polled between chunks, so cancel latency is
+/// bounded by about one chunk on any device instead of by the whole
+/// bench. The dispatch sequence is unchanged, so a completed bench
+/// reports the same step count and MLUPS formula; the only cost is
+/// one submit + poll wait per ~100 ms of steps.
+pub fn run_lbm_gpu_bench_cancellable(
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    steps: u32,
+    cancel: &blackbird_core::CancelToken,
+) -> Result<LbmGpuBenchResult, GpuError> {
+    run_lbm_gpu_bench_impl(nx, ny, nz, steps, false, LbmCollision::Srt, cancel)
+}
+
+fn run_lbm_gpu_bench_impl(
+
+    nx: u32,
+
+    ny: u32,
+
+    nz: u32,
+
+    steps: u32,
+
+    force_fp32: bool,
+
+    collision: LbmCollision,
+
+    cancel: &blackbird_core::CancelToken,
+
+) -> Result<LbmGpuBenchResult, GpuError> {
+
     let omega_plus: f64 = 1.2;
 
     let omega_minus: f64 = match collision {
@@ -656,7 +850,7 @@ pub fn run_lbm_gpu_bench_opts(
 
         label: Some("lbm_f_lo"),
 
-        size: 10 * n_cells * elem_bytes,
+        size: aligned_buffer_bytes(10 * n_cells, elem_bytes),
 
         usage: wgpu::BufferUsages::STORAGE,
 
@@ -664,11 +858,16 @@ pub fn run_lbm_gpu_bench_opts(
 
     });
 
+    // Odd cell counts pad this buffer by 2 bytes in FP16 (see
+    // `aligned_buffer_bytes`); the lattice itself is not rounded.
+    let f_hi_buffer_bytes = aligned_buffer_bytes(9 * n_cells, elem_bytes);
+    let buffer_padding_bytes = f_hi_buffer_bytes - 9 * n_cells * elem_bytes;
+
     let buf_hi = device.create_buffer(&wgpu::BufferDescriptor {
 
         label: Some("lbm_f_hi"),
 
-        size: 9 * n_cells * elem_bytes,
+        size: f_hi_buffer_bytes,
 
         usage: wgpu::BufferUsages::STORAGE,
 
@@ -1014,23 +1213,23 @@ pub fn run_lbm_gpu_bench_opts(
 
     let t0 = Instant::now();
 
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let runner = GpuStepRunner {
+        device: &device,
+        queue: &queue,
+        pipe: &step_pipe,
+        bg_even: &bg_even,
+        bg_odd: &bg_odd,
+        wg_x,
+        wg_y,
+    };
+    let mut planner = GpuChunkPlanner::new();
+    runner.run_chunked(0..steps, steps, "GPU LBM bench", cancel, &mut planner)?;
 
-    for s in 0..steps {
-
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-
-        pass.set_pipeline(&step_pipe);
-
-        pass.set_bind_group(0, if s % 2 == 0 { &bg_even } else { &bg_odd }, &[]);
-
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
-
+    if cancel.is_cancelled() {
+        return Err(GpuError::Cancelled(format!(
+            "GPU LBM bench cancelled after step {steps} of {steps}; submitted chunks finished on the device and its throughput is discarded"
+        )));
     }
-
-    queue.submit([enc.finish()]);
-
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1064,6 +1263,10 @@ pub fn run_lbm_gpu_bench_opts(
         elapsed_ms,
 
         mlups,
+
+        f_hi_buffer_bytes,
+
+        buffer_padding_bytes,
 
     })
 
@@ -1240,7 +1443,19 @@ const CZ19: [i32; 19] = [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, 
 pub fn run_lbm_case_checkpointed(
     case: &LbmCase,
 ) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
-    run_checkpointed_inner(case)
+    run_checkpointed_inner(case, &blackbird_core::CancelToken::never())
+}
+
+/// [`run_lbm_case_checkpointed`] with cooperative cancellation: the
+/// step range runs in bounded submitted chunks (see
+/// [`GpuChunkPlanner`]), the token is polled between chunks, and a
+/// cancelled run returns [`GpuError::Cancelled`] naming the step
+/// reached — no field result or checkpoint for a partial run.
+pub fn run_lbm_case_checkpointed_cancellable(
+    case: &LbmCase,
+    cancel: &blackbird_core::CancelToken,
+) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
+    run_checkpointed_inner(case, cancel)
 }
 
 /// Continue a run from a checkpoint (Job 8). `case` supplies physics and
@@ -1250,6 +1465,23 @@ pub fn run_lbm_case_checkpointed(
 pub fn run_lbm_case_from_checkpoint(
     case: &LbmCase,
     ckpt: &LbmCheckpoint,
+) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
+    run_lbm_case_from_checkpoint_cancellable(
+        case,
+        ckpt,
+        &blackbird_core::CancelToken::never(),
+    )
+}
+
+/// [`run_lbm_case_from_checkpoint`] with cooperative cancellation,
+/// chunked and polled exactly like
+/// [`run_lbm_case_checkpointed_cancellable`]. The step named in a
+/// cancellation is the step within this continuation leg, not the
+/// checkpoint's cumulative count.
+pub fn run_lbm_case_from_checkpoint_cancellable(
+    case: &LbmCase,
+    ckpt: &LbmCheckpoint,
+    cancel: &blackbird_core::CancelToken,
 ) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
     if ckpt.nx != case.nx || ckpt.ny != case.ny || ckpt.nz != case.nz {
         return Err(GpuError::DeviceRequest(format!(
@@ -1318,6 +1550,13 @@ pub fn run_lbm_case_from_checkpoint(
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
+        // Same 4-byte alignment as the fresh-run buffers: an odd cell
+        // count makes the FP16 `hi` upload 2 mod 4 bytes. The pad element
+        // is never indexed by the shader.
+        out.resize(
+            aligned_buffer_bytes(vals.len() as u64, elem_bytes) as usize,
+            0,
+        );
         out
     };
     let mk = |label: &'static str, bytes: Vec<u8>| {
@@ -1335,7 +1574,7 @@ pub fn run_lbm_case_from_checkpoint(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
     let t0 = Instant::now();
-    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, ckpt.steps_done, case.steps, use_f16, false)?;
+    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, ckpt.steps_done, case.steps, use_f16, false, cancel)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let lo_bytes = readback_bytes(&queue, &device, &buf_lo, 10 * nc, elem_bytes);
     let hi_bytes = readback_bytes(&queue, &device, &buf_hi, 9 * nc, elem_bytes);
@@ -1367,6 +1606,15 @@ pub fn run_lbm_case_from_checkpoint(
 /// `steps_done` shifts the step parity so a restored run continues the
 /// same sequence as a continuous run. `run_init` is false for a restore
 /// (host-uploaded state must not be overwritten).
+///
+/// The step ranges (both body-force halves) run through
+/// [`GpuStepRunner::run_chunked`] with one shared [`GpuChunkPlanner`]:
+/// this loop used to encode each half as a single submission, so a
+/// cancel could wait for half the run. Chunking keeps the dispatch
+/// sequence — same steps, same parity order, same half split —
+/// identical, so results change only in wall time. The init dispatch
+/// is a single pass and stays one submission; a token already fired
+/// before it is honoured before any step is submitted.
 #[allow(clippy::too_many_arguments)]
 fn session_run(
     device: &wgpu::Device,
@@ -1380,6 +1628,7 @@ fn session_run(
     n_steps: u32,
     use_f16: bool,
     run_init: bool,
+    cancel: &blackbird_core::CancelToken,
 ) -> Result<(), GpuError> {
     let shader_src = if use_f16 {
         include_str!("lbm_d3q19_f16.wgsl")
@@ -1484,26 +1733,39 @@ fn session_run(
     }
     let halfway = n_steps / 2;
     let first = if case.body_fx_second_half.is_some() { halfway } else { n_steps };
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    for s in 0..first {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&step_pipe);
-        pass.set_bind_group(0, &bg[((steps_done + s) % 2) as usize], &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+    // The runner picks `bg_even` for even local steps; the session's
+    // parity is `(steps_done + s) % 2`, so an odd `steps_done` swaps
+    // which bind group is "even" for this leg.
+    let parity0 = (steps_done % 2) as usize;
+    let mut planner = GpuChunkPlanner::new();
+    GpuStepRunner {
+        device,
+        queue,
+        pipe: &step_pipe,
+        bg_even: &bg[parity0],
+        bg_odd: &bg[1 - parity0],
+        wg_x,
+        wg_y,
     }
-    queue.submit([enc.finish()]);
-    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    .run_chunked(0..first, n_steps, "GPU LBM case", cancel, &mut planner)?;
     if case.body_fx_second_half.is_some() {
-        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let bg2r = bg2.as_ref().expect("second-half params");
-        for s in halfway..n_steps {
-            let mut pass = enc2.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&step_pipe);
-            pass.set_bind_group(0, &bg2r[((steps_done + s) % 2) as usize], &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        GpuStepRunner {
+            device,
+            queue,
+            pipe: &step_pipe,
+            bg_even: &bg2r[parity0],
+            bg_odd: &bg2r[1 - parity0],
+            wg_x,
+            wg_y,
         }
-        queue.submit([enc2.finish()]);
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        .run_chunked(
+            halfway..n_steps,
+            n_steps,
+            "GPU LBM case (second half, swapped body force)",
+            cancel,
+            &mut planner,
+        )?;
     }
     Ok(())
 }
@@ -1515,14 +1777,18 @@ fn readback_bytes(
     n_elems: usize,
     elem_bytes: u64,
 ) -> Vec<u8> {
+    // Copy size and staging buffer must be 4-aligned like the source
+    // buffer; the pad tail is truncated off the returned bytes so callers
+    // see exactly `n_elems` stored elements.
+    let copy_bytes = aligned_buffer_bytes(n_elems as u64, elem_bytes);
     let stage = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lbm_readback"),
-        size: (n_elems as u64) * elem_bytes,
+        size: copy_bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    e.copy_buffer_to_buffer(buf, 0, &stage, 0, (n_elems as u64) * elem_bytes);
+    e.copy_buffer_to_buffer(buf, 0, &stage, 0, copy_bytes);
     queue.submit([e.finish()]);
     let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
     let slice = stage.slice(..);
@@ -1532,7 +1798,9 @@ fn readback_bytes(
     });
     let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
     rx.recv().expect("map callback").expect("map read");
-    slice.get_mapped_range().expect("mapped range").to_vec()
+    let mut bytes = slice.get_mapped_range().expect("mapped range").to_vec();
+    bytes.truncate(n_elems * elem_bytes as usize);
+    bytes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1670,6 +1938,7 @@ fn finish_case(
 /// Fresh case run that also returns the raw checkpoint (Job 8).
 fn run_checkpointed_inner(
     case: &LbmCase,
+    cancel: &blackbird_core::CancelToken,
 ) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
     let n_cells = (case.nx as u64) * (case.ny as u64) * (case.nz as u64);
     if case.flags.len() as u64 != n_cells {
@@ -1714,7 +1983,7 @@ fn run_checkpointed_inner(
     let elem_bytes: u64 = if use_f16 { 2 } else { 4 };
     let nb = |n: u64| device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lbm_ckpt"),
-        size: n * elem_bytes,
+        size: aligned_buffer_bytes(n, elem_bytes),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -1725,7 +1994,7 @@ fn run_checkpointed_inner(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
     let t0 = Instant::now();
-    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, 0, case.steps, use_f16, true)?;
+    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, 0, case.steps, use_f16, true, cancel)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let lo_bytes = readback_bytes(&queue, &device, &buf_lo, (10 * n_cells) as usize, elem_bytes);
     let hi_bytes = readback_bytes(&queue, &device, &buf_hi, (9 * n_cells) as usize, elem_bytes);
@@ -1752,7 +2021,16 @@ fn run_checkpointed_inner(
 /// on the GPU and read the cell-average field back to host. Streaming
 /// parity handling is shared with the checkpoint path (Job 8).
 pub fn run_lbm_case(case: &LbmCase) -> Result<(LbmFieldResult, Vec<f32>), GpuError> {
-    let (result, f, _ckpt) = run_checkpointed_inner(case)?;
+    run_lbm_case_cancellable(case, &blackbird_core::CancelToken::never())
+}
+
+/// [`run_lbm_case`] with cooperative cancellation; see
+/// [`run_lbm_case_checkpointed_cancellable`].
+pub fn run_lbm_case_cancellable(
+    case: &LbmCase,
+    cancel: &blackbird_core::CancelToken,
+) -> Result<(LbmFieldResult, Vec<f32>), GpuError> {
+    let (result, f, _ckpt) = run_checkpointed_inner(case, cancel)?;
     Ok((result, f))
 }
 /// f32 value to IEEE binary16 bits (host encode for FP16 uploads).
@@ -1962,6 +2240,182 @@ mod tests {
 
         assert!((a - srt_pos).abs() > 1e-6, "TRT must differ from SRT here");
 
+    }
+
+    /// Allocation-level pin for cycle-10 bug #5, independent of any GPU
+    /// adapter: every buffer size the bench/case/checkpoint paths request
+    /// must be 4-aligned, odd dims included, and even/FP32 sizes must not
+    /// grow.
+    #[test]
+    fn odd_cell_buffer_sizes_are_four_aligned() {
+        for dim in [1u64, 63, 185] {
+            let n_cells = dim * dim * dim;
+            // Pre-fix FP16 f_hi size was 18*n_cells, 2 mod 4 for odd n.
+            assert_eq!((9 * n_cells * 2) % 4, 2, "dim {dim}");
+            assert_eq!(aligned_buffer_bytes(9 * n_cells, 2), 9 * n_cells * 2 + 2);
+            assert_eq!(aligned_buffer_bytes(10 * n_cells, 2), 10 * n_cells * 2);
+            assert_eq!(aligned_buffer_bytes(9 * n_cells, 4), 9 * n_cells * 4);
+            assert_eq!(aligned_buffer_bytes(10 * n_cells, 4), 10 * n_cells * 4);
+        }
+        // Even cell counts are untouched in both storage modes.
+        for n_cells in [32u64 * 32 * 32, 128 * 128 * 128, 2] {
+            assert_eq!(aligned_buffer_bytes(9 * n_cells, 2), 9 * n_cells * 2);
+            assert_eq!(aligned_buffer_bytes(9 * n_cells, 4), 9 * n_cells * 4);
+        }
+    }
+
+    /// Cycle-10 bug #5: an odd cell count makes the FP16 `f_hi` buffer
+    /// 18*n bytes (2 mod 4), which wgpu validation rejects. The bench must
+    /// run odd dims, not panic. Skips only when no adapter exists at all;
+    /// an adapter without FP16 takes the FP32 path, which was never broken.
+    #[test]
+    fn odd_dim_bench_runs_without_alignment_panic() {
+        match run_lbm_gpu_bench(63, 63, 63, 1) {
+            Ok(res) => {
+                assert_eq!((res.nx, res.ny, res.nz), (63, 63, 63));
+                assert!(res.mlups.is_finite() && res.mlups > 0.0, "{res:?}");
+                assert_eq!(res.f_hi_buffer_bytes % 4, 0, "{res:?}");
+                assert_eq!(
+                    res.buffer_padding_bytes,
+                    if res.use_f16 { 2 } else { 0 },
+                    "{res:?}"
+                );
+            }
+            Err(GpuError::NoAdapter) => {
+                eprintln!("odd_dim_bench: no GPU adapter, skipping live leg");
+            }
+            Err(e) => panic!("odd-dim bench refused by name is not acceptable here: {e}"),
+        }
+    }
+
+    #[test]
+    fn chunk_planner_starts_at_one_step_and_scales_to_the_target() {
+        let mut planner = GpuChunkPlanner::new();
+        assert_eq!(planner.take(200_000), 1);
+        // A 1-step chunk that took 1 ms scales toward 100 steps but
+        // growth is capped at 4x per chunk.
+        planner.observe(1, Duration::from_millis(1));
+        assert_eq!(planner.take(200_000), 4);
+        planner.observe(4, Duration::from_millis(4));
+        assert_eq!(planner.take(200_000), 16);
+        planner.observe(16, Duration::from_millis(16));
+        assert_eq!(planner.take(200_000), 64);
+        // At the target duration the size holds.
+        planner.observe(64, Duration::from_millis(64));
+        assert_eq!(planner.take(200_000), 100);
+        planner.observe(100, GPU_CHUNK_TARGET);
+        assert_eq!(planner.take(200_000), 100);
+        // Never more than remains.
+        assert_eq!(planner.take(7), 7);
+    }
+
+    #[test]
+    fn chunk_planner_shrinks_uncapped_on_a_slow_chunk() {
+        let mut planner = GpuChunkPlanner::new();
+        planner.observe(1, Duration::from_millis(1));
+        planner.observe(4, Duration::from_millis(4));
+        assert_eq!(planner.take(200_000), 16);
+        // 16 steps taking 8 s (a software renderer under load) drops
+        // straight back to single steps: cancel latency is then one
+        // step, the floor no chunking can beat.
+        planner.observe(16, Duration::from_secs(8));
+        assert_eq!(planner.take(200_000), 1);
+        planner.observe(1, Duration::from_millis(600));
+        assert_eq!(planner.take(200_000), 1);
+    }
+
+    /// The cycle-3 sweep FAIL, as a test: cancelling a long bench
+    /// after submission must return promptly (bounded by one chunk),
+    /// not after the whole 200,000-step submission. Skips only when
+    /// no adapter exists at all.
+    #[test]
+    fn cancelling_a_long_bench_after_submission_is_bounded() {
+        let token = blackbird_core::CancelToken::new();
+        let solver_token = token.clone();
+        let handle = std::thread::spawn(move || {
+            run_lbm_gpu_bench_cancellable(64, 64, 64, 200_000, &solver_token)
+        });
+        // Long enough that adapter/shader setup has finished and
+        // steps are actually submitted when the cancel lands.
+        std::thread::sleep(Duration::from_secs(4));
+        let cancel_at = Instant::now();
+        token.cancel();
+        let result = handle.join().expect("bench thread panicked");
+        let latency = cancel_at.elapsed();
+        match result {
+            Err(GpuError::NoAdapter) => {
+                eprintln!("bench cancel: no GPU adapter, skipping live leg");
+            }
+            Err(GpuError::Cancelled(msg)) => {
+                eprintln!("bench cancel latency {latency:?}: {msg}");
+                assert!(msg.contains("submitted chunks"), "message: {msg}");
+                assert!(
+                    latency < Duration::from_secs(10),
+                    "cancel took {latency:?}; chunking must bound it well under the whole bench"
+                );
+            }
+            other => panic!("expected a bounded cancellation, got {other:?}"),
+        }
+    }
+
+    /// Chunked submission must not change the dispatch sequence:
+    /// a continuous run and a checkpoint split at an odd step
+    /// (which exercises the parity swap in `session_run`) produce
+    /// bit-identical fields and checkpoint state. Skips only when
+    /// no adapter exists at all.
+    #[test]
+    fn chunked_case_checkpoint_split_matches_continuous_bit_for_bit() {
+        let mk = |steps: u32| {
+            LbmCase::new(16, 12, 8, steps, LbmCase::channel_flags(16, 12, 8))
+        };
+        let continuous = match run_lbm_case_checkpointed(&mk(21)) {
+            Ok(v) => v,
+            Err(GpuError::NoAdapter) => {
+                eprintln!("checkpoint split: no GPU adapter, skipping live leg");
+                return;
+            }
+            Err(e) => panic!("continuous run failed: {e}"),
+        };
+        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(9)).expect("first leg");
+        let split = run_lbm_case_from_checkpoint(&mk(12), &mid).expect("second leg");
+        assert_eq!(continuous.1, split.1, "field differs after checkpoint split");
+        assert_eq!(continuous.2.lo, split.2.lo, "checkpoint lo differs");
+        assert_eq!(continuous.2.hi, split.2.hi, "checkpoint hi differs");
+        assert_eq!(continuous.2.steps_done, split.2.steps_done);
+    }
+
+    /// The general case runner (`session_run`) used to submit each
+    /// body-force half as one buffer; cancelling a long case must now
+    /// return within about one chunk, naming the step reached. Skips
+    /// only when no adapter exists at all.
+    #[test]
+    fn cancelling_a_long_lbm_case_is_bounded() {
+        let token = blackbird_core::CancelToken::new();
+        let solver_token = token.clone();
+        let handle = std::thread::spawn(move || {
+            let case = LbmCase::new(32, 32, 32, 200_000, LbmCase::channel_flags(32, 32, 32));
+            run_lbm_case_cancellable(&case, &solver_token)
+        });
+        std::thread::sleep(Duration::from_secs(4));
+        let cancel_at = Instant::now();
+        token.cancel();
+        let result = handle.join().expect("case thread panicked");
+        let latency = cancel_at.elapsed();
+        match result {
+            Err(GpuError::NoAdapter) => {
+                eprintln!("case cancel: no GPU adapter, skipping live leg");
+            }
+            Err(GpuError::Cancelled(msg)) => {
+                eprintln!("case cancel latency {latency:?}: {msg}");
+                assert!(msg.contains("GPU LBM case"), "message: {msg}");
+                assert!(msg.contains("submitted chunks"), "message: {msg}");
+                assert!(
+                    latency < Duration::from_secs(10),
+                    "cancel took {latency:?}; chunking must bound it well under the whole case"
+                );
+            }
+            other => panic!("expected a bounded cancellation, got {other:?}"),
+        }
     }
 
 }

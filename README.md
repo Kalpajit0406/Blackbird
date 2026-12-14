@@ -14,6 +14,7 @@ An open-source (`MIT OR Apache-2.0`), headless-first, dedicated-GPU aerodynamics
 | `blackbird-daemon` | Persistent job queue (library, no binary; 1 GPU job at a time) |
 | `blackbird-mcp` | MCP server (`run.submit`, `script.run`, `script.check`) |
 | `blackbird-script` | Sandboxed Rune `0.14.2` driver scripting layer |
+| `blackbird-rigid` | Rigid-body dynamics (R1 geometry + R2 GJK/EPA narrowphase + R3 minimal XPBD evolution built; R4+ design-only): `RigidBody` / `RigidScene` types, iteration-settings contract, validation, implicit sphere/box/capsule/plane geometry (phi/support/bounding box/inertia, core+margin), narrowphase signed-distance/penetration queries (analytic plane pairs; raycast/warm-start deferred), XPBD loop (gravity/damping, contact push-out + friction cone, restitution threshold, lost-time warning; dynamic plane refused by name); valid rigid scenes solve via `run_scene` with zero headline coefficients and a labelled rigid summary |
 | `blackbird-cli` | Headless CLI (`blackbird`) |
 | `blackbird-ui` | Optional `eframe`/`egui-wgpu` 3D viewport (added in Step 1) |
 

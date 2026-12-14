@@ -1,0 +1,12 @@
+// Drive the complex trainer scene through the script API:
+// load, validate, submit, and report the headline coefficients.
+pub fn main() {
+    let sc = scene::load("cases/complex_trainer_vlm/scene.json");
+    let report = scene::validate();
+    log::info(`preflight ok=${report.valid} blockers=${report.preflight.blockers.len()}`);
+    let run_id = run::submit(sc);
+    let status = run::status(run_id);
+    let res = run::results(run_id);
+    log::info(`run ${run_id} status=${status} cl=${res.receipt.headline_coefficients.cl} cd=${res.receipt.headline_coefficients.cd}`);
+    res.receipt.headline_coefficients
+}

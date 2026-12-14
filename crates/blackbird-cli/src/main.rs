@@ -21,8 +21,8 @@ use blackbird_live::verify::run_live_verification;
 use blackbird_live::{LiveFieldSnapshot, LiveStepper};
 use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
 use blackbird_solvers::{
-    run_airfoil_gates, run_canonical_verification, run_scene, run_scene_verification,
-    solve_airfoil_2d, NeuralFoilPrediction, NeuralFoilSurrogate, Panel2dConfig, Panel2dResult,
+    run_airfoil_gates, run_scene, solve_airfoil_2d, NeuralFoilPrediction, NeuralFoilSurrogate,
+    Panel2dConfig, Panel2dResult,
 };
 use blackbird_structures::{
     MeshReceipt, StructScene, generate_mesh, load_gmsh_msh2, load_material, physical_groups_of,
@@ -36,6 +36,12 @@ use blackbird_structures::{
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+// Every signed numeric flag carries `allow_negative_numbers`: without
+// it clap reads `-0.05` as a new flag and rejects `--gap -0.05`,
+// `--alpha -2`, `--lat -33.9` (Sydney) and the documented
+// `--gust-phase -90` with "unexpected argument '-0'". A negative value
+// that is physically wrong must reach the named validation that
+// refuses it, not die in the argument parser.
 #[derive(Parser)]
 #[command(name = "blackbird", version, about = "Blackbird headless physics simulator")]
 struct Cli {
@@ -69,17 +75,17 @@ enum Commands {
         /// NACA 4-digit code (e.g. 0012, 2412) or path to UIUC .dat file
         #[arg(long)]
         airfoil: String,
-        #[arg(long, default_value_t = 1_000_000.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1_000_000.0)]
         re: f64,
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
         mach: f64,
-        #[arg(long, default_value_t = 9.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 9.0)]
         ncrit: f64,
-        #[arg(long, default_value_t = -4.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = -4.0)]
         alpha_start: f64,
-        #[arg(long, default_value_t = 10.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 10.0)]
         alpha_end: f64,
-        #[arg(long, default_value_t = 2.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 2.0)]
         alpha_step: f64,
     },
     /// Scene operations
@@ -139,14 +145,20 @@ enum Commands {
     },
     /// Detect the hardware tier and print the one-line banner
     Tier,
-    /// Import real weather from Open-Meteo and freeze to data/ with provenance
+    /// Import real weather from Open-Meteo and freeze to data/ with provenance.
+    /// `--from-file <path>` replays a recorded Open-Meteo response through the
+    /// same parser offline (no network); the output labels it as a replay.
     Weather {
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lat: f64,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         lon: f64,
         #[arg(long, default_value = "data")]
         out_dir: PathBuf,
+        /// Recorded Open-Meteo JSON response to parse and freeze instead of
+        /// fetching live (offline replay; provenance names the file)
+        #[arg(long)]
+        from_file: Option<PathBuf>,
     },
     /// Run 3D horseshoe VLM wing analysis (with optional ground effect).
     /// `--avl <file>` imports an AVL geometry file instead of the
@@ -156,39 +168,41 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["span", "chord", "gust_amp"])]
         avl: Option<PathBuf>,
         /// Wing span in metres
-        #[arg(long, default_value_t = 6.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 6.0)]
         span: f64,
         /// Chord in metres, used for both root and tip
-        #[arg(long, default_value_t = 1.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
         chord: f64,
-        #[arg(long, default_value_t = 5.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 5.0)]
         alpha: f64,
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
         mach: f64,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         ground_height: Option<f64>,
         /// Peak spanwise gust incidence at the wing, degrees. With this set the
         /// run reports a rolling moment; without it none is measured.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         gust_amp: Option<f64>,
         /// Wavelength of the gust along the span, metres. Required with
         /// --gust-amp: there is no default shear scale.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         gust_wavelength: Option<f64>,
         /// Phase of the gust at the centreline, degrees. -90 puts one tip up and
         /// the other down.
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
         gust_phase: f64,
     },
     /// Run propeller BEMT + actuator-disk propwash superposition on VLM wing
     Propwash {
-        #[arg(long, default_value_t = 4500.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 4500.0)]
         rpm: f64,
-        #[arg(long, default_value_t = 25.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 25.0)]
         airspeed: f64,
     },
     /// Run D3Q19 GPU LBM benchmark and report measured MLUPS
     LbmBench {
+        /// Cubic lattice dimension; odd dims run as requested (the FP16
+        /// buffer is padded by 2 bytes, reported as buffer_padding_bytes)
         #[arg(long, default_value_t = 128)]
         dim: u32,
         #[arg(long, default_value_t = 40)]
@@ -202,23 +216,48 @@ enum Commands {
     },
     /// Job 3 GPU proofs: field readback FP16-vs-FP32, TRT Poiseuille vs analytic,
     /// periodic pipe + volume force, and velocity-inlet / pressure-outlet duct
-    LbmCases {},
+    LbmCases {
+        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
+        /// the report and NOT the proof gate the full run measures
+        #[arg(long)]
+        quick: bool,
+    },
     /// Job 4 proofs: sphere/cylinder drag vs published refs, Stokes sphere,
     /// torque + SI units, and rotating-body re-voxelisation stability
-    LbmJob4 {},
+    LbmJob4 {
+        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
+        /// the report and NOT the proof gate the full run measures
+        #[arg(long)]
+        quick: bool,
+    },
     /// Job 5 proofs: tracers in analytic flow, settling sphere vs Stokes,
     /// neutral buoyancy, two-way momentum balance, Q/streamline data
-    LbmJob5 {},
+    LbmJob5 {
+        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
+        /// the report and NOT the proof gate the full run measures
+        #[arg(long)]
+        quick: bool,
+    },
     /// Job 6 proofs: VRAM governor arithmetic, largest-fit cubic lattice,
     /// and over-limit refusal on the live GPU budget (no kernel runs)
     LbmJob6 {},
     /// Job 7 proofs: GPU voxelizer vs CPU, marching-cubes surface of a
     /// solid sphere (volume/area), and Q-field iso-surface data
-    LbmJob7 {},
+    LbmJob7 {
+        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
+        /// the report and NOT the proof gate the full run measures
+        #[arg(long)]
+        quick: bool,
+    },
     /// Job 8 proofs: LBM checkpoint/restart. A run split at step k
     /// (save state, restore, continue) must match one continuous run
     /// bit for bit, at even and odd split points, FP32 and FP16
-    LbmJob8 {},
+    LbmJob8 {
+        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
+        /// the report and NOT the proof gate the full run measures
+        #[arg(long)]
+        quick: bool,
+    },
     /// Job 9 proofs: slab halo exchange vs serial diffusion, multi-GPU
     /// adapter inventory, and VTK field export round trip
     LbmJob9 {},
@@ -252,17 +291,22 @@ enum Commands {
         /// Deterministic seed (default 0)
         #[arg(long, default_value_t = 0)]
         seed: u64,
+        /// Bounded step count (at most the scenario's default; refused, not
+        /// clamped, outside its range). Quarter-car keeps its 12 s window
+        /// and coarsens the step; the others shorten the run at the same dt.
+        #[arg(long)]
+        steps: Option<usize>,
     },
     /// Run unsteady pitch + Dryden gust + Leishman-Beddoes dynamic-stall simulation
     Unsteady {
-        #[arg(long, default_value_t = 0.10)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.10)]
         k: f64,
         /// Altitude above ground for the Dryden gust, metres (the CLI case's own
         /// flight condition; a scene states its own and preflight requires it)
-        #[arg(long, default_value_t = blackbird_solvers::unsteady::DEMO_UNSTEADY_ALTITUDE_M)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = blackbird_solvers::unsteady::DEMO_UNSTEADY_ALTITUDE_M)]
         altitude: f64,
         /// Mean wind at 20 ft for the Dryden gust, m/s (RMS vertical gust is 0.1x)
-        #[arg(long, default_value_t = blackbird_solvers::unsteady::DEMO_UNSTEADY_WIND_20FT_M_S)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = blackbird_solvers::unsteady::DEMO_UNSTEADY_WIND_20FT_M_S)]
         wind_20ft: f64,
     },
     /// Structural FEA, modal, thermal, buckling, fatigue, fracture, and optimization
@@ -275,14 +319,31 @@ enum Commands {
         /// Emit single-line JSON progress events on stderr
         #[arg(long)]
         progress: bool,
+        /// Comma-separated subset of demo solvers to run (bounded size
+        /// knob; labelled `subset`, all_passed over the selected only —
+        /// not the full demo gate). Default: all six.
+        #[arg(long)]
+        solvers: Option<String>,
     },
     /// Emit a single Phase 1 closing JSON report covering tier, 2D realism, progress events, demo, and verify
-    Report,
+    Report {
+        /// Comma-separated verify groups to run (default: all groups;
+        /// unselected groups are labelled skipped and do not count toward
+        /// report_all_green, which is then a subset verdict, labelled so)
+        #[arg(long)]
+        group: Option<String>,
+    },
     /// Run Phase 0 canonical and airfoil verification gates
     Verify {
         /// Comma-separated verify groups to run (default: all groups)
         #[arg(long)]
         group: Option<String>,
+        /// Comma-separated case ids within the canonical/scene/rigid
+        /// groups (bounded size knob; labelled `subset`, all_green over
+        /// the selected cases only — not the full gate). Default: all
+        /// cases in the selected groups. See --list-groups for ids.
+        #[arg(long)]
+        cases: Option<String>,
         /// List the verify groups and exit without running anything
         #[arg(long)]
         list_groups: bool,
@@ -320,7 +381,7 @@ enum CfdCommands {
     RansUnstructured {
         #[arg(long)]
         msh: Option<PathBuf>,
-        #[arg(long, default_value_t = 1e5)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1e5)]
         re: f64,
         #[arg(long, default_value_t = 25)]
         iters: usize,
@@ -337,35 +398,38 @@ enum CfdCommands {
         #[arg(long)]
         vtk_out: Option<PathBuf>,
     },
-    /// Run 3D external-flow D3Q19 LBM with Bouzidi walls and Smagorinsky LES
+    /// Run 3D external-flow D3Q19 LBM with Bouzidi walls and Smagorinsky LES.
+    /// Output carries `reynolds_band` (same block as MCP cfd.lbm_external):
+    /// `outside_band` means the stated --re is not the re simulated.
     LbmExternal {
         /// Closed mesh file (STL/PLY/OBJ/3MF). Units are never guessed.
         #[arg(long)]
         stl: Option<PathBuf>,
-        #[arg(long, default_value = "m")]
-        units: String,
+        /// Mesh units (required with --stl; never guessed)
+        #[arg(long)]
+        units: Option<String>,
         /// Cells across the body's longest extent; the lattice spacing and the
         /// domain size follow from it, so cells stay cubic.
         #[arg(long, default_value_t = 20)]
         res: usize,
-        #[arg(long, default_value_t = 1000.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1000.0)]
         re: f64,
         #[arg(long, default_value_t = 30)]
         steps: usize,
     },
     /// Run compressible + viscous-coupled 3D VLM wing polar point
     VlmViscous {
-        #[arg(long, default_value_t = 8.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 8.0)]
         span: f64,
-        #[arg(long, default_value_t = 1.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
         chord: f64,
-        #[arg(long, default_value_t = 4.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 4.0)]
         alpha: f64,
-        #[arg(long, default_value_t = 0.45)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.45)]
         mach: f64,
-        #[arg(long, default_value_t = 3e6)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 3e6)]
         re: f64,
-        #[arg(long, default_value_t = 0.12)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.12)]
         tc: f64,
     },
 }
@@ -374,33 +438,35 @@ enum CfdCommands {
 enum MultiphysicsCommands {
     /// Run 1D/2D coupled Conjugate Heat Transfer (CHT)
     Cht {
-        #[arg(long, default_value_t = 160.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 160.0)]
         k_solid: f64,
-        #[arg(long, default_value_t = 450.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 450.0)]
         h_conv: f64,
-        #[arg(long, default_value_t = 450.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 450.0)]
         t_base: f64,
-        #[arg(long, default_value_t = 300.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 300.0)]
         t_inf: f64,
     },
     /// Run FWH compact-dipole far-field noise + Helmholtz duct modes
     Acoustics {
-        #[arg(long, default_value_t = 1.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
         duct_length: f64,
-        #[arg(long, default_value_t = 343.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 343.0)]
         c_sound: f64,
     },
     /// Run 2D Maxwell-FEM magnetostatics + eddy-current skin depth
     Emag {
-        #[arg(long, default_value_t = 400.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 400.0)]
         freq_hz: f64,
-        #[arg(long, default_value_t = 1e6)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1e6)]
         jz: f64,
     },
-    /// Run 2-way coupled aeroelastic FSI stepper
+    /// Run 2-way coupled aeroelastic FSI flutter sweep on the built-in
+    /// typical-section config, sampling --steps speeds up to --velocity
     Fsi {
-        #[arg(long, default_value_t = 25.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 25.0)]
         velocity: f64,
+        /// Number of airspeeds sampled in the sweep (not time steps)
         #[arg(long, default_value_t = 20)]
         steps: usize,
     },
@@ -438,7 +504,7 @@ enum ClusterCommands {
 enum LiveCommands {
     /// Step the live Re=100 cylinder LBM stepper and print tracer frames
     Cylinder {
-        /// Number of frames to step (clamped to 1..=10)
+        /// Number of frames to step (1..=10; outside that range is refused, not clamped)
         #[arg(long, default_value_t = 3)]
         frames: usize,
     },
@@ -474,7 +540,7 @@ enum StructCommands {
         nx: usize,
         #[arg(long, default_value_t = 6)]
         ny: usize,
-        #[arg(long, default_value_t = 0.5)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.5)]
         vol_frac: f64,
     },
 }
@@ -590,32 +656,32 @@ enum CadCommands {
         out_step: PathBuf,
         #[arg(long)]
         op: String,
-        #[arg(long, default_value_t = 0.005)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.005)]
         value: f64,
         #[arg(long)]
         tool_step: Option<String>,
     },
     /// Solve a 2D parametric constraint sketch
     Sketch {
-        #[arg(long, default_value_t = 3.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 3.0)]
         leg_a: f64,
-        #[arg(long, default_value_t = 4.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 4.0)]
         leg_b: f64,
     },
     /// Evaluate a parametric SolidWorks-style feature tree (optionally export STL)
     FeatureTree {
         #[arg(long, default_value_t = 4)]
         pattern_count: usize,
-        #[arg(long, default_value_t = 0.25)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.25)]
         pitch: f64,
         #[arg(long)]
         stl_out: Option<PathBuf>,
     },
     /// Solve 3D assembly mates, interference, sheet metal bend allowance, and 2D SVG drawing
     Mates {
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
         gap: f64,
-        #[arg(long, default_value_t = 90.0)]
+        #[arg(long, allow_negative_numbers = true, default_value_t = 90.0)]
         bend_angle: f64,
         #[arg(long)]
         svg_out: Option<PathBuf>,
@@ -758,20 +824,33 @@ fn load_airfoil_from_spec(spec: &str, base_dir: Option<&Path>) -> Result<Airfoil
     }
 }
 
-/// Analytic plane-Poiseuille profile for D3Q19 with half-way walls:
-/// u(y) = u_max * 4 * yn * (1-yn), yn = (j-0.5)/(ny-2) for fluid rows.
-/// u_max from the discrete body force: u_max = Fx*(H^2)/(8*nu), H = ny-2.
-fn lbm_job5_report() -> Result<serde_json::Value> {
+/// Label a proof report's size mode. `quick` runs the same code paths at
+/// bounded sizes for the integration suite; it must never read as the
+/// full proof gate, so the label is in the JSON, not just the help text.
+fn label_proof_mode(report: &mut serde_json::Value, quick: bool) {
+    report["quick"] = serde_json::json!(quick);
+    report["mode"] = serde_json::json!(if quick {
+        "quick (bounded smoke sizes; not the proof gate)"
+    } else {
+        "full"
+    });
+}
+
+/// Job 5 proofs. (Analytic plane-Poiseuille profile for D3Q19 with
+/// half-way walls: u(y) = u_max * 4 * yn * (1-yn), yn = (j-0.5)/(ny-2)
+/// for fluid rows; u_max = Fx*(H^2)/(8*nu), H = ny-2.)
+fn lbm_job5_report(quick: bool) -> Result<serde_json::Value> {
     use blackbird_gpu::job5_particles::{
         CoupledParticle, Tracer, q_criterion_2d, q_isosurface_cells, run_neutral_buoyancy_case,
         run_settling_case, streamline,
     };
     let mut report = serde_json::json!({});
+    label_proof_mode(&mut report, quick);
 
     // Case T1: passive tracers in the Job 3 pipe field (analytic parabola).
     // The pipe run gives ux_by_y; tracers ride that profile in one slice.
     {
-        let (nx, ny, nz, steps) = (24u32, 21u32, 4u32, 3000u32);
+        let (nx, ny, nz, steps) = (24u32, 21u32, 4u32, if quick { 100 } else { 3000 });
         let mut case = blackbird_gpu::LbmCase::new(
             nx,
             ny,
@@ -802,7 +881,7 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
         let mut wall_excursions = 0u64;
         for y0 in [5.0_f64, 10.0, 15.0] {
             let mut t = Tracer::new(0.0, y0);
-            let travel = 1000u32;
+            let travel = if quick { 100 } else { 1000 };
             for _ in 0..travel {
                 t.step_rk2(&ux, &uy, fnx, fny, 1.0);
             }
@@ -855,7 +934,7 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
         let (r, dr, nu, g) = (2.0_f64, 1.5_f64, 0.1_f64, 0.001_f64);
         let p0 = CoupledParticle::new([0.0; 3], r, dr);
         let ut = p0.stokes_terminal_velocity(nu, g);
-        let run = run_settling_case(r, dr, nu, g, 6000, 1.0);
+        let run = run_settling_case(r, dr, nu, g, if quick { 600 } else { 6000 }, 1.0);
         let vy = run.final_vel[1];
         let units = blackbird_gpu::job4_units::LbmUnits::from_physical_case(
             0.001, 4.0, ut.abs(), 0.01, 1000.0,
@@ -872,7 +951,7 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
 
     // Case P2: neutrally buoyant particle in uniform flow follows the flow.
     {
-        let run = run_neutral_buoyancy_case(0.05, 1.5, 0.05, 2000, 1.0);
+        let run = run_neutral_buoyancy_case(0.05, 1.5, 0.05, if quick { 200 } else { 2000 }, 1.0);
         report["neutral_buoyancy"] = serde_json::json!({
             "u_flow_lbm": 0.05,
             "vx_final_lbm": run.final_vel[0],
@@ -886,8 +965,9 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
     // the particle reaction into the GPU fluid; control run keeps it off.
     // Response = coupled minus control ux at the particle cell.
     {
-        let ctrl = blackbird_gpu::job5_blocked::run_blocked_coupled_case(1200, 20, false)?;
-        let coup = blackbird_gpu::job5_blocked::run_blocked_coupled_case(1200, 20, true)?;
+        let blocked_steps = if quick { 50 } else { 1200 };
+        let ctrl = blackbird_gpu::job5_blocked::run_blocked_coupled_case(blocked_steps, 20, false)?;
+        let coup = blackbird_gpu::job5_blocked::run_blocked_coupled_case(blocked_steps, 20, true)?;
         let response = coup.ux_at_cell_end - ctrl.ux_at_cell_end;
         let units = blackbird_gpu::job4_units::LbmUnits::from_physical_case(
             0.002, 3.0, 1.0, 0.05, 1000.0,
@@ -918,7 +998,7 @@ fn lbm_job5_report() -> Result<serde_json::Value> {
         let (r, dr, nu, g) = (2.0_f64, 0.5_f64, 0.1_f64, 0.001_f64);
         let p0 = CoupledParticle::new([0.0; 3], r, dr);
         let ut = p0.stokes_terminal_velocity(nu, g);
-        let run = run_settling_case(r, dr, nu, g, 6000, 1.0);
+        let run = run_settling_case(r, dr, nu, g, if quick { 600 } else { 6000 }, 1.0);
         report["rising_sphere"] = serde_json::json!({
             "ut_stokes_lbm": ut,
             "vy_measured_lbm": run.final_vel[1],
@@ -1040,14 +1120,19 @@ fn lbm_job6_report() -> Result<serde_json::Value> {
 /// The restored state hash and every decoded f value must match run A
 /// exactly. Repeated with an even split (40 + 21) and FP32 storage.
 /// An odd split exercises the Esoteric-Pull pair-swap parity path.
-fn lbm_job8_report() -> Result<serde_json::Value> {
+fn lbm_job8_report(quick: bool) -> Result<serde_json::Value> {
     use blackbird_gpu::{
         LbmCase, run_lbm_case_checkpointed, run_lbm_case_from_checkpoint,
     };
     let mut report = serde_json::json!({});
-    let flags = LbmCase::channel_flags(24, 12, 8);
+    label_proof_mode(&mut report, quick);
+    // Quick keeps the odd/even split parity the gate exists to exercise,
+    // at a smaller grid and step count.
+    let (gx, gy, gz) = if quick { (12, 6, 4) } else { (24, 12, 8) };
+    let (total_steps, odd_split, even_split) = if quick { (11, 5, 6) } else { (61, 37, 40) };
+    let flags = LbmCase::channel_flags(gx, gy, gz);
     let mk = |steps: u32, fp32: bool, collision: blackbird_gpu::LbmCollision| {
-        let mut c = LbmCase::new(24, 12, 8, steps, flags.clone());
+        let mut c = LbmCase::new(gx, gy, gz, steps, flags.clone());
         c.omega = 1.1;
         c.body_fx = 2e-6;
         c.force_fp32 = fp32;
@@ -1081,14 +1166,16 @@ fn lbm_job8_report() -> Result<serde_json::Value> {
     };
     // Odd split, default storage on this adapter.
     {
-        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(61, false, blackbird_gpu::LbmCollision::Srt))?;
-        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(37, false, blackbird_gpu::LbmCollision::Srt))?;
+        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(total_steps, false, blackbird_gpu::LbmCollision::Srt))?;
+        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(odd_split, false, blackbird_gpu::LbmCollision::Srt))?;
         let mid_hash = mid.state_hash();
         // Simulate a file round trip through JSON-free bytes: copy state.
         let mut restored = mid.clone();
-        let (r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(24, false, blackbird_gpu::LbmCollision::Srt), &restored)?;
+        let (r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(total_steps - odd_split, false, blackbird_gpu::LbmCollision::Srt), &restored)?;
         restored = after.clone();
         report["split37_odd"] = serde_json::json!({
+            "split_steps": odd_split,
+            "total_steps": total_steps,
             "mid_hash": format!("{:016x}", mid_hash),
             "restore_elapsed_ms": r2.elapsed_ms,
             "restore_mlups": r2.mlups,
@@ -1105,16 +1192,16 @@ fn lbm_job8_report() -> Result<serde_json::Value> {
     }
     // Even split.
     {
-        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(61, false, blackbird_gpu::LbmCollision::Srt))?;
-        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(40, false, blackbird_gpu::LbmCollision::Srt))?;
-        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(21, false, blackbird_gpu::LbmCollision::Srt), &mid)?;
+        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(total_steps, false, blackbird_gpu::LbmCollision::Srt))?;
+        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(even_split, false, blackbird_gpu::LbmCollision::Srt))?;
+        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(total_steps - even_split, false, blackbird_gpu::LbmCollision::Srt), &mid)?;
         cmp("split40_even_total", &cont, &after, &mut report);
     }
     // FP32 forced storage, TRT collision.
     {
-        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(61, true, blackbird_gpu::LbmCollision::Trt))?;
-        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(37, true, blackbird_gpu::LbmCollision::Trt))?;
-        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(24, true, blackbird_gpu::LbmCollision::Trt), &mid)?;
+        let (_r, _f, cont) = run_lbm_case_checkpointed(&mk(total_steps, true, blackbird_gpu::LbmCollision::Trt))?;
+        let (_r, _f, mid) = run_lbm_case_checkpointed(&mk(odd_split, true, blackbird_gpu::LbmCollision::Trt))?;
+        let (_r2, _f2, after) = run_lbm_case_from_checkpoint(&mk(total_steps - odd_split, true, blackbird_gpu::LbmCollision::Trt), &mid)?;
         cmp("fp32_trt_split37", &cont, &after, &mut report);
     }
     Ok(report)
@@ -1123,7 +1210,7 @@ fn lbm_job8_report() -> Result<serde_json::Value> {
 /// Job 7 (geometry fast path): GPU voxelizer vs the CPU voxelizer on
 /// the same mesh, marching-cubes surface of a solid sphere, and the
 /// Q-field iso-surface from the Job 5 rotation field.
-fn lbm_job7_report() -> Result<serde_json::Value> {
+fn lbm_job7_report(quick: bool) -> Result<serde_json::Value> {
     use blackbird_gpu::external_lbm::voxelize_mesh_to_grid;
     use blackbird_gpu::job4_mesh::sphere_mesh;
     use blackbird_gpu::job5_particles::q_criterion_2d;
@@ -1131,11 +1218,12 @@ fn lbm_job7_report() -> Result<serde_json::Value> {
         marching_cubes_mesh, mesh_signed_volume, mesh_total_area, voxelize_mesh_gpu,
     };
     let mut report = serde_json::json!({});
+    label_proof_mode(&mut report, quick);
 
     // Case G1: sphere mesh voxelized on GPU and CPU; flags must match.
     {
-        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28)?;
-        let (nx, ny, nz) = (80usize, 64usize, 64usize);
+        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, if quick { 12 } else { 20 }, if quick { 16 } else { 28 })?;
+        let (nx, ny, nz) = if quick { (40usize, 32usize, 32usize) } else { (80usize, 64usize, 64usize) };
         let dmin = [0.0, 0.0, 0.0];
         let dmax = [1.2, 1.0, 1.0];
         let t_cpu = std::time::Instant::now();
@@ -1171,8 +1259,8 @@ fn lbm_job7_report() -> Result<serde_json::Value> {
     // occupancy (field 1 inside solid, 0 outside; iso 0.5). Volume and
     // area vs the analytic sphere. Positions use cell centres.
     {
-        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, 20, 28)?;
-        let (nx, ny, nz) = (80usize, 64usize, 64usize);
+        let (pos, tris) = sphere_mesh([0.35, 0.5, 0.5], 0.08, if quick { 12 } else { 20 }, if quick { 16 } else { 28 })?;
+        let (nx, ny, nz) = if quick { (40usize, 32usize, 32usize) } else { (80usize, 64usize, 64usize) };
         let dmin = [0.0, 0.0, 0.0];
         let dmax = [1.2, 1.0, 1.0];
         let grid = voxelize_mesh_to_grid(&pos, &tris, dmin, dmax, nx, ny, nz)?;
@@ -1233,21 +1321,22 @@ fn lbm_job7_report() -> Result<serde_json::Value> {
     Ok(report)
 }
 
-fn lbm_job4_report() -> Result<serde_json::Value> {
+fn lbm_job4_report(quick: bool) -> Result<serde_json::Value> {
     use blackbird_gpu::external_lbm::{solve_external_lbm_3d, voxelize_mesh_to_grid};
     use blackbird_gpu::job4_moving::{
         CYLINDER_CD_RE25000, RotatingSphereSpec, run_rotating_sphere_case,
         run_translated_block_core_case, sphere_drag_reference, sphere_units,
     };
     let mut report = serde_json::json!({});
+    label_proof_mode(&mut report, quick);
 
     // Case S1: sphere at Re = 100 (Clift Cd ~ 1.09) — a regime this grid
     // resolves; the Re=1e4 Newton value 0.47 is reported for comparison.
     {
-        let (nx, ny, nz) = (80usize, 64usize, 64usize);
+        let (nx, ny, nz) = if quick { (24usize, 16usize, 16usize) } else { (80usize, 64usize, 64usize) };
         let center = [0.35, 0.5, 0.5];
         let r = 0.08;
-        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 20, 28)?;
+        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, if quick { 12 } else { 20 }, if quick { 16 } else { 28 })?;
         let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz)?;
         // Reference length and area measured from the voxelised body. Deriving
         // them from `2r / (1.2 / nx)` would use `nx` spacings where the
@@ -1258,7 +1347,7 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
             d_cells > 0.0 && area > 0.0,
             "the {nx}x{ny}x{nz} grid did not resolve the sphere (d={d_cells}, area={area})"
         );
-        let res = solve_external_lbm_3d(&grid, 0.05, 100.0, d_cells, area, 2500)?;
+        let res = solve_external_lbm_3d(&grid, 0.05, 100.0, d_cells, area, if quick { 30 } else { 2500 })?;
         let units = sphere_units(0.1, d_cells, 0.05, 5.0, 1.225)?;
         report["sphere_re100"] = serde_json::json!({
             "cd_measured": res.cd,
@@ -1277,10 +1366,10 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
     // limit; Oseen corrections make this an order check, not a 1% gate).
     // Re<1 needs nu > u*D, i.e. tau > ~3.5, outside omega's stable range.
     {
-        let (nx, ny, nz) = (64usize, 48usize, 48usize);
+        let (nx, ny, nz) = if quick { (24usize, 16usize, 16usize) } else { (64usize, 48usize, 48usize) };
         let center = [0.3, 0.5, 0.5];
         let r = 0.08;
-        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, 18, 26)?;
+        let (pos, tris) = blackbird_gpu::job4_mesh::sphere_mesh(center, r, if quick { 12 } else { 18 }, if quick { 16 } else { 26 })?;
         let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz)?;
         let d_cells = grid.projected_height_cells();
         let area = grid.frontal_area_cells();
@@ -1288,7 +1377,7 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
             d_cells > 0.0 && area > 0.0,
             "the {nx}x{ny}x{nz} grid did not resolve the sphere (d={d_cells}, area={area})"
         );
-        let res = solve_external_lbm_3d(&grid, 0.03, 1.0, d_cells, area, 3000)?;
+        let res = solve_external_lbm_3d(&grid, 0.03, 1.0, d_cells, area, if quick { 30 } else { 3000 })?;
         report["stokes_sphere_re1"] = serde_json::json!({
             "cd_measured": res.cd,
             "cd_stokes_analytic": sphere_drag_reference(1.0),
@@ -1301,9 +1390,9 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
     // Cd ~ 1.2 (subcritical). Flow along x; body axis z here is the
     // spanwise direction of the voxel box.
     {
-        let (nx, ny, nz) = (80usize, 64usize, 48usize);
+        let (nx, ny, nz) = if quick { (24usize, 16usize, 12usize) } else { (80usize, 64usize, 48usize) };
         let center = [0.35, 0.5, 0.5];
-        let (pos, tris) = blackbird_gpu::job4_mesh::cylinder_mesh_z(center, 0.08, 0.24, 28)?;
+        let (pos, tris) = blackbird_gpu::job4_mesh::cylinder_mesh_z(center, 0.08, 0.24, if quick { 16 } else { 28 })?;
         let grid = voxelize_mesh_to_grid(&pos, &tris, [0.0, 0.0, 0.0], [1.2, 1.0, 1.0], nx, ny, nz)?;
         // Measured from the voxelised body: the drag is divided by the area the
         // solver actually integrated over.
@@ -1313,7 +1402,7 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
             d_cells > 0.0 && area > 0.0,
             "the {nx}x{ny}x{nz} grid did not resolve the cylinder (d={d_cells}, area={area})"
         );
-        let res = solve_external_lbm_3d(&grid, 0.05, 25_000.0, d_cells, area, 8000)?;
+        let res = solve_external_lbm_3d(&grid, 0.05, 25_000.0, d_cells, area, if quick { 30 } else { 8000 })?;
         let drift_pct = 100.0 * res.cd_window_drift;
         report["cylinder_re25000"] = serde_json::json!({
             "cd_measured": res.cd,
@@ -1337,13 +1426,13 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
     // Case M1: rotating sphere, re-voxelised per block (external path).
     {
         let blocks = run_rotating_sphere_case(&RotatingSphereSpec {
-            cells_across: 20,
+            cells_across: if quick { 8 } else { 20 },
             center: [0.5, 0.5, 0.5],
             radius: 0.08,
             u_inlet: 0.04,
             reynolds: 1000.0,
-            block_steps: 300,
-            n_blocks: 3,
+            block_steps: if quick { 10 } else { 300 },
+            n_blocks: if quick { 2 } else { 3 },
             angle_per_block: std::f64::consts::PI / 6.0,
         })?;
         let cds: Vec<f64> = blocks.iter().map(|b| b.cd).collect();
@@ -1370,13 +1459,14 @@ fn lbm_job4_report() -> Result<serde_json::Value> {
     Ok(report)
 }
 
-fn lbm_cases_report() -> Result<serde_json::Value> {
+fn lbm_cases_report(quick: bool) -> Result<serde_json::Value> {
     use blackbird_gpu::{LbmCase, LbmCollision};
     let mut report = serde_json::json!({});
+    label_proof_mode(&mut report, quick);
 
     // Case A: periodic pipe (x/z periodic, y walls) driven by volume force.
     // On-the-fly: force doubles in the second half; flow must respond.
-    let (nx, ny, nz, steps) = (24u32, 21u32, 4u32, 3000u32);
+    let (nx, ny, nz, steps) = (24u32, 21u32, 4u32, if quick { 100 } else { 3000 });
     let omega = 1.2_f64;
     let fx = 1e-6_f64;
     let h = (ny - 2) as f64;
@@ -1419,7 +1509,7 @@ fn lbm_cases_report() -> Result<serde_json::Value> {
 
     // Case B: FP16 shifted vs FP32 field error on the same pipe (SRT, LES off).
     // Shorter run for speed; same setup as A without the force switch.
-    let mut base = LbmCase::new(nx, ny, nz, 800, LbmCase::channel_flags(nx, ny, nz));
+    let mut base = LbmCase::new(nx, ny, nz, if quick { 50 } else { 800 }, LbmCase::channel_flags(nx, ny, nz));
     base.omega = omega;
     base.body_fx = fx;
     let mut c32 = base.clone();
@@ -1463,7 +1553,7 @@ fn lbm_cases_report() -> Result<serde_json::Value> {
             dflags[(z * dnx * dny + y * dnx + dnx - 1) as usize] = 6;
         }
     }
-    let mut duct = LbmCase::new(dnx, dny, dnz, 1200, dflags);
+    let mut duct = LbmCase::new(dnx, dny, dnz, if quick { 50 } else { 1200 }, dflags);
     duct.omega = 1.0;
     duct.u_inlet = 0.05;
     duct.rho_outlet = 1.0;
@@ -1482,7 +1572,7 @@ fn lbm_cases_report() -> Result<serde_json::Value> {
     // Both runs must stay bounded; LES adds dissipation, so its rms
     // fluctuation and max speed must not exceed the no-LES run by a
     // large factor, and neither may blow up.
-    let mut les = LbmCase::new(16, 12, 4, 400, LbmCase::channel_flags(16, 12, 4));
+    let mut les = LbmCase::new(16, 12, 4, if quick { 40 } else { 400 }, LbmCase::channel_flags(16, 12, 4));
     les.omega = 1.6;
     les.body_fx = 1e-3;
     les.force_fp32 = true;
@@ -1653,18 +1743,7 @@ fn main() -> Result<()> {
             });
             let body = tree.evaluate().map_err(|e| anyhow::anyhow!("{e}"))?;
             if let Some(out) = stl_out {
-                let mut stl = String::from("solid blackbird_feature_tree\n");
-                for t in &body.triangles {
-                    let a = body.positions[t[0]];
-                    let b = body.positions[t[1]];
-                    let c = body.positions[t[2]];
-                    stl.push_str(&format!(
-                        "facet normal 0 0 0\n  outer loop\n    vertex {} {} {}\n    vertex {} {} {}\n    vertex {} {} {}\n  endloop\nendfacet\n",
-                        a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
-                    ));
-                }
-                stl.push_str("endsolid blackbird_feature_tree\n");
-                std::fs::write(&out, stl)?;
+                write_feature_tree_stl(&out, &body)?;
             }
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "active_feature_count": body.active_feature_count,
@@ -1687,7 +1766,8 @@ fn main() -> Result<()> {
             let overlaps = solve_mates_and_check_interference(
                 &mut parts,
                 &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: gap }],
-            );
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             // The angle the user typed, not one clamped to 179 deg: an
             // out-of-range bend is refused with the field named.
             let flat_length_m =
@@ -1757,12 +1837,46 @@ fn main() -> Result<()> {
             bytes_per_cell,
         } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell),
         Commands::Tier => cmd_tier(),
-        Commands::Weather { lat, lon, out_dir } => {
-            let wx = blackbird_data::import_open_meteo(lat, lon)?;
+        Commands::Weather { lat, lon, out_dir, from_file } => {
+            // Coordinates are refused by flag name before any file or
+            // network access, so a bad lat/lon is never masked by either.
+            anyhow::ensure!(
+                lat.is_finite() && (-90.0..=90.0).contains(&lat),
+                "--lat must be within -90..=90 (got {lat})"
+            );
+            anyhow::ensure!(
+                lon.is_finite() && (-180.0..=180.0).contains(&lon),
+                "--lon must be within -180..=180 (got {lon})"
+            );
+            let (wx, input) = match &from_file {
+                Some(file) => {
+                    let body = std::fs::read_to_string(file).with_context(|| {
+                        format!("reading recorded Open-Meteo response {}", file.display())
+                    })?;
+                    let wx = blackbird_data::parse_open_meteo_response(
+                        &body,
+                        &format!("recorded response file {}", file.display()),
+                        lat,
+                        lon,
+                    )
+                    .with_context(|| {
+                        format!("parsing recorded Open-Meteo response {}", file.display())
+                    })?;
+                    (wx, format!(
+                        "recorded Open-Meteo response file {} (offline replay, no network)",
+                        file.display()
+                    ))
+                }
+                None => (
+                    blackbird_data::import_open_meteo(lat, lon)?,
+                    "live Open-Meteo fetch".to_string(),
+                ),
+            };
             let path = blackbird_data::freeze_weather_to_dir(&out_dir, &wx)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "input": input,
                     "frozen_path": path.display().to_string(),
                     "weather": wx,
                 }))?
@@ -1867,6 +1981,15 @@ fn main() -> Result<()> {
             collision,
             force_fp32,
         } => {
+            anyhow::ensure!(
+                steps >= 1,
+                "--steps must be at least 1, got 0: a zero-step bench measures no throughput"
+            );
+            anyhow::ensure!(
+                (steps as usize) <= MAX_CLI_LBM_STEPS,
+                "--steps {steps} exceeds the {MAX_CLI_LBM_STEPS} step budget \
+                 for a direct lbm-bench run: reduce --steps"
+            );
             let collision = match collision.as_str() {
                 "srt" => blackbird_gpu::LbmCollision::Srt,
                 "trt" => blackbird_gpu::LbmCollision::Trt,
@@ -1883,20 +2006,20 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Commands::LbmJob5 {} => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job5_report()?)?);
+        Commands::LbmJob5 { quick } => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job5_report(quick)?)?);
             Ok(())
         }
         Commands::LbmJob6 {} => {
             println!("{}", serde_json::to_string_pretty(&lbm_job6_report()?)?);
             Ok(())
         }
-        Commands::LbmJob7 {} => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job7_report()?)?);
+        Commands::LbmJob7 { quick } => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job7_report(quick)?)?);
             Ok(())
         }
-        Commands::LbmJob8 {} => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job8_report()?)?);
+        Commands::LbmJob8 { quick } => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job8_report(quick)?)?);
             Ok(())
         }
         Commands::LbmJob9 {} => {
@@ -1913,6 +2036,46 @@ fn main() -> Result<()> {
         }
         Commands::Vehicle { kind, out_dir, materials_dir, params } => {
             use blackbird_cad::{AirplaneParams, DroneParams, VehiclePart};
+            // Kind and params are validated (and the parts built) before
+            // the materials database is touched: an unknown kind used to
+            // be masked by a missing `materials/` directory error.
+            let parts: Vec<VehiclePart>;
+            let params_json: serde_json::Value;
+            match kind.as_str() {
+                "drone" => {
+                    let p: DroneParams = match &params {
+                        Some(f) => serde_json::from_str(
+                            &std::fs::read_to_string(f).with_context(|| {
+                                format!("reading vehicle parameters {}", f.display())
+                            })?,
+                        )
+                        .with_context(|| format!("parsing vehicle parameters {}", f.display()))?,
+                        None => DroneParams::default(),
+                    };
+                    params_json = serde_json::to_value(&p)?;
+                    parts = blackbird_cad::build_drone(&p)
+                        .map_err(|e| anyhow::anyhow!("drone build: {e}"))?;
+                }
+                "airplane" => {
+                    let p: AirplaneParams = match &params {
+                        Some(f) => serde_json::from_str(
+                            &std::fs::read_to_string(f).with_context(|| {
+                                format!("reading vehicle parameters {}", f.display())
+                            })?,
+                        )
+                        .with_context(|| format!("parsing vehicle parameters {}", f.display()))?,
+                        None => AirplaneParams::default(),
+                    };
+                    params_json = serde_json::to_value(&p)?;
+                    parts = blackbird_cad::build_airplane(&p)
+                        .map_err(|e| anyhow::anyhow!("airplane build: {e}"))?;
+                }
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "kind must be drone or airplane (got '{other}')"
+                    ));
+                }
+            }
             // `materials/` beside the working directory is the documented
             // default database location, not a silent guess: it is named in
             // `--help`, and a missing file inside it fails by name in
@@ -1930,33 +2093,6 @@ fn main() -> Result<()> {
                     .and_then(|m| m.appearance)
                     .map(|a| (a.base_color_rgb, a.roughness))
             };
-            let parts: Vec<VehiclePart>;
-            let params_json: serde_json::Value;
-            match kind.as_str() {
-                "drone" => {
-                    let p: DroneParams = match &params {
-                        Some(f) => serde_json::from_str(&std::fs::read_to_string(f)?)?,
-                        None => DroneParams::default(),
-                    };
-                    params_json = serde_json::to_value(&p)?;
-                    parts = blackbird_cad::build_drone(&p)
-                        .map_err(|e| anyhow::anyhow!("drone build: {e}"))?;
-                }
-                "airplane" => {
-                    let p: AirplaneParams = match &params {
-                        Some(f) => serde_json::from_str(&std::fs::read_to_string(f)?)?,
-                        None => AirplaneParams::default(),
-                    };
-                    params_json = serde_json::to_value(&p)?;
-                    parts = blackbird_cad::build_airplane(&p)
-                        .map_err(|e| anyhow::anyhow!("airplane build: {e}"))?;
-                }
-                other => {
-                    return Err(anyhow::anyhow!(
-                        "kind must be drone or airplane (got '{other}')"
-                    ));
-                }
-            }
             let report = blackbird_cad::write_vehicle_output(
                 &kind,
                 &params_json,
@@ -1969,15 +2105,15 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        Commands::LbmJob4 {} => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job4_report()?)?);
+        Commands::LbmJob4 { quick } => {
+            println!("{}", serde_json::to_string_pretty(&lbm_job4_report(quick)?)?);
             Ok(())
         }
-        Commands::LbmCases {} => {
-            println!("{}", serde_json::to_string_pretty(&lbm_cases_report()?)?);
+        Commands::LbmCases { quick } => {
+            println!("{}", serde_json::to_string_pretty(&lbm_cases_report(quick)?)?);
             Ok(())
         }
-        Commands::Scenario { name, out_dir, seed } => cmd_scenario(&name, &out_dir, seed),
+        Commands::Scenario { name, out_dir, seed, steps } => cmd_scenario(&name, &out_dir, seed, steps),
         Commands::Unsteady {
             k,
             altitude,
@@ -2014,9 +2150,11 @@ fn main() -> Result<()> {
             StructCommands::Fracture { scene_file } => cmd_struct_fracture(&scene_file),
             StructCommands::Optimize { nx, ny, vol_frac } => cmd_struct_optimize(nx, ny, vol_frac),
         },
-        Commands::Demo { progress } => cmd_demo(progress),
-        Commands::Report => cmd_report(),
-        Commands::Verify { group, list_groups } => cmd_verify(group.as_deref(), list_groups),
+        Commands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
+        Commands::Report { group } => cmd_report(group.as_deref()),
+        Commands::Verify { group, cases, list_groups } => {
+            cmd_verify(group.as_deref(), cases.as_deref(), list_groups)
+        }
         Commands::Live { action } => match action {
             LiveCommands::Cylinder { frames } => cmd_live_cylinder(frames),
         },
@@ -2052,13 +2190,36 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
             use blackbird_solvers::unstructured_rans::{
                 UnstructuredFluidMesh, UnstructuredRansConfig, solve_unstructured_rans,
             };
-            let msh_str = match msh {
-                Some(p) => std::fs::read_to_string(&p)
-                    .with_context(|| format!("reading Gmsh file {}", p.display()))?,
-                None => UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5),
+            let (msh_str, geometry_source) = match &msh {
+                Some(p) => (
+                    std::fs::read_to_string(p)
+                        .with_context(|| format!("reading Gmsh file {}", p.display()))?,
+                    format!("Gmsh file {}", p.display()),
+                ),
+                // Labelled in the output: a coefficient for the built-in
+                // channel must never read as a coefficient for a user mesh.
+                None => (
+                    UnstructuredFluidMesh::generate_channel_msh2(16, 8, 2.0, 0.5),
+                    "built-in demo channel 16x8 (no --msh given)".to_string(),
+                ),
             };
-            let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh_str)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(
+                iters >= 1,
+                "--iters must be at least 1, got 0: zero SIMPLE sweeps integrate no flow"
+            );
+            // Resource cap (adversarial cycle 8): --iters 100000000 was
+            // accepted and ran unbounded; the scene path already caps
+            // RANS at MAX_RANS_ITERATIONS, the direct command now agrees.
+            anyhow::ensure!(
+                iters <= blackbird_core::scene::MAX_RANS_ITERATIONS,
+                "--iters {iters} exceeds the {} iteration budget \
+                 (MAX_RANS_ITERATIONS, the same cap the scene path applies): \
+                 reduce --iters",
+                blackbird_core::scene::MAX_RANS_ITERATIONS
+            );
+            let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh_str).map_err(|e| {
+                anyhow::anyhow!("parsing Gmsh mesh ({geometry_source}): {e}")
+            })?;
             let res = solve_unstructured_rans(
                 &mesh,
                 &UnstructuredRansConfig {
@@ -2078,25 +2239,89 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     max_iterations: 0,
                 },
             )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .map_err(|e| anyhow::anyhow!("solving Gmsh mesh ({geometry_source}): {e}"))?;
             if let Some(out) = vtk_out {
-                std::fs::write(&out, &res.vtk_legacy)?;
+                std::fs::write(&out, &res.vtk_legacy)
+                    .with_context(|| format!("writing VTK output {}", out.display()))?;
             }
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            let mut out = serde_json::to_value(&res)?;
+            out["geometry_source"] = serde_json::json!(geometry_source);
+            // Bounded runs label themselves: fewer SIMPLE sweeps than the
+            // default is a subset run, never the full-size result.
+            let bounded = iters < 25;
+            out["bounded"] = serde_json::json!(bounded);
+            out["size_label"] = serde_json::json!(if bounded {
+                format!("bounded (--iters {iters} below the default 25; coefficients are a subset run, not the full-size result)")
+            } else {
+                format!("full-size (--iters {iters}, default 25)")
+            });
+            out["iterations_requested"] = serde_json::json!(iters);
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         CfdCommands::LbmExternal { stl, units, res, re, steps } => {
             use blackbird_gpu::external_lbm::{
-                DEFAULT_INLET_VELOCITY, external_lattice_for_bounds, mesh_bounds,
-                solve_external_lbm_3d, voxelize_mesh_to_grid,
+                DEFAULT_INLET_VELOCITY, ExternalLbmFlow, external_lattice_for_bounds,
+                mesh_bounds, solve_external_lbm_3d, voxelize_mesh_to_grid,
             };
+            anyhow::ensure!(
+                steps >= 1,
+                "--steps must be at least 1, got 0: zero steps integrates no flow \
+                 and its cd/cl/cs of exactly 0 are not a result"
+            );
+            // Resource cap (adversarial cycle 8): --steps 20000000 was
+            // accepted and ran unbounded on the GPU/llvmpipe.
+            anyhow::ensure!(
+                steps <= MAX_CLI_LBM_STEPS,
+                "--steps {steps} exceeds the {MAX_CLI_LBM_STEPS} step budget \
+                 for a direct cfd lbm-external run: reduce --steps"
+            );
+            anyhow::ensure!(
+                res >= 1,
+                "--res must be at least 1, got 0: zero cells across the body voxelises nothing"
+            );
+            let geometry_source = match &stl {
+                Some(p) => format!("mesh file {}", p.display()),
+                None => "built-in demo cube 0.2 m (no --stl given)".to_string(),
+            };
+            let mut input_mesh: Option<serde_json::Value> = None;
             let (pos, tris) = match stl {
                 Some(p) => {
+                    // Units are never guessed (the flag used to default to
+                    // "m", so a millimetre mesh was solved 1000x too large
+                    // with no word said).
+                    let units = units.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--units is required with --stl ({}): mesh units are never guessed",
+                            p.display()
+                        )
+                    })?;
                     let mesh = blackbird_cad::load_and_validate_mesh(
                         &p,
-                        CadUnits::from_flag(&units)?,
+                        CadUnits::from_flag(units)?,
                     )
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    // A mesh that fails mandatory validation (degenerate
+                    // triangles, open shell, non-positive volume) must not
+                    // reach the solver: the report carried the errors and
+                    // this path used to ignore them and voxelise anyway.
+                    if !mesh.report.valid_for_solver {
+                        anyhow::bail!(
+                            "mesh file {} is not valid for the solver: {}",
+                            p.display(),
+                            mesh.report.errors.join("; ")
+                        );
+                    }
+                    input_mesh = Some(serde_json::json!({
+                        "file": p.display().to_string(),
+                        "units": units,
+                        "triangle_count": mesh.report.triangle_count,
+                        "vertex_count": mesh.report.vertex_count,
+                        "volume_m3": mesh.report.volume_m3,
+                        "bbox_min_m": mesh.report.bbox_min_m,
+                        "bbox_max_m": mesh.report.bbox_max_m,
+                        "watertight": mesh.report.watertight,
+                    }));
                     (mesh.vertices_m, mesh.triangles)
                 }
                 None => (
@@ -2134,6 +2359,16 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     "voxelisation produced no solid cells; refine --res or check that the mesh encloses a volume"
                 ));
             }
+            // Reynolds band (refresh cycle 8 parity with MCP
+            // `cfd.lbm_external`): the same shared
+            // `ReynoldsBand` verdict from the same flow
+            // derivation the solve runs, so an extreme --re is
+            // labelled outside_band here too instead of wearing
+            // the stated re silently. Defaults unchanged.
+            let flow = ExternalLbmFlow::new(DEFAULT_INLET_VELOCITY, re, ref_len_cells)
+                .map_err(|e| anyhow::anyhow!("--re {re} is not a solvable external LBM case: {e}"))?;
+            let reynolds_band = serde_json::to_value(flow.reynolds_band())?;
+            let res_cells = res;
             let res = solve_external_lbm_3d(
                 &grid,
                 DEFAULT_INLET_VELOCITY,
@@ -2142,7 +2377,26 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                 ref_area_cells,
                 steps,
             )?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            let mut out = serde_json::to_value(&res)?;
+            out["reynolds_band"] = reynolds_band;
+            out["s4_gate_note"] = serde_json::json!(
+                "external-flow LBM is a benchmark: the S4 cylinder gate (Cd within 5% at Re 25,000) is NOT met on this host"
+            );
+            out["geometry_source"] = serde_json::json!(geometry_source);
+            if let Some(input_mesh) = input_mesh {
+                out["input_mesh"] = input_mesh;
+            }
+            // Bounded runs label themselves: a coarser lattice or fewer
+            // steps than the defaults is a subset run, never the
+            // full-size coefficient.
+            let bounded = res_cells < 20 || steps < 30;
+            out["bounded"] = serde_json::json!(bounded);
+            out["size_label"] = serde_json::json!(if bounded {
+                format!("bounded (--res {res_cells} --steps {steps}; defaults --res 20 --steps 30; coefficients are a subset run, not the full-size result)")
+            } else {
+                format!("full-size (--res {res_cells} --steps {steps}; defaults --res 20 --steps 30)")
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         CfdCommands::VlmViscous { span, chord, alpha, mach, re, tc } => {
@@ -2180,7 +2434,11 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
                 n_solid_cells: 24,
             })
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            let mut out = serde_json::to_value(&res)?;
+            out["case"] = serde_json::json!(
+                "built-in 0.01 m wall, 24 solid cells; k/h/temperatures from flags"
+            );
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         MultiphysicsCommands::Acoustics { duct_length, c_sound } => {
@@ -2193,6 +2451,7 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
             let modes = solve_helmholtz_duct_modes_hz(duct_length, c_sound, 40)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "case": "built-in demo force history (10 N, 50 Hz sine, observer 10 m); duct length and sound speed from flags",
                 "fwh": fwh,
                 "helmholtz_modes_hz": modes,
             }))?);
@@ -2211,6 +2470,7 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
                 &[true, true, true, true, false],
             ).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "case": "built-in demo geometry (5-node 0.1 m square, mu_rel 1000); frequency and current density from flags",
                 "magnetostatics": emag,
                 "skin_depth_m": delta_m,
                 "eddy_loss_w_m3": p_eddy,
@@ -2218,10 +2478,21 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
             Ok(())
         }
         MultiphysicsCommands::Fsi { velocity, steps } => {
+            // Resource cap (adversarial cycle 8): --steps 100000000
+            // sampled speeds was accepted and ran unbounded.
+            anyhow::ensure!(
+                steps <= MAX_CLI_FSI_STEPS,
+                "--steps {steps} exceeds the {MAX_CLI_FSI_STEPS} sampled-speed \
+                 budget for the flutter sweep: reduce --steps"
+            );
             use blackbird_live::fsi::{AeroelasticConfig, solve_typical_section_flutter};
             let res = solve_typical_section_flutter(&AeroelasticConfig::default(), velocity, steps)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            let mut out = serde_json::to_value(&res)?;
+            out["case"] = serde_json::json!(
+                "built-in typical-section aeroelastic config; --velocity is the sweep maximum, --steps the number of speeds sampled"
+            );
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
     }
@@ -2230,6 +2501,25 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
 fn cmd_opt(action: OptCommands) -> Result<()> {
     match action {
         OptCommands::DoeNsga2 { samples, generations } => {
+            // Resource caps (adversarial cycle 8): --samples 100000000
+            // (dense RBF fit) and --generations 100000000 were accepted
+            // and ran unbounded.
+            anyhow::ensure!(
+                samples <= MAX_CLI_OPT_SAMPLES,
+                "--samples {samples} exceeds the {MAX_CLI_OPT_SAMPLES} sample \
+                 budget (the RBF surrogate fit is dense in the sample count): \
+                 reduce --samples"
+            );
+            anyhow::ensure!(
+                generations <= MAX_CLI_OPT_GENERATIONS,
+                "--generations {generations} exceeds the \
+                 {MAX_CLI_OPT_GENERATIONS} generation budget: reduce --generations"
+            );
+            anyhow::ensure!(
+                generations >= 1,
+                "--generations must be at least 1, got 0: zero generations ranks the \
+                 unevolved initial population, which is not an optimization result"
+            );
             use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
             let bounds = [(0.0, 1.0), (0.0, 1.0)];
             let x = latin_hypercube_sample(&bounds, samples, 42)
@@ -2244,6 +2534,8 @@ fn cmd_opt(action: OptCommands) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "objective": "built-in demo objective (distance to (0.3,0.7) for the RBF; two shifted circles for NSGA-II), not a solver case",
                 "lhs_samples": x.len(),
+                "nsga2_population": 24,
+                "nsga2_generations": generations,
                 "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]).map_err(|e| anyhow::anyhow!("{e}"))?,
                 "pareto_front_0": front0,
             }))?);
@@ -2260,6 +2552,25 @@ fn cmd_cluster(action: ClusterCommands) -> Result<()> {
             Ok(())
         }
         ClusterCommands::Partition { nx, ny, nz, ranks } => {
+            // The library caps ranks at nx and maps 0 to 1 (documented for
+            // programmatic callers who read len()); a CLI user typing
+            // --ranks 0 or --nx 0 asked for a partition that does not
+            // exist and must be told, not handed a different one.
+            for (flag, value) in [("--nx", nx), ("--ny", ny), ("--nz", nz), ("--ranks", ranks)] {
+                anyhow::ensure!(value >= 1, "{flag} must be at least 1, got {value}");
+            }
+            anyhow::ensure!(
+                ranks <= nx,
+                "--ranks {ranks} exceeds --nx {nx}: every slab must own at least one x-plane"
+            );
+            // Resource cap (adversarial cycle 8): the partition prints
+            // one JSON row per rank, so an absurd rank count is an
+            // absurd allocation/stdout, not a partition.
+            anyhow::ensure!(
+                ranks <= MAX_CLI_CLUSTER_RANKS,
+                "--ranks {ranks} exceeds the {MAX_CLI_CLUSTER_RANKS} rank \
+                 budget (one output row per rank): reduce --ranks"
+            );
             let slabs = blackbird_cluster::partition_lbm_slabs(nx, ny, nz, ranks);
             println!("{}", serde_json::to_string_pretty(&slabs)?);
             Ok(())
@@ -2268,21 +2579,22 @@ fn cmd_cluster(action: ClusterCommands) -> Result<()> {
 }
 
 fn cmd_live_cylinder(frames: usize) -> Result<()> {
-    // Same grid the live verify gate uses (blackbird-live `verify_cylinder_re100_live`):
-    // 384x256x1, Re=100, u=0.05, 70 substeps, dt=0.01. CPU Rayon fallback
-    // when no GPU adapter is present.
-    let mut stepper = CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("creating live cylinder stepper")?;
     // The frame count is the caller's number. A silent `clamp(1, 10)` turned
     // `--frames 200` into a 10-frame run and `--frames 0` into a 1-frame run,
-    // each reported as if it had been asked for.
+    // each reported as if it had been asked for. Refuse before creating the
+    // stepper: probing the GPU for a count that will be refused is waste.
     if !(1..=LIVE_CYLINDER_MAX_FRAMES).contains(&frames) {
         anyhow::bail!(
             "--frames must be between 1 and {LIVE_CYLINDER_MAX_FRAMES}, got {frames}; \
              this command prints one JSON row per frame, so a large count is a large stdout"
         );
     }
+    // Same grid the live verify gate uses (blackbird-live `verify_cylinder_re100_live`):
+    // 384x256x1, Re=100, u=0.05, 70 substeps, dt=0.01. CPU Rayon fallback
+    // when no GPU adapter is present.
+    let mut stepper = CylinderLiveStepper::new(384, 256, 1, 100.0, 0.05, 70, 0.01)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .context("creating live cylinder stepper")?;
     for _ in 0..frames {
         let out = stepper
             .step()
@@ -2419,6 +2731,23 @@ fn polar_sweep_step(alpha_start: f64, alpha_end: f64, alpha_step: f64) -> Result
              contain no points"
         );
     }
+    if alpha_start < -180.0 || alpha_end > 180.0 {
+        anyhow::bail!(
+            "--alpha-start {alpha_start} / --alpha-end {alpha_end} outside \
+             -180..=180 degrees: past that the incidence wraps and the \
+             polar repeats angles under new labels"
+        );
+    }
+    // Resource cap (adversarial cycle 8): a tiny step over a wide range
+    // is an unbounded number of panel solves and output points.
+    let points = ((alpha_end - alpha_start) / alpha_step.abs()).floor() + 1.0;
+    if points > MAX_CLI_POLAR_POINTS as f64 {
+        anyhow::bail!(
+            "the sweep would contain {points:.0} points, past the \
+             {MAX_CLI_POLAR_POINTS} point budget: widen --alpha-step or \
+             narrow the range"
+        );
+    }
     Ok(alpha_step.abs())
 }
 
@@ -2478,19 +2807,29 @@ fn cmd_script_check(script_file: &Path) -> Result<()> {
         .with_context(|| format!("reading Rune script {}", script_file.display()))?;
     let report = check_script(&source)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    // A refused script is a report now, not an Err; the exit code
+    // still says no, with the diagnostics on stderr as before.
+    if !report.valid {
+        anyhow::bail!(
+            "script admission check failed: {}",
+            report.diagnostics.join("\n")
+        );
+    }
     Ok(())
 }
 
 fn cmd_script_fmt(script_file: &Path, check_only: bool) -> Result<()> {
     let source = std::fs::read_to_string(script_file)
         .with_context(|| format!("reading Rune script {}", script_file.display()))?;
-    let formatted = format_script(&source)?;
+    let formatted = format_script(&source)
+        .with_context(|| format!("formatting Rune script {}", script_file.display()))?;
     if check_only {
         if formatted != source {
             anyhow::bail!("{} is not formatted", script_file.display());
         }
     } else {
-        std::fs::write(script_file, formatted)?;
+        std::fs::write(script_file, formatted)
+            .with_context(|| format!("writing formatted script {}", script_file.display()))?;
     }
     println!(
         "{}",
@@ -2503,7 +2842,10 @@ fn cmd_script_fmt(script_file: &Path, check_only: bool) -> Result<()> {
 }
 
 fn cmd_scene_validate(case_file: &Path) -> Result<()> {
-    let raw = std::fs::read_to_string(case_file)?;
+    // Name the path: a bare "No such file or directory (os error 2)"
+    // does not tell the user which of their files was not found.
+    let raw = std::fs::read_to_string(case_file)
+        .with_context(|| format!("reading scene {}", case_file.display()))?;
     let scene = CaseScene::from_json_str(&raw)?;
     let hash = scene.canonical_hash()?;
     let report = blackbird_core::preflight(&scene);
@@ -2531,14 +2873,20 @@ fn cmd_project_save(project_file: &Path, scene_file: &Path, name: Option<&str>) 
     let scene = CaseScene::from_json_str(&raw)?;
     let project_name = name.unwrap_or(&scene.case_name).to_string();
     let project = Project::new(&project_name, scene);
-    project.save(project_file)?;
+    project
+        .save(project_file)
+        .with_context(|| format!("writing project file {}", project_file.display()))?;
     let summary = project.summary(&[])?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
 
 fn cmd_project_load(project_file: &Path) -> Result<()> {
-    let report = Project::load(project_file)?;
+    // A missing project used to surface as a bare "No such file or
+    // directory (os error 2)" with no path -- the same unnamed-file
+    // break cycle 3 fixed for scene validate.
+    let report = Project::load(project_file)
+        .with_context(|| format!("reading project file {}", project_file.display()))?;
     let summary = report.project.summary(&report.missing_runs)?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
@@ -2607,6 +2955,15 @@ fn cmd_materials_show(name: &str, dir: Option<&Path>) -> Result<()> {
 /// Fit the uniaxial stress-strain curve and print it, so the chart in the GUI
 /// and the numbers in a report come from the same computation.
 fn cmd_materials_curve(name: &str, samples: usize, dir: Option<&Path>) -> Result<()> {
+    // Resource cap (adversarial cycle 9): --samples 100000000
+    // allocated a point per sample (and --samples 0 was silently
+    // raised to 8, answering a different question). One output
+    // row per sample, so the budget is an output budget.
+    anyhow::ensure!(
+        (1..=100_000).contains(&samples),
+        "--samples {samples} is outside 1..=100000 (one output row per sample): \
+         reduce --samples"
+    );
     let record = blackbird_structures::load_material(name, dir)
         .with_context(|| format!("material '{name}' not found"))?;
     let curve = blackbird_structures::StressStrainCurve::from_material(&record, samples)
@@ -3029,9 +3386,12 @@ fn cmd_aircraft_build(
     // propeller engine is a display representation, not a solid part.
     let mut out = serde_json::to_value(&report)?;
     let mut total_mass_kg = 0.0_f64;
-    // Per component: (mass_kg, density, material_source); None when no
-    // material resolves for the component.
-    let mut resolved: Vec<Option<(f64, f64, String)>> = Vec::new();
+    // Per component: (mass_kg, density, material_source, material name);
+    // None when no material resolves for the component. The name travels
+    // with the density: an assignment override used to report the
+    // component's own material name beside the override's density/mass
+    // (adversarial cycle 4: wing read Al 7075-T6 at Ti's 4430 kg/m3).
+    let mut resolved: Vec<Option<(f64, f64, String, String)>> = Vec::new();
     for (component, component_report) in assembly.components.iter().zip(
         out["components"]
             .as_array_mut()
@@ -3049,7 +3409,12 @@ fn cmd_aircraft_build(
                 let volume_m3 = volume_of_component(component_report, &component.name)?;
                 let mass_kg = record.rho_kg_m3 * volume_m3;
                 total_mass_kg += mass_kg;
-                resolved.push(Some((mass_kg, record.rho_kg_m3, "component".to_string())));
+                resolved.push(Some((
+                    mass_kg,
+                    record.rho_kg_m3,
+                    "component".to_string(),
+                    name.clone(),
+                )));
             }
             None => {
                 resolved.push(None);
@@ -3115,7 +3480,7 @@ fn cmd_aircraft_build(
         })?;
         let volume_m3 = volume_of_component(&out["components"][idx], target)?;
         let mass_kg = record.rho_kg_m3 * volume_m3;
-        if let Some((old_mass_kg, _, _)) = resolved[idx] {
+        if let Some((old_mass_kg, _, _, _)) = resolved[idx] {
             total_mass_kg -= old_mass_kg;
         }
         total_mass_kg += mass_kg;
@@ -3123,6 +3488,7 @@ fn cmd_aircraft_build(
             mass_kg,
             record.rho_kg_m3,
             format!("selection:{}", assignment.selection),
+            assignment.material.clone(),
         ));
     }
 
@@ -3135,7 +3501,8 @@ fn cmd_aircraft_build(
         .zip(resolved.iter())
     {
         match entry {
-            Some((mass_kg, density, source)) => {
+            Some((mass_kg, density, source, material)) => {
+                component_report["material"] = serde_json::json!(material);
                 component_report["mass_kg"] = serde_json::json!(mass_kg);
                 component_report["material_density_kg_m3"] = serde_json::json!(density);
                 component_report["material_source"] = serde_json::json!(source);
@@ -3183,7 +3550,17 @@ fn cmd_aircraft_list(input: &Path) -> Result<()> {
 fn cmd_aircraft_test(scene_file: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading scene {}", scene_file.display()))?;
-    let scene = CaseScene::from_json_str(&raw)?;
+    let scene = CaseScene::from_json_str(&raw)
+        .with_context(|| format!("parsing scene {}", scene_file.display()))?;
+    // `aircraft test` is the assembly-derived run. Without an embedded
+    // assembly it used to fall through to the solver's default wing and
+    // report its coefficients as if the user's aircraft had been tested.
+    anyhow::ensure!(
+        scene.aircraft.is_some(),
+        "{} carries no `aircraft` assembly, so there is no aircraft to test; \
+         add an `aircraft` field or use `blackbird run` for a plain scene",
+        scene_file.display()
+    );
     let base_dir = scene_file
         .parent()
         .map(|p| p.to_path_buf())
@@ -3224,7 +3601,26 @@ fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
     Ok(())
 }
 
-fn cmd_demo(progress: bool) -> Result<()> {
+fn cmd_demo(progress: bool, solvers: Option<&str>) -> Result<()> {
+    // Selection is validated before the GPU probe: a typo'd solver name
+    // must refuse by name, not after (or masked by) adapter probing.
+    let selected: Option<Vec<&str>> = match solvers {
+        Some(csv) => {
+            let names: Vec<&str> = csv.split(',').map(|n| n.trim()).collect();
+            if names.iter().any(|n| n.is_empty()) {
+                anyhow::bail!(
+                    "--solvers {csv:?} contains an empty solver name; valid solvers: {}",
+                    blackbird_solvers::DEMO_SOLVER_NAMES.join(", ")
+                );
+            }
+            Some(names)
+        }
+        None => None,
+    };
+    if let Some(names) = &selected {
+        blackbird_solvers::validate_demo_selection(names)
+            .map_err(|e| anyhow::anyhow!("--solvers: {e}"))?;
+    }
     let report = probe_gpu()?;
     let banner = tier_banner(&report);
     eprintln!("{banner}");
@@ -3240,14 +3636,25 @@ fn cmd_demo(progress: bool) -> Result<()> {
         }
         _ => "GPU LBM bench available separately via `blackbird lbm-bench` (governor enforced)",
     };
-    let suite = blackbird_solvers::run_demo_suite(Path::new("."), |ev| {
-        if progress {
-            if let Ok(line) = serde_json::to_string(&ev) {
-                eprintln!("{line}");
+    let suite = blackbird_solvers::run_demo_suite_selected(
+        Path::new("."),
+        |ev| {
+            if progress {
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    eprintln!("{line}");
+                }
             }
-        }
-    })?;
+        },
+        selected.as_deref(),
+    )?;
     let out = serde_json::json!({
+        "mode": if selected.is_some() { "subset" } else { "full" },
+        "selected_solvers": selected.clone().unwrap_or_else(|| blackbird_solvers::DEMO_SOLVER_NAMES.to_vec()),
+        "note": if selected.is_some() {
+            "subset run: all_passed is over the selected solvers only, not the full demo gate"
+        } else {
+            "full demo suite (all six demo-eligible solvers)"
+        },
         "tier": tier,
         "adapter": report.name,
         "banner": banner,
@@ -3320,15 +3727,63 @@ fn tier_verification() -> serde_json::Value {
     }
 }
 
-fn cmd_verify(group: Option<&str>, list_groups: bool) -> Result<()> {
+/// Parse a `--group` list. An explicitly empty list is refused: the core
+/// parser reads "" as "all groups", so `--group ""` would silently run
+/// the full gate the caller asked to bound.
+fn parse_verify_groups(group: Option<&str>) -> Result<Vec<VerifyGroup>> {
+    match group {
+        Some(csv) if csv.trim().is_empty() => anyhow::bail!(
+            "--group is empty; name at least one verify group (see --list-groups) or omit --group for all groups"
+        ),
+        Some(csv) => VerifyGroup::parse_list(csv).map_err(anyhow::Error::msg),
+        None => Ok(VerifyGroup::all().to_vec()),
+    }
+}
+
+/// Parse a `--cases` list (pipeline cycle 8): bounded subset of the
+/// canonical/scene/rigid cases, labelled subset in the report. An
+/// explicitly empty list, an empty entry, or a duplicate refuses by
+/// name; unknown ids and ids from unselected groups refuse in
+/// `build_verify_report_for`, which knows the selected groups.
+fn parse_verify_cases(cases: Option<&str>) -> Result<Option<Vec<String>>> {
+    match cases {
+        None => Ok(None),
+        Some(csv) if csv.trim().is_empty() => anyhow::bail!(
+            "--cases is empty; name at least one case id (see --list-groups) or omit --cases for all cases"
+        ),
+        Some(csv) => {
+            let mut out: Vec<String> = Vec::new();
+            for entry in csv.split(',') {
+                let id = entry.trim();
+                if id.is_empty() {
+                    anyhow::bail!("--cases '{csv}' contains an empty entry");
+                }
+                if out.iter().any(|seen| seen == id) {
+                    anyhow::bail!("--cases selects '{id}' twice");
+                }
+                out.push(id.to_string());
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn cmd_verify(group: Option<&str>, cases: Option<&str>, list_groups: bool) -> Result<()> {
     if list_groups {
         let groups: Vec<serde_json::Value> = VerifyGroup::all()
             .iter()
             .map(|g| {
+                let case_ids: &[&str] = match g {
+                    VerifyGroup::Canonical => &blackbird_solvers::CANONICAL_CASE_IDS,
+                    VerifyGroup::Scene => &blackbird_solvers::SCENE_CASE_IDS,
+                    VerifyGroup::Rigid => &blackbird_solvers::RIGID_CASE_IDS,
+                    _ => &[],
+                };
                 serde_json::json!({
                     "name": g.name(),
                     "label": g.label(),
                     "in_verify": true,
+                    "cases": case_ids,
                 })
             })
             .collect();
@@ -3341,8 +3796,10 @@ fn cmd_verify(group: Option<&str>, list_groups: bool) -> Result<()> {
         );
         return Ok(());
     }
-    let groups = VerifyGroup::parse_list(group.unwrap_or("")).map_err(anyhow::Error::msg)?;
-    let (report, all_green, fail_group) = build_verify_report_for(&groups)?;
+    let groups = parse_verify_groups(group)?;
+    let cases = parse_verify_cases(cases)?;
+    let (report, all_green, fail_group) =
+        build_verify_report_for(&groups, cases.as_deref())?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     if !all_green {
         anyhow::bail!("verification failed in group: {fail_group}");
@@ -3350,9 +3807,11 @@ fn cmd_verify(group: Option<&str>, list_groups: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_report() -> Result<()> {
+fn cmd_report(group: Option<&str>) -> Result<()> {
     let project_root = project_root()?;
-    let (verify_report, verify_green, _) = build_verify_report()?;
+    let groups = parse_verify_groups(group)?;
+    let subset = groups.len() < VerifyGroup::all().len();
+    let (verify_report, verify_green, _) = build_verify_report_for(&groups, None)?;
 
     // 2D realism benchmarks: Mcr, Cl_max (0012 & 2412), eN transition (10 points), Dryden gust
     let foil_0012 = Airfoil::naca4("0012", 65)?;
@@ -3424,7 +3883,13 @@ fn cmd_report() -> Result<()> {
     // (build_verify_report runs all groups including demo); running
     // it again here would execute the 6 solvers twice.
     let demo_suite = verify_report["demo_run"].clone();
-    let demo_all_passed = demo_suite["all_passed"].as_bool().unwrap_or(false);
+    // An unselected demo group is labelled skipped in the verify report
+    // and does not count: counting it as failed would make every subset
+    // report red, counting it as passed would fake the demo gate. The
+    // subset label below is what keeps the verdict honest.
+    let demo_selected = groups.contains(&VerifyGroup::Demo);
+    let demo_all_passed = !demo_selected
+        || demo_suite["all_passed"].as_bool().unwrap_or(false);
 
     let realism_ok = mcr_passed
         && cl_max_0012_passed
@@ -3434,6 +3899,13 @@ fn cmd_report() -> Result<()> {
     let report_all_green = verify_green && realism_ok && progress_passed && demo_all_passed;
 
     let out = serde_json::json!({
+        "mode": if subset { "subset" } else { "full" },
+        "selected_groups": groups.iter().map(|g| g.name()).collect::<Vec<_>>(),
+        "note": if subset {
+            "subset report: report_all_green is over the selected verify groups plus realism_2d/progress_events; unselected groups are labelled skipped, not passed"
+        } else {
+            "full report (all verify groups)"
+        },
         "report_all_green": report_all_green,
         "tier_detection": verify_report["tier_verification"],
         "realism_2d": {
@@ -3459,29 +3931,81 @@ fn cmd_report() -> Result<()> {
     Ok(())
 }
 
-fn build_verify_report() -> Result<(serde_json::Value, bool, &'static str)> {
-    build_verify_report_for(&VerifyGroup::all())
-}
-
 /// Runs only the selected verify groups. Unselected groups are not run;
 /// their JSON slots carry `{"checked": false, "skipped": true, "reason":
 /// "not selected"}`. `all_green` is computed over selected groups only,
 /// and `fail_group` names the first failing selected group (or `"none"`).
 fn build_verify_report_for(
     groups: &[VerifyGroup],
+    cases: Option<&[String]>,
 ) -> Result<(serde_json::Value, bool, &'static str)> {
+    // Case subset (pipeline cycle 8): each selected case must belong
+    // to a selected canonical/scene/rigid group; a case from an
+    // unselected group or an unknown id refuses by name instead of
+    // silently running (or silently not running) something else.
+    let case_group = |id: &str| -> Option<VerifyGroup> {
+        if blackbird_solvers::CANONICAL_CASE_IDS.contains(&id) {
+            Some(VerifyGroup::Canonical)
+        } else if blackbird_solvers::SCENE_CASE_IDS.contains(&id) {
+            Some(VerifyGroup::Scene)
+        } else if blackbird_solvers::RIGID_CASE_IDS.contains(&id) {
+            Some(VerifyGroup::Rigid)
+        } else {
+            None
+        }
+    };
+    if let Some(cases) = cases {
+        for id in cases {
+            match case_group(id) {
+                None => anyhow::bail!(
+                    "unknown verify case '{id}'; known cases are listed by --list-groups"
+                ),
+                Some(g) if !groups.contains(&g) => anyhow::bail!(
+                    "verify case '{id}' belongs to group '{}', which is not selected; \
+                     add --group {} or drop the case",
+                    g.name(),
+                    g.name()
+                ),
+                Some(_) => {}
+            }
+        }
+    }
+    let cases_for = |group: VerifyGroup| -> Option<Vec<&str>> {
+        cases.map(|all| {
+            all.iter()
+                .map(|id| id.as_str())
+                .filter(|id| case_group(id) == Some(group))
+                .collect()
+        })
+    };
     let project_root = project_root()?;
     let selected = |group: VerifyGroup| groups.contains(&group);
     let skipped =
         || serde_json::json!({"checked": false, "skipped": true, "reason": "not selected"});
 
     let canonical = if selected(VerifyGroup::Canonical) {
-        Some(run_canonical_verification())
+        let sel = cases_for(VerifyGroup::Canonical);
+        // A selected group with no selected cases runs nothing and is
+        // labelled skipped below, never green-by-emptiness.
+        match &sel {
+            Some(ids) if ids.is_empty() => None,
+            _ => Some(
+                blackbird_solvers::run_canonical_verification_cases(sel.as_deref())
+                    .map_err(anyhow::Error::msg)?,
+            ),
+        }
     } else {
         None
     };
     let scene_verification = if selected(VerifyGroup::Scene) {
-        Some(run_scene_verification(&project_root))
+        let sel = cases_for(VerifyGroup::Scene);
+        match &sel {
+            Some(ids) if ids.is_empty() => None,
+            _ => Some(
+                blackbird_solvers::run_scene_verification_cases(&project_root, sel.as_deref())
+                    .map_err(anyhow::Error::msg)?,
+            ),
+        }
     } else {
         None
     };
@@ -3609,10 +4133,38 @@ fn build_verify_report_for(
     } else {
         (skipped(), true)
     };
-    let (parity_p4_p7, parity_ok) = if selected(VerifyGroup::Scene) {
+    let scene_sel = cases_for(VerifyGroup::Scene);
+    let (parity_p4_p7, parity_ok) = if selected(VerifyGroup::Scene)
+        && !matches!(&scene_sel, Some(ids) if ids.is_empty())
+    {
         let v = run_parity_p4_p7_verification();
         let ok = v["all_passed"].as_bool().unwrap_or(false);
         (v, ok)
+    } else {
+        (skipped(), true)
+    };
+    // Rigid-body solver gates (R3): free-fall vs analytic and a
+    // resting box + sphere over 600 steps, run through the real XPBD
+    // evolution in blackbird-solvers::verify. A failure here fails
+    // `all_green` like any other group.
+    let rigid_sel = cases_for(VerifyGroup::Rigid);
+    let (rigid_verification, rigid_ok) = if selected(VerifyGroup::Rigid)
+        && !matches!(&rigid_sel, Some(ids) if ids.is_empty())
+    {
+        let report = blackbird_solvers::run_rigid_verification_cases(rigid_sel.as_deref())
+            .map_err(anyhow::Error::msg)?;
+        let ok = report.all_passed;
+        (
+            serde_json::json!({
+                "checked": true,
+                "passed": ok,
+                "status": "built",
+                "gates": report.cases.len(),
+                "cases": report.cases,
+                "note": "R3 XPBD evolution gates measured on this host: free-fall vs discrete analytic, resting box+sphere 600 steps no jitter growth",
+            }),
+            ok,
+        )
     } else {
         (skipped(), true)
     };
@@ -3624,9 +4176,33 @@ fn build_verify_report_for(
         && gpu_ok
         && demo_ok
         && reference_library_ok
-        && parity_ok;
+        && parity_ok
+        && rigid_ok;
+    let subset = groups.len() < VerifyGroup::all().len() || cases.is_some();
+    let skipped_cases: Vec<&str> = match cases {
+        None => Vec::new(),
+        Some(sel) => blackbird_solvers::CANONICAL_CASE_IDS
+            .iter()
+            .chain(blackbird_solvers::SCENE_CASE_IDS.iter())
+            .chain(blackbird_solvers::RIGID_CASE_IDS.iter())
+            .filter(|id| {
+                case_group(id).is_some_and(|g| groups.contains(&g))
+                    && !sel.iter().any(|seen| seen == *id)
+            })
+            .copied()
+            .collect(),
+    };
     let report = serde_json::json!({
         "verify_schema_version": VERIFY_SCHEMA_VERSION,
+        "mode": if subset { "subset" } else { "full" },
+        "selected_groups": groups.iter().map(|g| g.name()).collect::<Vec<_>>(),
+        "selected_cases": cases.map(|c| c.to_vec()),
+        "skipped_cases": skipped_cases,
+        "note": if subset {
+            "subset verify: all_green is over the selected groups/cases only; unselected groups and cases are labelled skipped, not passed — this is not the full gate"
+        } else {
+            "full verify (all groups, all cases)"
+        },
         "all_green": all_green,
         "phase_0_all_green": phase_0_all_green,
         "live_all_green": live_all_green,
@@ -3657,6 +4233,7 @@ fn build_verify_report_for(
         "demo_run": demo_run,
         "reference_library": reference_library,
         "parity_p4_p7_verification": parity_p4_p7,
+        "rigid_verification": rigid_verification,
     });
     let group = if selected(VerifyGroup::Canonical) && !canonical_ok {
         "canonical"
@@ -3899,11 +4476,13 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         PartInstance { name: "A".into(), min_local: [0.0; 3], max_local: [1.0, 0.2, 0.2], translation: [0.0; 3] },
         PartInstance { name: "B".into(), min_local: [0.0; 3], max_local: [0.2; 3], translation: [0.5, 0.0, 0.0] },
     ];
-    let overlaps = solve_mates_and_check_interference(&mut parts, &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: 0.01 }]);
+    let mates_ok = solve_mates_and_check_interference(&mut parts, &[AssemblyMate::CoincidentX { fixed_part: 0, moving_part: 1, offset_m: 0.01 }])
+        .map(|overlaps| overlaps.is_empty())
+        .unwrap_or(false);
     let flat = sheet_metal_flat_length(0.1, 0.1, 0.004, 0.002, 90.0, 0.4)
         .expect("a 90 deg bend with K=0.4 is legal");
     let svg = project_orthographic_svg(&pos, &tris, "verify");
-    let cad_ok = sk_ok && ft_ok && overlaps.is_empty() && flat > 0.2 && svg.contains("<svg");
+    let cad_ok = sk_ok && ft_ok && mates_ok && flat > 0.2 && svg.contains("<svg");
 
     let all_passed = rans_ok && ext_lbm_ok && vlm_ok && cluster_ok && cht_ok && acoustics_ok && emag_ok && opt_ok && cad_ok;
     serde_json::json!({
@@ -3926,7 +4505,8 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
 fn cmd_struct_run(scene_file: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading structures scene {}", scene_file.display()))?;
-    let scene = StructScene::from_json_str(&raw)?;
+    let scene = StructScene::from_json_str(&raw)
+        .with_context(|| format!("parsing structures scene {}", scene_file.display()))?;
     let out = run_struct_scene(&scene, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
@@ -3935,7 +4515,8 @@ fn cmd_struct_run(scene_file: &Path) -> Result<()> {
 fn cmd_struct_validate(scene_file: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading structures scene {}", scene_file.display()))?;
-    let scene = StructScene::from_json_str(&raw)?;
+    let scene = StructScene::from_json_str(&raw)
+        .with_context(|| format!("parsing structures scene {}", scene_file.display()))?;
     let hash = scene.canonical_hash()?;
     let report = preflight_struct_scene(&scene, Some(Path::new("materials")));
     let first_blocker = report
@@ -3957,9 +4538,19 @@ fn cmd_struct_validate(scene_file: &Path) -> Result<()> {
 }
 
 fn cmd_struct_modal(scene_file: &Path, modes: usize) -> Result<()> {
+    anyhow::ensure!(
+        modes >= 1,
+        "--modes must be at least 1, got 0: zero modes is an empty result, not an analysis"
+    );
+    anyhow::ensure!(
+        modes <= 10_000,
+        "--modes {modes} exceeds the 10000 mode budget (one reported mode shape \
+         per mode): reduce --modes"
+    );
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading modal scene {}", scene_file.display()))?;
-    let scene = StructScene::from_json_str(&raw)?;
+    let scene = StructScene::from_json_str(&raw)
+        .with_context(|| format!("parsing modal scene {}", scene_file.display()))?;
     let res = run_modal_analysis(&scene, modes, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
@@ -3968,16 +4559,27 @@ fn cmd_struct_modal(scene_file: &Path, modes: usize) -> Result<()> {
 fn cmd_struct_thermal(scene_file: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading thermal scene {}", scene_file.display()))?;
-    let scene: ThermalScene = serde_json::from_str(&raw)?;
+    let scene: ThermalScene = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing thermal scene {}", scene_file.display()))?;
     let res = run_thermal_analysis(&scene, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }
 
 fn cmd_struct_buckling(scene_file: &Path, modes: usize) -> Result<()> {
+    anyhow::ensure!(
+        modes >= 1,
+        "--modes must be at least 1, got 0: zero modes is an empty result, not an analysis"
+    );
+    anyhow::ensure!(
+        modes <= 10_000,
+        "--modes {modes} exceeds the 10000 mode budget (one reported mode shape \
+         per mode): reduce --modes"
+    );
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading buckling scene {}", scene_file.display()))?;
-    let scene = StructScene::from_json_str(&raw)?;
+    let scene = StructScene::from_json_str(&raw)
+        .with_context(|| format!("parsing buckling scene {}", scene_file.display()))?;
     let res = run_linear_buckling(&scene, modes, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
@@ -3986,7 +4588,8 @@ fn cmd_struct_buckling(scene_file: &Path, modes: usize) -> Result<()> {
 fn cmd_struct_fatigue(scene_file: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading fatigue scene {}", scene_file.display()))?;
-    let scene: FatigueScene = serde_json::from_str(&raw)?;
+    let scene: FatigueScene = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing fatigue scene {}", scene_file.display()))?;
     let res = run_fatigue_analysis(&scene, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
@@ -3995,7 +4598,8 @@ fn cmd_struct_fatigue(scene_file: &Path) -> Result<()> {
 fn cmd_struct_fracture(scene_file: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading fracture scene {}", scene_file.display()))?;
-    let scene: FractureScene = serde_json::from_str(&raw)?;
+    let scene: FractureScene = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing fracture scene {}", scene_file.display()))?;
     let res = run_fracture_analysis(&scene, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
@@ -4017,6 +4621,11 @@ struct ScenarioOutcome {
     rows: Vec<Vec<f64>>,
     summary_lines: Vec<String>,
     gates: serde_json::Value,
+    /// Step count actually run and whether `--steps` bounded it. A bounded
+    /// run is labelled in the output JSON and summary; its gates are the
+    /// same gates, but over a shorter/coarser run than the default.
+    steps: usize,
+    bounded: bool,
 }
 
 fn scenario_gates_ok(gates: &serde_json::Value) -> bool {
@@ -4081,10 +4690,17 @@ fn write_scenario_outputs(out_dir: &Path, outcome: &ScenarioOutcome) -> Result<s
         summary.push('\n');
     }
     summary.push_str(&format!("gates: {}\n", serde_json::to_string_pretty(&outcome.gates)?));
+    summary.push_str(&format!(
+        "mode: {} ({} steps)\n",
+        if outcome.bounded { "bounded (--steps)" } else { "full" },
+        outcome.steps
+    ));
     summary.push_str(&format!("gates_all_ok: {}\n", scenario_gates_ok(&outcome.gates)));
     std::fs::write(out_dir.join("summary.txt"), summary)?;
     Ok(serde_json::json!({
         "scenario": outcome.name,
+        "mode": if outcome.bounded { "bounded (--steps)" } else { "full" },
+        "steps": outcome.steps,
         "rows": outcome.rows.len(),
         "columns": outcome.columns,
         "gates_all_ok": scenario_gates_ok(&outcome.gates),
@@ -4142,6 +4758,21 @@ const PAD_HEIGHT_SEARCH_M: f64 = 1.0;
 /// The command prints one JSON row per frame, so the limit protects stdout
 /// from a mistyped count. A value outside `1..=this` is refused, not clamped.
 const LIVE_CYLINDER_MAX_FRAMES: usize = 10;
+
+/// Direct-command resource budgets (adversarial cycle 8). Scene paths
+/// already cap their work (MAX_RANS_ITERATIONS, MAX_RIGID_WORK_STEPS,
+/// ...); the direct CLI solvers accepted absurd counts and ran
+/// unbounded (or, for dense fits, aborted on allocation). These caps
+/// are generous multiples of every shipped default/full-size proof
+/// (lbm-external default 30 steps, job4 full-size 8000; opt default
+/// 16 samples / 20 generations; fsi default 20 speeds) and refuse by
+/// name past them.
+const MAX_CLI_LBM_STEPS: usize = 1_000_000;
+const MAX_CLI_OPT_SAMPLES: usize = 4096;
+const MAX_CLI_OPT_GENERATIONS: usize = 100_000;
+const MAX_CLI_FSI_STEPS: usize = 100_000;
+const MAX_CLI_CLUSTER_RANKS: usize = 100_000;
+const MAX_CLI_POLAR_POINTS: usize = 10_001;
 
 /// Default materials-database directory, relative to the working directory.
 ///
@@ -4334,6 +4965,31 @@ fn pad_equilibrium(
     })
 }
 
+/// Write an evaluated feature-tree body as ASCII STL, with real facet
+/// normals from the winding (see `blackbird_cad::facet_normal`). This
+/// was the last zero-normal export in the tree: the old inline code
+/// wrote `facet normal 0 0 0` on every facet (cycle-10 bug #4), while
+/// the workbench export, `blackbird_cad::write_stl` and the terrain
+/// writer all compute real normals now.
+fn write_feature_tree_stl(
+    out: &Path,
+    body: &blackbird_cad::feature_tree::EvaluatedBody,
+) -> std::io::Result<()> {
+    let mut stl = String::from("solid blackbird_feature_tree\n");
+    for t in &body.triangles {
+        let a = body.positions[t[0]];
+        let b = body.positions[t[1]];
+        let c = body.positions[t[2]];
+        let n = blackbird_cad::facet_normal(a, b, c);
+        stl.push_str(&format!(
+            "facet normal {} {} {}\n  outer loop\n    vertex {} {} {}\n    vertex {} {} {}\n    vertex {} {} {}\n  endloop\nendfacet\n",
+            n[0], n[1], n[2], a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+        ));
+    }
+    stl.push_str("endsolid blackbird_feature_tree\n");
+    std::fs::write(out, stl)
+}
+
 /// Write the terrain triangulation as ASCII STL, so the scenario carries its
 /// ground geometry next to the timeseries instead of only a height function.
 fn write_terrain_stl(
@@ -4378,7 +5034,8 @@ fn write_terrain_stl(
     Ok(())
 }
 
-fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
+fn scenario_drone_gust(out_dir: &Path, seed: u64, steps_req: Option<usize>) -> Result<()> {
+    let steps = scenario_steps("drone-gust", steps_req, DRONE_GUST_STEPS, 1)?;
     use blackbird_core::atmosphere::ISA_G0_M_S2;
     use blackbird_core::{
         AtmosphereCondition, GroundMaterial, Terrain, WindConfig, WindField,
@@ -4454,7 +5111,7 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
     let mut peak_gust_n: f64 = 0.0;
     let mut datum_min_m = f64::INFINITY;
     let mut datum_max_m = f64::NEG_INFINITY;
-    for k in 0..=DRONE_GUST_STEPS {
+    for k in 0..=steps {
         let t = k as f64 * DRONE_GUST_DT_S;
         let w = wind
             .sample(wind_height_m, DRONE_GUST_DT_S)
@@ -4569,6 +5226,8 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64) -> Result<()> {
         summary_lines.push(format!("not modelled: {part}: {item}"));
     }
     let outcome = ScenarioOutcome {
+        steps,
+        bounded: steps_req.is_some(),
         name: "drone-gust".into(),
         columns: vec![
             "wind_v_m_s",
@@ -4624,7 +5283,8 @@ const TAXI_SPEED_M_S: f64 = 8.0;
 const TAXI_DT_S: f64 = 0.002;
 const TAXI_STEPS: usize = 6000;
 
-fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
+fn scenario_airplane_taxi(out_dir: &Path, seed: u64, steps_req: Option<usize>) -> Result<()> {
+    let steps = scenario_steps("airplane-taxi", steps_req, TAXI_STEPS, 1)?;
     use blackbird_core::{
         half_car_step, HalfCarParams, HalfCarState, QuarterCarParams, Terrain, WindConfig,
         WindField,
@@ -4671,10 +5331,14 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
     let solid_cg_aft_of_mains_m = x_cg - x_main_gear;
     let solid_cg_is_balanced = solid_cg_aft_of_mains_m < 0.0;
     // A solid-volume build puts all the mass in closed shells, so its centre of
-    // mass is not a weight-and-balance CG. The default build lands behind the
-    // main gear; the half-car model needs a balance point that can carry the
-    // nose gear, so it uses a stated fraction of the wheelbase and the report
-    // carries both the assumption and the measured offset.
+    // mass is not a weight-and-balance CG. The default build currently lands
+    // ahead of the main gear (measured -0.286 m, cycle 7; the +0.441 m
+    // behind-the-mains record in docs/VALIDATION_GATES.md predates later
+    // vehicle geometry changes), so the half-car model uses the measured CG.
+    // A build that lands behind the mains cannot carry the nose gear: then
+    // the model uses a stated fraction of the wheelbase and the report
+    // carries both the assumption and the measured offset, with the
+    // carry-the-nose-gear gate false.
     let solid_cg_offset_from_mains_m = solid_cg_aft_of_mains_m;
     let cg_aft_of_nose_gear_m = if solid_cg_is_balanced {
         x_cg - x_nose_gear
@@ -4745,7 +5409,7 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
 
     let mut rows: Vec<Vec<f64>> = Vec::new();
     let mut lift_off_steps = 0usize;
-    for k in 0..=TAXI_STEPS {
+    for k in 0..=steps {
         let t = k as f64 * TAXI_DT_S;
         let distance_m = TAXI_SPEED_M_S * t;
         let x_nose = x_nose_start - distance_m;
@@ -4840,6 +5504,8 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64) -> Result<()> {
         summary_lines.push(format!("not modelled: {part}: {item}"));
     }
     let outcome = ScenarioOutcome {
+        steps,
+        bounded: steps_req.is_some(),
         name: "airplane-taxi".into(),
         columns: vec![
             "x_m",
@@ -4879,7 +5545,13 @@ const BUMP_DT_S: f64 = 0.001;
 /// Largest accepted relative change in the peak response when the step halves.
 const BUMP_REFINEMENT_TOL: f64 = 0.02;
 
-fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64) -> Result<()> {
+fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64, steps_req: Option<usize>) -> Result<()> {
+    // Quarter-car keeps its 12 s window (the settle gate needs it) and
+    // `--steps` coarsens dt instead: default 12000 steps at 1 ms, bounded
+    // runs down to 1200 steps at 10 ms, refinement leg at half that dt.
+    let default_steps = (BUMP_TOTAL_S / BUMP_DT_S).round() as usize;
+    let steps = scenario_steps("quarter-car-bump", steps_req, default_steps, 1200)?;
+    let dt_s = BUMP_TOTAL_S / steps as f64;
     use blackbird_core::{quarter_car_step, QuarterCarParams, QuarterCarState, Terrain};
     let params = QuarterCarParams {
         sprung_mass_kg: 320.0,
@@ -4909,8 +5581,8 @@ fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64) -> Result<()> {
         }
         Ok((rows, peak, state.sprung_disp_m))
     };
-    let (rows, peak_dev_m, settle) = simulate(BUMP_DT_S)?;
-    let (_, peak_dev_fine_m, _) = simulate(0.5 * BUMP_DT_S)?;
+    let (rows, peak_dev_m, settle) = simulate(dt_s)?;
+    let (_, peak_dev_fine_m, _) = simulate(0.5 * dt_s)?;
     // The refinement metric is relative to the fine-step peak. When that peak is
     // exactly zero there is no relative change to quote: the old
     // `/ peak_dev_fine_m.max(1e-12)` reported a perfect 0.0 change for a null
@@ -4936,8 +5608,8 @@ fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64) -> Result<()> {
         "peak_body_deviation_m": peak_dev_m,
         "peak_body_deviation_fine_step_m": peak_dev_fine_m,
         "refinement_relative_change": refinement_rel,
-        "step_s": BUMP_DT_S,
-        "half_step_s": 0.5 * BUMP_DT_S,
+        "step_s": dt_s,
+        "half_step_s": 0.5 * dt_s,
         "method": {
             "note": "peak body deviation over the bump, compared between two step sizes; \
                      the rest-position and natural-frequency closed forms are unit-tested \
@@ -4970,6 +5642,8 @@ fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64) -> Result<()> {
             .to_string(),
     ];
     let outcome = ScenarioOutcome {
+        steps,
+        bounded: steps_req.is_some(),
         name: "quarter-car-bump".into(),
         columns: vec!["x_m", "road_height_m", "sprung_disp_m", "unsprung_disp_m"],
         rows,
@@ -5007,7 +5681,8 @@ const ESC_STEPS: usize = 240_000;
 /// at the mean drive voltage.
 const ESC_SPEED_TOL: f64 = 0.15;
 
-fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
+fn scenario_motor_esc(out_dir: &Path, seed: u64, steps_req: Option<usize>) -> Result<()> {
+    let steps = scenario_steps("motor-esc", steps_req, ESC_STEPS, 1000)?;
     use blackbird_circuit::{DigitalCircuit, Gate, GateKind, MotorModel, MotorState};
     let mat_dir = PathBuf::from("materials");
     let (_mats, density, appearance) = scenario_density_appearance(&mat_dir)?;
@@ -5025,7 +5700,6 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
     let motor = MotorModel::new();
     let mut ms = MotorState { current_a: 0.0, omega_rad_s: 0.0 };
     let dt = ESC_STEP_S;
-    let steps = ESC_STEPS;
     let mut rows: Vec<Vec<f64>> = Vec::new();
     for k in 0..=steps {
         let t = k as f64 * dt;
@@ -5093,6 +5767,8 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
         summary_lines.push(format!("not modelled: {part}: {item}"));
     }
     let outcome = ScenarioOutcome {
+        steps,
+        bounded: steps_req.is_some(),
         name: "motor-esc".into(),
         columns: vec!["voltage_v", "current_a", "omega_rad_s", "thrust_n"],
         rows,
@@ -5104,12 +5780,25 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64) -> Result<()> {
     Ok(())
 }
 
-fn cmd_scenario(name: &str, out_dir: &Path, seed: u64) -> Result<()> {
+/// Resolve a `--steps` bound for one scenario: refused (never clamped)
+/// outside `min..=default`, so a bounded run is exactly the size asked for.
+fn scenario_steps(name: &str, requested: Option<usize>, default: usize, min: usize) -> Result<usize> {
+    match requested {
+        None => Ok(default),
+        Some(n) if (min..=default).contains(&n) => Ok(n),
+        Some(n) => Err(anyhow::anyhow!(
+            "--steps {n} for scenario {name} is outside {min}..={default} (the default); \
+             a bounded run shortens/coarsens the default run, it does not extend it"
+        )),
+    }
+}
+
+fn cmd_scenario(name: &str, out_dir: &Path, seed: u64, steps: Option<usize>) -> Result<()> {
     match name {
-        "drone-gust" => scenario_drone_gust(out_dir, seed),
-        "airplane-taxi" => scenario_airplane_taxi(out_dir, seed),
-        "quarter-car-bump" => scenario_quarter_car_bump(out_dir, seed),
-        "motor-esc" => scenario_motor_esc(out_dir, seed),
+        "drone-gust" => scenario_drone_gust(out_dir, seed, steps),
+        "airplane-taxi" => scenario_airplane_taxi(out_dir, seed, steps),
+        "quarter-car-bump" => scenario_quarter_car_bump(out_dir, seed, steps),
+        "motor-esc" => scenario_motor_esc(out_dir, seed, steps),
         other => Err(anyhow::anyhow!(
             "scenario must be drone-gust, airplane-taxi, quarter-car-bump, or motor-esc (got '{other}')"
         )),
@@ -5144,6 +5833,12 @@ mod tests {
         assert!(err.contains("must be finite"), "{err}");
         let err = polar_sweep_step(8.0, 0.0, 2.0).unwrap_err().to_string();
         assert!(err.contains("above --alpha-end"), "{err}");
+        // Adversarial cycle 8: absurd ranges / point counts refuse by
+        // name instead of wrapping incidence or solving unboundedly.
+        let err = polar_sweep_step(0.0, 1.0e308, 1.0).unwrap_err().to_string();
+        assert!(err.contains("-180..=180"), "{err}");
+        let err = polar_sweep_step(-180.0, 180.0, 0.001).unwrap_err().to_string();
+        assert!(err.contains("point budget"), "{err}");
 
         // And the step the CLI reports is the one it sweeps: 0.05 over 0..0.2
         // gives five points, not three.
@@ -5326,6 +6021,9 @@ mod tests {
             "Ti is denser than Al: {mass} vs {base_mass}"
         );
         assert_eq!(wing["material_density_kg_m3"], 4430.0);
+        // The reported material name is the override's, not the
+        // component's own Al 7075-T6 (adversarial cycle 4).
+        assert_eq!(wing["material"], "Ti-6Al-4V");
         // A component without an assignment keeps "component".
         let fuselage = components.iter().find(|c| c["name"] == "fuselage").unwrap();
         assert_eq!(fuselage["material_source"], "component");
@@ -5372,5 +6070,33 @@ mod tests {
             "docs/VALIDATION_GATES.md must state `verify_schema_version {VERIFY_SCHEMA_VERSION}`;              bump both together"
         );
         println!("verify_schema_version {VERIFY_SCHEMA_VERSION} pinned and documented");
+    }
+
+    #[test]
+    fn feature_tree_stl_export_writes_real_facet_normals() {
+        // The `cad feature-tree --stl-out` path wrote `facet normal 0 0 0`
+        // on every facet (cycle-10 bug #4, CLI arm). A downstream tool
+        // that trusts the normal field must see the face's direction.
+        use blackbird_cad::feature_tree::{FeatureNode, FeatureOp, FeatureTree};
+        let mut tree = FeatureTree::default();
+        tree.features.push(FeatureNode {
+            id: "BaseExtrude".into(),
+            suppressed: false,
+            op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.2, depth_m: 0.5 },
+        });
+        let body = tree.evaluate().unwrap();
+        let path = std::env::temp_dir().join("blackbird_cli_feature_tree.stl");
+        write_feature_tree_stl(&path, &body).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let normals: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("facet normal"))
+            .collect();
+        assert_eq!(normals.len(), body.triangles.len());
+        assert!(
+            normals.iter().all(|l| *l != "facet normal 0 0 0"),
+            "every facet normal was zero:\n{text}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

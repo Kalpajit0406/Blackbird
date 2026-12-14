@@ -39,6 +39,7 @@ pub enum AtmosphereError {
 /// Input specification for an atmospheric operating condition.
 /// Geometric altitude and pressure altitude are kept distinct.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AtmosphereCondition {
     /// Geometric altitude above mean sea level [m].
     pub geometric_altitude_m: f64,

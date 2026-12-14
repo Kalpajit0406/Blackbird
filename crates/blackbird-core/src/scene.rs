@@ -10,6 +10,228 @@ use crate::named_selection::{MaterialAssignment, NamedSelection};
 
 pub const CURRENT_SCHEMA_VERSION: &str = "0.1.0";
 
+/// Resource budget for one rigid scene run (adversarial cycle 4): the
+/// XPBD loop is brute-force all-pairs, so bodies and steps are capped
+/// by name instead of letting a scene file ask for 2^32 substeps or a
+/// pair count no host can finish. 1e6 substeps is ~4.6 h at 60 Hz;
+/// 1024 bodies is ~524k pairs per substep.
+pub const MAX_RIGID_STEPS: u32 = 1_000_000;
+pub const MAX_RIGID_BODIES: usize = 1024;
+/// Largest rigid substep [s] a scene may state. `dt_s` is a fixed
+/// XPBD substep, not a frame time: past 1 s a body under Earth
+/// gravity moves ~4.9 m per substep and tunnels through the contact
+/// geometry the position solve can see, so the result is a teleport,
+/// not a simulation. Use more steps of a smaller dt.
+pub const MAX_RIGID_DT_S: f64 = 1.0;
+/// Smallest rigid substep [s] a scene may state (adversarial cycle
+/// 6): below 1 ns the XPBD arithmetic itself breaks — `dt²`
+/// underflows toward zero, so `α̃ = α/dt²` and the reported joint
+/// force `|λ|/dt²` overflow to infinity (serialized as JSON null)
+/// and the joint solve silently does nothing. 1 ns is already a
+/// 1 GHz substep no gated scene approaches (the finest gate uses
+/// 1/240 s); use a larger dt.
+pub const MIN_RIGID_DT_S: f64 = 1.0e-9;
+/// Joint budget for one rigid scene (step R6): each joint is solved
+/// every position iteration of every substep, so the count is capped
+/// by name like bodies and steps. 8192 joints at the 1024-body cap
+/// is already a dense constraint graph no gated scene approaches.
+pub const MAX_RIGID_JOINTS: usize = 8192;
+/// Static-collider budgets for one rigid scene (step R8): a
+/// heightfield's sample count, a mesh's triangle/vertex counts,
+/// and the number of static meshes. Each sizes solver arrays
+/// directly from the scene file, so each is capped by name like
+/// bodies and joints.
+pub const MAX_RIGID_TERRAIN_SAMPLES: usize = 1_000_000;
+pub const MAX_RIGID_MESH_TRIANGLES: usize = 262_144;
+pub const MAX_RIGID_MESH_VERTICES: usize = 1_000_000;
+pub const MAX_RIGID_STATIC_MESHES: usize = 64;
+/// Work budget for one rigid scene run (adversarial cycle 6): the
+/// per-field caps alone admit 8192 joints × 1e6 substeps (or 1024
+/// bodies × 1e6), which is billions of constraint solves in a run
+/// path with no mid-solve cancellation — effectively forever, with
+/// the daemon worker leaked. `(bodies + joints) × steps` is capped
+/// instead; 5e7 is far above every shipped/verify scene (<= ~10
+/// bodies+joints × <= 600 steps) and still admits e.g. 100
+/// bodies+joints for the full 1e6 substeps.
+pub const MAX_RIGID_WORK_STEPS: u64 = 50_000_000;
+/// Largest joint length a scene may state [m] — anchor components,
+/// rest length, length limits (adversarial cycle 6). Anchors are
+/// body-local points; at 1e308 m the anchor mass matrix overflows,
+/// the XPBD correction goes NaN, and the joint silently does
+/// nothing while reporting force 0. 1e6 m matches the wing
+/// dimension cap and is already 1000 km from the body origin.
+pub const MAX_RIGID_JOINT_LENGTH_M: f64 = 1.0e6;
+/// Largest joint compliance a scene may state (adversarial cycle
+/// 6), for `compliance_m_per_n`, `angular_compliance_rad_per_nm`,
+/// and `drive_compliance_rad_per_nm` alike. At 1e308 the XPBD
+/// `α̃ = α/dt²` is infinite, the correction is NaN, and the joint
+/// silently does nothing. 1e6 m/N (1 N stretches the joint
+/// 1000 km) is already softer than any constraint at scene scale;
+/// a joint that should not constrain should be omitted.
+pub const MAX_RIGID_JOINT_COMPLIANCE: f64 = 1.0e6;
+/// Dynamic-body mass range a scene may state [kg] (adversarial
+/// cycle 6): at 1e-308 kg inverse mass is infinite and the body
+/// reaches a NaN state mid-run; at 1e308 kg total energy overflows
+/// and the run refuses after validating clean. 1e-9 kg (a
+/// microgram) to 1e12 kg (a mountain) is already far outside any
+/// aircraft-scale scene. Static bodies are exempt above zero: they
+/// are never integrated.
+pub const MIN_RIGID_BODY_MASS_KG: f64 = 1.0e-9;
+pub const MAX_RIGID_BODY_MASS_KG: f64 = 1.0e12;
+/// Largest rigid shape dimension / velocity / gravity component a
+/// scene may state (adversarial cycle 6): a 1e308 m radius has no
+/// finite inertia and a 1e-308 m radius underflows it to zero —
+/// both validated clean and refused at run — and 1e308 m/s or
+/// m/s² overflow energy/state the same way. 1e6 matches the wing
+/// and joint length caps; shape dimensions also need a floor so
+/// inertia `m·r²` cannot underflow to zero at the mass floor.
+pub const MAX_RIGID_DIMENSION_M: f64 = 1.0e6;
+pub const MIN_RIGID_DIMENSION_M: f64 = 1.0e-9;
+pub const MAX_RIGID_VELOCITY_M_S: f64 = 1.0e6;
+pub const MAX_RIGID_GRAVITY_M_S2: f64 = 1.0e6;
+/// Largest world-coordinate magnitude a rigid scene may state
+/// [m] -- body `position_m`, terrain origin/heights, static-mesh
+/// vertices (adversarial cycle 7). Position was the one uncapped
+/// rigid input: a crate at x = 1e308 m validated clean and
+/// "rested" at z = -0.085 m it never had (f64 spacing at that
+/// magnitude swamps every contact offset, so the solve is
+/// rounding noise with a success label), a terrain height of
+/// 1e308 validated clean and refused at run on non-finite
+/// energy, and a mesh vertex at 1e308 NaN'd the state with a
+/// misleading dt/velocity message. 1e6 m (1000 km) matches the
+/// wing/joint/dimension caps and is far past any aircraft-scale
+/// scene. This is an *input* cap: a body may legitimately travel
+/// past it during a run, and the finite-state/energy guards
+/// remain the backstop there.
+pub const MAX_RIGID_POSITION_M: f64 = 1.0e6;
+/// Dense VLM panel budget: the lattice solve is dense in the panel
+/// count, so an unbounded `n_span` (or aircraft `span_stations`)
+/// allocated terabytes and aborted the process (adversarial cycle 4,
+/// span_stations=100000). 8192 panels is already a 8192x8192 dense
+/// system; the shipped cases use <= 96.
+pub const MAX_VLM_PANELS: usize = 8192;
+/// Dynamic-body mass ratio at or past which rigid contact
+/// motion is named unproven (adversarial cycle 5, contact-solve
+/// fixes cycles 6-7). The old per-manifold Gauss-Seidel solve
+/// held equal 1 m boxes at 60 Hz only to ~50:1 (65 mm sink),
+/// crushed the light box through the ground at 70:1 and ejected
+/// it metres at 10^4:1; the coupled contact solve now holds
+/// that aligned stack at rest for 600 steps to 10^7:1 (the
+/// cycle-6 several-hundred-step ejection was the positional
+/// stick cancelling the position-normal correction's own
+/// tangential anchor motion, fixed in cycle 7). Face clipping
+/// plus the positional stick cone/beta fix (cycle 8) also
+/// hold yawed (5 degrees, to 1000:1) and pitched-heavy
+/// (1 degree, every measured ratio 10:1..1000:1) equal-box
+/// stacks at rest for 600 steps, and the iterative coupled
+/// solve (cycle 8, support subset widened to the friction
+/// angle and tangential systems coupled iteratively on the
+/// final pass in cycle 9) holds single islands on a selected
+/// support subset (cycle 10: island size no longer gates the
+/// iterative solve; subsets past 256 points are decimated to
+/// four spread points per support manifold and then
+/// load-selected, labelled with counts; towers to 64 boxes
+/// and a 27-box pile rest, a 64-box mixed-mass pile rests
+/// under partial selection, a heavy-over-light layered
+/// 64-box pile degrades to ~0.05 m displacement at 100:1
+/// instead of collapsing). The coupled-friction
+/// diagonal regularisation (cycle 9, same capped form as the
+/// per-manifold friction solve) also holds the 1-degree
+/// pitched-light stack (5:1..100:1), yaw+pitch heavy/light
+/// stacks, and unequal-size yaw/pitch stacks at rest for
+/// 600 steps. Alternating-yaw towers rest at 8/9/16/24/32
+/// boxes and, with cycle-10 subset selection, at 33/48 boxes
+/// past the 256-point support bound (degrading at 64). The
+/// 16-box tower's step-505 narrowphase hang (EPA face
+/// explosion at a nanometre-penetration interface) is fixed
+/// in cycle 10: EPA faces wind from the seed centroid, not
+/// the boundary-sitting origin, under a named 512-face cap.
+/// The threshold stays at
+/// 50:1 inclusive because sliding heavy-on-light contact
+/// still squirts the light body backward at extreme ratio
+/// (measured cycle 10 with coupled-friction QP + speculative
+/// contact: light centre ends -2.66 m at 10^4:1, transient
+/// penetration 0.017-0.042 m at 10:1..10^4:1, energy
+/// decreasing, both bodies rest;
+/// the light box also genuinely tips under the sliding heavy
+/// box, so no joint-stop behaviour is physical), a
+/// pitched-interface tower tips about its ground edge and a
+/// tilted-gravity stack shears (cycle 9), a support subset
+/// past the 256-point bound is only partially coupled
+/// (labelled; measured cycle 10 to degrade layered piles at
+/// 100:1 and collapse a 96-box 100:1 tower and a wide
+/// 8x8x2 layered pile), and other extreme-ratio
+/// geometries/impacts are
+/// unmeasured. No ratio threshold
+/// separates measured-safe from measured-unsafe: this is a
+/// naming line, not a safety boundary below it, and not a
+/// refusal — a heavy body that never contacts the light one is
+/// fine — so preflight and the rigid run report name the ratio
+/// and the risk instead of letting a solver artefact read as
+/// physics.
+pub const RIGID_MASS_RATIO_WARNING: f64 = 50.0;
+/// Collider-spawn deep-overlap warning threshold (refresh cycle
+/// 8), as a fraction of the dynamic body's smallest dimension
+/// (sphere/capsule diameter, box smallest full extent): a body
+/// whose deepest spawn penetration into a static terrain/mesh
+/// collider exceeds this fraction is named in preflight
+/// (`rigid_collider_spawn_deep_overlap`) and in the rigid run
+/// report. Half the smallest dimension is the centre-inside
+/// line: for a sphere/capsule probe, penetration past the
+/// radius means the probe centre itself is inside the collider
+/// solid; for a box corner on a face, penetration past the
+/// smallest half extent means the corner is buried deeper than
+/// the body's thinnest half-thickness. A resting or shallow
+/// spawn contact (penetration at most the threshold, resting
+/// penetration ~0) does not warn. Past the line the collider
+/// clamp ejects the body along the shortest exit, injecting
+/// energy the initial conditions do not contain (measured
+/// cycle 7: a sphere spawned inside a closed mesh cube was
+/// ejected through the nearest face with only the generic
+/// clamp label). A warning, not a refusal: the run still
+/// solves, labelled.
+pub const RIGID_COLLIDER_SPAWN_DEEP_OVERLAP_FRACTION: f64 = 0.5;
+/// Tangential tolerance [m] for a probe/corner point to count as
+/// over a static mesh surface (refresh cycle 8 integration): the
+/// point's offset from its closest mesh point, measured in the
+/// closest triangle's plane, must be within this. Without it, a
+/// point below the *plane extension* of a distant open mesh (a
+/// deck quad metres away) signs its full Euclidean distance to
+/// the far triangle as penetration — the mesh signed distance
+/// signs by plane side — which launched a resting stack in the
+/// collider clamp and would false-warn the spawn deep-overlap
+/// check beside such a deck. Shared by preflight and
+/// `blackbird-rigid` so validate and run measure identically.
+/// 1 cm is the corner-sampling edge tolerance: a point that far
+/// past an edge is beside the surface, not on/inside it; a deep
+/// spawn whose closest point is an edge/vertex farther than this
+/// tangentially is a stated sampling limit of the warning.
+pub const RIGID_MESH_SURFACE_TANGENTIAL_TOLERANCE_M: f64 = 0.01;
+/// Resource budgets for the scene solvers whose grids a scene file
+/// sizes directly (adversarial cycle 5, siblings of the cycle-4 VLM
+/// 1.28 TB abort): each was validated clean at 100000^3 / 10^9 and
+/// then aborted allocating, or ran effectively forever. Caps are far
+/// above every shipped case (RANS <= 24x12x6, CPU LBM 8x21x4,
+/// unsteady 360 steps, terrain 64x64) and sized so the solver's own
+/// arrays stay in the hundreds of megabytes at the cap.
+pub const MAX_RANS_CELLS: usize = 262_144;
+pub const MAX_RANS_ITERATIONS: usize = 100_000;
+pub const MAX_LBM_CPU_CELLS: usize = 1_000_000;
+pub const MAX_LBM_CPU_STEPS: u32 = 10_000_000;
+pub const MAX_UNSTEADY_STEPS: usize = 1_000_000;
+pub const MAX_TERRAIN_SAMPLES: usize = 1_000_000;
+/// Per-field cap on aircraft component tessellation counts (wing
+/// chord points, fuselage/nacelle stations and radial points,
+/// propeller blades): the CAD builders allocate stations x points
+/// vertices, so an unbounded count is the same abort class as above.
+pub const MAX_COMPONENT_TESSELLATION: usize = 8192;
+/// Largest wing dimension [m] a scene may state. A span of 1e308 m
+/// validated clean and returned headline coefficients serialized as
+/// JSON nulls beside `attached_flow: true` (area overflow,
+/// adversarial cycle 5); 1e6 m is already a thousand-kilometre wing,
+/// far past any aircraft, and keeps every derived area finite.
+pub const MAX_WING_DIMENSION_M: f64 = 1.0e6;
+
 #[derive(Debug, Error)]
 pub enum SceneError {
     #[error("JSON parse error: {0}")]
@@ -23,13 +245,14 @@ pub enum SceneError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AirfoilSource {
     Naca4 { code: String },
     UiucDat { path: String },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct WingConfig {
     pub span_m: f64,
     pub root_chord_m: f64,
@@ -80,6 +303,7 @@ impl Default for WingConfig {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PropellerParams {
     pub radius_m: f64,
     pub hub_radius_m: f64,
@@ -109,6 +333,7 @@ impl Default for PropellerParams {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct UnsteadyParams {
     pub chord_m: f64,
     pub freestream_m_s: f64,
@@ -193,6 +418,7 @@ pub enum RansWallFunction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RansParams {
     #[serde(default)]
     pub geometry: RansGeometry,
@@ -281,6 +507,7 @@ fn default_rans_first_height_m() -> f64 {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct LbmParams {
     pub nx: u32,
     pub ny: u32,
@@ -321,6 +548,372 @@ fn default_cpu_lbm() -> LbmParams {
     LbmParams::default()
 }
 
+fn default_rigid_gravity_m_s2() -> [f64; 3] {
+    [0.0, -9.81, 0.0]
+}
+
+fn default_rigid_dt_s() -> f64 {
+    1.0 / 60.0
+}
+
+/// Collision shape of one rigid body, dimensions only.
+///
+/// The shapes are the four primitives the UE Chaos take-plan takes first
+/// (sphere / box / capsule / plane). The implicit-geometry contract
+/// (signed distance + normal, support, bounding box, inertia) lives on
+/// these same dimensions in `blackbird-rigid` (step R1); a spec sphere
+/// is solid and a spec box is sharp (margin 0) until a spec field says
+/// otherwise.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RigidShapeSpec {
+    /// Sphere of `radius_m` about the body origin.
+    Sphere { radius_m: f64 },
+    /// Axis-aligned box in body space, given by its half extents.
+    Box { half_extents_m: [f64; 3] },
+    /// Capsule: a segment of half-length `half_height_m` along the body
+    /// Y axis, swept by a sphere of `radius_m`.
+    Capsule { radius_m: f64, half_height_m: f64 },
+    /// Infinite plane, stated in **body space** like every other
+    /// shape: the surface is the set of body-space points `x` with
+    /// `normal . x = offset_m`, and the solid half-space is
+    /// `normal . x <= offset_m`. The body's `position_m` then places
+    /// that surface in the world, so the world surface satisfies
+    /// `normal . (x_world - position_m) = offset_m` — position and
+    /// offset add along the normal. A ground at world height `h`
+    /// (normal `[0, 1, 0]`) is either `position_m = [0, h, 0]` with
+    /// `offset_m = 0`, or `position_m = [0, 0, 0]` with
+    /// `offset_m = h`; stating both shifts the surface to `h` plus
+    /// the other term. Preflight warns when a plane body states a
+    /// non-zero position, naming the surface it actually places.
+    Plane { normal: [f64; 3], offset_m: f64 },
+}
+
+/// One rigid body as a scene file states it (step R0).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RigidBodySpec {
+    /// Unique name within the scene; the solver iterates bodies in
+    /// scene order and reports contacts by these names.
+    pub name: String,
+    /// Mass [kg]. A dynamic body needs a positive finite mass; a static
+    /// body may be massless. Preflight and `blackbird-rigid` refuse a
+    /// dynamic body with a non-positive or non-finite mass.
+    pub mass_kg: f64,
+    /// Position of the body origin in world space [m].
+    pub position_m: [f64; 3],
+    /// Initial linear velocity of the centre of mass [m/s]. Defaults to
+    /// rest, so a dropped body states only its position.
+    #[serde(default)]
+    pub velocity_m_s: [f64; 3],
+    /// A static body is never integrated and has inverse mass zero.
+    /// Defaults to dynamic.
+    #[serde(default)]
+    pub is_static: bool,
+    /// Collision shape (dimensions only; geometry queries in `blackbird-rigid`).
+    pub shape: RigidShapeSpec,
+}
+
+/// Kind of rigid joint (steps R6 + cycle 7). Each kind is a mask
+/// over the six relative degrees of freedom between two bodies
+/// (three linear, three angular), per the take-plan §3.3 6-DOF
+/// container idea: `ball` locks the three linear DOF, `hinge` locks
+/// linear plus the two angular DOF perpendicular to its axis,
+/// `fixed` locks all six, `distance` locks the anchor separation to
+/// a rest length (or a stated range), `rope` caps the separation at
+/// a maximum (slack below it), `prismatic` locks the two linear DOF
+/// perpendicular to its axis plus all angular DOF and leaves the
+/// slide along the axis free (with optional slide limits and a
+/// compliant slide drive), and `six_dof` is the general per-axis
+/// joint: each linear/angular axis of body A's frame is locked
+/// unless the scene states a limit range for it, with optional
+/// per-axis compliant drives. Joint friction (Coulomb caps) and
+/// plasticity (permanent rest-state shift past a yield force or
+/// torque) are settings on the kinds they apply to.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RigidJointKindSpec {
+    Ball,
+    Hinge,
+    Fixed,
+    Distance,
+    Rope,
+    Prismatic,
+    SixDof,
+}
+
+/// One rigid joint as a scene file states it (step R6).
+///
+/// Anchors are body-local points [m] (body origin = centre of mass
+/// for every bounded shape). Fields that do not apply to the stated
+/// `kind` must be absent: preflight refuses e.g. angle limits on a
+/// ball joint rather than silently ignoring them. The hinge angle
+/// is zero in the scene's initial pose, and limits/drive targets
+/// are measured from that pose. Compliance is XPBD compliance
+/// (Müller et al.): `compliance_m_per_n` is 1/stiffness for the
+/// linear constraint, `angular_compliance_rad_per_nm` likewise for
+/// the angular constraint; zero (the default) is a rigid joint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RigidJointSpec {
+    /// Unique name within the scene; joints are reported by name
+    /// (including break state), so duplicates are refused.
+    pub name: String,
+    pub kind: RigidJointKindSpec,
+    /// Name of the first body. Must exist in `bodies` and differ
+    /// from `body_b`.
+    pub body_a: String,
+    /// Name of the second body.
+    pub body_b: String,
+    /// Anchor point in body A's local frame [m]. Defaults to A's
+    /// origin (its centre of mass).
+    #[serde(default)]
+    pub anchor_a_m: [f64; 3],
+    /// Anchor point in body B's local frame [m].
+    #[serde(default)]
+    pub anchor_b_m: [f64; 3],
+    /// Joint axis in body A's local frame (direction only, need not
+    /// be unit): the hinge rotation axis or the prismatic slide
+    /// axis. Required for `hinge`/`prismatic`, refused for other
+    /// kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_a: Option<[f64; 3]>,
+    /// Joint axis in body B's local frame. Defaults to `axis_a`
+    /// (the common case: both bodies state the axis the same way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_b: Option<[f64; 3]>,
+    /// Hinge angle limits `[min, max]` [rad] from the initial pose,
+    /// each within [-π, π], min <= max. Hinge only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_limits_rad: Option<[f64; 2]>,
+    /// Hinge drive target angle [rad] from the initial pose, within
+    /// [-π, π]. Requires `drive_compliance_rad_per_nm`. Hinge only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_target_angle_rad: Option<f64>,
+    /// Drive compliance [rad/(N·m)], positive finite: the drive is
+    /// a torsional spring of stiffness 1/compliance, never a rigid
+    /// snap to the target. Hinge only, with a drive target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_compliance_rad_per_nm: Option<f64>,
+    /// Rest length [m] for `distance` (equality) and `rope`
+    /// (maximum). Defaults to the anchors' initial separation.
+    /// Distance/rope only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_length_m: Option<f64>,
+    /// Separation range `[min, max]` [m] for `distance` instead of
+    /// an equality rest length (a slot with end stops). Mutually
+    /// exclusive with `rest_length_m`. Distance only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_limits_m: Option<[f64; 2]>,
+    /// Linear XPBD compliance [m/N]; 0 = rigid. Finite, >= 0.
+    #[serde(default)]
+    pub compliance_m_per_n: f64,
+    /// Angular XPBD compliance [rad/(N·m)]; 0 = rigid. Applies to
+    /// the hinge axis-alignment and fixed orientation constraints
+    /// (and hinge limits). Finite, >= 0. Refused on kinds with no
+    /// angular constraint (ball/distance/rope) when non-zero.
+    #[serde(default)]
+    pub angular_compliance_rad_per_nm: f64,
+    /// Break threshold on the joint's constraint force [N]
+    /// (|λ|/dt², Müller et al.): past it the joint breaks and
+    /// stops constraining. Positive finite when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub break_force_n: Option<f64>,
+    /// Break threshold on the joint's constraint torque [N·m].
+    /// Hinge/fixed/prismatic/six_dof only (the kinds with an
+    /// angular constraint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub break_torque_nm: Option<f64>,
+    /// Slide-coordinate limits `[min, max]` [m] for `prismatic`,
+    /// measured from the initial pose along `axis_a` (0 = initial
+    /// slide position). Finite, min <= max. Prismatic only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide_limits_m: Option<[f64; 2]>,
+    /// Prismatic slide drive target [m] from the initial pose.
+    /// Requires `slide_drive_compliance_m_per_n`. Prismatic only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide_drive_target_m: Option<f64>,
+    /// Slide drive compliance [m/N], positive finite: the drive is
+    /// a spring of stiffness 1/compliance along the slide axis,
+    /// never a rigid snap. Prismatic only, with a drive target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide_drive_compliance_m_per_n: Option<f64>,
+    /// Per-axis linear limits for `six_dof`, in body A's frame:
+    /// `[x, y, z]`, each entry either `[min, max]` [m] of relative
+    /// anchor offset from the initial pose or `null` for a locked
+    /// axis (offset held at 0). Absent entirely = all three axes
+    /// locked. Finite, min <= max per axis. Six_dof only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_limits_m: Option<[Option<[f64; 2]>; 3]>,
+    /// Per-axis angular limits for `six_dof`, in body A's frame:
+    /// `[x, y, z]` rotation-vector components [rad] from the
+    /// initial relative orientation, `null` = locked axis. Absent
+    /// entirely = orientation locked. Each limit within [-π, π],
+    /// min <= max. Six_dof only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angular_limits_rad: Option<[Option<[f64; 2]>; 3]>,
+    /// Six_dof linear drive target offset [m] in body A's frame.
+    /// Requires `linear_drive_compliance_m_per_n`. A component on a
+    /// locked axis must be 0 (the drive and the lock would fight).
+    /// Six_dof only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_drive_target_m: Option<[f64; 3]>,
+    /// Linear drive compliance [m/N], positive finite (spring
+    /// stiffness 1/compliance per driven axis). Six_dof only, with
+    /// a drive target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_drive_compliance_m_per_n: Option<f64>,
+    /// Six_dof angular drive target [rad], rotation-vector
+    /// components in body A's frame. Requires
+    /// `angular_drive_compliance_rad_per_nm`; a component on a
+    /// locked axis must be 0. Six_dof only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angular_drive_target_rad: Option<[f64; 3]>,
+    /// Angular drive compliance [rad/(N·m)], positive finite.
+    /// Six_dof only, with a drive target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angular_drive_compliance_rad_per_nm: Option<f64>,
+    /// Coulomb joint friction cap on the free sliding motion [N]:
+    /// prismatic slide, or each free linear axis of a six_dof
+    /// joint. The friction impulse per substep opposes the relative
+    /// slide velocity and is capped at `friction_force_n * dt`, so
+    /// a slide slower than the cap can stick. Finite, >= 0.
+    /// Prismatic/six_dof only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friction_force_n: Option<f64>,
+    /// Coulomb joint friction cap on the free rotating motion
+    /// [N·m]: hinge axis, ball relative rotation, or each free
+    /// angular axis of a six_dof joint. Finite, >= 0.
+    /// Ball/hinge/six_dof only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friction_torque_nm: Option<f64>,
+    /// Plastic yield force [N]: when the joint's constraint force
+    /// exceeds it, the joint's rest state permanently shifts by
+    /// the excess force times the linear compliance (elastic-
+    /// perfectly plastic mount deformation; the shift is reported
+    /// in the run summary and reset by a fresh run). Requires a
+    /// positive `compliance_m_per_n`. All kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plastic_yield_force_n: Option<f64>,
+    /// Plastic yield torque [N·m]: likewise for the constraint
+    /// torque, shifting the rest orientation / hinge zero by the
+    /// excess torque times the angular compliance. Requires a
+    /// positive `angular_compliance_rad_per_nm`.
+    /// Hinge/fixed/prismatic/six_dof only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plastic_yield_torque_nm: Option<f64>,
+}
+
+/// Static heightfield terrain collider (step R8): a regular grid
+/// of heights over the XZ plane. The solid is below the surface
+/// `y = h(x, z)`; outside the footprint
+/// (`x` in `[origin_x, origin_x + (cols-1)*spacing_x]`, likewise
+/// `z`) there is no terrain. `heights_m` is row-major
+/// (`heights_m[row * cols + col]`, row = z index). Contact in the
+/// evolution is a contact-point impulse solve with Coulomb
+/// friction and torque (limits labelled in the run report).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RigidTerrainSpec {
+    /// World XZ of grid sample (row 0, col 0) [m].
+    pub origin_xz_m: [f64; 2],
+    /// Grid spacing [m] in X and Z, both positive finite.
+    pub spacing_xz_m: [f64; 2],
+    /// Samples along Z (>= 2).
+    pub rows: usize,
+    /// Samples along X (>= 2).
+    pub cols: usize,
+    /// Row-major heights [m], exactly `rows * cols` finite entries.
+    pub heights_m: Vec<f64>,
+}
+
+/// Static triangle-mesh collider (step R8), in world space.
+/// Winding defines the outside: a triangle's outward normal is
+/// `(b - a) x (c - a)`. Degenerate (zero-area) triangles are
+/// refused by preflight. Contact is the same labelled clamp as
+/// terrain.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RigidMeshSpec {
+    /// Unique name (shares the body namespace in reports).
+    pub name: String,
+    /// Vertices [m], finite.
+    pub vertices_m: Vec<[f64; 3]>,
+    /// Triangles as vertex-index triples, in range, non-degenerate.
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// Rigid-body solver parameters.
+///
+/// A scene carrying these parameters validates through preflight and
+/// is solved by the R3 XPBD evolution in `run_scene`, which returns a
+/// labelled rigid state summary and zero headline aero coefficients
+/// (none are produced) rather than a fabricated result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RigidParams {
+    /// Gravity [m/s²] in world space. Defaults to Earth gravity along -Y.
+    #[serde(default = "default_rigid_gravity_m_s2")]
+    pub gravity_m_s2: [f64; 3],
+    /// Fixed substep [s]. Defaults to 1/60 s.
+    #[serde(default = "default_rigid_dt_s")]
+    pub dt_s: f64,
+    /// How many substeps a scene run takes. Defaults to 60 (one second).
+    #[serde(default = "default_rigid_steps")]
+    pub steps: u32,
+    /// Bodies in the scene, in solver iteration order. Empty is refused
+    /// by preflight (`rigid_no_bodies`), never defaulted to a body.
+    #[serde(default)]
+    pub bodies: Vec<RigidBodySpec>,
+    /// Joints between bodies (step R6), in solver iteration order.
+    /// Empty (the default) is the pre-R6 scene, unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<RigidJointSpec>,
+    /// Swept continuous collision detection (step R8 + cycle 7),
+    /// opt-in. Default off: pre-R8 scenes parse, hash, and solve
+    /// bit-identically. On: body pairs sweep their full rigid
+    /// motion (dynamic-vs-dynamic and rotation included,
+    /// conservative advancement) with remainder re-sweep after
+    /// each hit, and boxes/capsules/spheres sweep their full
+    /// rigid motion against terrain/meshes (cycles 9/10,
+    /// including motion out of an existing collider contact
+    /// toward the obstacle ahead), so a fast body stops at a
+    /// thin wall instead of tunnelling.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ccd_enabled: bool,
+    /// Static heightfield terrain collider (step R8). Absent is
+    /// the pre-R8 scene, unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<RigidTerrainSpec>,
+    /// Static triangle-mesh colliders (step R8). Empty is the
+    /// pre-R8 scene, unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_meshes: Vec<RigidMeshSpec>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_rigid_steps() -> u32 {
+    60
+}
+
+impl Default for RigidParams {
+    fn default() -> Self {
+        Self {
+            gravity_m_s2: default_rigid_gravity_m_s2(),
+            dt_s: default_rigid_dt_s(),
+            steps: default_rigid_steps(),
+            bodies: Vec::new(),
+            joints: Vec::new(),
+            ccd_enabled: false,
+            terrain: None,
+            static_meshes: Vec::new(),
+        }
+    }
+}
+
 fn default_gpu_lbm() -> LbmParams {
     LbmParams::gpu_default()
 }
@@ -328,7 +921,7 @@ fn default_gpu_lbm() -> LbmParams {
 /// Solver selected by a scene. `panel_2d` is the default for old scenes
 /// and is not serialized, so old scene hashes do not change.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SolverChoice {
     #[default]
     Panel2d,
@@ -358,6 +951,13 @@ pub enum SolverChoice {
         #[serde(default = "default_gpu_lbm")]
         lbm: LbmParams,
     },
+    /// Rigid-body dynamics (`blackbird-rigid`, R3+R5 evolution +
+    /// R6 joints built): the scene validates, then `run_scene` solves it and
+    /// returns the rigid state summary with zero headline coefficients.
+    Rigid {
+        #[serde(default)]
+        rigid: RigidParams,
+    },
 }
 
 impl SolverChoice {
@@ -376,8 +976,13 @@ impl SolverChoice {
 
     /// Whether the demo may auto-select this solver. `gpu_lbm_bench` is a
     /// benchmark, not a case type, so the demo never auto-selects it.
+    /// `rigid` produces no aero coefficients, so the demo never
+    /// auto-selects it either; the demo stays the 6 solved CPU solvers.
     pub fn is_demo_eligible(&self) -> bool {
-        !matches!(self, SolverChoice::GpuLbmBench { .. })
+        !matches!(
+            self,
+            SolverChoice::GpuLbmBench { .. } | SolverChoice::Rigid { .. }
+        )
     }
 
     /// Names of the demo-eligible solvers, in enum order, via `name()`.
@@ -403,6 +1008,9 @@ impl SolverChoice {
             SolverChoice::GpuLbmBench {
                 lbm: Default::default(),
             },
+            SolverChoice::Rigid {
+                rigid: Default::default(),
+            },
         ]
         .iter()
         .filter(|s| s.is_demo_eligible())
@@ -419,11 +1027,13 @@ impl SolverChoice {
             SolverChoice::Rans { .. } => "rans",
             SolverChoice::LbmPoiseuilleCpu { .. } => "lbm_poiseuille_cpu",
             SolverChoice::GpuLbmBench { .. } => "gpu_lbm_bench",
+            SolverChoice::Rigid { .. } => "rigid",
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct OperatingPoint {
     pub angle_of_attack_deg: f64,
     pub reynolds_number: f64,
@@ -457,6 +1067,7 @@ pub struct MeshPhysicalGroup {
 
 /// Mesh contract spec for a scene (F11). Optional; absent in old scenes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MeshSpec {
     pub size_field: MeshSizeField,
     #[serde(default)]
@@ -474,6 +1085,7 @@ pub struct MeshSpec {
 /// and a domain; there is nothing to choose. `hill_amplitude_m = 0` is a valid
 /// level ground, so a case can say "flat" explicitly rather than by omission.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TerrainSpec {
     /// Square domain extent [m], centred on the origin.
     pub extent_m: f64,
@@ -541,6 +1153,7 @@ impl TerrainSpec {
 /// answer, and the part the model cannot express (sideslip) is named rather
 /// than folded in.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindSpec {
     /// Mean wind speed at `reference_height_m` [m/s]. Zero is a stated calm,
     /// which still carries turbulence if `turbulence_intensity` is positive.
@@ -701,6 +1314,7 @@ impl WindSpec {
 /// sun direction comes from [`crate::solar`], so the light in a picture is the
 /// light at that place and hour rather than a hand-set angle.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LightingSpec {
     /// Where and when. Absent keeps the manual angles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -796,6 +1410,7 @@ impl LightingSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CaseScene {
     pub schema_version: String,
     pub case_name: String,
@@ -1509,6 +2124,178 @@ mod tests {
         assert!(
             !out.contains("material_assignments"),
             "absent assignments must not serialize: {out}"
+        );
+    }
+
+    /// Adversarial cycle 4: a typo'd field (`windd`, `veloctiy_m_s`,
+    /// `stepss`, `iteration_settings`) was silently dropped and the
+    /// scene solved a different problem than the file stated.
+    #[test]
+    fn unknown_scene_fields_are_refused_by_name() {
+        for (raw, field) in [
+            (
+                r#"{"schema_version":"0.1.0","case_name":"x","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"windd":{}}"#,
+                "windd",
+            ),
+            (
+                r#"{"schema_version":"0.1.0","case_name":"x","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0,"machh":0.5}}"#,
+                "machh",
+            ),
+            (
+                r#"{"schema_version":"0.1.0","case_name":"x","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"rigid","rigid":{"stepss":6000,"bodies":[]}}}"#,
+                "stepss",
+            ),
+            (
+                r#"{"schema_version":"0.1.0","case_name":"x","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000.0},"solver":{"kind":"rigid","rigid":{"bodies":[{"name":"crate","mass_kg":1.0,"position_m":[0,1,0],"veloctiy_m_s":[50,0,0],"shape":{"kind":"box","half_extents_m":[0.5,0.5,0.5]}}]}}}"#,
+                "veloctiy_m_s",
+            ),
+        ] {
+            let err = CaseScene::from_json_str(raw).expect_err("unknown field must refuse");
+            assert!(
+                err.to_string().contains(field),
+                "error must name {field}: {err}"
+            );
+        }
+    }
+
+    /// Cycle 6 float persistence: serde_json prints f64 with ryu's
+    /// shortest exact decimal, but its default parser is NOT correctly
+    /// rounded for every input (cycle 5 measured cd
+    /// 1.9467321829381485 reloading 1 ulp low through a `Value`), so a
+    /// persisted float could quietly change across a restart and a
+    /// reloaded scene could hash differently from the submitted one.
+    /// The workspace enables serde_json's `float_roundtrip` feature
+    /// (correctly-rounded parsing); this pins bit-exact round-trips
+    /// for adversarial values, random bit patterns, the typed scene /
+    /// receipt fields, and both hashes. Non-finite values are out of
+    /// scope by construction: serde_json writes them as `null`.
+    #[test]
+    fn persisted_floats_round_trip_bit_exactly_and_hashes_do_not_move() {
+        // The cycle-5 async-LBM coefficients, plus classic hard cases.
+        let adversarial: [f64; 14] = [
+            1.9467321829381485,
+            0.016267546307702215,
+            -6.920632245055456e-06,
+            0.1,
+            1.0 / 3.0,
+            std::f64::consts::PI,
+            -0.0,
+            5e-324,                  // smallest subnormal
+            2.2250738585072014e-308, // smallest normal
+            f64::MAX,
+            f64::MIN,
+            1e23,
+            123456789.12345679,
+            9007199254740993.0, // 2^53 + 1, not representable
+        ];
+        // Deterministic random bit patterns (splitmix-style LCG);
+        // finite only, since non-finite serializes as null.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut randoms: Vec<f64> = Vec::new();
+        while randoms.len() < 20_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let v = f64::from_bits(state ^ (state >> 29));
+            if v.is_finite() {
+                randoms.push(v);
+            }
+        }
+        for v in adversarial.iter().chain(randoms.iter()) {
+            let text = serde_json::to_string(v).unwrap();
+            let back: f64 = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                back.to_bits(),
+                v.to_bits(),
+                "typed f64 round-trip shifted {v:?} via {text}"
+            );
+            // The `Value` path every persisted results/outcome blob takes.
+            let value = serde_json::json!({ "cd": v });
+            let text = serde_json::to_string(&value).unwrap();
+            let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                back["cd"].as_f64().unwrap().to_bits(),
+                v.to_bits(),
+                "Value round-trip shifted {v:?} via {text}"
+            );
+        }
+        // f32 fields (the daemon queue's `progress`) take the same path.
+        let mut state32: u32 = 0x1234_5678;
+        let mut checked32 = 0;
+        while checked32 < 20_000 {
+            state32 = state32.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = f32::from_bits(state32 ^ (state32 >> 13));
+            if !v.is_finite() {
+                continue;
+            }
+            let text = serde_json::to_string(&v).unwrap();
+            let back: f32 = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                back.to_bits(),
+                v.to_bits(),
+                "f32 round-trip shifted {v:?} via {text}"
+            );
+            checked32 += 1;
+        }
+
+        // A scene carrying the cycle-5 value in a typed field: parse,
+        // hash, serialize, reparse — hash and bits must not move, or
+        // a restarted queue would dedupe/resubmit under a new job id.
+        let raw = r#"{"schema_version":"0.1.0","case_name":"ulp","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":1.9467321829381485,"reynolds_number":123456789.12345679,"mach":0.016267546307702215}}"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        assert_eq!(
+            scene.operating_point.angle_of_attack_deg.to_bits(),
+            1.9467321829381485_f64.to_bits(),
+            "scene text must parse to the stated value, not 1 ulp low"
+        );
+        let hash = scene.canonical_hash().unwrap();
+        let reloaded = CaseScene::from_json_str(&serde_json::to_string(&scene).unwrap()).unwrap();
+        assert_eq!(reloaded.canonical_hash().unwrap(), hash);
+        assert_eq!(
+            reloaded.operating_point.reynolds_number.to_bits(),
+            scene.operating_point.reynolds_number.to_bits()
+        );
+
+        // Receipt headline coefficients + results hash: recomputing the
+        // hash over the reloaded results must reproduce the stored one.
+        let results = serde_json::json!({ "cd": 1.9467321829381485, "cl": 0.016267546307702215 });
+        let receipt = RunReceipt {
+            run_id: "run-ulp".to_string(),
+            scene_hash: hash,
+            solver: "panel_2d".to_string(),
+            solver_version: "0.1.0".to_string(),
+            seed: 0,
+            host_gpu: "cpu".to_string(),
+            status: "completed".to_string(),
+            results_hash: sha256_hex(&serde_json::to_vec(&results).unwrap()),
+            headline_coefficients: HeadlineCoefficients {
+                cl: 0.016267546307702215,
+                cd: 1.9467321829381485,
+                cm: -6.920632245055456e-06,
+                attached_flow: true,
+            },
+            gate_note: None,
+        };
+        let back: RunReceipt =
+            serde_json::from_str(&serde_json::to_string(&receipt).unwrap()).unwrap();
+        assert_eq!(
+            back.headline_coefficients.cd.to_bits(),
+            receipt.headline_coefficients.cd.to_bits()
+        );
+        assert_eq!(
+            back.headline_coefficients.cl.to_bits(),
+            receipt.headline_coefficients.cl.to_bits()
+        );
+        assert_eq!(
+            back.headline_coefficients.cm.to_bits(),
+            receipt.headline_coefficients.cm.to_bits()
+        );
+        let results_back: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&results).unwrap()).unwrap();
+        assert_eq!(
+            sha256_hex(&serde_json::to_vec(&results_back).unwrap()),
+            receipt.results_hash,
+            "results_hash must still verify after a persist/reload cycle"
         );
     }
 }

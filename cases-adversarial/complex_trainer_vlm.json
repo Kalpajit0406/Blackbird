@@ -1,0 +1,202 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "complex_trainer_vlm",
+  "seed": 0,
+  "operating_point": {
+    "angle_of_attack_deg": 5.0,
+    "reynolds_number": 1000000.0,
+    "mach": 0.0
+  },
+  "atmosphere": {
+    "geometric_altitude_m": 0.0,
+    "pressure_altitude_m": 0.0,
+    "temperature_offset_k": 0.0
+  },
+  "aircraft": {
+    "components": [
+      {
+        "kind": "wing",
+        "material": "Al 7075-T6",
+        "name": "main_wing",
+        "params": {
+          "chord_points": 24,
+          "kind": "wing",
+          "root_chord_m": 1.5,
+          "span_m": 10.0,
+          "span_stations": 9,
+          "thickness_ratio": 0.12,
+          "tip_chord_m": 1.0
+        }
+      },
+      {
+        "kind": "fuselage",
+        "material": "Al 6061-T6",
+        "name": "fuselage",
+        "params": {
+          "axial_stations": 13,
+          "kind": "fuselage",
+          "length_m": 6.0,
+          "max_radius_m": 0.8,
+          "radial_points": 24
+        }
+      },
+      {
+        "kind": "nacelle",
+        "name": "nacelle_left",
+        "params": {
+          "axial_stations": 6,
+          "inner_radius_m": 0.45,
+          "kind": "nacelle",
+          "length_m": 2.0,
+          "outer_radius_m": 0.6,
+          "radial_points": 24
+        }
+      },
+      {
+        "kind": "nacelle",
+        "name": "nacelle_right",
+        "params": {
+          "axial_stations": 6,
+          "inner_radius_m": 0.45,
+          "kind": "nacelle",
+          "length_m": 2.0,
+          "outer_radius_m": 0.6,
+          "radial_points": 24
+        }
+      },
+      {
+        "kind": "engine",
+        "material": "Ti-6Al-4V",
+        "name": "engine_left",
+        "params": {
+          "engine_kind": "propeller",
+          "housing": {
+            "axial_stations": 6,
+            "inner_radius_m": 0.45,
+            "length_m": 2.0,
+            "outer_radius_m": 0.6,
+            "radial_points": 24
+          },
+          "kind": "engine",
+          "position": [
+            0.5,
+            -2.5,
+            0.0
+          ],
+          "propeller": {
+            "num_blades": 2,
+            "radius_m": 0.45,
+            "rpm": 4500.0
+          }
+        }
+      },
+      {
+        "kind": "engine",
+        "material": "Ti-6Al-4V",
+        "name": "engine_right",
+        "params": {
+          "engine_kind": "propeller",
+          "housing": {
+            "axial_stations": 6,
+            "inner_radius_m": 0.45,
+            "length_m": 2.0,
+            "outer_radius_m": 0.6,
+            "radial_points": 24
+          },
+          "kind": "engine",
+          "position": [
+            0.5,
+            2.5,
+            0.0
+          ],
+          "propeller": {
+            "num_blades": 2,
+            "radius_m": 0.45,
+            "rpm": 4500.0
+          }
+        }
+      }
+    ],
+    "name": "trainer"
+  },
+  "flight_height_m": 30.0,
+  "terrain": {
+    "extent_m": 240.0,
+    "nx": 48,
+    "ny": 48,
+    "hill_amplitude_m": 8.0,
+    "hill_wavelength_m": 90.0,
+    "seed": 7
+  },
+  "wind": {
+    "mean_speed_m_s": 6.0,
+    "direction_deg": 20.0,
+    "reference_height_m": 10.0,
+    "shear": "power",
+    "power_exponent": 0.14,
+    "roughness_m": 0.03,
+    "turbulence_intensity": 0.04,
+    "length_scale_m": 150.0,
+    "spectrum": "dryden",
+    "flight_height_m": 30.0,
+    "seed": 11
+  },
+  "mesh": {
+    "size_field": {
+      "kind": "uniform",
+      "h_max": 0.5
+    },
+    "physical_groups": [
+      {
+        "name": "solid",
+        "dimension": 3
+      }
+    ]
+  },
+  "named_selections": [
+    {
+      "name": "wing_sel",
+      "target": {
+        "kind": "aircraft_component",
+        "component": "main_wing"
+      }
+    },
+    {
+      "name": "solid_sel",
+      "target": {
+        "kind": "physical_group",
+        "group": "solid"
+      }
+    },
+    {
+      "name": "left_engine_sel",
+      "target": {
+        "kind": "aircraft_component",
+        "component": "engine_left"
+      }
+    }
+  ],
+  "material_assignments": [
+    {
+      "selection": "wing_sel",
+      "material": "Ti-6Al-4V"
+    }
+  ],
+  "lighting": {
+    "sun": {
+      "latitude_deg": 51.5,
+      "longitude_deg": -0.13,
+      "year": 2026,
+      "month": 6,
+      "day": 21,
+      "hour_utc": 8.0
+    },
+    "cloud_cover": 0.55,
+    "cloud_advection_m_s": 6.0,
+    "cloud_wavelength_m": 180.0,
+    "time_s": 0.0
+  },
+  "solver": {
+    "kind": "vlm"
+  }
+}

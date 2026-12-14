@@ -20,8 +20,11 @@ pub mod verify;
 pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData, VelocityField3d};
 pub use lbm::{
     LbmCase, LbmCheckpoint, LbmCollision, LbmFieldResult, LbmGpuBenchResult, TRT_MAGIC_LAMBDA,
-    run_lbm_case, run_lbm_case_checkpointed, run_lbm_case_from_checkpoint, run_lbm_gpu_bench,
-    run_lbm_gpu_bench_opts, run_lbm_gpu_bench_with_mode, trt_collide_pair, trt_omega_minus,
+    run_lbm_case, run_lbm_case_cancellable, run_lbm_case_checkpointed,
+    run_lbm_case_checkpointed_cancellable, run_lbm_case_from_checkpoint,
+    run_lbm_case_from_checkpoint_cancellable, run_lbm_gpu_bench,
+    run_lbm_gpu_bench_cancellable, run_lbm_gpu_bench_opts, run_lbm_gpu_bench_with_mode,
+    trt_collide_pair, trt_omega_minus,
 };
 pub use external_lbm::voxelize_mesh_to_grid;
 pub use job4_mesh::sphere_mesh;
@@ -69,6 +72,14 @@ pub enum GpuError {
         /// Peak fluid-cell speed found in that step.
         max_speed: f64,
     },
+    /// The caller's `CancelToken` fired. CPU step loops stop between
+    /// steps; GPU step ranges run in bounded submitted chunks
+    /// (~100 ms each, see `lbm::GpuChunkPlanner`), so at most the
+    /// chunk in flight finishes on the device and its result is
+    /// discarded. No coefficients/throughput are returned for a
+    /// cancelled run.
+    #[error("LBM run cancelled: {0}")]
+    Cancelled(String),
     #[error(transparent)]
     Governor(#[from] GovernorError),
     #[error(transparent)]
@@ -233,7 +244,7 @@ pub fn query_system_ram_mb() -> Option<u64> {
                 if let Some(rest) = line.strip_prefix("MemTotal:") {
                     if let Some(kb_str) = rest.split_whitespace().next() {
                         if let Ok(kb) = kb_str.parse::<u64>() {
-                            return kb / 1024;
+                            return Some(kb / 1024);
                         }
                     }
                 }
@@ -663,6 +674,25 @@ pub fn gpu_relax_step(src: &[f32], omega: f32) -> Result<Vec<f32>, GpuError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_system_ram_mb_returns_the_measured_total() {
+        // Regression: the Linux branch returned the bare `u64` instead
+        // of `Some(...)`, so the whole crate failed to compile (E0308)
+        // and every dependent crate with it. The value must be the
+        // measured total, not the assumed 16 GiB planning figure, and
+        // it must agree with /proc/meminfo.
+        let mb = query_system_ram_mb().expect("this VM answers /proc/meminfo");
+        assert!(mb >= 512, "a measured total below 512 MB is a failed query: {mb}");
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+        let total_kb: u64 = meminfo
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .expect("MemTotal line");
+        assert_eq!(mb, total_kb / 1024, "must be MemTotal in MB");
+    }
 
     #[test]
     fn cpu_and_gpu_relax_match_within_fp32_eps() {

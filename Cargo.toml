@@ -17,6 +17,7 @@ members = [
     "crates/blackbird-script",
     "crates/blackbird-ui",
     "crates/blackbird-cli",
+    "crates/blackbird-rigid",
 ]
 
 [workspace.package]
@@ -38,7 +39,19 @@ ndarray = "0.17.2"
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 rune = { version = "=0.14.2", features = ["fmt"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# `float_roundtrip` is load-bearing, do not drop it: serde_json prints
+# f64/f32 as ryu's shortest exact decimal, but its default parser is
+# not correctly rounded for every input (measured cycle 5/6: cd
+# 1.9467321829381485 reloads 1 ulp low), so persisted floats in
+# `.blackbird/jobs.json`, `script_tasks.json` and
+# `lbm_external_tasks.json` — and scene hashes derived after a reload
+# — silently shifted across restarts. Correctly-rounded parsing makes
+# every JSON float round-trip bit-exact with no store format change:
+# old stores hold the exact decimal text, so they now reload to the
+# value originally written. Pinned by
+# `persisted_floats_round_trip_bit_exactly_and_hashes_do_not_move`
+# (blackbird-core) and the daemon/MCP store round-trip tests.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha2 = "0.11.3"
 stl_io = "0.11.1"
 thiserror = "2.0.21"

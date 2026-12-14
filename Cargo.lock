@@ -451,6 +451,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blackbird-rigid"
+version = "0.1.0"
+dependencies = [
+ "blackbird-core",
+ "glam 0.34.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "blackbird-script"
 version = "0.1.0"
 dependencies = [
@@ -472,6 +484,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blackbird-core",
+ "blackbird-rigid",
  "faer",
  "nalgebra",
  "ndarray",
@@ -509,6 +522,7 @@ dependencies = [
  "blackbird-gpu",
  "blackbird-live",
  "blackbird-opt",
+ "blackbird-rigid",
  "blackbird-solvers",
  "blackbird-structures",
  "bytemuck",

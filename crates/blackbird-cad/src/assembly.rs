@@ -30,8 +30,17 @@ pub struct AircraftComponentReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actuator_disk: Option<ActuatorDiskReport>,
     /// Placement the assembly declared for this component, when it declared
-    /// one (engines do). The written mesh is in the component's own local
-    /// frame, so this is the transform that puts it in the assembly frame.
+    /// one (engines do): the housing centre in aircraft coords
+    /// `[x_fwd, y_span, z_up]`, origin at the wing root quarter-chord
+    /// (see `ComponentParams::Engine::position` in blackbird-core).
+    /// The written housing mesh is in its own local frame (inlet ring
+    /// at local x = 0, back face at local x = housing length, axis
+    /// along local x), so placing it means landing the local point
+    /// `(length/2, 0, 0)` on this centre, with local +x pointing aft
+    /// (aircraft -x_fwd); the actuator disk's local centre (x = 0) is
+    /// the inlet plane, `length/2` ahead of this centre. It is not a
+    /// bare translation of the local origin: that would put the inlet
+    /// where the centre belongs, half a housing length out.
     /// `None` for wing/fuselage/nacelle, which are also written in local
     /// frame but carry no declared placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +77,7 @@ pub struct AircraftBuildReport {
 
 /// Component as parsed from the assembly JSON.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ComponentInput {
     name: String,
     kind: String,
@@ -77,14 +87,40 @@ struct ComponentInput {
     params: serde_json::Value,
 }
 
-/// Propeller parameters needed to build the actuator disk.
+/// Propeller parameters as parsed from a component's params. The disk
+/// mesh uses only `radius_m`; the other fields are the core
+/// `PropellerNumbers` shape, modelled here so a typo in any of them is
+/// refused instead of dropped (they used to vanish on this re-parse).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PropellerDiskParams {
     radius_m: f64,
+    #[serde(default)]
+    hub_radius_m: Option<f64>,
+    #[serde(default)]
+    num_blades: Option<usize>,
+    #[serde(default)]
+    rpm: Option<f64>,
+    #[serde(default)]
+    pitch_deg_at_75pct: Option<f64>,
+    #[serde(default)]
+    chord_m: Option<f64>,
+}
+
+/// Jet parameters (core `JetNumbers` shape): recorded data, no jet
+/// solver, but modelled so a typo is refused rather than dropped. The
+/// old untyped `Value` accepted any shape, including the wrong field
+/// names entirely.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JetParams {
+    thrust_n: f64,
+    exhaust_velocity_m_s: f64,
 }
 
 /// Engine parameters as parsed from a component's params.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EngineParams {
     engine_kind: String,
     housing: NacelleParams,
@@ -92,7 +128,30 @@ struct EngineParams {
     #[serde(default)]
     propeller: Option<PropellerDiskParams>,
     #[serde(default)]
-    jet: Option<serde_json::Value>,
+    jet: Option<JetParams>,
+}
+
+/// Component params with the internally-tagged `kind` removed after
+/// checking it agrees with the component's own `kind`.
+///
+/// The assembly JSON carries `kind` twice (component and params tag,
+/// from core `ComponentParams`). The CAD parameter structs now refuse
+/// unknown fields, so the tag must be consumed here — and a tag that
+/// disagrees with the component kind is a named refusal, not a silent
+/// build of the component kind with the other kind's numbers.
+fn params_without_kind(component: &ComponentInput) -> Result<serde_json::Value, CadError> {
+    let mut params = component.params.clone();
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(tag) = obj.remove("kind") {
+            if tag.as_str() != Some(component.kind.as_str()) {
+                return Err(CadError::InvalidBody(format!(
+                    "component '{}': params kind {tag} does not match component kind '{}'",
+                    component.name, component.kind
+                )));
+            }
+        }
+    }
+    Ok(params)
 }
 
 /// Actuator-disk parameters recorded for the validation hash.
@@ -324,6 +383,18 @@ pub fn build_aircraft(
         source,
     })?;
 
+    // Unknown top-level fields are refused, not dropped: a typo'd
+    // `componentz` beside `components` used to build the assembly as if
+    // the extra block had never been written.
+    if let Some(obj) = assembly.as_object() {
+        for key in obj.keys() {
+            if key != "name" && key != "components" {
+                return Err(CadError::InvalidBody(format!(
+                    "assembly has unknown field '{key}'; expected 'name' and 'components'"
+                )));
+            }
+        }
+    }
     let assembly_name = match assembly.get("name").and_then(serde_json::Value::as_str) {
         Some(name) if !name.is_empty() => name.to_string(),
         _ => {
@@ -407,7 +478,7 @@ pub fn build_aircraft(
         match component.kind.as_str() {
             "wing" => {
                 let params: WingParams =
-                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
                         CadError::InvalidBody(format!(
                             "component '{}': bad wing parameters: {}",
                             component.name, e
@@ -422,7 +493,7 @@ pub fn build_aircraft(
             }
             "fuselage" => {
                 let params: FuselageParams =
-                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
                         CadError::InvalidBody(format!(
                             "component '{}': bad fuselage parameters: {}",
                             component.name, e
@@ -437,7 +508,7 @@ pub fn build_aircraft(
             }
             "nacelle" => {
                 let params: NacelleParams =
-                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
                         CadError::InvalidBody(format!(
                             "component '{}': bad nacelle parameters: {}",
                             component.name, e
@@ -452,7 +523,7 @@ pub fn build_aircraft(
             }
             "engine" => {
                 let params: EngineParams =
-                    serde_json::from_value(component.params.clone()).map_err(|e| {
+                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
                         CadError::InvalidBody(format!(
                             "component '{}': bad engine parameters: {}",
                             component.name, e
@@ -462,7 +533,42 @@ pub fn build_aircraft(
                 let housing = params.housing;
                 let position = params.position;
                 let propeller = params.propeller;
-                let _ = params.jet;
+                if let Some(jet) = &params.jet {
+                    for (field, value) in [
+                        ("jet.thrust_n", jet.thrust_n),
+                        ("jet.exhaust_velocity_m_s", jet.exhaust_velocity_m_s),
+                    ] {
+                        if !value.is_finite() || value < 0.0 {
+                            return Err(CadError::InvalidBody(format!(
+                                "component '{}': {field} ({value}) must be finite and non-negative",
+                                component.name
+                            )));
+                        }
+                    }
+                }
+                if let Some(prop) = &propeller {
+                    for (field, value) in [
+                        ("propeller.hub_radius_m", prop.hub_radius_m),
+                        ("propeller.rpm", prop.rpm),
+                        ("propeller.pitch_deg_at_75pct", prop.pitch_deg_at_75pct),
+                        ("propeller.chord_m", prop.chord_m),
+                    ] {
+                        if let Some(value) = value {
+                            if !value.is_finite() || value < 0.0 {
+                                return Err(CadError::InvalidBody(format!(
+                                    "component '{}': {field} ({value}) must be finite and non-negative",
+                                    component.name
+                                )));
+                            }
+                        }
+                    }
+                    if prop.num_blades == Some(0) {
+                        return Err(CadError::InvalidBody(format!(
+                            "component '{}': propeller.num_blades (0) must be at least 1",
+                            component.name
+                        )));
+                    }
+                }
                 if !position.iter().all(|c| c.is_finite()) {
                     return Err(CadError::InvalidBody(format!(
                         "component '{}': engine position {position:?} must be finite",
@@ -653,7 +759,7 @@ mod tests {
                         "engine_kind": "jet",
                         "housing": housing_params(),
                         "position": [0.5, 2.5, 0.0],
-                        "jet": { "thrust": 5000.0, "exhaust": 300.0 }
+                        "jet": { "thrust_n": 5000.0, "exhaust_velocity_m_s": 300.0 }
                     }
                 }
             ]
@@ -901,8 +1007,7 @@ mod tests {
             thickness_ratio: 0.12,
             span_stations: 9,
             chord_points: 24,
-            sweep_deg: 0.0,
-            dihedral_deg: 0.0,
+            ..Default::default()
         });
         let expected = 10.0 / ASSEMBLY_SPAN_SEGMENT_M;
         let expected = expected.ceil();
@@ -924,8 +1029,7 @@ mod tests {
             thickness_ratio: 0.12,
             span_stations: 9,
             chord_points: 64,
-            sweep_deg: 0.0,
-            dihedral_deg: 0.0,
+            ..Default::default()
         });
         assert_eq!(out.span_stations, ASSEMBLY_MAX_STATIONS, "{note}");
         assert!(note.contains("capped at 400 stations"), "{note}");
@@ -992,5 +1096,87 @@ mod tests {
             message
         );
         assert!(matches!(err, CadError::InvalidBody(_)));
+    }
+    /// Cycle 7: assembly JSON refuses typo'd fields at every level
+    /// (top, component, params, propeller, jet) naming the field, a
+    /// params `kind` tag that disagrees with the component kind is
+    /// refused, and a swept wing's params build a swept body.
+    #[test]
+    fn build_aircraft_refuses_typo_fields_and_kind_mismatch() {
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (
+                json!({"name": "t", "componentz": [], "components": [
+                    {"name": "w", "kind": "wing", "params": wing_params()}]}),
+                "componentz",
+            ),
+            (
+                json!({"name": "t", "components": [
+                    {"name": "w", "kind": "wing", "materiel": "Al", "params": wing_params()}]}),
+                "materiel",
+            ),
+            (
+                json!({"name": "t", "components": [
+                    {"name": "w", "kind": "wing", "params": {
+                        "kind": "wing", "span_m": 10.0, "span_mm": 10.0,
+                        "root_chord_m": 1.5, "tip_chord_m": 1.0,
+                        "thickness_ratio": 0.12, "span_stations": 9,
+                        "chord_points": 24}}]}),
+                "span_mm",
+            ),
+            (
+                json!({"name": "t", "components": [
+                    {"name": "w", "kind": "wing", "params": {
+                        "kind": "fuselage", "span_m": 10.0,
+                        "root_chord_m": 1.5, "tip_chord_m": 1.0,
+                        "thickness_ratio": 0.12, "span_stations": 9,
+                        "chord_points": 24}}]}),
+                "does not match",
+            ),
+            (
+                json!({"name": "t", "components": [
+                    {"name": "e", "kind": "engine", "params": {
+                        "kind": "engine", "engine_kind": "propeller",
+                        "housing": housing_params(), "position": [0.5, -2.5, 0.0],
+                        "propeller": {"radius_m": 0.45, "num_bladez": 2}}}]}),
+                "num_bladez",
+            ),
+            (
+                json!({"name": "t", "components": [
+                    {"name": "e", "kind": "engine", "params": {
+                        "kind": "engine", "engine_kind": "jet",
+                        "housing": housing_params(), "position": [0.5, 2.5, 0.0],
+                        "jet": {"thrust": 5000.0, "exhaust": 300.0}}}]}),
+                "thrust",
+            ),
+        ];
+        for (i, (assembly, needle)) in cases.into_iter().enumerate() {
+            let dir = temp_dir(&format!("typo_{i}"));
+            let err = build_aircraft(&assembly, &dir).expect_err("typo must refuse");
+            assert!(
+                err.to_string().contains(needle),
+                "case {i} needle {needle}: {err}"
+            );
+        }
+
+        // Swept wing params (core shape, with kind tag) build a body
+        // whose bbox reaches the swept tip, not the unswept one.
+        let dir = temp_dir("swept_wing");
+        let mut params = wing_params();
+        params["kind"] = json!("wing");
+        params["sweep_deg"] = json!(25.0);
+        params["dihedral_deg"] = json!(7.0);
+        let assembly = json!({"name": "t", "components": [
+            {"name": "w", "kind": "wing", "params": params}]});
+        let report = build_aircraft(&assembly, &dir).unwrap();
+        let validation: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(&report.components[0].validation_file)).unwrap(),
+        )
+        .unwrap();
+        let bbox_max = validation["bbox_max_m"].as_array().unwrap();
+        let expected_x = 5.0 * 25.0_f64.to_radians().tan() + 1.0;
+        assert!(
+            (bbox_max[0].as_f64().unwrap() - expected_x).abs() < 0.05,
+            "swept bbox_max {bbox_max:?} vs x {expected_x}"
+        );
     }
 }

@@ -3,6 +3,7 @@ use thiserror::Error;
 
 /// A named aircraft assembly made of one or more components.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AircraftAssembly {
     /// Assembly name. Must be non-empty.
     pub name: String,
@@ -12,6 +13,7 @@ pub struct AircraftAssembly {
 
 /// One component of an aircraft assembly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AircraftComponent {
     /// Component name. Must be non-empty and unique within the assembly.
     pub name: String,
@@ -52,6 +54,7 @@ pub enum EngineKind {
 /// (blackbird-cad has its own NacelleParams; this crate cannot share
 /// it, so the fields are repeated here and the JSON shape matches.)
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct NacelleNumbers {
     /// Housing length in metres.
     pub length_m: f64,
@@ -83,6 +86,7 @@ fn default_prop_chord_m() -> f64 {
 /// to the PropellerConfig defaults (0.08 m, 22.0 deg, 0.06 m) when
 /// omitted, so a short assembly JSON only needs radius/num_blades/rpm.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PropellerNumbers {
     /// Propeller radius in metres.
     pub radius_m: f64,
@@ -105,6 +109,7 @@ pub struct PropellerNumbers {
 /// A jet engine + propwash solver must error clearly in the solvers
 /// crate ("propwash needs a propeller engine").
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct JetNumbers {
     /// Thrust in newtons.
     pub thrust_n: f64,
@@ -114,7 +119,7 @@ pub struct JetNumbers {
 
 /// Kind-specific parameters for an aircraft component.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComponentParams {
     /// Wing parameters.
     Wing {
@@ -181,7 +186,27 @@ pub enum ComponentParams {
         engine_kind: EngineKind,
         /// Engine housing numbers.
         housing: NacelleNumbers,
-        /// Metres, aircraft coords (x fwd, y span, z up).
+        /// Housing centre, metres, aircraft coords
+        /// `[x_fwd, y_span, z_up]`: origin at the wing root
+        /// quarter-chord on the centreline, x forward, y along the
+        /// span (positive toward `engine_right` in the trainer), z
+        /// up from the wing plane. It is the centre of the housing
+        /// tube, not its nose, inlet or mount point: the inlet /
+        /// propeller-disk plane sits at `position[0] +
+        /// housing.length_m / 2` and the housing back face at
+        /// `position[0] - housing.length_m / 2` (plus the CAD lip's
+        /// small forward bulge). Consumers, all reading this same
+        /// point: the viewport maps it to display
+        /// `(0.25*root_chord - x_fwd, z_up, y_span)` and centres the
+        /// housing mesh there; `aircraft build` writes the housing
+        /// and disk in local frames and reports this value verbatim
+        /// as `position_m`; propwash reads only `position[1]`, the
+        /// spanwise centre of the slipstream (`x_fwd`/`z_up` are
+        /// placement only, no solver consumes them yet). Preflight
+        /// refuses a non-finite component (`bad_engine_position`).
+        /// Trainer example: `[0.5, 2.5, 0.0]` with a 2 m housing is
+        /// a centre 0.5 m ahead of the root quarter-chord, inlet
+        /// plane 1.5 m ahead of it, back face 0.5 m behind it.
         position: [f64; 3],
         /// Required iff engine_kind is propeller; must be None for jet.
         #[serde(default, skip_serializing_if = "Option::is_none")]

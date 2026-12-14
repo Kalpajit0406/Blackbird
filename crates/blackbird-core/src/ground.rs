@@ -20,7 +20,13 @@ use thiserror::Error;
 pub enum TerrainError {
     #[error("terrain grid must be at least 2x2, got {nx}x{ny}")]
     GridTooSmall { nx: usize, ny: usize },
-    #[error("terrain grid is {nx}x{ny} = {} samples, but {samples} heights were given", nx * ny)]
+    #[error(
+        "terrain grid {nx}x{ny} exceeds the {max}-sample budget: the heightfield is \
+         allocated in full, so an unbounded grid aborts the process instead of \
+         refusing; reduce nx/ny (shipped cases use at most 64x64)"
+    )]
+    GridTooLarge { nx: usize, ny: usize, max: usize },
+    #[error("terrain grid is {nx}x{ny} = {} samples, but {samples} heights were given", nx.saturating_mul(*ny))]
     GridSizeMismatch {
         nx: usize,
         ny: usize,
@@ -80,6 +86,20 @@ impl Terrain {
         if nx < 2 || ny < 2 {
             return Err(TerrainError::GridTooSmall { nx, ny });
         }
+        // The heights vector is allocated in full below, and preflight
+        // builds the terrain to validate it — a 100000x100000 scene
+        // grid aborted `scene validate` itself trying to allocate
+        // 80 GB (adversarial cycle 5). Refuse by name instead.
+        if nx
+            .checked_mul(ny)
+            .is_none_or(|n| n > crate::scene::MAX_TERRAIN_SAMPLES)
+        {
+            return Err(TerrainError::GridTooLarge {
+                nx,
+                ny,
+                max: crate::scene::MAX_TERRAIN_SAMPLES,
+            });
+        }
         if !extent_m.is_finite() || extent_m <= 0.0 {
             return Err(TerrainError::BadExtent(extent_m));
         }
@@ -131,7 +151,7 @@ impl Terrain {
         if nx < 2 || ny < 2 {
             return Err(TerrainError::GridTooSmall { nx, ny });
         }
-        if heights.len() != nx * ny {
+        if nx.checked_mul(ny) != Some(heights.len()) {
             return Err(TerrainError::GridSizeMismatch {
                 nx,
                 ny,

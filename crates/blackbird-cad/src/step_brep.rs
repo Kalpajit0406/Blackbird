@@ -2,10 +2,14 @@
 //! CLI processes (`freecadcmd` or `gmsh`), never linked into Blackbird.
 //!
 //! Status: **draft**. The STEP header reader, the parameter validation and the
-//! generated scripts are unit-tested, but no `freecadcmd` or `gmsh` binary is
-//! installed on the validation host, so a real import/edit round trip has not
-//! been run. `import_step_external` and `edit_brep_external` fail loudly with
-//! the install instruction instead of pretending to convert anything.
+//! generated scripts are unit-tested, and the Gmsh import path is exercised
+//! end to end against the checked-in unit-box fixture
+//! (`tests/fixtures/unit_box.step`) wherever a `gmsh` binary is on PATH;
+//! without one the same test pins the named install instruction instead.
+//! `freecadcmd` (the CLI default converter, and the only B-rep edit tool)
+//! has not been run on the Linux validation host. Which converter is the
+//! supported default is still the user's decision (AGENTS.md C1); both
+//! paths exist and neither is linked.
 
 use std::io::Read;
 use std::path::Path;
@@ -29,7 +33,7 @@ pub enum StepConverter {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrepEditOp {
     Fillet { radius_m: f64 },
     Chamfer { distance_m: f64 },
@@ -533,5 +537,66 @@ mod tests {
         write_minimal_step(&p, "AP242");
         let err = edit_brep_external(&p, &p, &BrepEditOp::Fillet { radius_m: 0.01 }).unwrap_err();
         assert!(matches!(err, CadError::InvalidBody(_)), "{err}");
+    }
+    #[test]
+    fn the_checked_in_step_fixture_imports_through_gmsh_or_names_the_missing_tool() {
+        // Fixture provenance: a 1x1x1 OpenCASCADE box written by
+        // Gmsh 4.12.1 (`SetFactory("OpenCASCADE"); Box(1) =
+        // {0,0,0, 1,1,1};` then `gmsh box.geo -0 -format step`).
+        // AP214 header, coordinates 0..=1 in the file's units.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/unit_box.step");
+        assert_eq!(validate_step_header(&fixture).unwrap(), "AP214");
+
+        let dir = scratch("fixture_import");
+        let out_stl = dir.join("unit_box.stl");
+        match import_step_external(&fixture, &out_stl, CadUnits::Meters, StepConverter::Gmsh) {
+            Ok(validated) => {
+                // Gmsh was present: the tessellation went through the
+                // same mandatory validation as any mesh intake.
+                assert!(validated.report.valid_for_solver, "{:?}", validated.report.errors);
+                assert!(
+                    (validated.report.volume_m3 - 1.0).abs() < 0.01,
+                    "unit box volume: {}",
+                    validated.report.volume_m3
+                );
+                assert!(validated.report.bbox_min_m.iter().all(|c| c.abs() < 0.01));
+                assert!(validated.report.bbox_max_m.iter().all(|c| (c - 1.0).abs() < 0.01));
+                assert!(out_stl.exists(), "converter output STL is kept");
+            }
+            Err(err) => {
+                // No gmsh on PATH: the refusal must name the tool and
+                // the fix, never a bare spawn error.
+                let msg = err.to_string();
+                assert!(msg.contains("gmsh"), "{msg}");
+                assert!(msg.contains("install Gmsh"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn importing_a_missing_or_junk_step_is_refused_before_any_converter_runs() {
+        let dir = scratch("refusals");
+        let missing = dir.join("nope.step");
+        let err = import_step_external(
+            &missing,
+            &dir.join("nope.stl"),
+            CadUnits::Meters,
+            StepConverter::Gmsh,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("nope.step"), "{err}");
+
+        let junk = dir.join("junk.step");
+        std::fs::write(&junk, "not a step file").unwrap();
+        let err = import_step_external(
+            &junk,
+            &dir.join("junk.stl"),
+            CadUnits::Meters,
+            StepConverter::FreeCadCmd,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ISO-10303-21"), "{err}");
+        assert!(!dir.join("junk.stl").exists(), "no output for a refused input");
     }
 }

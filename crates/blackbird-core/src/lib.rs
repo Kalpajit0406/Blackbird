@@ -5,6 +5,7 @@
 //! - VRAM budget governor for the RTX 3050 6 GB (5,233 MB usable / 5,000 MB hard ceiling)
 
 pub mod aircraft;
+pub mod cancel;
 pub mod airfoil;
 pub mod atmosphere;
 pub mod governor;
@@ -21,6 +22,7 @@ pub mod suspension;
 pub mod verify_groups;
 pub mod wind;
 
+pub use cancel::CancelToken;
 pub use aircraft::{
     AircraftAssembly, AircraftComponent, AircraftError, ComponentKind, ComponentParams,
     EngineKind, JetNumbers, NacelleNumbers, PropellerNumbers,
@@ -46,9 +48,9 @@ pub use reference_data::{
 pub use scene::{sha256_hex, AirfoilSource};
 pub use scene::{
     CaseScene, GateNote, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup,
-    MeshSizeField,
-    LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry, RansModelChoice,
-    RansParams, RansWallFunction, RunReceipt,
+    MeshSizeField, LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry,
+    RansModelChoice, RansParams, RansWallFunction, RigidBodySpec, RigidParams, RigidShapeSpec,
+    RunReceipt,
     SceneError, SolverChoice, TerrainSpec, UnsteadyParams, WindSpec, WingConfig,
     WIND_MAX_TURBULENCE_INTENSITY, ATTACHED_FLOW_BAND_DEG,
 };
