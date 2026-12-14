@@ -51,6 +51,15 @@ use crate::ExtHostError;
 /// consuming the native stack.
 pub const MAX_WRAP_DEPTH: usize = 8;
 
+/// Marker file beside `extension.json` that persists `ext disable`.
+///
+/// A process-local flag would make `blackbird ext disable user.foo` a no-op:
+/// the command exits, the next process rediscovers the extension and loads it
+/// again. The marker is a file so the decision belongs to the extension
+/// directory, is visible in `ls`, and is undone by `ext enable` (which deletes
+/// it) without editing the manifest.
+pub const DISABLED_MARKER: &str = "extension.disabled";
+
 /// How an unmodded host boots.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -340,6 +349,31 @@ pub struct ExtensionSummary {
     pub shadowed_by: Option<String>,
     pub last_error: Option<String>,
     pub pinned: bool,
+    /// Resident bytes the backend reports for this extension.
+    ///
+    /// `0` when the extension is not loaded, and for backends that cannot
+    /// measure their own footprint. The manager shows this as RAM; it is not
+    /// a governor budget (the per-extension GPU allowance is `vram_bytes`).
+    #[serde(default)]
+    pub memory_bytes: u64,
+    /// GPU bytes this extension has been granted by the governor.
+    #[serde(default)]
+    pub vram_bytes: u64,
+}
+
+/// One `mcp_tool` capability a loaded extension offers, under the name an MCP
+/// client sees: `ext.<mod_id>.<tool>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolBinding {
+    /// The name advertised by `tools/list` and accepted by `tools/call`.
+    pub tool_name: String,
+    /// The capability address the host invokes.
+    pub address: String,
+    /// The declaring extension.
+    pub extension: String,
+    pub description: Option<String>,
+    /// JSON Schema for the arguments, when the manifest declared one.
+    pub params_schema: Option<serde_json::Value>,
 }
 
 /// Everything `ext inspect` shows for one extension.
@@ -587,6 +621,10 @@ impl ExtensionRegistry {
                 };
             let id = manifest.id.clone();
             let digest = sha256_hex(&raw);
+            // `ext disable` writes this marker; discovery is the only place
+            // that reads it, so every adapter (CLI, daemon, MCP, UI) agrees
+            // on what "disabled" means.
+            let disabled = dir.join(DISABLED_MARKER).is_file();
             if let Some(existing) = self.entries.get_mut(&id) {
                 existing.shadowed_by = Some(format!(
                     "{}:{}",
@@ -607,7 +645,11 @@ impl ExtensionRegistry {
                     manifest,
                     dir,
                     manifest_sha256: digest,
-                    state: ExtensionState::Discovered,
+                    state: if disabled {
+                        ExtensionState::Disabled
+                    } else {
+                        ExtensionState::Discovered
+                    },
                     root_label: root.label.clone(),
                     shadowed_by: None,
                     shadow_files: Vec::new(),
@@ -770,18 +812,79 @@ impl ExtensionRegistry {
         Ok(())
     }
 
+    /// Re-reads `extension.json` from disk into the discovered entry.
+    ///
+    /// Discovery caches the parsed manifest, but a rebuild rewrites both the
+    /// artefact and its `files[]` pin. Checking the fresh bytes against the
+    /// *old* digest would make a hot reload refuse itself, so `load` (and
+    /// therefore `reload`) takes the manifest from disk first. A manifest that
+    /// no longer parses, fails validation, or names a different id is refused
+    /// and leaves the entry as it was.
+    fn refresh_manifest(&mut self, id: &str) -> Result<(), ExtHostError> {
+        let dir = match self.entries.get(id) {
+            Some(entry) => entry.dir.clone(),
+            None => {
+                return Err(ExtHostError::UnknownExtension {
+                    id: id.to_string(),
+                    remedy: "`blackbird ext list` shows what discovery found".to_string(),
+                })
+            }
+        };
+        let manifest_path = dir.join("extension.json");
+        let raw = std::fs::read(&manifest_path).map_err(|e| ExtHostError::io(&manifest_path, e))?;
+        let text = std::str::from_utf8(&raw).map_err(|_| ExtHostError::Backend {
+            id: id.to_string(),
+            backend: "manifest".to_string(),
+            reason: format!("{} is not valid UTF-8", manifest_path.display()),
+        })?;
+        let manifest =
+            ExtensionManifest::from_json_str(text, &manifest_path.display().to_string())?;
+        let digest = sha256_hex(&raw);
+        let disabled = dir.join(DISABLED_MARKER).is_file();
+        let entry = self.entries.get_mut(id).expect("checked above");
+        if manifest.id != entry.manifest.id {
+            return Err(ExtHostError::BadState {
+                id: id.to_string(),
+                state: "renamed in extension.json".to_string(),
+                remedy: format!(
+                    "the manifest in {} now declares id `{}`; discovery keys entries by id, so \
+                     restart (or rescan) rather than reloading it under the old name",
+                    manifest_path.display(),
+                    manifest.id
+                ),
+            });
+        }
+        let was_loaded = entry.is_loaded();
+        entry.manifest = manifest;
+        entry.manifest_sha256 = digest;
+        entry.state = if disabled {
+            ExtensionState::Disabled
+        } else if was_loaded {
+            ExtensionState::Loaded
+        } else {
+            ExtensionState::Discovered
+        };
+        Ok(())
+    }
+
     /// Runs the whole install for one extension: validate, plan, apply.
     pub fn load(&mut self, id: &str) -> Result<(), ExtHostError> {
-        let entry = self
+        let loaded = self
             .entries
             .get(id)
+            .map(|entry| entry.is_loaded())
             .ok_or_else(|| ExtHostError::UnknownExtension {
                 id: id.to_string(),
                 remedy: "`blackbird ext list` shows what discovery found".to_string(),
             })?;
-        if entry.state == ExtensionState::Loaded {
+        if loaded {
             return Ok(());
         }
+        // Take the manifest from disk before checking state or pins: a rebuild
+        // rewrote the pin, and the entry's cached copy would compare the new
+        // bytes against the old digest.
+        self.refresh_manifest(id)?;
+        let entry = self.entries.get(id).expect("checked above");
         if entry.state == ExtensionState::Disabled {
             return Err(ExtHostError::BadState {
                 id: id.to_string(),
@@ -893,6 +996,12 @@ impl ExtensionRegistry {
                 id: id.to_string(),
                 remedy: "`blackbird ext list` shows what discovery found".to_string(),
             })?;
+        // Remove the marker rather than only flipping the flag: the next
+        // process rediscovers from disk and must see the same state.
+        let marker = entry.dir.join(DISABLED_MARKER);
+        if marker.is_file() {
+            std::fs::remove_file(&marker).map_err(|e| ExtHostError::io(&marker, e))?;
+        }
         if entry.state == ExtensionState::Disabled {
             entry.state = ExtensionState::Discovered;
         }
@@ -910,6 +1019,17 @@ impl ExtensionRegistry {
                 id: id.to_string(),
                 remedy: "`blackbird ext list` shows what discovery found".to_string(),
             })?;
+        let marker = entry.dir.join(DISABLED_MARKER);
+        // The marker names why, so a directory listing explains itself and a
+        // reader does not mistake it for a corrupt extension.
+        std::fs::write(
+            &marker,
+            format!(
+                "disabled by `blackbird ext disable {id}`; re-enable with \
+                 `blackbird ext enable {id}` (deleting this file also works)\n"
+            ),
+        )
+        .map_err(|e| ExtHostError::io(&marker, e))?;
         entry.state = ExtensionState::Disabled;
         Ok(())
     }
@@ -1006,6 +1126,15 @@ impl ExtensionRegistry {
     /// True when any loaded extension replaces or surrounds a capability.
     pub fn has_edits(&self) -> bool {
         self.slots.values().any(|s| s.is_edited())
+    }
+
+    /// Every capability slot, in address order.
+    ///
+    /// `ext list` and the UI's Extensions Manager both need the whole
+    /// resolution table, and `slot(address)` requires already knowing the
+    /// address. Read-only: a slot cannot be mutated through this.
+    pub fn slots(&self) -> impl Iterator<Item = &CapabilitySlot> {
+        self.slots.values()
     }
 
     /// The provenance a receipt carries for `scene`.
@@ -1245,19 +1374,28 @@ impl ExtensionRegistry {
     }
 
     /// `ext list`.
+    ///
+    /// `capabilities` is what the manifest **declares** — what the extension
+    /// would answer — not what it currently answers. A discovered-but-not-loaded
+    /// extension therefore still shows its addresses, which is the question a
+    /// reader of `ext list` is asking ("what can I load?"). What is *live* is
+    /// `edits`, which is walked from the slots, and `state`.
     pub fn list(&self, pinned: &[String]) -> Vec<ExtensionSummary> {
         self.entries
             .values()
             .map(|e| {
                 let mut capabilities = Vec::new();
                 let mut edits = Vec::new();
+                for decl in &e.manifest.capabilities {
+                    capabilities.push(match (&decl.target, decl.mode) {
+                        (Some(target), mode) if mode.is_edit() => {
+                            format!("{}:{} -> {target}", decl.kind.as_str(), decl.id)
+                        }
+                        _ => format!("{}:{}", decl.kind.as_str(), decl.id),
+                    });
+                }
                 for slot in self.slots.values() {
                     for layer in slot.layers.iter().filter(|l| l.ext_id == e.manifest.id) {
-                        capabilities.push(format!(
-                            "{}:{}",
-                            slot.kind.as_str(),
-                            layer.decl_id
-                        ));
                         if layer.mode.is_edit() {
                             edits.push(format!(
                                 "{} {} {} @{}",
@@ -1286,6 +1424,16 @@ impl ExtensionRegistry {
                     shadowed_by: e.shadowed_by.clone(),
                     last_error: e.last_error.clone(),
                     pinned: pinned.iter().any(|p| p == &e.manifest.id),
+                    memory_bytes: e
+                        .backend
+                        .as_ref()
+                        .map(|backend| backend.memory_bytes())
+                        .unwrap_or(0),
+                    vram_bytes: e
+                        .backend
+                        .as_ref()
+                        .map(|backend| backend.vram_bytes())
+                        .unwrap_or(0),
                 }
             })
             .collect()
@@ -1322,6 +1470,85 @@ impl ExtensionRegistry {
                 .map(|p| p.display().to_string())
                 .collect(),
         })
+    }
+
+    /// The discovery roots with whether each exists on disk.
+    ///
+    /// Shared by `ext list` (CLI) and `ext.list` (MCP) so the two adapters
+    /// report the same roots with the same labels.
+    pub fn roots_json(&self) -> serde_json::Value {
+        serde_json::json!(self
+            .roots
+            .iter()
+            .map(|r| serde_json::json!({
+                "label": r.label,
+                "path": r.path.display().to_string(),
+                "exists": r.path.is_dir(),
+            }))
+            .collect::<Vec<_>>())
+    }
+
+    /// The resolution table: every capability slot, what is active on it and
+    /// what layers sit on top of it.
+    pub fn slots_json(&self) -> serde_json::Value {
+        serde_json::json!(self
+            .slots()
+            .map(|slot| serde_json::json!({
+                "address": slot.address,
+                "kind": slot.kind.as_str(),
+                "base_builtin": slot.base_builtin,
+                "edited": slot.is_edited(),
+                "active": slot.active().map(|l| l.ext_id.clone()),
+                "layers": slot.layers,
+            }))
+            .collect::<Vec<_>>())
+    }
+
+    /// Every `mcp_tool` capability a **loaded** extension declares, as the
+    /// MCP `tools/list` names it.
+    ///
+    /// A declaration whose id already starts with `ext.` is used verbatim
+    /// (`mcp_tool:ext.<mod_id>.<tool>`, the spelling in `Mods.md`); otherwise
+    /// the extension's own id prefix is stripped when present and the name is
+    /// `ext.<mod_id>.<tool>`. Only loaded extensions are listed: advertising a
+    /// tool that a call would refuse is worse than not advertising it, and the
+    /// list is recomputed on every `tools/list`, so a hot-load appears (and an
+    /// unload disappears) at the next query.
+    pub fn mcp_tools(&self) -> Vec<McpToolBinding> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in self.entries.values() {
+            if !entry.is_loaded() {
+                continue;
+            }
+            let ext_id = &entry.manifest.id;
+            let prefix = format!("{ext_id}.");
+            for decl in entry
+                .manifest
+                .capabilities
+                .iter()
+                .filter(|c| c.kind == CapabilityKind::McpTool)
+            {
+                let tool_name = if decl.id.starts_with("ext.") {
+                    decl.id.clone()
+                } else if let Some(rest) = decl.id.strip_prefix(&prefix) {
+                    format!("ext.{ext_id}.{rest}")
+                } else {
+                    format!("ext.{ext_id}.{}", decl.id)
+                };
+                if !seen.insert(tool_name.clone()) {
+                    continue;
+                }
+                out.push(McpToolBinding {
+                    tool_name,
+                    address: decl.address(),
+                    extension: ext_id.clone(),
+                    description: decl.description.clone(),
+                    params_schema: decl.params_schema.clone(),
+                });
+            }
+        }
+        out
     }
 
     /// Text lines for `ext call` and the manager: what each loaded
@@ -1366,8 +1593,7 @@ struct Planned {
 /// A path is refused when it escapes the extension directory: `files` is a
 /// list of files *beside the manifest*, and a pin that names `../../etc` is
 /// naming something else.
-fn verify_file_pins(manifest: &ExtensionManifest, dir: &Path) -> Result<(), ExtHostError> {
-    for pin in &manifest.files {
+pub(crate) fn verify_file_pins(manifest: &ExtensionManifest, dir: &Path) -> Result<(), ExtHostError> {    for pin in &manifest.files {
         let rel = pin.path.replace('\\', "/");
         let escapes = rel.starts_with('/')
             || rel
