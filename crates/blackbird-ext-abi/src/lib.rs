@@ -52,6 +52,16 @@ pub use manifest::{
 };
 pub use ui_spec::{UiAction, UiOverlayOutput, UiSpec, UiWidget};
 
+/// The JSON implementation the ABI's answer format is written in.
+///
+/// Re-exported so an extension crate needs exactly one dependency — this one.
+/// A mod that pinned its own `serde_json` could resolve a different minor
+/// version than the host, and "the answer is a JSON object" is the whole
+/// contract; the bytes are what cross the boundary, not a crate identity.
+/// `serde_json::json!` is reachable through this path for the same reason:
+/// the scaffolded code must not need a second dependency to build.
+pub use serde_json;
+
 /// The `gate_note` / HUD marker every edited run carries.
 ///
 /// A run whose numbers came out of an `override` or `wrap` is not the run
