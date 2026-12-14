@@ -13,6 +13,11 @@ pub enum VerifyGroup {
     GpuLbmBench,
     Demo,
     ReferenceLibrary,
+    /// Rigid-body solver gates (R3+R5+R6: free-fall vs analytic,
+    /// resting box+sphere, sliding friction, stack of five,
+    /// pendulum period, hanging chain). A
+    /// failure here fails `all_green` like any other group.
+    Rigid,
 }
 
 impl VerifyGroup {
@@ -27,6 +32,7 @@ impl VerifyGroup {
             VerifyGroup::GpuLbmBench => "gpu_lbm_bench",
             VerifyGroup::Demo => "demo",
             VerifyGroup::ReferenceLibrary => "reference_library",
+            VerifyGroup::Rigid => "rigid",
         }
     }
 
@@ -41,11 +47,12 @@ impl VerifyGroup {
             "gpu_lbm_bench" => Some(VerifyGroup::GpuLbmBench),
             "demo" => Some(VerifyGroup::Demo),
             "reference_library" => Some(VerifyGroup::ReferenceLibrary),
+            "rigid" => Some(VerifyGroup::Rigid),
             _ => None,
         }
     }
 
-    pub fn all() -> [VerifyGroup; 9] {
+    pub fn all() -> [VerifyGroup; 10] {
         [
             VerifyGroup::Canonical,
             VerifyGroup::Airfoil,
@@ -56,6 +63,7 @@ impl VerifyGroup {
             VerifyGroup::GpuLbmBench,
             VerifyGroup::Demo,
             VerifyGroup::ReferenceLibrary,
+            VerifyGroup::Rigid,
         ]
     }
 
@@ -71,6 +79,9 @@ impl VerifyGroup {
             VerifyGroup::Demo => "Demo suite (6 solvers, fast)",
             VerifyGroup::ReferenceLibrary => {
                 "Reference-numbers library (manifest parses, every entry complete)"
+            }
+            VerifyGroup::Rigid => {
+                "Rigid-body solver gates (R3+R5+R6: free-fall, resting, sliding friction, stack of five, pendulum period, hanging chain)"
             }
         }
     }
@@ -108,9 +119,10 @@ mod tests {
             "gpu_lbm_bench",
             "demo",
             "reference_library",
+            "rigid",
         ];
         let all = VerifyGroup::all();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
         for (group, expected_name) in all.iter().zip(expected.iter()) {
             assert_eq!(group.name(), *expected_name);
             assert_eq!(VerifyGroup::from_name(group.name()), Some(*group));

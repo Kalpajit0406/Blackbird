@@ -28,9 +28,13 @@ fn usage() -> &'static str {
     "blackbird-d: headless job daemon\n\
      \n\
      usage: blackbird-d [--project DIR] [--state FILE] [--listen [ADDR]]\n\
+            [--max-concurrent-gpu-jobs N]\n\
      \n\
        --project DIR    project root for scene-relative paths (default: cwd)\n\
        --state FILE     job database (default: DIR/daemon-jobs.json)\n\
+       --max-concurrent-gpu-jobs N\n\
+                        concurrent scene executions admitted (default 1;\n\
+                        excess jobs queue) -- bounds GPU jobs too\n\
        --listen [ADDR]  serve the REST API instead of stdio JSON-RPC\n\
                         (default address: the daemon's own 127.0.0.1:7840)\n\
        --help           this text\n"
@@ -40,6 +44,7 @@ fn main() {
     let mut project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut state: Option<PathBuf> = None;
     let mut listen: Option<String> = None;
+    let mut config = DaemonConfig::default();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -76,13 +81,26 @@ fn main() {
                     listen = Some(DaemonConfig::default().bind_addr.to_string());
                 }
             }
+            "--max-concurrent-gpu-jobs" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) => config.max_concurrent_gpu_jobs = n,
+                    None => fail(
+                        "--max-concurrent-gpu-jobs needs a positive integer count",
+                    ),
+                }
+            }
             other => fail(&format!("unknown argument '{other}'")),
         }
         i += 1;
     }
 
     let state_path = state.unwrap_or_else(|| project.join("daemon-jobs.json"));
-    let queue = match PersistentJobQueue::open(state_path.clone(), project.clone()) {
+    let queue = match PersistentJobQueue::open_with_config(
+        state_path.clone(),
+        project.clone(),
+        config,
+    ) {
         Ok(q) => Arc::new(q),
         Err(e) => fail(&format!(
             "cannot open the job database at {}: {e}",

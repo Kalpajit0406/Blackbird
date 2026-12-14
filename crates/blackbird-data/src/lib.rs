@@ -11,6 +11,10 @@ use thiserror::Error;
 pub enum DataError {
     #[error("HTTP request failed for '{url}': {message}")]
     Http { url: String, message: String },
+    /// A response body (live or recorded fixture) that does not parse or
+    /// validate; `context` names the URL or fixture file it came from.
+    #[error("{context}: {message}")]
+    Parse { context: String, message: String },
     #[error("ERA5/CDS credentials missing: set CDSAPI_KEY or ~/.cdsapirc (never silently falls back)")]
     MissingCredentials,
     #[error("invalid coordinate or station code: {0}")]
@@ -42,6 +46,7 @@ pub enum DataError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrozenWeatherProvenance {
     pub source: String,
     pub url: String,
@@ -73,12 +78,14 @@ pub struct FrozenWeatherProvenance {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PressureLevelSample {
     pub pressure_hpa: f64,
     pub wind_speed_m_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrozenWeatherData {
     pub provenance: FrozenWeatherProvenance,
     pub latitude: f64,
@@ -90,11 +97,157 @@ pub struct FrozenWeatherData {
     pub pressure_levels: Vec<PressureLevelSample>,
 }
 
-/// Imports real forecast/profile data from Open-Meteo (keyless, CC BY 4.0) and freezes it.
-pub fn import_open_meteo(lat: f64, lon: f64) -> Result<FrozenWeatherData, DataError> {
+fn check_lat_lon(lat: f64, lon: f64) -> Result<(), DataError> {
     if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return Err(DataError::InvalidInput(format!("lat={lat}, lon={lon}")));
     }
+    Ok(())
+}
+
+fn bad_field(url: &str, message: String) -> DataError {
+    DataError::Parse { context: url.to_string(), message }
+}
+
+/// Validate a frozen record before it is written or trusted at solve time.
+/// A typo'd or hand-edited file must be refused by field name, never read as
+/// plausible weather (and a short `sha256` must not panic the freeze path,
+/// which slices its first 12 chars for the file name).
+pub fn validate_frozen_weather(data: &FrozenWeatherData) -> Result<(), DataError> {
+    let bad = |field: &str, value: String, why: &str| {
+        DataError::InvalidInput(format!("frozen weather field '{field}' = {value}: {why}"))
+    };
+    check_lat_lon(data.latitude, data.longitude)
+        .map_err(|_| bad("latitude/longitude", format!("{},{}", data.latitude, data.longitude), "outside -90..=90 / -180..=180"))?;
+    if !data.surface_temperature_k.is_finite() || !(150.0..=350.0).contains(&data.surface_temperature_k) {
+        return Err(bad("surface_temperature_k", data.surface_temperature_k.to_string(), "outside the physical 150..=350 K band"));
+    }
+    if !data.surface_pressure_pa.is_finite() || !(1_000.0..=120_000.0).contains(&data.surface_pressure_pa) {
+        return Err(bad("surface_pressure_pa", data.surface_pressure_pa.to_string(), "outside 1000..=120000 Pa"));
+    }
+    if !data.reference_wind_10m_m_s.is_finite() || data.reference_wind_10m_m_s < 0.0 {
+        return Err(bad("reference_wind_10m_m_s", data.reference_wind_10m_m_s.to_string(), "wind speed cannot be negative"));
+    }
+    if !data.wind_direction_10m_deg.is_finite() || !(0.0..=360.0).contains(&data.wind_direction_10m_deg) {
+        return Err(bad("wind_direction_10m_deg", data.wind_direction_10m_deg.to_string(), "outside 0..=360 degrees"));
+    }
+    for level in &data.pressure_levels {
+        if !level.pressure_hpa.is_finite() || level.pressure_hpa <= 0.0 || level.pressure_hpa > 1_100.0 {
+            return Err(bad("pressure_levels.pressure_hpa", level.pressure_hpa.to_string(), "outside 0..=1100 hPa"));
+        }
+        if !level.wind_speed_m_s.is_finite() || level.wind_speed_m_s < 0.0 {
+            return Err(bad("pressure_levels.wind_speed_m_s", level.wind_speed_m_s.to_string(), "wind speed cannot be negative"));
+        }
+    }
+    let sha = &data.provenance.sha256;
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad("provenance.sha256", sha.clone(), "must be 64 hex characters"));
+    }
+    if data.provenance.source.trim().is_empty() {
+        return Err(bad("provenance.source", String::new(), "must name the source"));
+    }
+    if data.provenance.sample_utc.trim().is_empty() {
+        return Err(bad("provenance.sample_utc", String::new(), "must carry the sample time stamp"));
+    }
+    Ok(())
+}
+
+/// Parse an Open-Meteo forecast response body into a frozen record. This is
+/// the exact code path the live fetch uses; tests feed it a recorded/fixture
+/// payload so no test touches the network. `url` is only provenance/error
+/// context (a fixture path is passed there by the CLI's offline replay).
+pub fn parse_open_meteo_response(
+    body_str: &str,
+    url: &str,
+    lat: f64,
+    lon: f64,
+) -> Result<FrozenWeatherData, DataError> {
+    check_lat_lon(lat, lon)?;
+    let v: serde_json::Value = serde_json::from_str(body_str).map_err(|e| {
+        bad_field(url, format!("malformed Open-Meteo JSON response: {e}"))
+    })?;
+    // The payload echoes the (grid-snapped) coordinates it answered for; a
+    // payload for somewhere else must not freeze under the requested place.
+    for (key, want) in [("latitude", lat), ("longitude", lon)] {
+        if let Some(got) = v.get(key).and_then(|x| x.as_f64()) {
+            if !got.is_finite() || (got - want).abs() > 2.0 {
+                return Err(bad_field(url, format!(
+                    "Open-Meteo response '{key}' is {got}, more than 2 degrees from the requested {want}; refusing to freeze another place's weather"
+                )));
+            }
+        }
+    }
+    let hourly = v.get("hourly").ok_or_else(|| {
+        bad_field(url, "missing 'hourly' object in Open-Meteo response".to_string())
+    })?;
+    let first_f64 = |key: &str| -> Option<f64> {
+        hourly.get(key).and_then(|arr| arr.as_array())
+            .and_then(|arr| arr.first()).and_then(|x| x.as_f64())
+            .filter(|x| x.is_finite())
+    };
+    // Required fields: defaulting a missing temperature or pressure would
+    // silently invent weather, so a gap is an error that names the field.
+    let required_f64 = |key: &str| -> Result<f64, DataError> {
+        first_f64(key).ok_or_else(|| bad_field(url, format!("Open-Meteo response has no usable '{key}' value")))
+    };
+    let sample_utc = hourly.get("time").and_then(|arr| arr.as_array())
+        .and_then(|arr| arr.first()).and_then(|x| x.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| bad_field(url, "Open-Meteo response has no 'time' stamp, so the freeze has no provenance".to_string()))?
+        .to_string();
+    let temp_c = required_f64("temperature_2m")?;
+    if !(-90.0..=60.0).contains(&temp_c) {
+        return Err(bad_field(url, format!("Open-Meteo 'temperature_2m' is {temp_c} C, outside -90..=60")));
+    }
+    let press_hpa = required_f64("surface_pressure")?;
+    if !(10.0..=1_100.0).contains(&press_hpa) {
+        return Err(bad_field(url, format!("Open-Meteo 'surface_pressure' is {press_hpa} hPa, outside 10..=1100")));
+    }
+    // Open-Meteo reports wind in km/h.
+    let wind_kmh = required_f64("wind_speed_10m")?;
+    if wind_kmh < 0.0 {
+        return Err(bad_field(url, format!("Open-Meteo 'wind_speed_10m' is {wind_kmh} km/h; wind speed cannot be negative")));
+    }
+    let wind_dir = required_f64("wind_direction_10m")?;
+    if !(0.0..=360.0).contains(&wind_dir) {
+        return Err(bad_field(url, format!("Open-Meteo 'wind_direction_10m' is {wind_dir}, outside 0..=360 degrees")));
+    }
+    // Pressure-level winds are optional (the API returns null for some
+    // levels). An absent level is left out; it is never filled in from the
+    // 10 m wind, which would fabricate an entire vertical profile. A present
+    // but impossible value is refused by name, not dropped.
+    let mut levels = Vec::new();
+    for (pressure_hpa, key) in [(1000.0, "wind_speed_1000hPa"), (850.0, "wind_speed_850hPa"), (700.0, "wind_speed_700hPa"), (500.0, "wind_speed_500hPa")] {
+        if let Some(v) = first_f64(key) {
+            if v < 0.0 {
+                return Err(bad_field(url, format!("Open-Meteo '{key}' is {v} km/h; wind speed cannot be negative")));
+            }
+            levels.push(PressureLevelSample { pressure_hpa, wind_speed_m_s: v / 3.6 });
+        }
+    }
+    let data = FrozenWeatherData {
+        provenance: FrozenWeatherProvenance {
+            source: "open-meteo.com/v1/forecast".to_string(),
+            url: url.to_string(),
+            sample_utc,
+            frozen_at_utc: utc_now_iso8601(),
+            sha256: sha256_hex(body_str.as_bytes()),
+            record_sha256: String::new(),
+        },
+        latitude: lat,
+        longitude: lon,
+        surface_temperature_k: temp_c + 273.15,
+        surface_pressure_pa: press_hpa * 100.0,
+        reference_wind_10m_m_s: wind_kmh / 3.6,
+        wind_direction_10m_deg: wind_dir,
+        pressure_levels: levels,
+    };
+    validate_frozen_weather(&data)?;
+    Ok(data)
+}
+
+/// Imports real forecast/profile data from Open-Meteo (keyless, CC BY 4.0) and freezes it.
+pub fn import_open_meteo(lat: f64, lon: f64) -> Result<FrozenWeatherData, DataError> {
+    check_lat_lon(lat, lon)?;
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
          &hourly=temperature_2m,surface_pressure,wind_speed_10m,wind_direction_10m,\
@@ -103,74 +256,56 @@ pub fn import_open_meteo(lat: f64, lon: f64) -> Result<FrozenWeatherData, DataEr
     let mut resp = ureq::get(&url)
         .header("User-Agent", "blackbird-sim/0.1")
         .call()
-        .map_err(|e| DataError::Http {
-            url: url.clone(),
-            message: e.to_string(),
-        })?;
+        .map_err(|e| DataError::Http { url: url.clone(), message: e.to_string() })?;
     let body_str = resp.body_mut().read_to_string().map_err(|e| DataError::Http {
         url: url.clone(),
         message: e.to_string(),
     })?;
-    let v: serde_json::Value = serde_json::from_str(&body_str)?;
-    let hourly = v.get("hourly").ok_or_else(|| DataError::Http {
-        url: url.clone(),
-        message: "missing 'hourly' object in Open-Meteo response".to_string(),
+    parse_open_meteo_response(&body_str, &url, lat, lon)
+}
+
+/// Parse an aviationweather.gov METAR JSON body (the live fetch's exact code
+/// path; tests feed a fixture, never the network).
+pub fn parse_metar_response(body_str: &str, url: &str, code: &str) -> Result<FrozenWeatherData, DataError> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(body_str).map_err(|e| {
+        bad_field(url, format!("malformed METAR JSON response for {code}: {e}"))
     })?;
-
-    let first_f64 = |key: &str| -> Option<f64> {
-        hourly
-            .get(key)
-            .and_then(|arr| arr.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|x| x.as_f64())
+    let obj = arr.first().ok_or_else(|| bad_field(url, format!("no METAR returned for {code}")))?;
+    let required = |key: &str| -> Result<f64, DataError> {
+        obj.get(key).and_then(|v| v.as_f64()).filter(|x| x.is_finite())
+            .ok_or_else(|| bad_field(url, format!("METAR for {code} has no numeric '{key}'")))
     };
-    // Required fields: defaulting a missing temperature or pressure would
-    // silently invent weather, so a gap is an error that names the field.
-    let required_f64 = |key: &str| -> Result<f64, DataError> {
-        first_f64(key).ok_or_else(|| DataError::Http {
-            url: url.clone(),
-            message: format!("Open-Meteo response has no usable '{key}' value"),
-        })
-    };
-    let sample_utc = hourly
-        .get("time")
-        .and_then(|arr| arr.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| DataError::Http {
-            url: url.clone(),
-            message: "Open-Meteo response has no 'time' stamp, so the freeze has no provenance".to_string(),
-        })?
-        .to_string();
-
-    let temp_k = required_f64("temperature_2m")? + 273.15;
-    let press_pa = required_f64("surface_pressure")? * 100.0;
-    // Open-Meteo reports wind in km/h.
-    let wind_10m = required_f64("wind_speed_10m")? / 3.6;
-    let wind_dir = required_f64("wind_direction_10m")?;
-
-    // Pressure-level winds are optional (the API returns null for some
-    // levels). An absent level is left out; it is never filled in from the
-    // 10 m wind, which would fabricate an entire vertical profile.
-    let mut levels = Vec::new();
-    for (pressure_hpa, key) in [
-        (1000.0, "wind_speed_1000hPa"),
-        (850.0, "wind_speed_850hPa"),
-        (700.0, "wind_speed_700hPa"),
-        (500.0, "wind_speed_500hPa"),
-    ] {
-        if let Some(v) = first_f64(key) {
-            levels.push(PressureLevelSample {
-                pressure_hpa,
-                wind_speed_m_s: v / 3.6,
-            });
-        }
+    let temp_c = required("temp")?;
+    if !(-90.0..=60.0).contains(&temp_c) {
+        return Err(bad_field(url, format!("METAR for {code} 'temp' is {temp_c} C, outside -90..=60")));
     }
-
-    Ok(FrozenWeatherData {
+    let qnh_hpa = required("altim")?;
+    if !(10.0..=1_100.0).contains(&qnh_hpa) {
+        return Err(bad_field(url, format!("METAR for {code} 'altim' is {qnh_hpa} hPa, outside 10..=1100")));
+    }
+    // METAR wind speed is in knots.
+    let wspd_kt = required("wspd")?;
+    if wspd_kt < 0.0 {
+        return Err(bad_field(url, format!("METAR for {code} 'wspd' is {wspd_kt} kt; wind speed cannot be negative")));
+    }
+    let wdir = required("wdir")?;
+    if !(0.0..=360.0).contains(&wdir) {
+        return Err(bad_field(url, format!("METAR for {code} 'wdir' is {wdir}, outside 0..=360 degrees")));
+    }
+    // Station coordinates are required: a 0/0 default would place the weather
+    // in the Gulf of Guinea and look like real data.
+    let lat = required("lat")?;
+    let lon = required("lon")?;
+    check_lat_lon(lat, lon).map_err(|_| bad_field(url, format!("METAR for {code} station coordinates lat={lat}, lon={lon} are out of range")))?;
+    // `reportTime` is when the station made the observation. An absent one is
+    // recorded as `unknown` with the field documented as free text, and the freeze
+    // time is written separately so provenance still says when we fetched.
+    let sample_utc = obj.get("reportTime").and_then(|v| v.as_str())
+        .filter(|t| !t.trim().is_empty()).unwrap_or("unknown").to_string();
+    let data = FrozenWeatherData {
         provenance: FrozenWeatherProvenance {
-            source: "open-meteo.com/v1/forecast".to_string(),
-            url,
+            source: "aviationweather.gov/api/data/metar".to_string(),
+            url: url.to_string(),
             sample_utc,
             frozen_at_utc: utc_now_iso8601(),
             sha256: sha256_hex(body_str.as_bytes()),
@@ -180,12 +315,14 @@ pub fn import_open_meteo(lat: f64, lon: f64) -> Result<FrozenWeatherData, DataEr
         },
         latitude: lat,
         longitude: lon,
-        surface_temperature_k: temp_k,
-        surface_pressure_pa: press_pa,
-        reference_wind_10m_m_s: wind_10m,
-        wind_direction_10m_deg: wind_dir,
-        pressure_levels: levels,
-    })
+        surface_temperature_k: temp_c + 273.15,
+        surface_pressure_pa: qnh_hpa * 100.0,
+        reference_wind_10m_m_s: wspd_kt * 0.514444,
+        wind_direction_10m_deg: wdir,
+        pressure_levels: Vec::new(),
+    };
+    validate_frozen_weather(&data)?;
+    Ok(data)
 }
 
 /// Imports surface METAR from aviationweather.gov (keyless, custom User-Agent).
@@ -198,62 +335,12 @@ pub fn import_metar(icao: &str) -> Result<FrozenWeatherData, DataError> {
     let mut resp = ureq::get(&url)
         .header("User-Agent", "blackbird-sim/0.1 (aerodynamics-simulator)")
         .call()
-        .map_err(|e| DataError::Http {
-            url: url.clone(),
-            message: e.to_string(),
-        })?;
+        .map_err(|e| DataError::Http { url: url.clone(), message: e.to_string() })?;
     let body_str = resp.body_mut().read_to_string().map_err(|e| DataError::Http {
         url: url.clone(),
         message: e.to_string(),
     })?;
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&body_str)?;
-    let obj = arr.first().ok_or_else(|| DataError::Http {
-        url: url.clone(),
-        message: format!("no METAR returned for {code}"),
-    })?;
-    let required = |obj: &serde_json::Value, key: &str, code: &str| -> Result<f64, DataError> {
-        obj.get(key).and_then(|v| v.as_f64()).ok_or_else(|| DataError::Http {
-            url: url.clone(),
-            message: format!("METAR for {code} has no numeric '{key}'"),
-        })
-    };
-    let temp_k = required(obj, "temp", &code)? + 273.15;
-    let qnh_pa = required(obj, "altim", &code)? * 100.0;
-    // METAR wind speed is in knots.
-    let wspd_ms = required(obj, "wspd", &code)? * 0.514444;
-    let wdir = required(obj, "wdir", &code)?;
-    // Station coordinates are required: a 0/0 default would place the weather
-    // in the Gulf of Guinea and look like real data.
-    let lat = required(obj, "lat", &code)?;
-    let lon = required(obj, "lon", &code)?;
-    // `reportTime` is when the station made the observation. An absent one is
-    // recorded as `unknown` with the field documented as free text, and the freeze
-    // time is written separately so provenance still says when we fetched.
-    let sample_utc = obj
-        .get("reportTime")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    Ok(FrozenWeatherData {
-        provenance: FrozenWeatherProvenance {
-            source: "aviationweather.gov/api/data/metar".to_string(),
-            url,
-            sample_utc,
-            frozen_at_utc: utc_now_iso8601(),
-            sha256: sha256_hex(body_str.as_bytes()),
-            // Filled by `freeze_weather_to_dir`: the record hash covers the
-            // frozen file, and this route has not built one yet.
-            record_sha256: String::new(),
-        },
-        latitude: lat,
-        longitude: lon,
-        surface_temperature_k: temp_k,
-        surface_pressure_pa: qnh_pa,
-        reference_wind_10m_m_s: wspd_ms,
-        wind_direction_10m_deg: wdir,
-        pressure_levels: Vec::new(),
-    })
+    parse_metar_response(&body_str, &url, &code)
 }
 
 /// `~/.cdsapirc` in the format the CDS client documents: an optional `url:`
@@ -336,6 +423,7 @@ pub fn weather_record_sha256(data: &FrozenWeatherData) -> Result<String, DataErr
 /// The written file carries `provenance.record_sha256`, so a later load can tell
 /// whether the numbers are still the ones this process froze.
 pub fn freeze_weather_to_dir(dir: &Path, data: &FrozenWeatherData) -> Result<PathBuf, DataError> {
+    validate_frozen_weather(data)?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("weather_{}.json", &data.provenance.sha256[..12]));
     let mut record = data.clone();
@@ -359,7 +447,9 @@ pub enum RecordIntegrity {
 /// solve should go through [`load_frozen_weather`].
 pub fn load_frozen_weather_unchecked(path: &Path) -> Result<FrozenWeatherData, DataError> {
     let raw = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&raw)?)
+    serde_json::from_str(&raw).map_err(|e| {
+        DataError::InvalidInput(format!("frozen weather {}: {e}", path.display()))
+    })
 }
 
 /// Reads a previously frozen weather JSON file at solve time; never hits the network.
@@ -372,6 +462,9 @@ pub fn load_frozen_weather(
     path: &Path,
 ) -> Result<(FrozenWeatherData, RecordIntegrity), DataError> {
     let data = load_frozen_weather_unchecked(path)?;
+    validate_frozen_weather(&data).map_err(|e| {
+        DataError::InvalidInput(format!("frozen weather {}: {e}", path.display()))
+    })?;
     if data.provenance.record_sha256.is_empty() {
         return Ok((data, RecordIntegrity::Unrecorded));
     }
@@ -437,7 +530,7 @@ mod tests {
                 url: "https://example.invalid/data".into(),
                 sample_utc: "2026-12-11T00:00".into(),
                 frozen_at_utc: "2026-12-11T03:04:05Z".into(),
-                sha256: "0123456789abcdef0123456789abcdef".into(),
+                sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
                 record_sha256: String::new(),
             },
             latitude: 51.5,
@@ -512,7 +605,7 @@ mod tests {
                 url: "https://example.invalid/data".into(),
                 sample_utc: "2026-12-11T00:00".into(),
                 frozen_at_utc: "2026-12-11T03:04:05Z".into(),
-                sha256: "fedcba9876543210fedcba9876543210".into(),
+                sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
                 record_sha256: String::new(),
             },
             latitude: 51.5,
@@ -601,6 +694,114 @@ mod tests {
         // An old file has no fetch time, and that is reported as absent rather than
         // being invented from the sample time.
         assert!(back.provenance.frozen_at_utc.is_empty());
+    }
+
+
+    const OPEN_METEO_FIXTURE: &str = r#"{
+        "latitude": 22.5625, "longitude": 88.375,
+        "hourly": {
+            "time": ["2026-12-13T00:00", "2026-12-13T01:00"],
+            "temperature_2m": [18.5, 18.1],
+            "surface_pressure": [1013.2, 1013.0],
+            "wind_speed_10m": [36.0, 30.0],
+            "wind_direction_10m": [270.0, 260.0],
+            "wind_speed_1000hPa": [18.0, 17.0],
+            "wind_speed_850hPa": [72.0, 70.0],
+            "wind_speed_700hPa": [null, 90.0],
+            "wind_speed_500hPa": [108.0, 100.0]
+        }
+    }"#;
+
+    /// Fixture payload through the live fetch's parser: unit conversions are
+    /// the API's (C->K, hPa->Pa, km/h->m/s), a null level is omitted (never
+    /// filled from the 10 m wind), provenance hashes the exact body.
+    #[test]
+    fn open_meteo_fixture_parses_with_unit_conversions() {
+        let wx = parse_open_meteo_response(OPEN_METEO_FIXTURE, "fixture://open_meteo.json", 22.57, 88.36)
+            .expect("fixture parses");
+        assert!((wx.surface_temperature_k - 291.65).abs() < 1e-9);
+        assert!((wx.surface_pressure_pa - 101_320.0).abs() < 1e-6);
+        assert!((wx.reference_wind_10m_m_s - 10.0).abs() < 1e-9, "36 km/h = 10 m/s");
+        assert_eq!(wx.wind_direction_10m_deg, 270.0);
+        assert_eq!(wx.provenance.sample_utc, "2026-12-13T00:00");
+        assert_eq!(wx.provenance.sha256, sha256_hex(OPEN_METEO_FIXTURE.as_bytes()));
+        let levels: Vec<f64> = wx.pressure_levels.iter().map(|l| l.pressure_hpa).collect();
+        assert_eq!(levels, vec![1000.0, 850.0, 500.0], "null 700 hPa level omitted");
+        assert!((wx.pressure_levels[1].wind_speed_m_s - 20.0).abs() < 1e-9);
+    }
+
+    /// Every malformed fixture is refused naming the field, offline.
+    #[test]
+    fn malformed_open_meteo_fixtures_are_refused_by_field_name() {
+        let cases: Vec<(String, &str)> = vec![
+            ("not json".into(), "malformed"),
+            (r#"{"latitude":22.5,"longitude":88.3}"#.into(), "hourly"),
+            (OPEN_METEO_FIXTURE.replace("[18.5, 18.1]", "[null, 18.1]"), "temperature_2m"),
+            (OPEN_METEO_FIXTURE.replace("1013.2", "0.0"), "surface_pressure"),
+            (OPEN_METEO_FIXTURE.replace("[36.0, 30.0]", "[-36.0, 30.0]"), "wind_speed_10m"),
+            (OPEN_METEO_FIXTURE.replace("270.0", "361.0"), "wind_direction_10m"),
+            (OPEN_METEO_FIXTURE.replace("[72.0, 70.0]", "[-72.0, 70.0]"), "wind_speed_850hPa"),
+            (OPEN_METEO_FIXTURE.replace(r#"["2026-12-13T00:00", "2026-12-13T01:00"]"#, "[]"), "time"),
+            (OPEN_METEO_FIXTURE.replace("22.5625", "51.5"), "latitude"),
+        ];
+        for (body, needle) in cases {
+            let err = parse_open_meteo_response(&body, "fixture://bad.json", 22.57, 88.36)
+                .unwrap_err().to_string();
+            assert!(err.contains(needle), "error should name {needle}: {err}");
+            assert!(err.contains("fixture://bad.json"), "error names its source: {err}");
+        }
+        // Out-of-range coordinates refuse before any parsing.
+        assert!(parse_open_meteo_response(OPEN_METEO_FIXTURE, "fixture://x", 91.0, 0.0).is_err());
+        assert!(parse_open_meteo_response(OPEN_METEO_FIXTURE, "fixture://x", 0.0, -181.0).is_err());
+    }
+
+    #[test]
+    fn metar_fixture_parses_and_malformed_is_refused_by_name() {
+        let body = r#"[{"icaoId":"VECC","temp":20.0,"altim":1013.0,"wspd":10.0,"wdir":90.0,
+                        "lat":22.65,"lon":88.45,"reportTime":"2026-12-13T00:00:00Z"}]"#;
+        let wx = parse_metar_response(body, "fixture://metar.json", "VECC").expect("metar parses");
+        assert!((wx.surface_temperature_k - 293.15).abs() < 1e-9);
+        assert!((wx.reference_wind_10m_m_s - 5.14444).abs() < 1e-9, "10 kt in m/s");
+        assert_eq!(wx.provenance.sample_utc, "2026-12-13T00:00:00Z");
+        for (bad, needle) in [
+            ("[]", "no METAR"),
+            (r#"[{"temp":20.0}]"#, "altim"),
+            (r#"[{"temp":20.0,"altim":1013.0,"wspd":-1.0,"wdir":90.0,"lat":22.0,"lon":88.0}]"#, "wspd"),
+            (r#"[{"temp":20.0,"altim":1013.0,"wspd":1.0,"wdir":400.0,"lat":22.0,"lon":88.0}]"#, "wdir"),
+            (r#"[{"temp":20.0,"altim":1013.0,"wspd":1.0,"wdir":90.0,"lat":122.0,"lon":88.0}]"#, "lat=122"),
+        ] {
+            let err = parse_metar_response(bad, "fixture://metar.json", "VECC").unwrap_err().to_string();
+            assert!(err.contains(needle), "error should name {needle}: {err}");
+        }
+    }
+
+    /// A typo'd frozen field is refused (not dropped), an impossible frozen
+    /// value names its file and field, and a short sha refuses instead of
+    /// panicking the freeze file-name slice.
+    #[test]
+    fn frozen_weather_typo_and_impossible_values_are_refused() {
+        let dir = std::env::temp_dir().join("blackbird_weather_typo_test");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let good = parse_open_meteo_response(OPEN_METEO_FIXTURE, "fixture://x", 22.57, 88.36).unwrap();
+        let mut value = serde_json::to_value(&good).unwrap();
+        value["surface_temperatur_k"] = serde_json::json!(291.65);
+        let typo = dir.join("typo.json");
+        std::fs::write(&typo, value.to_string()).unwrap();
+        let err = load_frozen_weather(&typo).unwrap_err().to_string();
+        assert!(err.contains("surface_temperatur_k"), "{err}");
+        assert!(err.contains("typo.json"), "{err}");
+
+        let mut bad = good.clone();
+        bad.reference_wind_10m_m_s = -3.0;
+        let path = dir.join("bad_wind.json");
+        std::fs::write(&path, serde_json::to_string(&bad).unwrap()).unwrap();
+        let err = load_frozen_weather(&path).unwrap_err().to_string();
+        assert!(err.contains("reference_wind_10m_m_s") && err.contains("bad_wind.json"), "{err}");
+
+        let mut short = good;
+        short.provenance.sha256 = "abc".into();
+        let err = freeze_weather_to_dir(&dir, &short).unwrap_err().to_string();
+        assert!(err.contains("sha256"), "{err}");
     }
 
     /// The clock stamp is a real UTC date in the 20th/21st century, not a template.
