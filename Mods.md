@@ -179,3 +179,51 @@ Run via `.\scripts\cargo-msvc.ps1` on the Dell host (and CI checks on Ubuntu/Win
 3. **Native `.dll` & WASM End-to-End**: Scaffold, build via `cargo-msvc.ps1`, load, invoke, recompile, and shadow-copy `reload` a test `.dll` mod while loaded on Windows (zero file locks, clean `FreeLibrary` on `unload`); test `wasmi` (and `--features wasmtime-jit`) with 100k `f64` `BulkBufferSlice` transfer and memory-cap enforcement.
 4. **Lean Core Build**: Compile `blackbird-cli` with `--no-default-features --features core-only`, boot with `--profile core` (0 loaded extensions), dynamically load `.dll` + `.rn` mods, solve, `unload`, and assert loaded count returns to `0`.
 5. **Workspace Gates**: `.\scripts\cargo-msvc.ps1 clippy --workspace --all-targets -- -D warnings` and `.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- verify`.
+
+---
+
+## 6. Status (measured 2026-12-15)
+
+Labels follow `AGENTS.md` §2: `design-only` / `draft` / `built` /
+`compiled` / `run-proven`. Nothing here is called "validated"; only
+`blackbird verify` (or the named test) passes a gate.
+
+| Area | State | Evidence |
+|---|---|---|
+| `blackbird-ext-abi` (manifest, capability table, C vtables, bulk views, `UiSpec`, `sdk`, `MODDED_MARKER`) | run-proven | 25 lib tests; a BOM manifest is refused by name |
+| Discovery, 52 first-party slots, `(priority DESC, id ASC)` resolution, ambiguity refusal | run-proven | `mods_gates` 16 passed; sealed override refused at discovery |
+| Sealed core invariants (`is_sealed_target`, incl. the `verify_gate:builtin.*` prefix) | run-proven | `a_sealed_target_cannot_be_overridden`, `overriding_a_built_in_verify_gate_is_refused_at_discovery` |
+| Byte-identical baseline (no `extensions_applied` on an unmodded run) | run-proven | `an_unmodded_host_reproduces_the_direct_run_byte_for_byte` |
+| Hot reload (`refresh_manifest` on `load`; `reload` validates before unloading; native shadow copy) | run-proven | `a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running` |
+| Declarative, Rune and Process backends | run-proven | override/unload, priority, ambiguity and pin gates |
+| Native `.dll` backend | **built** | `a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock` is `#[ignore]`d (shells out to cargo) and has not been re-run since the `Drop` cleanup |
+| WASM backend (`wasmi`) | run-proven (interpreter) | six §5 gates green in the default build **and** under `--features wasmtime-jit` |
+| `wasmtime-jit` | `draft` — declared and pinned, **deliberately not wired** | `WASM_ENGINE` / `wasm_engine_note()` report `wasmi` either way |
+| Sub-solver hooks (`solver_closure`, `hook_wire`; six hooks in four bundles; `Result` and `require_finite` everywhere) | run-proven | 29 hook tests in `blackbird-solvers`; 9 in `blackbird-circuit`; `blackbird-solvers --lib` 214 passed |
+| `run_scene` one-path dispatch incl. `SolverChoice::Extension` | run-proven | scene bridge tests + `verify` scene group |
+| CLI `ext` surface (`scaffold`, `build`, `load`, `unload`, `reload`, `list`, `inspect`, `call`, `validate`, `disable`/`enable`, `run`, profiles) | run-proven | 41 CLI integration tests |
+| Lean `core-only` packaging (52 → 0 slots, load/solve/unload) | run-proven | `scripts/lean-build-gate.ps1` |
+| MCP (`ext.list`, `ext.test`, `ext.*`, `run.submit` reaching the host) | run-proven | 35 lib tests, incl. the cl 0.777 override through `run.submit` |
+| UI Extensions Manager, `UiSpec` host, viewport overlays, `MODDED` badge | **built** | `cargo test -p blackbird-ui --lib` 157 passed; the window's visual feel is unverified |
+| `verify --ext` | run-proven | release binary: pass, string verdict fails, no-gate fails, combined names both, no `extensions` key without `--ext` |
+| Workspace gates | run-proven | clippy `-D warnings` exit 0; release `blackbird verify` exit 0, `all_green` |
+
+Still open, stated rather than implied:
+
+- A user-built `.wasm` module is unproven: producing one needs
+  `rustup target add wasm32-wasip1`, and only the MSVC target is installed on
+  this host. The runtime is gated with WAT fixtures, so the gap is the build
+  step.
+- The native `.dll` lifecycle gate must be run by hand
+  (`cargo test -p blackbird-ext-host --test mods_gates -- --ignored`) before
+  that row can read `run-proven`.
+- `--locked`: re-checked after the lock file gained the new feature flags —
+  `cargo check --locked` on the extension crates and the CLI is exit 0. A full
+  `cargo test --workspace --locked` remains CI's job to run end to end.
+
+Audited after the gates above, with five live defects found and fixed: a
+`file`-based WGSL kernel could never load, a refusal from it named no
+extension, an unparseable job store leaked a bare serde message, a non-UTF-8
+text file rendered an empty extension id, and a UTF-16 manifest without a BOM
+reached serde on bytes that are legal UTF-8. Each has a gate; the measured
+detail is in `docs/VALIDATION_GATES.md` under "Defects found by this audit".
