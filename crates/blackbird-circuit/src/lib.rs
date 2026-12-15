@@ -63,6 +63,12 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use serde::{Deserialize, Serialize};
 
+pub mod device_hook;
+
+pub use device_hook::{
+    DeviceEdit, DeviceHookError, DeviceKind, DevicePoint, DeviceStampHook, require_finite,
+};
+
 pub type NodeId = usize;
 pub const GND: NodeId = 0;
 const VT: f64 = 0.025852;
@@ -292,6 +298,11 @@ pub enum CircuitError {
         /// The nets the netlist actually carries, comma separated.
         known: String,
     },
+    /// A device hook refused to answer, or answered with something the solver
+    /// cannot stamp. The solve stops; it never falls back to the built-in law,
+    /// which would report a modded run as an unmodded one.
+    #[error("{0}")]
+    Hook(#[from] DeviceHookError),
 }
 
 pub struct Circuit {
@@ -606,13 +617,18 @@ impl Circuit {
         Ok(x)
     }
 
-    /// Device currents (terminal currents ENTERING the device) for the
-    /// nonlinear elements, as a function of a voltage guess vector.
+    /// The built-in terminal currents (terminal currents ENTERING the device) for
+    /// the nonlinear elements, as a function of a voltage guess vector.
+    ///
+    /// This is the one current law the Newton Jacobian and the AC small-signal
+    /// both differentiate, and it is the law a [`DeviceStampHook`] replaces: see
+    /// [`Circuit::device_currents`].
+    ///
     /// PN-junction voltages passed through a smooth limiter (SPICE
     /// `fjlim`-style hard clamp at 10*VT above the previous iterate is
     /// unnecessary because we evaluate at the guess; instead clamp the
     /// exponent argument so currents stay finite during Newton).
-    fn device_currents(&self, e: &Element, x: &[f64]) -> Vec<(NodeId, f64)> {
+    fn device_currents_builtin(&self, e: &Element, x: &[f64]) -> Vec<(NodeId, f64)> {
         let v = |nd: NodeId| self.v_of(x, nd);
         match *e {
             Element::Diode { a, b, is_a, n } => {
@@ -653,6 +669,89 @@ impl Circuit {
         matches!(e, Element::Diode { .. } | Element::BjtNpn { .. } | Element::BjtPnp { .. } | Element::MosfetN { .. } | Element::MosfetP { .. })
     }
 
+    /// The [`DeviceKind`] a hook is told about, or `None` for a linear device.
+    fn device_kind(e: &Element) -> Option<DeviceKind> {
+        match e {
+            Element::Diode { .. } => Some(DeviceKind::Diode),
+            Element::BjtNpn { .. } => Some(DeviceKind::BjtNpn),
+            Element::BjtPnp { .. } => Some(DeviceKind::BjtPnp),
+            Element::MosfetN { .. } => Some(DeviceKind::MosfetN),
+            Element::MosfetP { .. } => Some(DeviceKind::MosfetP),
+            _ => None,
+        }
+    }
+
+    /// The device's terminals in the fixed order documented on
+    /// [`crate::device_hook`]. A linear device has none.
+    fn device_terminals(e: &Element) -> Vec<NodeId> {
+        match *e {
+            Element::Diode { a, b, .. } => vec![a, b],
+            Element::BjtNpn { c, b, e: em, .. } | Element::BjtPnp { c, b, e: em, .. } => {
+                vec![c, b, em]
+            }
+            Element::MosfetN { d, g, s, .. } | Element::MosfetP { d, g, s, .. } => vec![d, g, s],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Terminal currents of a nonlinear device, with an optional
+    /// [`DeviceStampHook`] replacing the built-in law.
+    ///
+    /// The returned list is what the Newton Jacobian and the AC small-signal both
+    /// differentiate, so a hook that returns a different current law gets a
+    /// correct Jacobian and a correct conductance for free. The hook is only
+    /// consulted for a device [`Self::is_nonlinear`] calls nonlinear, and a
+    /// hook that returns `None` currents keeps the built-in stamp exactly.
+    fn device_currents(
+        &self,
+        element_index: usize,
+        e: &Element,
+        x: &[f64],
+        hook: Option<&dyn DeviceStampHook>,
+    ) -> Result<Vec<(NodeId, f64)>, CircuitError> {
+        let builtin = self.device_currents_builtin(e, x);
+        let (Some(hk), Some(kind)) = (hook, Self::device_kind(e)) else {
+            return Ok(builtin);
+        };
+        let terminals = Self::device_terminals(e);
+        let terminal_voltages: Vec<f64> =
+            terminals.iter().map(|&nd| self.v_of(x, nd)).collect();
+        let builtin_currents: Vec<f64> = terminals
+            .iter()
+            .map(|nd| {
+                builtin
+                    .iter()
+                    .find(|(n, _)| n == nd)
+                    .map(|(_, i)| *i)
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let edit = hk.device_currents(&DevicePoint {
+            element_index,
+            kind,
+            terminals: &terminals,
+            terminal_voltages: &terminal_voltages,
+            builtin_currents_a: &builtin_currents,
+        })?;
+        let Some(currents) = edit.currents_a else {
+            return Ok(builtin);
+        };
+        if currents.len() != terminals.len() {
+            return Err(DeviceHookError::WrongLength {
+                hook: hk.name().to_string(),
+                got: currents.len(),
+                want: terminals.len(),
+            }
+            .into());
+        }
+        let mut out = Vec::with_capacity(currents.len());
+        for (k, value) in currents.into_iter().enumerate() {
+            let finite = require_finite(hk.name(), "currents_a", value)?;
+            out.push((terminals[k], finite));
+        }
+        Ok(out)
+    }
+
     /// Assemble A x = z for one operating mode.
     /// mode: 0 = DC OP (C open, L short), 1 = transient step (dt, method),
     /// `guess` supplies nonlinear linearisation voltages.
@@ -666,6 +765,7 @@ impl Circuit {
         t: f64,
         caps: &std::collections::HashMap<usize, CapState>,
         inds: &std::collections::HashMap<usize, (f64, f64)>,
+        hook: Option<&dyn DeviceStampHook>,
     ) -> Result<(Vec<Vec<f64>>, Vec<f64>), CircuitError> {
         let n = self.size();
         let mut am = vec![vec![0.0; n]; n];
@@ -841,8 +941,7 @@ impl Circuit {
         // Nonlinear devices: numeric Jacobian linearisation at the guess.
         for (ei, e) in self.elements.iter().enumerate() {
             if !Self::is_nonlinear(e) { continue; }
-            let _ = ei;
-            let base = self.device_currents(e, x_guess);
+            let base = self.device_currents(ei, e, x_guess, hook)?;
             // Which nodes appear: distinct terminal nodes of the device.
             let mut nodes: Vec<NodeId> = Vec::new();
             for &(nd, _) in &base { if !nodes.contains(&nd) { nodes.push(nd); } }
@@ -856,7 +955,7 @@ impl Circuit {
                     JACOBIAN_STEP_REL * self.v_of(x_guess, pn).abs().max(JACOBIAN_VOLTAGE_SCALE_V);
                 let mut xg = x_guess.to_vec();
                 if let Some(i) = self.idx(pn) { if i < xg.len() { xg[i] += eps; } }
-                let pert = self.device_currents(e, &xg);
+                let pert = self.device_currents(ei, e, &xg, hook)?;
                 let base_map: std::collections::HashMap<NodeId, f64> = base.iter().copied().collect();
                 for &(nd, i2) in &pert {
                     let i0 = base_map.get(&nd).copied().unwrap_or(0.0);
@@ -904,6 +1003,7 @@ impl Circuit {
         caps: &std::collections::HashMap<usize, CapState>,
         inds: &std::collections::HashMap<usize, (f64, f64)>,
         guess: &[f64],
+        hook: Option<&dyn DeviceStampHook>,
     ) -> Result<Vec<f64>, CircuitError> {
         let n = self.size();
         let mut x = guess.to_vec();
@@ -912,7 +1012,7 @@ impl Circuit {
             || self.elements.iter().any(|e| matches!(e, Element::OpAmp { .. }));
         let max_iter = if has_nl { 80 } else { 1 };
         for _ in 0..max_iter {
-            let (a, z) = self.assemble(&x, mode, dt, method, t, caps, inds)?;
+            let (a, z) = self.assemble(&x, mode, dt, method, t, caps, inds, hook)?;
             let xn = Self::solve_linear(&a, &z)?;
             let mut delta = 0.0_f64;
             for i in 0..n { delta = delta.max((xn[i] - x[i]).abs()); }
@@ -933,10 +1033,31 @@ impl Circuit {
 
     /// DC operating point (t = 0, capacitors open, inductors short).
     pub fn dc_operating_point(&self) -> Result<Vec<f64>, CircuitError> {
+        self.dc_operating_point_with_hooks(None)
+    }
+
+    /// [`dc_operating_point`](Self::dc_operating_point) with an optional
+    /// [`DeviceStampHook`] replacing one or more nonlinear devices' current law.
+    ///
+    /// The hook is differentiated numerically exactly as the built-in law is, so
+    /// a mod's device gets a correct Newton Jacobian from one current law.
+    pub fn dc_operating_point_with_hooks(
+        &self,
+        hook: Option<&dyn DeviceStampHook>,
+    ) -> Result<Vec<f64>, CircuitError> {
         self.validate_elements()?;
         let caps: std::collections::HashMap<usize, CapState> = Default::default();
         let inds: std::collections::HashMap<usize, (f64, f64)> = Default::default();
-        self.newton_solve(0, 0.0, Integration::BackwardEuler, 0.0, &caps, &inds, &vec![0.0; self.size()])
+        self.newton_solve(
+            0,
+            0.0,
+            Integration::BackwardEuler,
+            0.0,
+            &caps,
+            &inds,
+            &vec![0.0; self.size()],
+            hook,
+        )
     }
 
     pub fn node_voltage(&self, x: &[f64], node: NodeId) -> f64 {
@@ -951,6 +1072,22 @@ impl Circuit {
         dt: f64,
         method: Integration,
     ) -> Result<Vec<f64>, CircuitError> {
+        self.transient_step_with_hooks(state, dt, method, None)
+    }
+
+    /// [`transient_step`](Self::transient_step) with an optional
+    /// [`DeviceStampHook`].
+    ///
+    /// The hook is consulted inside every Newton iteration of every step, so a
+    /// mod's device law and its numerical Jacobian stay consistent through the
+    /// whole transient.
+    pub fn transient_step_with_hooks(
+        &self,
+        state: &mut TransientState,
+        dt: f64,
+        method: Integration,
+        hook: Option<&dyn DeviceStampHook>,
+    ) -> Result<Vec<f64>, CircuitError> {
         Self::check_step(dt)?;
         self.validate_elements()?;
         let t_next = state.t + dt;
@@ -959,7 +1096,16 @@ impl Circuit {
         } else {
             vec![0.0; self.size()]
         };
-        let x = self.newton_solve(1, dt, method, t_next, &state.cap_states, &state.ind_currents, &guess)?;
+        let x = self.newton_solve(
+            1,
+            dt,
+            method,
+            t_next,
+            &state.cap_states,
+            &state.ind_currents,
+            &guess,
+            hook,
+        )?;
         // Update companion states.
         let branches = self.branch_elements();
         for (ei, e) in self.elements.iter().enumerate() {
@@ -1001,6 +1147,18 @@ impl Circuit {
         dt_s: f64,
         method: Integration,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), CircuitError> {
+        self.run_transient_with_hooks(duration_s, dt_s, method, None)
+    }
+
+    /// [`run_transient`](Self::run_transient) with an optional
+    /// [`DeviceStampHook`].
+    pub fn run_transient_with_hooks(
+        &self,
+        duration_s: f64,
+        dt_s: f64,
+        method: Integration,
+        hook: Option<&dyn DeviceStampHook>,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), CircuitError> {
         let mut state = TransientState::new();
         let steps = Self::check_transient_args(duration_s, dt_s)?;
         let mut times = Vec::with_capacity(steps + 1);
@@ -1008,7 +1166,7 @@ impl Circuit {
         times.push(0.0);
         sols.push(state.last_solution.clone().into_iter().chain(std::iter::repeat(0.0)).take(self.size()).collect::<Vec<f64>>());
         for _ in 0..steps {
-            let x = self.transient_step(&mut state, dt_s, method)?;
+            let x = self.transient_step_with_hooks(&mut state, dt_s, method, hook)?;
             times.push(state.t);
             sols.push(x);
         }
@@ -1058,6 +1216,19 @@ impl Circuit {
     /// the element `ac_v`/`ac_a` fields. Returns per-frequency node
     /// voltages (complex, ground excluded: index node-1).
     pub fn ac_sweep(&self, freqs_hz: &[f64]) -> Result<Vec<Vec<(f64, f64)>>, CircuitError> {
+        self.ac_sweep_with_hooks(freqs_hz, None)
+    }
+
+    /// [`ac_sweep`](Self::ac_sweep) with an optional [`DeviceStampHook`].
+    ///
+    /// The hook runs in the DC solve that sets the operating point and again in
+    /// every small-signal linearisation, so a mod's device gets the conductance
+    /// its own current law implies rather than the built-in one.
+    pub fn ac_sweep_with_hooks(
+        &self,
+        freqs_hz: &[f64],
+        hook: Option<&dyn DeviceStampHook>,
+    ) -> Result<Vec<Vec<(f64, f64)>>, CircuitError> {
         self.validate_elements()?;
         for &f in freqs_hz {
             if !f.is_finite() || f < 0.0 {
@@ -1066,18 +1237,23 @@ impl Circuit {
                 )));
             }
         }
-        let xop = self.dc_operating_point()?;
+        let xop = self.dc_operating_point_with_hooks(hook)?;
         let mut out = Vec::with_capacity(freqs_hz.len());
         for &f in freqs_hz {
             let w = 2.0 * std::f64::consts::PI * f;
-            let sol = self.ac_solve_at(w, &xop)?;
+            let sol = self.ac_solve_at(w, &xop, hook)?;
             out.push(sol);
         }
         Ok(out)
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn ac_solve_at(&self, omega: f64, xop: &[f64]) -> Result<Vec<(f64, f64)>, CircuitError> {
+    fn ac_solve_at(
+        &self,
+        omega: f64,
+        xop: &[f64],
+        hook: Option<&dyn DeviceStampHook>,
+    ) -> Result<Vec<(f64, f64)>, CircuitError> {
         let nn = self.n_nodes - 1;
         let branches = self.branch_elements();
         let m = nn + branches.len();
@@ -1152,7 +1328,7 @@ impl Circuit {
                     if let Some(j) = self.idx(nnode) { am[r][j].0 += a_eff; }
                 }
                 Element::Diode { .. } | Element::BjtNpn { .. } | Element::BjtPnp { .. } | Element::MosfetN { .. } | Element::MosfetP { .. } => {
-                    let base = self.device_currents(e, xop);
+                    let base = self.device_currents(ei, e, xop, hook)?;
                     let mut nodes: Vec<NodeId> = Vec::new();
                     for &(nd, _) in &base { if !nodes.contains(&nd) { nodes.push(nd); } }
                     for &pn in &nodes {
@@ -1164,7 +1340,7 @@ impl Circuit {
                             * self.v_of(xop, pn).abs().max(JACOBIAN_VOLTAGE_SCALE_V);
                         let mut xg = xop.to_vec();
                         if let Some(i) = self.idx(pn) { if i < xg.len() { xg[i] += eps; } }
-                        let pert = self.device_currents(e, &xg);
+                        let pert = self.device_currents(ei, e, &xg, hook)?;
                         let base_map: std::collections::HashMap<NodeId, f64> = base.iter().copied().collect();
                         for &(nd, i2) in &pert {
                             let g = (i2 - base_map.get(&nd).copied().unwrap_or(0.0)) / eps;
@@ -2916,5 +3092,412 @@ mod tests {
             .ac_sweep(&[-10.0])
   .expect_err("a negative frequency is not a frequency");
   assert!(err.to_string().contains("hertz"), "{err}");
+    }
+}
+
+/// Sub-solver hooks: the seam `blackbird-ext-host` reaches through a
+/// `device-stamp` capability.
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+
+    /// Diode `1 -> 2` feeding a 1 k load from a 5 V source, with an AC drive on
+    /// the source so the small-signal path has something to measure.
+    fn diode_circuit() -> Circuit {
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource {
+            a: 1,
+            b: GND,
+            dc_v: 5.0,
+            wave: SourceWave::Dc,
+            ac_v: 1.0,
+        });
+        c.add(Element::Diode {
+            a: 1,
+            b: 2,
+            is_a: 1e-14,
+            n: 1.0,
+        });
+        c.add(Element::Resistor {
+            a: 2,
+            b: GND,
+            ohms: 1000.0,
+        });
+        c
+    }
+
+    fn assert_bit_identical(a: &[f64], b: &[f64], what: &str) {
+        assert_eq!(a.len(), b.len(), "{what}: length");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{what}: unknown {i} is {x} (built-in) vs {y} (no hook)"
+            );
+        }
+    }
+
+    /// The same diode with a saturation current 1e8 times larger: a mod that
+    /// models a different junction without touching the solver. It scales the
+    /// built-in terminal currents, so it is zero at zero bias and exponential
+    /// forward, exactly like the model it wraps.
+    struct StrongDiode;
+
+    impl DeviceStampHook for StrongDiode {
+        fn name(&self) -> &str {
+            "test.strong-diode"
+        }
+        fn device_currents(&self, p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+            assert_eq!(p.kind, DeviceKind::Diode);
+            assert_eq!(p.terminals.len(), 2);
+            assert_eq!(p.terminal_voltages.len(), 2);
+            assert_eq!(p.builtin_currents_a.len(), 2);
+            let scaled: Vec<f64> = p.builtin_currents_a.iter().map(|i| i * 1e8).collect();
+            Ok(DeviceEdit {
+                currents_a: Some(scaled),
+            })
+        }
+    }
+
+    /// Returns the built-in numbers unchanged: a wrap that changes nothing must
+    /// reproduce the unmodded solve to the last bit.
+    struct PassthroughDiode;
+
+    impl DeviceStampHook for PassthroughDiode {
+        fn name(&self) -> &str {
+            "test.passthrough"
+        }
+        fn device_currents(&self, p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+            Ok(DeviceEdit {
+                currents_a: Some(p.builtin_currents_a.to_vec()),
+            })
+        }
+    }
+
+    /// An edit with no currents at all: the built-in law runs. This is the
+    /// "the hook said use the built-in" answer, and it must be the same bytes as
+    /// no hook at all.
+    struct NoEdit;
+
+    impl DeviceStampHook for NoEdit {
+        fn name(&self) -> &str {
+            "test.no-edit"
+        }
+        fn device_currents(&self, _p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+            Ok(DeviceEdit::default())
+        }
+    }
+
+    struct WrongLength;
+
+    impl DeviceStampHook for WrongLength {
+        fn name(&self) -> &str {
+            "test.wrong-length"
+        }
+        fn device_currents(&self, _p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+            Ok(DeviceEdit {
+                currents_a: Some(vec![0.0]),
+            })
+        }
+    }
+
+    struct NotFinite;
+
+    impl DeviceStampHook for NotFinite {
+        fn name(&self) -> &str {
+            "test.nan"
+        }
+        fn device_currents(&self, _p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+            Ok(DeviceEdit {
+                currents_a: Some(vec![f64::NAN, 0.0]),
+            })
+        }
+    }
+
+    struct Refuses;
+
+    impl DeviceStampHook for Refuses {
+        fn name(&self) -> &str {
+            "test.refuses"
+        }
+        fn device_currents(&self, _p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+            Err(DeviceHookError::refused(
+                "test.refuses",
+                "this junction model is only defined above 0.3 V",
+            ))
+        }
+    }
+
+    #[test]
+    fn no_hook_is_the_old_solve_bit_for_bit() {
+        let c = diode_circuit();
+        assert_bit_identical(
+            &c.dc_operating_point().unwrap(),
+            &c.dc_operating_point_with_hooks(None).unwrap(),
+            "dc",
+        );
+        let freqs = [10.0, 1_000.0, 1_000_000.0];
+        let old = c.ac_sweep(&freqs).unwrap();
+        let new = c.ac_sweep_with_hooks(&freqs, None).unwrap();
+        for (i, (a, b)) in old.iter().zip(&new).enumerate() {
+            for (j, ((re_a, im_a), (re_b, im_b))) in a.iter().zip(b).enumerate() {
+                assert_eq!(re_a.to_bits(), re_b.to_bits(), "ac f={i} node {j} re");
+                assert_eq!(im_a.to_bits(), im_b.to_bits(), "ac f={i} node {j} im");
+            }
+        }
+        let (t_old, s_old) = c
+            .run_transient(5e-3, 1e-5, Integration::Trapezoidal)
+            .unwrap();
+        let (t_new, s_new) = c
+            .run_transient_with_hooks(5e-3, 1e-5, Integration::Trapezoidal, None)
+            .unwrap();
+        assert_bit_identical(&t_old, &t_new, "transient time");
+        assert_eq!(s_old.len(), s_new.len(), "transient step count");
+        for (i, (a, b)) in s_old.iter().zip(&s_new).enumerate() {
+            assert_bit_identical(a, b, &format!("transient step {i}"));
+        }
+    }
+
+    #[test]
+    fn a_hook_that_edits_nothing_reproduces_the_built_in_solve() {
+        let c = diode_circuit();
+        let base = c.dc_operating_point().unwrap();
+        let passed = c
+            .dc_operating_point_with_hooks(Some(&PassthroughDiode))
+            .unwrap();
+        let empty = c.dc_operating_point_with_hooks(Some(&NoEdit)).unwrap();
+        assert_bit_identical(&base, &passed, "passthrough");
+        assert_bit_identical(&base, &empty, "no edit");
+    }
+
+    /// Shunt divider: 5 V through 1 k into node 2, with the diode from node 2 to
+    /// ground. Here the diode *is* the AC load, so its small-signal conductance
+    /// is the whole answer — unlike the series-rectifier circuit above, where
+    /// the load resistor sets the current and a conductance change is invisible.
+    fn shunt_diode_circuit() -> Circuit {
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource {
+            a: 1,
+            b: GND,
+            dc_v: 5.0,
+            wave: SourceWave::Dc,
+            ac_v: 1.0,
+        });
+        c.add(Element::Resistor {
+            a: 1,
+            b: 2,
+            ohms: 1000.0,
+        });
+        c.add(Element::Diode {
+            a: 2,
+            b: GND,
+            is_a: 1e-14,
+            n: 1.0,
+        });
+        c
+    }
+
+    /// The same shunt divider with the diode replaced by the linear element the
+    /// hook below computes: a 50 ohm conductor to ground.
+    fn equivalent_resistor_circuit() -> Circuit {
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource {
+            a: 1,
+            b: GND,
+            dc_v: 5.0,
+            wave: SourceWave::Dc,
+            ac_v: 1.0,
+        });
+        c.add(Element::Resistor {
+            a: 1,
+            b: 2,
+            ohms: 1000.0,
+        });
+        c.add(Element::Resistor {
+            a: 2,
+            b: GND,
+            ohms: 50.0,
+        });
+        c
+    }
+
+    /// A "diode" that is a 50 ohm conductor when forward and open when reverse.
+    /// Deliberately a law the crate has no built-in element for (a one-sided
+    /// resistor), so the only way its answer can match the equivalent element is
+    /// through the hook.
+    struct FiftyOhmDiode;
+
+    impl DeviceStampHook for FiftyOhmDiode {
+        fn name(&self) -> &str {
+            "test.50-ohm-diode"
+        }
+        fn device_currents(&self, p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+            let vd = p.terminal_voltages[0] - p.terminal_voltages[1];
+            let i = if vd >= 0.0 { vd / 50.0 } else { 0.0 };
+            let i = require_finite(self.name(), "currents_a", i)?;
+            Ok(DeviceEdit {
+                currents_a: Some(vec![i, -i]),
+            })
+        }
+    }
+
+    /// The strongest statement available about the seam: a hook's law must
+    /// produce **exactly** the circuit the built-in elements would produce with
+    /// that law. The DC operating point and the AC small-signal are both folded
+    /// into one assertion, so a hook that is stamped into the residual but not
+    /// the Jacobian (or the conductance) cannot pass.
+    #[test]
+    fn a_hooked_law_matches_the_same_law_built_from_built_in_elements() {
+        let hooked_circuit = shunt_diode_circuit();
+        let reference = equivalent_resistor_circuit();
+
+        let hooked = hooked_circuit
+            .dc_operating_point_with_hooks(Some(&FiftyOhmDiode))
+            .unwrap();
+        let builtin = reference.dc_operating_point().unwrap();
+        let v2_hooked = hooked_circuit.node_voltage(&hooked, 2);
+        let v2_reference = reference.node_voltage(&builtin, 2);
+        assert!(
+            (v2_hooked - v2_reference).abs() < 1e-9,
+            "the hooked law must solve the same DC point as the built-in element \
+             with that law: {v2_hooked} vs {v2_reference}"
+        );
+
+        // And it really is a different circuit from the unmodded one, so the
+        // equality above is not the built-in law quietly running twice.
+        let unmodded = hooked_circuit.dc_operating_point().unwrap();
+        let v2_unmodded = hooked_circuit.node_voltage(&unmodded, 2);
+        assert!(
+            (v2_hooked - v2_unmodded).abs() > 0.2,
+            "the hook must actually change the solve: {v2_unmodded} -> {v2_hooked}"
+        );
+
+        let freqs = [10.0, 1_000.0, 100_000.0];
+        let ac_hooked = hooked_circuit
+            .ac_sweep_with_hooks(&freqs, Some(&FiftyOhmDiode))
+            .unwrap();
+        let ac_reference = reference.ac_sweep(&freqs).unwrap();
+        for (fi, (h, r)) in ac_hooked.iter().zip(&ac_reference).enumerate() {
+            for (ni, ((hr, hi), (rr, ri))) in h.iter().zip(r).enumerate() {
+                assert!(
+                    (hr - rr).abs() < 1e-9 && (hi - ri).abs() < 1e-9,
+                    "the hooked small-signal must be the derivative of the same law: \
+                     f={} unknown {ni} is ({hr}, {hi}) vs ({rr}, {ri})",
+                    freqs[fi]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_hook_also_runs_inside_the_transient() {
+        let c = diode_circuit();
+        let (_, base) = c
+            .run_transient(2e-3, 1e-5, Integration::Trapezoidal)
+            .unwrap();
+        let (_, hooked) = c
+            .run_transient_with_hooks(2e-3, 1e-5, Integration::Trapezoidal, Some(&StrongDiode))
+            .unwrap();
+        let last_base = c.node_voltage(base.last().unwrap(), 2);
+        let last_hook = c.node_voltage(hooked.last().unwrap(), 2);
+        assert!(
+            (last_hook - last_base).abs() > 0.1,
+            "the transient must see the modded law: {last_base} -> {last_hook}"
+        );
+    }
+
+    #[test]
+    fn a_wrong_length_stamp_is_refused_with_both_counts() {
+        let c = diode_circuit();
+        let err = c
+            .dc_operating_point_with_hooks(Some(&WrongLength))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CircuitError::Hook(DeviceHookError::WrongLength {
+                    got: 1,
+                    want: 2,
+                    ..
+                })
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("test.wrong-length"), "{err}");
+    }
+
+    #[test]
+    fn a_non_finite_stamp_is_refused_before_it_reaches_the_matrix() {
+        let c = diode_circuit();
+        let err = c
+            .dc_operating_point_with_hooks(Some(&NotFinite))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CircuitError::Hook(DeviceHookError::BadValue {
+                    field: "currents_a",
+                    ..
+                })
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("test.nan"), "{err}");
+    }
+
+    #[test]
+    fn a_refusal_stops_the_solve_naming_the_hook() {
+        let c = diode_circuit();
+        let err = c
+            .dc_operating_point_with_hooks(Some(&Refuses))
+            .unwrap_err();
+        assert!(
+            matches!(err, CircuitError::Hook(DeviceHookError::Refused { .. })),
+            "{err}"
+        );
+        assert!(err.to_string().contains("test.refuses"), "{err}");
+        // The transient path refuses the same way rather than silently
+        // continuing on the built-in law.
+        let err = c
+            .run_transient_with_hooks(1e-3, 1e-5, Integration::Trapezoidal, Some(&Refuses))
+            .unwrap_err();
+        assert!(err.to_string().contains("test.refuses"), "{err}");
+    }
+
+    #[test]
+    fn a_linear_circuit_never_calls_the_hook() {
+        /// Panics if it is ever asked about a device: a resistor has no current
+        /// law to replace, so the hook must not be offered one.
+        struct NeverAsked;
+        impl DeviceStampHook for NeverAsked {
+            fn name(&self) -> &str {
+                "test.never-asked"
+            }
+            fn device_currents(&self, _p: &DevicePoint<'_>) -> Result<DeviceEdit, DeviceHookError> {
+                panic!("a linear circuit must not consult the device hook")
+            }
+        }
+        let mut c = Circuit::new(3);
+        c.add(Element::VoltageSource {
+            a: 1,
+            b: GND,
+            dc_v: 12.0,
+            wave: SourceWave::Dc,
+            ac_v: 1.0,
+        });
+        c.add(Element::Resistor {
+            a: 1,
+            b: 2,
+            ohms: 1000.0,
+        });
+        c.add(Element::Resistor {
+            a: 2,
+            b: GND,
+            ohms: 2000.0,
+        });
+        let x = c
+            .dc_operating_point_with_hooks(Some(&NeverAsked))
+            .expect("a linear divider solves with a hook attached");
+        assert!((c.node_voltage(&x, 2) - 8.0).abs() < 1e-9);
     }
 }
