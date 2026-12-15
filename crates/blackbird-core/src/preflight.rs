@@ -2906,6 +2906,36 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                 });
             }
         }
+        SolverChoice::Structures { scene: struct_scene } => {
+            // Core cannot parse a `StructScene` (that type lives in
+            // `blackbird-structures`, which depends on core), so the one
+            // check here is the payload's shape. The schema, mesh and
+            // material checks are owned by `blackbird_structures::preflight`
+            // and merged by `blackbird_solvers::preflight_scene`, which
+            // `run_scene`, `blackbird scene validate` and the script host
+            // all call. A non-object (null, a string, an array) is refused
+            // here so an obviously malformed payload cannot look valid.
+            if !struct_scene.is_object() {
+                blockers.push(PreflightIssue {
+                    code: "bad_structures_scene".to_string(),
+                    message: "solver.structures.scene must be a JSON object holding a \
+                              blackbird-structures StructScene (schema_version, case_name, \
+                              material, mesh, loads/BCs): set `solver.scene` to that object, \
+                              or use `blackbird struct run` on a standalone structures scene"
+                        .to_string(),
+                });
+            } else {
+                warnings.push(PreflightIssue {
+                    code: "operating_point_not_consumed".to_string(),
+                    message: "solver 'structures' is a structural FEA solve: it does not read \
+                              operating_point (angle of attack, Reynolds number, Mach, Ncrit). \
+                              Those fields are part of the case-scene envelope and do not \
+                              change the structural result; the structural material, mesh, \
+                              loads and BCs live in solver.structures.scene"
+                        .to_string(),
+                });
+            }
+        }
         SolverChoice::LbmPoiseuilleCpu { lbm } => {
             // Omega outside (0, 2) is an unstable relaxation: it ran
             // and returned an oscillating non-Poiseuille profile with
@@ -3477,6 +3507,7 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                 | SolverChoice::LbmPoiseuilleCpu { .. }
                 | SolverChoice::GpuLbmBench { .. }
                 | SolverChoice::Rigid { .. }
+                | SolverChoice::Structures { .. }
                 | SolverChoice::Extension { .. } => {
                     warnings.push(PreflightIssue {
                         code: "terrain_not_consumed".to_string(),
