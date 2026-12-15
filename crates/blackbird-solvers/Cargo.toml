@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 blackbird-core = { path = "../blackbird-core" }
 blackbird-rigid = { path = "../blackbird-rigid" }
+blackbird-structures = { path = "../blackbird-structures" }
 faer.workspace = true
 nalgebra.workspace = true
 ndarray.workspace = true
