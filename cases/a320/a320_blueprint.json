@@ -1,0 +1,44 @@
+{
+  "fuselage_stations": [
+    { "x_m": 0.0,   "radius_m": 0.0 },
+    { "x_m": 1.5,   "radius_m": 0.95 },
+    { "x_m": 3.0,   "radius_m": 1.55 },
+    { "x_m": 4.5,   "radius_m": 1.92 },
+    { "x_m": 6.0,   "radius_m": 2.05 },
+    { "x_m": 7.5,   "radius_m": 2.07 },
+    { "x_m": 24.0,  "radius_m": 2.07 },
+    { "x_m": 27.0,  "radius_m": 2.05 },
+    { "x_m": 30.0,  "radius_m": 1.85 },
+    { "x_m": 33.0,  "radius_m": 1.35 },
+    { "x_m": 35.5,  "radius_m": 0.75 },
+    { "x_m": 37.0,  "radius_m": 0.30 },
+    { "x_m": 37.57, "radius_m": 0.0 }
+  ],
+  "wing_stations": [
+    { "span_m": 0.0,   "chord_m": 5.60, "sweep_x_m": 13.50 },
+    { "span_m": 4.0,   "chord_m": 4.70, "sweep_x_m": 15.36 },
+    { "span_m": 8.0,   "chord_m": 3.80, "sweep_x_m": 17.23 },
+    { "span_m": 12.0,  "chord_m": 2.80, "sweep_x_m": 19.09 },
+    { "span_m": 15.0,  "chord_m": 1.95, "sweep_x_m": 20.49 },
+    { "span_m": 17.05, "chord_m": 1.30, "sweep_x_m": 21.45 }
+  ],
+  "wing_airfoil": "2412",
+  "dihedral_deg": 5.0,
+  "incidence_deg": 0.0,
+  "hinge_gap_m": 0.02,
+  "aileron": { "start_fraction": 0.55, "end_fraction": 0.95, "chord_fraction": 0.18 },
+  "winglets": false,
+  "tail_stations": [
+    { "span_m": 0.0, "chord_m": 4.60, "sweep_x_m": 30.80 },
+    { "span_m": 3.0, "chord_m": 3.40, "sweep_x_m": 32.53 },
+    { "span_m": 5.9, "chord_m": 2.20, "sweep_x_m": 34.21 }
+  ],
+  "tail_airfoil": "2408",
+  "elevator": { "start_fraction": 0.15, "end_fraction": 0.95, "chord_fraction": 0.30 },
+  "fin_stations": [
+    { "span_m": 0.0,   "chord_m": 6.60, "sweep_x_m": 28.00 },
+    { "span_m": 5.0,   "chord_m": 4.60, "sweep_x_m": 31.25 },
+    { "span_m": 9.869, "chord_m": 2.60, "sweep_x_m": 34.42 }
+  ],
+  "rudder": { "start_fraction": 0.10, "end_fraction": 0.90, "chord_fraction": 0.25 }
+}
