@@ -25,6 +25,7 @@ native-dll = ["dep:libloading"]
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
 blackbird-ext-abi = { path = "../blackbird-ext-abi" }
+blackbird-live = { path = "../blackbird-live" }
 blackbird-script = { path = "../blackbird-script" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 libloading = { workspace = true, optional = true }
