@@ -44,6 +44,32 @@ impl SceneExtensionHost for ExtensionRegistry {
         ExtensionRegistry::applied_for_scene(self, scene)
     }
 
+    /// The address a loaded extension answers one sub-solver hook slot at.
+    ///
+    /// A hook slot is edited when a mod has a layer on it. `wrap` is refused by
+    /// name: a hook's built-in answer is *in the point payload*
+    /// (`nu_t_builtin_m2_s`, `coefficient_builtin`, `base_increment_rad`,
+    /// `builtin_would_transition`), so there is no `inner` for a wrap to call.
+    /// Treating a wrap as an override would report a modded answer as a wrapped
+    /// one, which is a claim the host cannot make.
+    fn hook_address(&self, slot: &str) -> Result<Option<String>, String> {
+        let Some(slot) = self.slot(slot) else {
+            return Ok(None);
+        };
+        let Some(top) = slot.active() else {
+            return Ok(None);
+        };
+        if top.mode == blackbird_ext_abi::CapabilityMode::Wrap {
+            return Err(format!(
+                "`{}` wraps `{}` with a `wrap` layer, but a sub-solver hook has nothing to wrap: \
+                 the built-in answer is in the point payload the hook is given \
+                 (`*_builtin` fields), so answer with an edit instead",
+                top.ext_id, slot.address
+            ));
+        }
+        Ok(Some(slot.address.clone()))
+    }
+
     fn intercept_for(&self, solver: &SolverChoice) -> Result<Option<String>, String> {
         match solver {
             SolverChoice::Extension {
