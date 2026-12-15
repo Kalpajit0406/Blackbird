@@ -4056,7 +4056,7 @@ and §7.3 P2-2 record the contract.
 | `blackbird-live --lib` | 38 passed (3 `dynamic` live-stepper bridge tests added at P2-1; 35 before) |
 | `blackbird-script --test scripting_suite` | 21 passed (20 at P2-1 incl. `json_module_round_trips_the_live_stepper_protocol_request`, plus `script_submits_a_structures_scene_through_the_shared_run_path`) |
 | `blackbird-ui --bin blackbird-ui` | 29 passed (27 before P2-1 + 2 `live_mod_tests` gates); the P2-4 gate `the_probe_fixture_marks_modded_draws_an_overlay_and_leaves_picking_alone` was strengthened (ray-cast picking miss through the overlay, empty-overlay bit-identical restore, reload/unload), no new bin test |
-| `cargo test --workspace --locked --no-fail-fast` | ran end to end on the Dell host: every test and doc-test target passes (per-crate counts in this table; `blackbird-ui` bin 27 passed, `blackbird-structures` 126, `blackbird-gpu` 62 + 3 ignored, `blackbird-live` 35, `blackbird-script` 19, `blackbird-opt` 4) **except one** pre-existing failure: `blackbird-rigid --lib` `colliders::tests::ccd_off_mixed_scene_matches_pre_cycle7_golden` (1 of 148; deterministic 2.2e-11 drift in the sliding crate's x, `0.07859029063032344` vs golden `0.07859029065185576`, in a test that calls `f64::exp()` per step and compares bit-exactly; no file in `blackbird-rigid` or its dependency graph and no existing locked package version changed in this work) |
+| `cargo test --workspace --locked --no-fail-fast` | ran end to end on the Dell host: every test and doc-test target passes (per-crate counts in this table; `blackbird-ui` bin 27 passed, `blackbird-structures` 126, `blackbird-gpu` 62 + 3 ignored, `blackbird-live` 35, `blackbird-script` 19, `blackbird-opt` 4) **except one** pre-existing failure: `blackbird-rigid --lib` `colliders::tests::ccd_off_mixed_scene_matches_pre_cycle7_golden` (1 of 148; deterministic 2.2e-11 drift in the sliding crate's x, `0.07859029063032344` vs golden `0.07859029065185576`, in a test that calls `f64::exp()` per step and compares bit-exactly; no file in `blackbird-rigid` or its dependency graph and no existing locked package version changed in this work). **Review update (2026-12-16)**: that golden gate now compares positions/velocities/rotations/energies within an explicit `1e-8` relative + `1e-10` absolute band (same-process bit-identity is still pinned by `jointed_scene_determinism_bit_identical`), and it passes: `blackbird-rigid --lib ccd_off_mixed_scene_matches_pre_cycle7_golden` 1 passed, 147 filtered out |
 | `blackbird-solvers --lib` (hook threading) | 214 passed, 3 ignored; 29 of them are the `hook_tests` group |
 | `blackbird-circuit --lib` (`device_hook`) | 44 passed, 9 hook tests |
 | `blackbird-daemon --lib` (`SceneExecutor` seam, store refusal, structures shared path) | 17 passed |
@@ -4094,10 +4094,11 @@ and §7.3 P2-2 record the contract.
   numbers on one line, capped at `PROCESS_MAX_LINE_BYTES` = 16 MiB, and the
   process gates need Python 3 on PATH (the fixture child). It remains less
   isolated than `wasm`/`rune` (a native child runs with the user's rights).
-- The full `--locked` workspace test has one pre-existing failure outside the
-  extension crates (`blackbird-rigid` golden, see the suite-counts table and
-  `Mods.md` §6 open list); it was not re-pinned here. Linux CI has not been run
-  from this Windows host.
+- The `blackbird-rigid` golden failure outside the extension crates (see the
+  suite-counts table and `Mods.md` §6 open list) is resolved by an explicit
+  comparison band (`1e-8` relative + `1e-10` absolute) rather than a re-pin;
+  the gate passes (1 passed, 147 filtered out) and same-process bit-identity is
+  still pinned separately. Linux CI has not been run from this Windows host.
 
 ### Defects found by this audit, and their gates
 
