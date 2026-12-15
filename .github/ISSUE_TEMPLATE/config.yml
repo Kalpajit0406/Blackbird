@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/Kalpajit0406/Blackbird/security/advisories/new
+    about: Please report security vulnerabilities privately rather than opening a public issue.
+  - name: Contributing Guidelines
+    url: https://github.com/Kalpajit0406/Blackbird/blob/main/CONTRIBUTING.md
+    about: Read build, test, verification, and licensing guidelines before opening an issue.
