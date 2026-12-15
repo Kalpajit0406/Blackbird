@@ -2805,21 +2805,67 @@ mod tests {
                 [0.0, 0.0, -0.0974211001453364, 0.9952432512941108],
             ),
         ];
+        // The resting pose sits at the end of a quasi-static contact solve,
+        // whose last bits depend on libm/CRT rounding (`f64::exp` is called
+        // every step for damping). The stored golden was recorded on another
+        // build and drifts by at most 4.2e-11 absolute here (crate z; the
+        // documented x drift is 2.2e-11). Compare with an explicit band
+        // (1e-8 relative + 1e-10 absolute): a real CCD/collider/joint change
+        // moves a resting pose by orders of magnitude more, and same-process
+        // bit-identity is pinned by `jointed_scene_determinism_bit_identical`.
+        const REL_TOL: f64 = 1e-8;
+        const ABS_TOL: f64 = 1e-10;
+        let close = |got: f64, want: f64| -> bool {
+            (got - want).abs() <= ABS_TOL + REL_TOL * want.abs()
+        };
         for (body, (pos, vel, angvel, rot)) in scene.bodies.iter().zip(golden) {
-            assert_eq!(body.position_m.to_array(), pos, "{} pos", body.name);
-            assert_eq!(body.velocity_m_s.to_array(), vel, "{} vel", body.name);
-            assert_eq!(
-                body.angular_velocity_rad_s.to_array(),
-                angvel,
-                "{} angvel",
-                body.name
-            );
-            assert_eq!(body.rotation.to_array(), rot, "{} rot", body.name);
+            for (i, (got, want)) in body.position_m.to_array().iter().zip(pos).enumerate() {
+                assert!(
+                    close(*got, want),
+                    "{} pos[{i}]: {got:e} vs golden {want:e} (diff {:e})",
+                    body.name,
+                    (got - want).abs()
+                );
+            }
+            for (i, (got, want)) in body.velocity_m_s.to_array().iter().zip(vel).enumerate() {
+                assert!(
+                    close(*got, want),
+                    "{} vel[{i}]: {got:e} vs golden {want:e} (diff {:e})",
+                    body.name,
+                    (got - want).abs()
+                );
+            }
+            for (i, (got, want)) in body
+                .angular_velocity_rad_s
+                .to_array()
+                .iter()
+                .zip(angvel)
+                .enumerate()
+            {
+                assert!(
+                    close(*got, want),
+                    "{} angvel[{i}]: {got:e} vs golden {want:e} (diff {:e})",
+                    body.name,
+                    (got - want).abs()
+                );
+            }
+            for (i, (got, want)) in body.rotation.to_array().iter().zip(rot).enumerate() {
+                assert!(
+                    close(*got, want),
+                    "{} rot[{i}]: {got:e} vs golden {want:e} (diff {:e})",
+                    body.name,
+                    (got - want).abs()
+                );
+            }
         }
-        assert_eq!(report.initial_energy_j, 36.21925643409977);
-        assert_eq!(report.final_energy_j, 34.53264724972967);
+        assert!(close(report.initial_energy_j, 36.21925643409977), "initial energy {}", report.initial_energy_j);
+        assert!(close(report.final_energy_j, 34.53264724972967), "final energy {}", report.final_energy_j);
         assert_eq!(report.max_contact_points, 7);
-        assert_eq!(report.max_penetration_m, 0.009074999999999944);
+        assert!(
+            close(report.max_penetration_m, 0.009074999999999944),
+            "max penetration {}",
+            report.max_penetration_m
+        );
         assert_eq!(report.ccd_hits, 0);
     }
 
