@@ -15,7 +15,7 @@ use blackbird_ext_host::{
     ExtensionRegistry, ScaffoldRequest,
 };
 use blackbird_core::{
-    load_reference_manifest, preflight, selection_list_json, validate_reference_library,
+    load_reference_manifest, selection_list_json, validate_reference_library,
     AircraftAssembly, Airfoil, CaseScene, HardwareTier, MaterialAssignment, NamedSelection,
     Preferences, Project, SelectionTarget, VerifyGroup,
 };
@@ -3060,7 +3060,16 @@ fn cmd_scene_validate(case_file: &Path) -> Result<()> {
         .with_context(|| format!("reading scene {}", case_file.display()))?;
     let scene = CaseScene::from_json_str(&raw)?;
     let hash = scene.canonical_hash()?;
-    let report = blackbird_core::preflight(&scene);
+    // Same project-root convention as `run`: the scene file's directory
+    // resolves relative paths (UIUC airfoils, and a structures scene's
+    // `materials/` search). For every solver but `structures` this is core
+    // preflight unchanged; `structures` appends the structural preflight so
+    // validate and run report the same blockers.
+    let base_dir = case_file
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let report = blackbird_solvers::preflight_scene(&scene, &base_dir);
     let first_blocker = report
         .blockers
         .first()
@@ -3491,8 +3500,14 @@ fn cmd_selection_add(
             material: material.to_string(),
         });
     }
-    // Never write a scene that fails preflight.
-    let report = preflight(&scene);
+    // Never write a scene that fails preflight (the shared full preflight:
+    // for a structures scene it includes the structural checks, so a
+    // selection edit cannot turn a valid scene into an invalid one unseen).
+    let base_dir = scene_file
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let report = blackbird_solvers::preflight_scene(&scene, &base_dir);
     if !report.ok {
         let first = &report.blockers[0];
         anyhow::bail!(
@@ -6224,9 +6239,23 @@ fn cmd_ext_list(flags: &ExtFlags, filter: Option<&str>, boot: bool) -> Result<()
         }
     };
     let mut extensions = host.registry.list(&[]);
+    // `discovered_count` is the unfiltered total; `matched` is what the filter
+    // kept. The two used to be one number, so `ext list --filter nope` said
+    // `discovered_count: 0` while five mods were installed.
+    let discovered_total = extensions.len();
     if let Some(needle) = filter {
         extensions.retain(|e| e.id.contains(needle) || e.name.contains(needle));
     }
+    let filter_note = match (filter, extensions.is_empty()) {
+        (Some(needle), true) if discovered_total > 0 => Some(format!(
+            "no extension id or name contains `{needle}`: {discovered_total} extension(s) are \
+             discovered; drop --filter to list them"
+        )),
+        (Some(needle), true) => Some(format!(
+            "no extension id or name contains `{needle}`, and discovery found none at all"
+        )),
+        _ => None,
+    };
     let out = serde_json::json!({
         "profile": host.registry.profile().as_str(),
         "booted": host.report.is_some(),
@@ -6235,8 +6264,10 @@ fn cmd_ext_list(flags: &ExtFlags, filter: Option<&str>, boot: bool) -> Result<()
         "wasm_engine": blackbird_ext_host::wasm_engine_note(),
         "modded": host.registry.has_edits(),
         "loaded_count": host.registry.loaded_count(),
-        "discovered_count": extensions.len(),
+        "discovered_count": discovered_total,
+        "matched": extensions.len(),
         "filter": filter,
+        "filter_note": filter_note,
         "roots": ext_roots_json(&host.registry),
         "extensions": extensions,
         "capabilities": ext_slots_json(&host.registry),
@@ -6392,28 +6423,50 @@ fn resolve_extension_dir(flags: &ExtFlags, arg: &Path) -> Result<PathBuf> {
 fn cmd_ext_validate(flags: &ExtFlags, id: Option<&str>) -> Result<()> {
     // Validation never loads: a directory is valid or not on its own terms.
     let registry = flags.discover_only()?;
+    let manifest_name = blackbird_ext_host::builder::MANIFEST_NAME;
     let targets: Vec<(String, PathBuf)> = match id {
         Some(name) => {
             let as_path = PathBuf::from(name);
-            if as_path.join(blackbird_ext_host::builder::MANIFEST_NAME).is_file() {
+            if as_path.join(manifest_name).is_file() {
                 vec![(name.to_string(), as_path)]
+            } else if let Some(summary) = registry.list(&[]).into_iter().find(|s| s.id == name) {
+                vec![(summary.id, PathBuf::from(summary.dir))]
+            } else if let Some((path, _reason)) = registry.rejection_for(name) {
+                // A manifest discovery refused has no entry, so a question
+                // about its id used to answer "not found" while the file and
+                // its refusal sat on disk. Re-validate the directory so the
+                // output carries the validator's own message.
+                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                vec![(name.to_string(), dir)]
             } else {
-                match registry.list(&[]).into_iter().find(|s| s.id == name) {
-                    Some(summary) => vec![(summary.id, PathBuf::from(summary.dir))],
-                    None => anyhow::bail!(
-                        "`{name}` is neither a directory holding `{}` nor an extension id that \
-                         discovery found; `blackbird ext list` shows the ids and the roots \
-                         searched",
-                        blackbird_ext_host::builder::MANIFEST_NAME
-                    ),
-                }
+                anyhow::bail!(
+                    "`{name}` is neither a directory holding `{manifest_name}` nor an extension \
+                     id that discovery found, and no refused manifest names it; `blackbird ext \
+                     list` shows the ids, the refusals and the roots searched"
+                )
             }
         }
-        None => registry
-            .list(&[])
-            .into_iter()
-            .map(|s| (s.id, PathBuf::from(s.dir)))
-            .collect(),
+        None => {
+            let mut targets: Vec<(String, PathBuf)> = registry
+                .list(&[])
+                .into_iter()
+                .map(|s| (s.id, PathBuf::from(s.dir)))
+                .collect();
+            // A refused manifest is not an entry, so it used to be skipped
+            // silently: `ext validate` printed a list of valid extensions
+            // while a broken one sat beside them. Validate those directories
+            // too, so "valid: true" covers everything discovery looked at.
+            for (path, _reason) in registry.rejected() {
+                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                let name = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                targets.push((name, dir));
+            }
+            targets
+        }
     };
     if targets.is_empty() {
         anyhow::bail!(
@@ -6474,6 +6527,10 @@ enum ExtVerb {
 
 fn cmd_ext_verb(flags: &ExtFlags, id: &str, verb: ExtVerb) -> Result<()> {
     let mut host = flags.host()?;
+    // What the extension was before the verb ran: `reload` on a discovered but
+    // never-loaded mod loads it, and the report says so instead of implying it
+    // had been running.
+    let state_before = host.registry.entry(id).map(|e| e.state.as_str());
     let action = match verb {
         ExtVerb::Load => "load",
         ExtVerb::Unload => "unload",
@@ -6498,6 +6555,7 @@ fn cmd_ext_verb(flags: &ExtFlags, id: &str, verb: ExtVerb) -> Result<()> {
     let out = serde_json::json!({
         "action": action,
         "id": id,
+        "state_before": state_before,
         "extension": summary,
         "loaded_count": host.registry.loaded_count(),
         "loaded": host.registry.loaded_ids(),
