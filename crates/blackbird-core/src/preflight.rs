@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::aircraft::{ComponentKind, ComponentParams, EngineKind};
 use crate::named_selection::{selection_target_problem, SelectionTarget};
 use crate::scene::{
-    AirfoilSource, CaseScene, SolverChoice, ATTACHED_FLOW_BAND_DEG, MAX_COMPONENT_TESSELLATION,
+    AirfoilSource, CaseScene, SolverChoice, ATTACHED_FLOW_BAND_DEG, MAX_CHT_CELLS,
+    MAX_COMPONENT_TESSELLATION,
     MAX_LBM_CPU_CELLS, MAX_LBM_CPU_STEPS, MAX_RANS_CELLS, MAX_RANS_ITERATIONS, MAX_RIGID_BODIES,
     MAX_RIGID_BODY_MASS_KG, MAX_RIGID_DIMENSION_M, MAX_RIGID_DT_S, MAX_RIGID_GRAVITY_M_S2,
     MAX_RIGID_JOINTS, MAX_RIGID_JOINT_COMPLIANCE, MAX_RIGID_JOINT_LENGTH_M,
@@ -2873,6 +2874,38 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                 });
             }
         }
+        SolverChoice::Cht { cht } => {
+            // Mirrors of the CHT solver's own refusals
+            // (`solve_conjugate_heat_transfer`), so validate and run agree.
+            for (field, value) in [
+                ("wall_thickness_m", cht.wall_thickness_m),
+                ("k_solid_w_mk", cht.k_solid_w_mk),
+                ("h_conv_w_m2k", cht.h_conv_w_m2k),
+                ("t_base_k", cht.t_base_k),
+                ("t_fluid_inf_k", cht.t_fluid_inf_k),
+            ] {
+                if !value.is_finite() || value <= 0.0 {
+                    blockers.push(PreflightIssue {
+                        code: "bad_cht_input".to_string(),
+                        message: format!(
+                            "solver.cht.{field} is {value}: set a positive finite value"
+                        ),
+                    });
+                }
+            }
+            if cht.n_solid_cells < 2 || cht.n_solid_cells > MAX_CHT_CELLS {
+                blockers.push(PreflightIssue {
+                    code: "cht_cell_budget".to_string(),
+                    message: format!(
+                        "solver.cht.n_solid_cells is {}: set it between 2 and \
+                         {MAX_CHT_CELLS} (the dense-LU CHT solve needs an interface node \
+                         and a base node, and its cost grows as n^3; shipped cases use \
+                         tens of cells)",
+                        cht.n_solid_cells
+                    ),
+                });
+            }
+        }
         SolverChoice::LbmPoiseuilleCpu { lbm } => {
             // Omega outside (0, 2) is an unstable relaxation: it ran
             // and returned an oscillating non-Poiseuille profile with
@@ -3440,6 +3473,7 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                 | SolverChoice::Propwash { .. }
                 | SolverChoice::Unsteady { .. }
                 | SolverChoice::Rans { .. }
+                | SolverChoice::Cht { .. }
                 | SolverChoice::LbmPoiseuilleCpu { .. }
                 | SolverChoice::GpuLbmBench { .. }
                 | SolverChoice::Rigid { .. }
