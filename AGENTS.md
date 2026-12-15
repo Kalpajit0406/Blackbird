@@ -133,7 +133,7 @@ blackbird-ext-abi  → nothing external but serde/serde_json/thiserror (the mod 
                      manifest, capability table, frozen C vtables, `UiSpec`)
 blackbird-core     → ext-abi (receipt provenance: `AppliedExtension`)
 blackbird-cad      → core types only via serde/sha2 (standalone)
-blackbird-solvers  → core, rigid
+blackbird-solvers  → core, rigid, structures
 blackbird-gpu      → core
 blackbird-data     → core
 blackbird-daemon   → core, solvers, gpu       (library + `blackbird-d` binary)
@@ -342,7 +342,7 @@ only with the matching gate):
 | `blackbird-ext-abi` | Blackbird mod ABI, kept dependency-light by rule (serde/serde_json/thiserror and a `serde_json` re-export; nothing else, so `core` can hold its types): `manifest` (`ExtensionManifest`, `CapabilityDecl`, `CapabilityKind`/`Mode`, `SEALED_TARGETS` + the single `is_sealed_target` authority — a mod may `add`/`override`/`wrap`, never `delete`, and the sealed core invariants (`bad_reynolds`…`receipt_hash`, `builtin.core`, `VramBudget`, `verify_gate:builtin.*`) are never overridable — `AppliedExtension.manifest_sha256` for provenance), `c_abi` (frozen `BbExtVTableV1`/`BbHostVTableV1`, `status::FAILED = -8`, `const fn` constructors), `bulk` (`BbSliceF64`/`BbSliceMutF64` views; a null/misaligned/overlong range is a named `BulkError`, never a panic), `ui_spec` (`UiSpec`/`UiWidget`/`UiOverlayOutput`: a mod describes UI as data, the UI renders it natively — no `egui`/`wgpu` ABI crosses the boundary), `sdk` (the native starter), `MODDED_MARKER` |
 | `blackbird-core` | `scene` (versioned JSON, SHA-256 hashing, receipts, journal types), `atmosphere` (ISA + delta ISA), `airfoil` (NACA 4-digit, UIUC .dat, Kulfan CST), `governor` (VRAM budgets for all hardware tiers), `preflight` (scene checker: blockers with named fixes, warnings, plain-words summary), `reference_data` (validation-numbers library: `cases/reference/manifest.json` index + `validate_reference_library`), `suspension` (quarter car + half car + oleo gear; `Result` steppers, one-sided tyre, oleo bump stop, `SuspensionError`), `ground` (`Terrain::from_grid`, `Terrain::analytic -> Result`, `GroundMaterial::validate`, contact laws `bekker_pressure` / `sinkage_for_load` / `janosi_traction` / `evaluate_contact` all `Result<_, TerrainError>`, `MIN_PATCH_WIDTH_M`), `wind` (Dryden/von Kármán frozen-sample field; `WindConfig::validate`, `WindField::new -> Result<_, WindError>`, `sample -> Result`, `dt = 0` is "this instant") |
 | `blackbird-cad` | Mesh intake (STL, PLY, OBJ, 3MF; same checks for all four); mandatory validation; writes `<name>.validation.json` beside the mesh (`load_and_validate_mesh` in `src/lib.rs`); Phase P7 `sketch` (2D constraint solver: Levenberg–Marquardt with adaptive damping and `free_dofs = n_vars - rank(J)`), `feature_tree` (parametric SolidWorks-style features), `mates` (assembly mates — `solve_mates_and_check_interference` returns `Result<_, MateError>`: every mate is validated before any part moves, so an out-of-range part index or non-finite distance errors naming mate/field/index/part count instead of being silently skipped — interference, sheet-metal bend allowance, 2D orthographic SVG); `vehicles` (quadrotor drone + airplane + rotor blades, analytic bbox check) |
-| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm` (+ viscous/compressible S5), `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `unstructured_rans` (S1-S3/S6/S7 Gmsh `.msh` v2 FVM RANS + VTK), `cht` (conjugate heat transfer), `acoustics` (FWH compact dipole + 1D Helmholtz duct modes), `scene_run` (one run path), `aircraft` (assembly → solver configs), `extension` (the narrow `SceneExtensionHost` trait `scene_run` calls — applied/intercept/answer/hook_address — which `blackbird-ext-host` implements on `ExtensionRegistry`; this is the seam direction, so solvers never depend on the host), `solver_closure` (the six sub-solver hooks as `Option<&dyn …>` bundles plus `HookError`/`require_finite`), `hook_wire` (`HostHooks` adapting a host to all six typed hooks, `HookAddresses`), `trim`, `demo` |
+| `blackbird-solvers` | `panel_2d`, `neuralfoil`, `verify`, `vlm` (+ viscous/compressible S5), `avl` (AVL `.avl` import + mapping), `propulsion`, `gust`, `unsteady`, `lbm` (CPU), `rans`, `unstructured_rans` (S1-S3/S6/S7 Gmsh `.msh` v2 FVM RANS + VTK), `cht` (conjugate heat transfer), `acoustics` (FWH compact dipole + 1D Helmholtz duct modes), `structures` (the bridge from `SolverChoice::Structures` to `blackbird-structures`: `parse_struct_scene`, `structures_materials_dir`, `preflight_scene`, `run_structures_scene`), `scene_run` (one run path), `aircraft` (assembly → solver configs), `extension` (the narrow `SceneExtensionHost` trait `scene_run` calls — applied/intercept/answer/hook_address — which `blackbird-ext-host` implements on `ExtensionRegistry`; this is the seam direction, so solvers never depend on the host), `solver_closure` (the six sub-solver hooks as `Option<&dyn …>` bundles plus `HookError`/`require_finite`), `hook_wire` (`HostHooks` adapting a host to all six typed hooks, `HookAddresses`), `trim`, `demo` |
 | `blackbird-gpu` | `wgpu` adapter ranking, `SHADER_F16` probe with FP32 fallback, OS memory queries, `validate_lattice_budget`, CPU relaxation kernel, D3Q19 GPU benchmark (`lbm.rs` + 2D dispatch WGSL), `external_lbm` (S4 GPU external-flow LBM with Smagorinsky LES & momentum-exchange force integration), `kernel` (P2-2 mod `gpu_kernel` dispatch: naga parse/validate/entry-point check, `12n + 16` byte buffer-set budget vs the tighter of the extension allowance and the governor ceiling before any adapter or buffer — `GpuError::KernelBudgetExceeded(KernelBudgetRefusal)` — then wgpu dispatch with group-0 bindings `src`/`dst`/`params` and readback; 5 tests) |
 | `blackbird-cluster` | Phase P5 distributed scaling: `partition` (RCB + LBM slab decomposition), `comm` (`RankCommunicator`, `ThreadRankTeam`, `probe_multi_gpu_inventory`), `export` (`export_su2_case`) |
 | `blackbird-emag` | Phase P6.4 Maxwell-FEM: 2D Tri3 magnetostatics (`solve_magnetostatics_2d`, Dirichlet elimination, rejects a mesh with no constrained node), Lorentz `J x B` force, eddy-current skin depth & loss (`eddy_current_skin_depth_and_loss`, `Result` — bad inputs are refused, not clamped) |
@@ -352,7 +352,7 @@ only with the matching gate):
 | `blackbird-data` | Open-Meteo and METAR import, frozen to `data/weather_<hash12>.json` with SHA-256 provenance; ERA5 credential check (fails clearly, no silent fallback) |
 | `blackbird-daemon` | `PersistentJobQueue`: jobs persisted to a JSON state file, scene executions bounded by `DaemonConfig::max_concurrent_gpu_jobs` (default 1, validated 1..=`MAX_CONCURRENT_GPU_JOBS = 64`; every scene job counts against the bound so GPU concurrency never exceeds it, excess jobs stay `queued` as labelled backpressure, `open_with_config`/`McpServer::with_daemon_config`/`blackbird-d --max-concurrent-gpu-jobs N` wire it — before cycle 7 the field was declared but never consulted; live jobs capped at `MAX_LIVE_JOBS = 1024`, past which submit refuses `QueueFull` by name while dedupe of a live job still answers; `open` semantically validates the store — key/id/hash consistency, status/result/receipt agreement, `deny_unknown_fields` — and refuses a corrupt/hand-fabricated `jobs.json` with `CorruptStore` naming the move-aside remedy, consistency not authentication; cycle 9: store budgets 64 MiB file / 100_000 records refused by name at open and at submit of a new scene, completed results must be an object with progress/status and receipt solver/seed/results-hash-shape agreement, residuals <= 100_000; cycle 10: completed results must name the scene hash/solver and hash to the receipt results_hash (recomputed; empty/edited results refuse), residuals at most one on completed and none otherwise, per-record payload budgets (results 16 MiB, error 64 KiB, receipt strings 256 B, headline <= 1e6), and persist refuses to write a store past the 64 MiB byte budget — submitting a 70 MB case_name used to poison the whole queue for the next open — with submit rolling back its record on persist failure), cooperative cancellation (`blackbird_core::CancelToken` threaded through `run_scene_cancellable`: structured/unstructured RANS poll per SIMPLE iteration, CPU LBM per step, GPU bench/external LBM and the general LBM case runner (`run_lbm_case*_cancellable`) between bounded submitted chunks (~100 ms of steps per submission, adaptive `GpuChunkPlanner` in `blackbird-gpu::lbm`, so cancel latency is about one chunk on any device — one whole-bench submission was the cycle-3 sweep FAIL on llvmpipe); panel/VLM/propwash/unsteady finish first and their result is discarded — a running job reads `cancelling` until its worker exits, then `cancelled` with no receipt/results; queued jobs cancel immediately), progress/residuals, `DaemonConfig` (bind `127.0.0.1:7840`, script budgets); `open` recovers orphaned `queued`/`running`/`cancelling` jobs as `Failed` with a reason; the GPU-bench branch reports zero headline coefficients (never MLUPS as `cl`). Binary `blackbird-d` (`src/main.rs`): stdio JSON-RPC by default (`health`, `jobs.submit`, `jobs.get`, `jobs.results`, `jobs.cancel`) or the blocking REST server with `--listen [addr]`. `JobStatus::as_str()` is the one wire spelling, and `/jobs/{id}/results` returns the same `{status, results, error}` shape with 200 or 202 |
 | `blackbird-script` | Sandboxed Rune 0.14.2 layer: `host.rs` (state, budgets, path scoping), `module.rs` (the script API: 7 modules — `scene`, `run`, `sweep`, `data`, `log`, `math` and `json` with `json::parse`/`json::stringify` for mods; data conversion only, `std::fs`/`std::net` stay uninstalled), `check_script` / `format_script` / `run_script` |
-| `blackbird-ext-host` | The one mod host (Mods.md). `registry`: discovery roots (`extensions/`, `--ext-dir`, project), `BootProfile` (`Standard` default — discover and load everything; `CoreOnly` `--profile core`; `Selective` `--ext a,b`; `SceneAuto` `--profile auto`, load what a scene names just in time), the **52 first-party capability slots** (`solver:`, `preflight:`, `panel_2d_closure:`, `cad_builder:`, `mesh_reader:`, `live_stepper:`, `gpu_kernel:`, `data_connector:`, `asset_pack:`, `verify_gate:builtin.*`; `register_builtin_*` under the `builtins` feature, `ExtensionRegistry::new_core_only` has none), `(priority DESC, id ASC)` resolution with `ExtError::AmbiguousOverride` on an equal-priority clash, manifest hot reload, `DISABLED_MARKER` as a file, `rejected()` for refused manifests, `ExtensionSummary`/`BootReport` (`wasm_engine`, `rejected_manifests`), `roots_json`/`slots_json`/`mcp_tools` for the adapters; backends by `BackendKind` — `Builtin`, `Declarative` (JSON pack: materials, reference tables, `UiSpec`, `ColorMap`, `.wgsl` validated with `naga` under the VRAM budget), `Rune` (composed source admitted through the same `blackbird-script` sandbox and budgets as `script check`), `Wasm` (`wasmi` interpreter by default in `wasm_wasmi.rs`; `--features wasmtime-jit` selects the real Cranelift JIT in `wasm_jit.rs`; the `wasm.rs` facade picks by `#[cfg]`, and `WASM_ENGINE`/`wasm_engine_note()` is the one authority on which engine ran — both report `wasmtime` only when the JIT is compiled in and selected; 49 lib tests in default and under `wasmtime-jit` (47 at P1-4; the newest are the 2 `live_host` gates), of which 7 non-ignored WAT gates live in `wasm_tests.rs` and the engine-identity test in `tests`, plus an `#[ignore]`d cost measurement; an `#[ignore]`d end-to-end gate builds a real `wasm32-wasip1` module through `scaffold_extension`/`build_extension` and passes in both engines; both engines provide four minimal `wasi_snapshot_preview1` shims — `environ_get`, `environ_sizes_get`, `fd_write` into the call log, `proc_exit` logged — and refuse any other import; `export_wasm_extension!` in the ABI SDK writes the `bb_alloc`/`bb_invoke` module ABI), `Native` (libloading + a shadow copy so a rebuild is not file-locked), `Process` (child speaking `blackbird-ext-proc/1`, one JSON line per request/response capped at 16 MiB `PROCESS_MAX_LINE_BYTES` — no binary bulk channel — `PROCESS_CALL_TIMEOUT`, a 20 ms cancel poll, and the child killed on cancel/timeout/unload/`Drop`); composition is `wrap` only — `BbHostVTableV1.invoke_capability` and the WASM `host.invoke` import answer `UNKNOWN_CAPABILITY` by contract and log the requested id plus `wrap` (`a_reentry_through_the_host_table_is_refused_by_contract`, `a_reentry_through_host_invoke_is_refused_by_contract`), and the `Rune` backend is a plain `pub fn main()` reading host-injected `BB_EXT_CAPABILITY`/`BB_EXT_ARGS` constants (no `bulk_map`/`invoke_inner` bindings); `run_scene_with_extensions` (pins verified before any solve, then the ordinary `run_scene` with one intercept question and one provenance record), `run_extension_gates` (a gate answers `{"passed": bool, "detail": str?}`; anything else is a **failed** gate, and a skipped gate never reads as failed), `live_host.rs` (`SharedLiveHost` over the shared `Arc<Mutex<ExtensionRegistry>>`, `edited_live_stepper`, `loaded_live_steppers`, `LiveStepperChoice`; 2 gates), `scaffold_extension`/`build_extension`/`validate_extension_dir`; budgets `DEFAULT_VRAM_BUDGET_BYTES` (256 MiB per extension under the sealed 5,000 MB ceiling), `DEFAULT_MEMORY_BUDGET_MB`, `WASM_FUEL_PER_CALL`, `MAX_WRAP_DEPTH` |
+| `blackbird-ext-host` | The one mod host (Mods.md). `registry`: discovery roots (`extensions/`, `--ext-dir`, project), `BootProfile` (`Standard` default — discover and load everything; `CoreOnly` `--profile core`; `Selective` `--ext a,b`; `SceneAuto` `--profile auto`, load what a scene names just in time), the **53 first-party capability slots** (`solver:`, `preflight:`, `panel_2d_closure:`, `cad_builder:`, `mesh_reader:`, `live_stepper:`, `gpu_kernel:`, `data_connector:`, `asset_pack:`, `verify_gate:builtin.*`; `register_builtin_*` under the `builtins` feature, `ExtensionRegistry::new_core_only` has none), `(priority DESC, id ASC)` resolution with `ExtError::AmbiguousOverride` on an equal-priority clash, manifest hot reload, `DISABLED_MARKER` as a file, `rejected()` for refused manifests, `ExtensionSummary`/`BootReport` (`wasm_engine`, `rejected_manifests`), `roots_json`/`slots_json`/`mcp_tools` for the adapters; backends by `BackendKind` — `Builtin`, `Declarative` (JSON pack: materials, reference tables, `UiSpec`, `ColorMap`, `.wgsl` validated with `naga` under the VRAM budget), `Rune` (composed source admitted through the same `blackbird-script` sandbox and budgets as `script check`), `Wasm` (`wasmi` interpreter by default in `wasm_wasmi.rs`; `--features wasmtime-jit` selects the real Cranelift JIT in `wasm_jit.rs`; the `wasm.rs` facade picks by `#[cfg]`, and `WASM_ENGINE`/`wasm_engine_note()` is the one authority on which engine ran — both report `wasmtime` only when the JIT is compiled in and selected; 49 lib tests in default and under `wasmtime-jit` (47 at P1-4; the newest are the 2 `live_host` gates), of which 7 non-ignored WAT gates live in `wasm_tests.rs` and the engine-identity test in `tests`, plus an `#[ignore]`d cost measurement; an `#[ignore]`d end-to-end gate builds a real `wasm32-wasip1` module through `scaffold_extension`/`build_extension` and passes in both engines; both engines provide four minimal `wasi_snapshot_preview1` shims — `environ_get`, `environ_sizes_get`, `fd_write` into the call log, `proc_exit` logged — and refuse any other import; `export_wasm_extension!` in the ABI SDK writes the `bb_alloc`/`bb_invoke` module ABI), `Native` (libloading + a shadow copy so a rebuild is not file-locked), `Process` (child speaking `blackbird-ext-proc/1`, one JSON line per request/response capped at 16 MiB `PROCESS_MAX_LINE_BYTES` — no binary bulk channel — `PROCESS_CALL_TIMEOUT`, a 20 ms cancel poll, and the child killed on cancel/timeout/unload/`Drop`); composition is `wrap` only — `BbHostVTableV1.invoke_capability` and the WASM `host.invoke` import answer `UNKNOWN_CAPABILITY` by contract and log the requested id plus `wrap` (`a_reentry_through_the_host_table_is_refused_by_contract`, `a_reentry_through_host_invoke_is_refused_by_contract`), and the `Rune` backend is a plain `pub fn main()` reading host-injected `BB_EXT_CAPABILITY`/`BB_EXT_ARGS` constants (no `bulk_map`/`invoke_inner` bindings); `run_scene_with_extensions` (pins verified before any solve, then the ordinary `run_scene` with one intercept question and one provenance record), `run_extension_gates` (a gate answers `{"passed": bool, "detail": str?}`; anything else is a **failed** gate, and a skipped gate never reads as failed), `live_host.rs` (`SharedLiveHost` over the shared `Arc<Mutex<ExtensionRegistry>>`, `edited_live_stepper`, `loaded_live_steppers`, `LiveStepperChoice`; 2 gates), `scaffold_extension`/`build_extension`/`validate_extension_dir`; budgets `DEFAULT_VRAM_BUDGET_BYTES` (256 MiB per extension under the sealed 5,000 MB ceiling), `DEFAULT_MEMORY_BUDGET_MB`, `WASM_FUEL_PER_CALL`, `MAX_WRAP_DEPTH` |
 | `blackbird-cli` | The `blackbird` binary; all subcommands in Section 7 |
 | `blackbird-mcp` | Hand-written stdio JSON-RPC MCP server (`src/lib.rs` dispatcher + `src/main.rs` loop); tools in Section 7. Boots the extension host once in `with_daemon_config` (standard profile) into `extensions: Arc<Mutex<ExtensionRegistry>>` + `extension_boot`, and installs the queue's `SceneExecutor` so a `run.submit` reaches the same host an interactive run does — a refused extension is recorded, never fatal |
 | `blackbird-ui` | `eframe`/`egui-wgpu` viewport: `camera.rs` (orbit/pan/dolly, pick rays), `mesh_field.rs` (display snapshots, RK2 streamlines, picking), `viewport.rs` (wgpu render callback), `workbench.rs` (Phase P8 unified CAD/Multiphysics/DOE/Cluster Studio), `rigid_view.rs` (R9 rigid-body display triangulation + labelled demo scene; Rigid menu → Rigid Bodies (Live) window over `blackbird_rigid::LiveStepper`, `--rigid-live` flag), `shaders.wgsl`; binary `blackbird-ui` |
@@ -376,8 +376,20 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   Poiseuille (analytic parabola), flat-plate Blasius (`Cf` within 3%),
   lid-driven cavity Re=100 vs Ghia (1982). Pure CPU reference solvers.
 - **One run path (`scene_run::run_scene`)** — every CPU solver runs
-  through here. It runs `blackbird_core::preflight` first; a blocker
+  through here. It runs `blackbird_solvers::preflight_scene` first; for
+  every solver other than `structures` that is `blackbird_core::preflight`
+  unchanged, and for `structures` it appends the `blackbird-structures`
+  preflight (materials resolved from `<project_root>/materials`, else the
+  working directory's `materials`) so validate and run agree. A blocker
   stops the run with `SceneRunError::Preflight { code, message }`.
+  `SolverChoice::Structures { scene }` carries the structural scene as
+  opaque JSON (core cannot depend on `blackbird-structures`); the solve
+  returns `structures`, `structures_receipt`, and a
+  `structures_headline_note` beside zero headline coefficients with
+  `attached_flow = false` (never demo-eligible); a bad payload is
+  `bad_structures_scene` and a structural solve failure is
+  `SceneRunError::Structures`. `solver:builtin.structures` is the
+  capability address (`builtin.structures` is in the registry's slot table).
   Headline rules: panel/VLM/propwash/unsteady take lift from their
   solver; propwash produces no drag or moment, so its headline cd/cm
   stay 0 with `attached_flow=false` and the results carry a
@@ -1529,7 +1541,11 @@ deploy/systemd/blackbird-d.service  unit for the built `blackbird-d` binary (Sec
 - `CaseScene.solver` selects the solver. Default `panel_2d`; old scene
   files parse unchanged and keep their hash (the field is not written
   when default). Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`,
-  `rans`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`, `rigid` (R1 geometry +
+  `rans`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`, `structures` (the opaque
+  `StructScene` payload of `blackbird-structures`: preflighted through the
+  structural checker, solved through the same run path, zero aero headline
+  coefficients with `attached_flow = false` and a `structures_headline_note`,
+  never demo-eligible), `rigid` (R1 geometry +
   R2 narrowphase + R4 BVH broadphase + R3/R5 persistent-manifold
   evolution + R6 XPBD joints + R7 islands/sleep built: the scene validates
   through preflight, then `run_scene` solves it and returns the
@@ -1544,6 +1560,8 @@ deploy/systemd/blackbird-d.service  unit for the built `blackbird-d` binary (Sec
   `rest_length_m`.
 - `airfoil` is now optional. Panel scenes fail at preflight
   (`missing_airfoil`) when it is missing. VLM, RANS, and LBM scenes need no airfoil.
+  A `structures` scene warns `operating_point_not_consumed` (the structural
+  scene carries its own loads and BCs).
 - `RunReceipt.solver` names the solver. Old receipts default to
   `panel_2d`.
 - `blackbird_solvers::run_scene(scene, project_root)` is the one CPU
@@ -1668,11 +1686,16 @@ so the next process sees the same state.
 **Hot reload re-reads the manifest, and a refused reload keeps the mod.**
 `load` (and therefore `reload`) calls `refresh_manifest` first, because a
 rebuild rewrites both the artefact and its `files[]` pin. `reload` reads
-and validates the manifest **before** unloading, so a rebuild that broke
-`extension.json` costs the caller nothing. A renamed `id` is
-`BadState` naming both ids and telling the operator to restart. Native
-modules load from a per-generation shadow copy (`scratch_dir`), so a
-rebuild is never file-locked; the copy is deleted in `Drop`.
+the manifest, runs `manifest.validate()` and `verify_file_pins` **before**
+unloading, so a rebuild that broke `extension.json` or a hand-edited pinned
+`.rn` (the `Pin` refusal names the pinned sha256, the file's new digest,
+the path and the `ext build` remedy) costs the caller nothing — the old
+module stays loaded and still answers. A renamed `id` is `BadState` naming
+both ids and telling the operator to restart. Native modules load from a
+per-generation shadow copy (`scratch_dir`), so a rebuild is never
+file-locked; `ExtensionBackend::shadow_files()` reports the copy so the
+registry records it on `load`, `ext inspect` names it, and `unload` clears
+the entry and removes the file (as well as the backend's `Drop`).
 
 **A mod's answer is data, and it is checked.** `parse_solver_answer`
 refuses a non-object as "not a JSON object but a list", refuses a
@@ -1817,7 +1840,17 @@ report that is `None` unless `--boot` printed `null` while a manifest on
 disk had been refused. A UTF-8 BOM is refused by name (JSON forbids
 `U+FEFF` before `{`) with the `-Encoding utf8NoBOM` fix, because the raw
 `serde_json` message (`expected value at line 1 column 1`) reads like an
-empty file.
+empty file. Every verb on an id whose manifest discovery refused names the
+refusal and path (`rejection_for` / `unknown_extension`, "refused at
+discovery") rather than "not known"; `ext list` carries `matched`,
+`discovered_count` and a `filter_note` when a filter matches nothing;
+`ext call` on a capability declared by a discovered-but-unloaded extension
+names the extension, its state and `ext load <id>`; `load`/`unload`/
+`reload`/`enable`/`disable` report `state_before`. Resident-memory figures
+(`memory_bytes`, `vram_bytes`) are what each backend actually holds: Rune =
+module source bytes (not the 16 MiB per-call allowance), declarative = pack
+text + kernel sources, native/process = 0, VRAM 0 (mod kernels allocate per
+call); they drop to 0 on `unload`.
 
 **Every text file the host reads goes through one decoder.** `decode_text`
 in `blackbird-ext-host/src/lib.rs` is the single authority for
@@ -1836,6 +1869,34 @@ first so a BOM'd file still gets the more precise offset; discovery
 calls `decode_text` too, so `ext list` tells the two apart. A reader
 that builds its own refusal names no file (it has no extension id), so
 do not add one.
+
+**Ids, relative paths and manifest size are checked once, in the ABI.**
+`id_chars_error` in `blackbird-ext-abi::manifest` is the one rule for an
+extension id and a capability id: ASCII letters/digits/`.`/`_`/`-`, no
+whitespace, no `/` or `\`, no empty namespace segment. `validate_relative_path`
+is the one rule for `entry`, `files[].path` and a declarative kernel's `file`:
+no empty/NUL path, no absolute path, no `C:` drive prefix, no `..` segment,
+no empty segment (backslashes normalised first). `MAX_MANIFEST_BYTES` = 1 MiB
+and `read_manifest_bytes` in `blackbird-ext-host` refuse an oversized
+`extension.json` before reading it (discovery, `validate_extension_dir`,
+`refresh_manifest`). `parse_solver_answer` refuses `null` in `attached_flow`
+as well as `cl`/`cd`/`cm`/`residual`. Gates: the seven P3 fuzz tests in
+`mods_gates.rs` (`fuzzed_extension_and_capability_ids_are_refused_by_name`,
+`duplicate_capability_ids_are_refused_naming_the_address_and_owner`,
+`manifest_and_kernel_paths_refuse_traversal_and_absolute_forms`,
+`unknown_fields_oversized_manifests_and_sealed_wraps_are_refused`,
+`every_spelling_of_delete_mode_is_refused_by_name`,
+`a_wrap_chain_past_the_depth_limit_is_refused_by_name`,
+`a_pack_with_null_in_each_answer_slot_is_refused_by_field_name`) plus the
+P3 accounting/timing gates (`loaded_extensions_report_resident_memory_and_unload_releases_it`,
+`reload_refuses_a_changed_pinned_module_naming_both_hashes_and_keeps_the_mod_loaded`);
+36 passed / 2 ignored. The runaway Rune test asserts the refusal names the
+configured limit (`instruction_budget: 10000000` or `5000 ms`) and that a
+healthy module answers afterwards. Shipped scenes:
+`crates/blackbird-cli/tests/scene_hashes.rs` against
+`cases/scene_hashes.json` (15 files; `structures_cantilever` is a
+`StructScene`) — 2 passed. CLI integration: 49 passed (41 + 8 P3 refusal/
+accounting tests).
 
 **Honest limits, stated on purpose.** `wasmtime-jit` is wired
 (`wasm_jit.rs`, selected by `#[cfg]` in the `wasm.rs` facade; the default
