@@ -11,6 +11,7 @@ pub mod d2q9_mrt;
 pub mod demo;
 pub mod extension;
 pub mod gust;
+pub mod hook_wire;
 pub mod lbm;
 pub mod mrt_run;
 pub mod neuralfoil;
@@ -18,6 +19,7 @@ pub mod panel_2d;
 pub mod propulsion;
 pub mod rans;
 pub mod scene_run;
+pub mod solver_closure;
 pub mod trim;
 pub mod unstructured_rans;
 pub mod unsteady;
@@ -47,7 +49,9 @@ pub use lbm::{
 };
 pub use mrt_run::run_mrt_channel;
 pub use neuralfoil::{NeuralFoilPrediction, NeuralFoilSurrogate};
-pub use panel_2d::{Panel2dConfig, Panel2dResult, solve_airfoil_2d};
+pub use panel_2d::{
+    Panel2dConfig, Panel2dResult, solve_airfoil_2d, solve_airfoil_2d_with_hooks,
+};
 pub use propulsion::{
     BemtResult, MIN_FREESTREAM_M_S, PropellerConfig, PropulsionError, PropwashWingResult,
     solve_bemt_actuator_disk, solve_propwash_vlm,
@@ -59,7 +63,19 @@ pub use scene_run::{
     ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
     run_scene, run_scene_cancellable, run_scene_with_events, run_scene_with_host,
 };
-pub use unstructured_rans::{GridStudyVerdict, grid_study_verdict};
+pub use hook_wire::{HookAddresses, HookId, HostHooks, resolve_hook_addresses};
+pub use solver_closure::{
+    HookError, IblTransitionHook, IblTransitionPoint, Panel2dHooks, PostStallEdit, PostStallHook,
+    PostStallPoint, PropulsionHooks, RansHooks, StationIncidenceHook, StationIncidencePoint,
+    TransitionDecision, TurbulenceClosureEdit, TurbulenceClosureHook, TurbulenceClosurePoint,
+    VlmHooks, WakeVelocityEdit, WakeVelocityHook, WakeVelocityPoint, WallLawEdit, WallLawHook,
+    WallLawPoint, require_at_least, require_finite, require_span,
+};
+pub use unstructured_rans::{
+    GridStudyVerdict, UnstructuredRansConfig, UnstructuredRansError, UnstructuredRansResult,
+    grid_study_verdict, solve_unstructured_rans, solve_unstructured_rans_cancellable,
+    solve_unstructured_rans_cancellable_with_hooks, solve_unstructured_rans_with_hooks,
+};
 pub use verify::{
     run_airfoil_gates, run_canonical_verification, run_canonical_verification_cases,
     run_rigid_verification, run_rigid_verification_cases, run_scene_verification,
