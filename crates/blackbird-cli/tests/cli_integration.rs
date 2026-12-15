@@ -1480,6 +1480,158 @@ fn struct_scenes_run_and_refuse_typos_and_empty_analyses() {
 }
 
 #[test]
+fn structures_solver_runs_through_the_shared_scene_path() {
+    let dir = temp_dir("structures-parity");
+    let repo = repo_path(&[]);
+    let scene = repo_path(&["cases", "structures_parity", "scene.json"]);
+    let scene_arg = scene.to_str().unwrap();
+
+    // Validate and run agree: the shared preflight accepts the scene and
+    // names the nominal aero operating point as unconsumed.
+    let validated = assert_ok(
+        &run(&repo, &["scene", "validate", scene_arg]),
+        "scene validate structures",
+    );
+    assert_eq!(validated["valid"], true, "{validated}");
+    assert_eq!(
+        validated["preflight"]["blockers"].as_array().unwrap().len(),
+        0,
+        "{validated}"
+    );
+    let warnings = validated["preflight"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == "operating_point_not_consumed"),
+        "{validated}"
+    );
+
+    // `blackbird run` reaches the structural solve through the shared path.
+    let out = assert_ok(&run(&repo, &["run", scene_arg]), "run structures");
+    assert_eq!(out["receipt"]["solver"], "structures", "{out}");
+    assert_eq!(out["receipt"]["status"], "completed", "{out}");
+    // No aero coefficients: zero headline, attached_flow false, and a note.
+    let headline = &out["receipt"]["headline_coefficients"];
+    assert_eq!(headline["cl"], 0.0, "{out}");
+    assert_eq!(headline["cd"], 0.0, "{out}");
+    assert_eq!(headline["cm"], 0.0, "{out}");
+    assert_eq!(headline["attached_flow"], false, "{out}");
+    assert!(
+        out["results"]["structures_headline_note"]
+            .as_str()
+            .unwrap()
+            .contains("no aero coefficients"),
+        "{out}"
+    );
+    // The cantilever tip displacement is the same reference number the
+    // standalone `struct run` and beam theory give (4.0e-4 m).
+    let disp = out["results"]["structures"]["max_displacement_m"]
+        .as_f64()
+        .unwrap();
+    assert!((disp - 0.0004).abs() < 0.00004, "tip displacement {disp}");
+    // The structural receipt hashes the embedded StructScene, not the wrapper.
+    let inner_hash = out["results"]["structures_receipt"]["scene_hash"]
+        .as_str()
+        .unwrap();
+    let case_hash = out["receipt"]["scene_hash"].as_str().unwrap();
+    assert_ne!(inner_hash, case_hash, "{out}");
+
+    // Deterministic: same scene, same hashes.
+    let again = assert_ok(&run(&repo, &["run", scene_arg]), "rerun structures");
+    assert_eq!(
+        out["receipt"]["results_hash"], again["receipt"]["results_hash"],
+        "{out} vs {again}"
+    );
+    assert_eq!(
+        out["receipt"]["scene_hash"], again["receipt"]["scene_hash"],
+        "{out} vs {again}"
+    );
+
+    // The direct path (`--profile core`, no extension host) is the same run:
+    // the extension-host path is not a second implementation.
+    let plain = assert_ok(
+        &run(&repo, &["run", scene_arg, "--profile", "core"]),
+        "run structures direct",
+    );
+    assert_eq!(
+        plain["receipt"]["results_hash"], out["receipt"]["results_hash"],
+        "{plain} vs {out}"
+    );
+    assert_eq!(
+        plain["receipt"]["scene_hash"], out["receipt"]["scene_hash"],
+        "{plain} vs {out}"
+    );
+
+    // An invalid structural payload is refused by its own code on both
+    // validate and run: a non-object is core's `bad_structures_scene`...
+    let non_object = write(
+        &dir,
+        "non_object.json",
+        r#"{"schema_version":"0.1.0","case_name":"cli_it_struct_bad","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1.0},"solver":{"kind":"structures","scene":null}}"#,
+    );
+    let non_object = non_object.to_str().unwrap();
+    let validated = run(&repo, &["scene", "validate", non_object]);
+    let err = assert_fails(&validated, "validate non-object structures payload");
+    assert!(err.contains("bad_structures_scene"), "stderr: {err}");
+    let parsed = stdout_json(&validated);
+    assert_eq!(parsed["valid"], false, "{parsed}");
+    assert!(
+        parsed["preflight"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == "bad_structures_scene"),
+        "{parsed}"
+    );
+    let err = assert_fails(
+        &run(&repo, &["run", non_object]),
+        "run non-object structures payload",
+    );
+    assert!(err.contains("bad_structures_scene"), "stderr: {err}");
+
+    // ...and a parsed scene with an unknown material is the structural
+    // preflight's `missing_material`, the same code `struct validate` gives.
+    let inner_raw = std::fs::read_to_string(repo_path(&[
+        "cases",
+        "structures_cantilever",
+        "scene.json",
+    ]))
+    .unwrap();
+    let mut inner: Value = serde_json::from_str(&inner_raw).unwrap();
+    inner["material"] = serde_json::json!("Unobtainium 9000");
+    let wrapper = serde_json::json!({
+        "schema_version": "0.1.0",
+        "case_name": "cli_it_struct_missing_material",
+        "operating_point": {"angle_of_attack_deg": 0.0, "reynolds_number": 1.0},
+        "solver": {"kind": "structures", "scene": inner},
+    });
+    let missing = write(
+        &dir,
+        "missing_material.json",
+        &serde_json::to_string_pretty(&wrapper).unwrap(),
+    );
+    let missing = missing.to_str().unwrap();
+    let validated = run(&repo, &["scene", "validate", missing]);
+    let err = assert_fails(&validated, "validate structures missing material");
+    assert!(err.contains("missing_material"), "stderr: {err}");
+    let parsed = stdout_json(&validated);
+    assert_eq!(parsed["valid"], false, "{parsed}");
+    assert!(
+        parsed["preflight"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == "missing_material"),
+        "{parsed}"
+    );
+    let err = assert_fails(
+        &run(&repo, &["run", missing]),
+        "run structures missing material",
+    );
+    assert!(err.contains("missing_material"), "stderr: {err}");
+}
+
+#[test]
 fn vehicle_and_scenario_build_real_outputs_and_name_bad_inputs() {
     let dir = temp_dir("vehicle-scenario");
     let materials = repo_path(&["materials"]);
@@ -2619,8 +2771,14 @@ fn ext_list_names_the_engine_and_the_first_party_slot_table() {
             .as_array()
             .expect("capabilities is a list")
             .len(),
-        52,
+        53,
         "the standard build carries one slot per first-party capability"
+    );
+    let caps = report["capabilities"].as_array().expect("list");
+    assert!(
+        caps.iter()
+            .any(|c| c["address"] == "solver:builtin.structures"),
+        "structures is a first-party solver slot"
     );
     assert!(
         report["extensions"].as_array().expect("list").is_empty(),
@@ -2857,5 +3015,533 @@ fn ext_list_reports_a_refused_manifest_without_booting() {
         ids.contains(&"user.good"),
         "a refused manifest must not hide the ones that load: {ids:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scaffold a Rune `solver` capability at `<root>/<id>` whose `main` returns
+/// the given Rune object literal body.
+fn scaffold_rune_solver(dir: &Path, root: &str, id: &str, answer: &str) {
+    let rel = format!("{root}/{id}");
+    let out = run(
+        dir,
+        &[
+            "ext",
+            "scaffold",
+            id,
+            "--out",
+            rel.as_str(),
+            "--kind",
+            "solver",
+        ],
+    );
+    assert_ok(&out, "ext scaffold");
+    std::fs::write(
+        dir.join(format!("{rel}/mod.rn")),
+        format!("pub fn main() {{\n    #{answer}\n}}\n"),
+    )
+    .expect("write the mod's answer");
+}
+
+const PROBE_ANSWER: &str = "{ \"cl\": 0.42, \"cd\": 0.013, \"cm\": -0.05 }";
+
+/// `--ext` naming an id discovery never found, and a profile/`--ext` conflict,
+/// are refused naming the id and the fix; the positive control answers.
+#[test]
+fn ext_flag_refusals_and_profile_conflicts_name_the_id_and_the_fix() {
+    let dir = temp_dir("ext-flags");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+
+    // A typo in `--ext` must name the id and where the list lives.
+    let out = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "ext-root",
+            "--ext",
+            "user.missing",
+            "ext",
+            "call",
+            "solver:user.probe.main",
+        ],
+    );
+    let err = assert_fails(&out, "ext call with an unknown --ext");
+    assert!(err.contains("user.missing"), "{err}");
+    assert!(err.contains("discovery did not find"), "{err}");
+    assert!(err.contains("--ext user.missing"), "{err}");
+    assert!(err.contains("ext list"), "{err}");
+
+    // `--profile core` loads nothing, so combining it with `--ext` is refused
+    // before discovery rather than silently loading the lone id.
+    let out = run(
+        &dir,
+        &["--profile", "core", "--ext", "user.probe", "ext", "list"],
+    );
+    let err = assert_fails(&out, "core profile combined with --ext");
+    assert!(err.contains("core"), "{err}");
+    assert!(err.contains("user.probe"), "{err}");
+    assert!(err.contains("cannot be combined"), "{err}");
+
+    // Positive control: `--ext` naming a discovered mod loads it and the call
+    // answers with the mod's own numbers.
+    let out = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "ext-root",
+            "--ext",
+            "user.probe",
+            "ext",
+            "call",
+            "solver:user.probe.main",
+        ],
+    );
+    let report = assert_ok(&out, "ext call with --ext loading the mod");
+    assert_eq!(report["answer"]["cl"], 0.42);
+    assert_eq!(report["loaded_count"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ext disable` then `load` is refused with the `enable` recipe, `unload` of
+/// something not loaded says there is nothing to unload, and every verb names
+/// a never-discovered id with the same remedy.
+#[test]
+fn ext_disable_blocks_load_and_unknown_ids_are_named() {
+    let dir = temp_dir("ext-disable");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+
+    // Freshly discovered and never loaded: unload refuses with a state, not a
+    // panic, and says there is nothing to unload.
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "unload",
+            "user.probe",
+        ],
+    );
+    let err = assert_fails(&out, "ext unload on a discovered-only mod");
+    assert!(err.contains("discovered"), "{err}");
+    assert!(err.contains("not running"), "{err}");
+    assert!(err.contains("nothing to unload"), "{err}");
+
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "disable", "user.probe"],
+    );
+    let report = assert_ok(&out, "ext disable");
+    assert_eq!(report["action"], "disable");
+    assert_eq!(report["extension"]["state"], "disabled");
+    assert!(
+        dir.join("ext-root/user.probe/extension.disabled").is_file(),
+        "disable writes the marker file so the next process sees the state"
+    );
+
+    // A disabled mod is discovered, not loadable, and the refusal says how to
+    // reverse it.
+    let out = run(&dir, &["--ext-dir", "ext-root", "ext", "load", "user.probe"]);
+    let err = assert_fails(&out, "ext load on a disabled mod");
+    assert!(err.contains("disabled"), "{err}");
+    assert!(err.contains("ext enable user.probe"), "{err}");
+
+    // Still not running, and the state named is now `disabled`.
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "unload",
+            "user.probe",
+        ],
+    );
+    let err = assert_fails(&out, "ext unload on a disabled mod");
+    assert!(err.contains("disabled"), "{err}");
+    assert!(err.contains("nothing to unload"), "{err}");
+
+    // enable clears the marker and load works again.
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "enable", "user.probe"],
+    );
+    let report = assert_ok(&out, "ext enable");
+    assert_eq!(report["action"], "enable");
+    assert_eq!(report["extension"]["state"], "discovered");
+    assert!(
+        !dir.join("ext-root/user.probe/extension.disabled").exists(),
+        "enable removes the marker rather than only flipping a flag"
+    );
+
+    let out = run(&dir, &["--ext-dir", "ext-root", "ext", "load", "user.probe"]);
+    let report = assert_ok(&out, "ext load after enable");
+    assert_eq!(report["extension"]["state"], "loaded");
+    assert_eq!(report["loaded_count"], 1);
+
+    // Positive control for unload: booting loads it, unload pops it back to
+    // discovered and the loaded count returns to zero.
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "unload", "user.probe"],
+    );
+    let report = assert_ok(&out, "ext unload a loaded mod");
+    assert_eq!(report["action"], "unload");
+    assert_eq!(report["state_before"], "loaded");
+    assert_eq!(report["extension"]["state"], "discovered");
+    assert_eq!(report["loaded_count"], 0);
+
+    // A never-discovered id is named by every verb, with the same remedy.
+    for verb in ["load", "unload", "enable", "disable", "reload"] {
+        let out = run(&dir, &["--ext-dir", "ext-root", "ext", verb, "user.ghost"]);
+        let err = assert_fails(&out, &format!("ext {verb} on an unknown id"));
+        assert!(err.contains("user.ghost"), "ext {verb}: {err}");
+        assert!(err.contains("not known to this host"), "ext {verb}: {err}");
+        assert!(err.contains("ext list"), "ext {verb}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Calling a capability that is not loaded names the discovered extension that
+/// declares it and the `ext load` command, instead of "no such capability".
+#[test]
+fn ext_call_before_load_names_the_discovered_extension_and_its_load_command() {
+    let dir = temp_dir("ext-call-unloaded");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+
+    // Full address, nothing loaded (core profile discovers only).
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "call",
+            "solver:user.probe.main",
+        ],
+    );
+    let err = assert_fails(&out, "ext call before load");
+    assert!(err.contains("solver:user.probe.main"), "{err}");
+    assert!(err.contains("user.probe"), "{err}");
+    assert!(err.contains("discovered"), "{err}");
+    assert!(err.contains("ext load user.probe"), "{err}");
+
+    // The bare-id shorthand resolves to the same provider message.
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "call",
+            "user.probe.main",
+        ],
+    );
+    let err = assert_fails(&out, "ext call by bare id before load");
+    assert!(err.contains("user.probe"), "{err}");
+    assert!(err.contains("ext load user.probe"), "{err}");
+
+    // An address no extension declares is refused as such, not as "not loaded".
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "call",
+            "solver:user.ghost.main",
+        ],
+    );
+    let err = assert_fails(&out, "ext call to an unknown address");
+    assert!(err.contains("solver:user.ghost.main"), "{err}");
+    assert!(
+        err.contains("no discovered extension declares this address"),
+        "{err}"
+    );
+
+    // Positive control: loading the mod makes the same call answer.
+    let out = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "ext-root",
+            "--ext",
+            "user.probe",
+            "ext",
+            "call",
+            "solver:user.probe.main",
+        ],
+    );
+    let report = assert_ok(&out, "ext call after load");
+    assert_eq!(report["answer"]["cl"], 0.42);
+    assert_eq!(report["loaded_count"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `reload` on a discovered but never-loaded mod loads it, and the report says
+/// what state it came from instead of implying it had been running.
+#[test]
+fn ext_reload_of_a_discovered_but_never_loaded_mod_loads_it() {
+    let dir = temp_dir("ext-reload-discovered");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "reload",
+            "user.probe",
+        ],
+    );
+    let report = assert_ok(&out, "ext reload on a never-loaded mod");
+    assert_eq!(report["action"], "reload");
+    assert_eq!(report["state_before"], "discovered");
+    assert_eq!(report["extension"]["state"], "loaded");
+    assert_eq!(report["loaded_count"], 1);
+    assert_eq!(report["loaded"][0], "user.probe");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ext validate` walks every `--ext-dir` root, includes manifests discovery
+/// refused, accepts an id found in any root, and names a typo'd root.
+#[test]
+fn ext_validate_checks_every_root_and_includes_refused_manifests() {
+    let dir = temp_dir("ext-validate-roots");
+    scaffold_rune_solver(&dir, "root-a", "user.alpha", "{ \"cl\": 0.42 }");
+    scaffold_rune_solver(&dir, "root-b", "user.beta", "{ \"cl\": 0.42 }");
+    std::fs::create_dir_all(dir.join("root-b/user.broken")).expect("create broken dir");
+    std::fs::write(
+        dir.join("root-b/user.broken/extension.json"),
+        "\u{feff}{\"id\": \"user.broken\"}",
+    )
+    .expect("write the broken manifest");
+
+    // With no id, every root is walked and a refused manifest is validated too:
+    // `valid` cannot be true while a broken one sits beside the valid two.
+    let out = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "root-a",
+            "--ext-dir",
+            "root-b",
+            "ext",
+            "validate",
+        ],
+    );
+    let stderr_text = assert_fails(&out, "ext validate with a broken manifest");
+    let report = stdout_json(&out);
+    assert_eq!(report["valid"], false, "{report}");
+    assert_eq!(report["checked"], 3, "{report}");
+    let rows = report["extensions"].as_array().expect("rows");
+    let row = |id: &str| {
+        rows.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing row {id}: {report}"))
+    };
+    assert_eq!(row("user.alpha")["valid"], true, "{report}");
+    assert_eq!(row("user.beta")["valid"], true, "{report}");
+    assert_eq!(row("user.broken")["valid"], false, "{report}");
+    assert!(
+        row("user.broken")["error"]
+            .as_str()
+            .expect("error")
+            .contains("byte-order mark"),
+        "{report}"
+    );
+    assert!(stderr_text.contains("failed validation"), "{stderr_text}");
+
+    // Asking about the refused id by name routes to its directory instead of
+    // "not found".
+    let out = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "root-a",
+            "--ext-dir",
+            "root-b",
+            "ext",
+            "validate",
+            "user.broken",
+        ],
+    );
+    let _ = assert_fails(&out, "ext validate a refused id");
+    let report = stdout_json(&out);
+    assert_eq!(report["checked"], 1, "{report}");
+    assert_eq!(report["extensions"][0]["id"], "user.broken");
+    assert_eq!(report["extensions"][0]["valid"], false);
+    assert!(report["extensions"][0]["error"]
+        .as_str()
+        .expect("error")
+        .contains("byte-order mark"));
+
+    // Positive control: an id is found across roots.
+    let out = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "root-a",
+            "--ext-dir",
+            "root-b",
+            "ext",
+            "validate",
+            "user.alpha",
+        ],
+    );
+    let report = assert_ok(&out, "ext validate a valid id across roots");
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["checked"], 1);
+    assert_eq!(report["extensions"][0]["id"], "user.alpha");
+
+    scaffold_rune_solver(&dir, "root-c", "user.gamma", "{ \"cl\": 0.42 }");
+    let out = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "root-a",
+            "--ext-dir",
+            "root-c",
+            "ext",
+            "validate",
+        ],
+    );
+    let report = assert_ok(&out, "ext validate across two valid roots");
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["checked"], 2, "{report}");
+
+    // A typo in --ext-dir is named, not read as "nothing found".
+    let out = run(&dir, &["--ext-dir", "root-missing", "ext", "list"]);
+    let err = assert_fails(&out, "ext list with a missing --ext-dir");
+    assert!(err.contains("root-missing"), "{err}");
+    assert!(err.contains("is not a directory"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ext inspect` on a manifest discovery refused names the refusal instead of
+/// answering "not known to this host".
+#[test]
+fn ext_inspect_on_a_refused_manifest_names_the_refusal() {
+    let dir = temp_dir("ext-inspect-refused");
+    scaffold_rune_solver(&dir, "ext-root", "user.good", PROBE_ANSWER);
+    std::fs::create_dir_all(dir.join("ext-root/user.broken")).expect("create broken dir");
+    std::fs::write(
+        dir.join("ext-root/user.broken/extension.json"),
+        "\u{feff}{\"id\": \"user.broken\"}",
+    )
+    .expect("write the broken manifest");
+
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "inspect", "user.broken"],
+    );
+    let err = assert_fails(&out, "ext inspect on a refused manifest");
+    assert!(err.contains("user.broken"), "{err}");
+    assert!(err.contains("refused at discovery"), "{err}");
+    assert!(err.contains("byte-order mark"), "{err}");
+    assert!(err.contains("ext list"), "{err}");
+
+    // The same refusal reaches `load`, so nobody is left thinking the mod is
+    // missing rather than broken.
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "load", "user.broken"],
+    );
+    let err = assert_fails(&out, "ext load on a refused manifest");
+    assert!(err.contains("user.broken"), "{err}");
+    assert!(err.contains("byte-order mark"), "{err}");
+
+    // Positive control: a valid mod still inspects.
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "inspect", "user.good"],
+    );
+    let report = assert_ok(&out, "ext inspect a valid mod");
+    assert_eq!(report["detail"]["summary"]["id"], "user.good");
+    assert_eq!(report["detail"]["summary"]["state"], "discovered");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ext list --filter` with no match keeps the unfiltered total and says so;
+/// the plain and matching forms still list the mods.
+#[test]
+fn ext_list_filter_no_match_reports_the_unfiltered_total() {
+    let dir = temp_dir("ext-list-filter");
+    scaffold_rune_solver(&dir, "ext-root", "user.alpha", PROBE_ANSWER);
+    scaffold_rune_solver(&dir, "ext-root", "user.beta", PROBE_ANSWER);
+
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "list", "--filter", "nomatch"],
+    );
+    let report = assert_ok(&out, "ext list --filter with no match");
+    assert_eq!(report["matched"], 0);
+    assert_eq!(
+        report["discovered_count"], 2,
+        "the total must not follow the filter"
+    );
+    assert!(report["extensions"]
+        .as_array()
+        .expect("extensions")
+        .is_empty());
+    assert_eq!(report["filter"], "nomatch");
+    let note = report["filter_note"].as_str().expect("filter_note");
+    assert!(note.contains("nomatch"), "{note}");
+    assert!(note.contains("2 extension"), "{note}");
+    assert!(note.contains("--filter"), "{note}");
+
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "list", "--filter", "alpha"],
+    );
+    let report = assert_ok(&out, "ext list --filter with a match");
+    assert_eq!(report["matched"], 1);
+    assert_eq!(report["discovered_count"], 2);
+    assert_eq!(report["extensions"][0]["id"], "user.alpha");
+    assert!(report["filter_note"].is_null(), "{report}");
+
+    let out = run(&dir, &["--ext-dir", "ext-root", "ext", "list"]);
+    let report = assert_ok(&out, "ext list without a filter");
+    assert_eq!(report["matched"], 2);
+    assert_eq!(report["discovered_count"], 2);
+    assert!(report["filter_note"].is_null(), "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P3 accounting on the CLI surface: `ext list` shows zero resident bytes
+/// before boot, and `ext list --boot` shows the loaded Rune module's own
+/// source size with no VRAM grant.
+#[test]
+fn ext_list_boot_reports_the_loaded_mods_resident_memory() {
+    let dir = temp_dir("ext-memory");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+    let module_bytes = std::fs::read(dir.join("ext-root/user.probe/mod.rn"))
+        .expect("read mod.rn")
+        .len() as u64;
+
+    let out = run(&dir, &["--ext-dir", "ext-root", "ext", "list"]);
+    let report = assert_ok(&out, "ext list without boot");
+    assert_eq!(report["extensions"][0]["state"], "discovered");
+    assert_eq!(report["extensions"][0]["memory_bytes"], 0);
+    assert_eq!(report["extensions"][0]["vram_bytes"], 0);
+
+    let out = run(&dir, &["--ext-dir", "ext-root", "ext", "list", "--boot"]);
+    let report = assert_ok(&out, "ext list --boot");
+    assert_eq!(report["extensions"][0]["id"], "user.probe");
+    assert_eq!(report["extensions"][0]["state"], "loaded");
+    assert_eq!(report["extensions"][0]["memory_bytes"], module_bytes);
+    assert_eq!(report["extensions"][0]["vram_bytes"], 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
