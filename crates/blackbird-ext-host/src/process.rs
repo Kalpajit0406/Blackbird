@@ -32,12 +32,34 @@
 //! A read that returns EOF is a dead child, and every later call reports
 //! that with the exit status. Silently respawning would hide a model that
 //! crashes on the input, which is exactly the case an operator needs to see.
+//!
+//! # Limits: JSON lines, and one stated line budget
+//!
+//! This backend has **no binary bulk channel**. Arrays cross as JSON numbers
+//! on one line, and a request or response line is capped at
+//! [`PROCESS_MAX_LINE_BYTES`] (16 MiB, roughly 0.8 million `f64` values as
+//! text). A request past the budget is refused before it is written; a child
+//! that writes a longer line is refused naming the budget instead of growing
+//! the host without bound. A model that needs more data than one line holds
+//! should take a file path in its arguments and read the array itself.
+//!
+//! # Timeout, cancellation and death
+//!
+//! A call waits for its answer in [`CANCEL_POLL_INTERVAL`] slices and checks
+//! the [`CancelToken`](blackbird_core::CancelToken) each slice. A call cancelled **before** the request is
+//! written is refused without touching the child; a call cancelled while
+//! waiting for the answer kills the child, refuses the call, and every later
+//! call is refused because the child is gone. A child that stays silent past
+//! the call timeout (`PROCESS_CALL_TIMEOUT`, unless an embedder overrode it
+//! with [`ProcessBackend::with_call_timeout`]) is killed the same way.
+//! Dropping the backend kills the child as well (`shutdown` is called by
+//! `unload`; `Drop` covers every other path).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blackbird_ext_abi::{BackendKind, ExtensionManifest};
 use serde::{Deserialize, Serialize};
@@ -51,6 +73,19 @@ use crate::ExtHostError;
 /// user is watching; it is stuck. The child is killed and the call refused,
 /// which is the only way to stop a blocking pipe read.
 pub const PROCESS_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Largest single request or response line this backend admits, in bytes.
+///
+/// The protocol is one JSON object per line; there is no binary bulk file
+/// channel. 16 MiB holds roughly 0.8 million `f64` values as JSON text. A
+/// request past this is refused before it is written, and a child that writes
+/// a longer line is refused naming the budget — `BufRead::lines()` had no
+/// bound, so a child that never wrote a newline could grow the host until it
+/// was killed by the system.
+pub const PROCESS_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// How often a waiting call checks its [`CancelToken`].
+pub const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The protocol tag a child may print as its first line to announce itself.
 pub const PROCESS_PROTOCOL: &str = "blackbird-ext-proc/1";
@@ -83,6 +118,7 @@ pub struct ProcessBackend {
     lines: Receiver<Result<String, String>>,
     next_id: u64,
     dead: Option<String>,
+    call_timeout: Duration,
 }
 
 impl std::fmt::Debug for ProcessBackend {
@@ -127,7 +163,27 @@ impl ProcessBackend {
             lines,
             next_id: 1,
             dead: None,
+            call_timeout: PROCESS_CALL_TIMEOUT,
         })
+    }
+
+    /// Replaces the per-call timeout.
+    ///
+    /// The shipped value is [`PROCESS_CALL_TIMEOUT`]; a test (or an embedder
+    /// with its own policy) sets a shorter one so the timeout path is exercised
+    /// in milliseconds instead of two minutes.
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// Kills the child, closes its stdin and records why, so the call that
+    /// provoked this and every later call are refused.
+    fn kill_child(&mut self, reason: &str) {
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.dead = Some(reason.to_string());
     }
 
     fn refuse(&self, detail: &str) -> ExtHostError {
@@ -142,13 +198,56 @@ impl ProcessBackend {
     }
 }
 
-fn spawn_reader(stdout: ChildStdout) -> Receiver<Result<String, String>> {
+impl Drop for ProcessBackend {
+    fn drop(&mut self) {
+        // A backend dropped without an explicit `shutdown` (a test scope, a
+        // failed load in a caller that holds one directly) must not leave the
+        // child running with its pipes open.
+        self.shutdown();
+    }
+}
+
+/// Reads response lines from the child, refusing any line past
+/// [`PROCESS_MAX_LINE_BYTES`] rather than buffering it without bound.
+fn spawn_reader<R: Read + Send + 'static>(stdout: R) -> Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let message = line.map_err(|e| e.to_string());
-            if tx.send(message).is_err() {
+        let mut reader = BufReader::new(stdout);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            // Read at most the budget plus CR/LF. `read_until` on a `Take`
+            // returns what it has when the limit is reached without a
+            // delimiter, so a child that never writes a newline stops here.
+            let limit = (PROCESS_MAX_LINE_BYTES + 2) as u64;
+            let n = match reader.by_ref().take(limit).read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            if n == 0 {
+                return; // EOF: the child closed its stdout
+            }
+            let had_newline = buf.last() == Some(&b'\n');
+            if had_newline {
+                buf.pop();
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+            }
+            if !had_newline || buf.len() > PROCESS_MAX_LINE_BYTES {
+                let _ = tx.send(Err(format!(
+                    "the child's response line is {n} bytes or longer, past the \
+                     {PROCESS_MAX_LINE_BYTES} byte line budget (`PROCESS_MAX_LINE_BYTES`): \
+                     this backend speaks one JSON object per line, so keep a response under \
+                     the budget or split the work into several calls"
+                )));
+                return;
+            }
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            if tx.send(Ok(line)).is_err() {
                 return;
             }
         }
@@ -190,6 +289,15 @@ impl ExtensionBackend for ProcessBackend {
         let mut line = serde_json::to_string(&request)
             .map_err(|e| self.refuse(&format!("could not encode the request: {e}")))?;
         line.push('\n');
+        if line.len() > PROCESS_MAX_LINE_BYTES {
+            return Err(self.refuse(&format!(
+                "the request is {} bytes, past the {PROCESS_MAX_LINE_BYTES} byte line budget \
+                 (`PROCESS_MAX_LINE_BYTES`): this backend passes arguments as one JSON line \
+                 and has no binary bulk channel, so write the array to a file the child reads \
+                 by path or split the call",
+                line.len()
+            )));
+        }
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(self.refuse("the child's stdin is closed"));
         };
@@ -197,37 +305,44 @@ impl ExtensionBackend for ProcessBackend {
             self.dead = Some(format!("writing the request failed: {e}"));
             return Err(self.refuse(&format!("writing the request failed: {e}")));
         }
-        let answer = match self.lines.recv_timeout(PROCESS_CALL_TIMEOUT) {
-            Ok(Ok(text)) => text,
-            Ok(Err(e)) => {
-                self.dead = Some(format!("reading the answer failed: {e}"));
-                return Err(self.refuse(&format!("reading the answer failed: {e}")));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = self.child.kill();
-                self.dead = Some(format!(
-                    "no answer within {} s",
-                    PROCESS_CALL_TIMEOUT.as_secs()
-                ));
+        let deadline = Instant::now() + self.call_timeout;
+        let answer = loop {
+            let now = Instant::now();
+            if now >= deadline {
+                let seconds = self.call_timeout.as_secs_f64();
+                self.kill_child(&format!("no answer within {seconds} s"));
                 return Err(self.refuse(&format!(
-                    "no answer within {} s, so the child was killed: a model that takes longer \
-                     than that is not answering a command-line call",
-                    PROCESS_CALL_TIMEOUT.as_secs()
+                    "no answer within {seconds} s, so the child was killed: a model that takes \
+                     longer than that is not answering a command-line call"
                 )));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let status = self
-                    .child
-                    .try_wait()
-                    .ok()
-                    .flatten()
-                    .map(|s| format!(" (exit status {s})"))
-                    .unwrap_or_default();
-                self.dead = Some(format!("the child closed its stdout{status}"));
-                return Err(self.refuse(&format!(
-                    "the child closed its stdout without answering{}",
-                    status
-                )));
+            match self.lines.recv_timeout((deadline - now).min(CANCEL_POLL_INTERVAL)) {
+                Ok(Ok(text)) => break text,
+                Ok(Err(e)) => {
+                    self.dead = Some(format!("reading the answer failed: {e}"));
+                    return Err(self.refuse(&format!("reading the answer failed: {e}")));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if ctx.cancelled() {
+                        self.kill_child("cancelled while waiting for the answer");
+                        return Err(self.refuse(
+                            "cancelled while waiting for the answer, so the child was killed",
+                        ));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let status = self
+                        .child
+                        .try_wait()
+                        .ok()
+                        .flatten()
+                        .map(|s| format!(" (exit status {s})"))
+                        .unwrap_or_default();
+                    self.dead = Some(format!("the child closed its stdout{status}"));
+                    return Err(self.refuse(&format!(
+                        "the child closed its stdout without answering{status}"
+                    )));
+                }
             }
         };
         let answer = answer.trim();
@@ -295,6 +410,56 @@ mod tests {
         assert!(err.contains("could not start"), "{err}");
         assert!(err.contains("does-not-exist.exe"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Positive control for the bounded reader: an ordinary CRLF-terminated
+    /// line is trimmed and delivered, and EOF closes the channel.
+    #[test]
+    fn the_line_reader_trims_crlf_and_reports_eof_as_a_closed_pipe() {
+        let rx = spawn_reader(std::io::Cursor::new(
+            b"{\"id\":1,\"ok\":true}\r\n{\"id\":2}\n".to_vec(),
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(),
+            r#"{"id":1,"ok":true}"#
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(),
+            r#"{"id":2}"#
+        );
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "EOF is what tells `invoke` the child is gone"
+        );
+    }
+
+    /// Gate (P1-4): a response line past `PROCESS_MAX_LINE_BYTES` is refused
+    /// naming the budget, and the reader stops instead of buffering the rest.
+    ///
+    /// A synthetic reader stands in for the child's stdout, so the gate needs
+    /// no child process; the child-side version is in `mods_gates`.
+    #[test]
+    fn a_response_line_past_the_budget_is_refused_by_name() {
+        let mut huge = vec![b'x'; PROCESS_MAX_LINE_BYTES + 16];
+        huge.push(b'\n');
+        let rx = spawn_reader(std::io::Cursor::new(huge));
+        let first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reader answers");
+        let err = first.expect_err("an oversize line must be refused");
+        assert!(err.contains("PROCESS_MAX_LINE_BYTES"), "{err}");
+        assert!(err.contains(&PROCESS_MAX_LINE_BYTES.to_string()), "{err}");
+        assert!(err.contains("line budget"), "{err}");
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(10)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "the reader must stop after refusing the line"
+        );
     }
 
     #[test]
