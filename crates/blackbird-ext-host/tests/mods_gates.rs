@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use blackbird_core::{CancelToken, CaseScene};
 use blackbird_ext_host::{
     build_extension, run_extension_gates, run_scene_with_extensions, scaffold_extension,
-    BackendKind, BootProfile, BuildOptions, CapabilityKind, CapabilityMode, ExtensionBackend,
-    ExtensionRegistry, ExtensionState, InvokeContext, ScaffoldRequest,
+    BackendKind, BootProfile, BuildOptions, CapabilityKind, CapabilityMode, ExtHostError,
+    ExtensionBackend, ExtensionRegistry, ExtensionState, InvokeContext, ScaffoldRequest,
 };
 use blackbird_solvers::run_scene;
 use serde_json::json;
@@ -578,6 +578,9 @@ fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
     let mut registry = discovered(&root);
     registry.load("user.hot").expect("load the built dll");
     assert_eq!(registry.loaded_count(), 1);
+    let shadow = registry.inspect("user.hot").expect("inspect hot").shadow_files;
+    assert_eq!(shadow.len(), 1, "a loaded native mod names its shadow copy: {shadow:?}");
+    assert!(Path::new(&shadow[0]).is_file(), "the shadow copy exists while loaded: {shadow:?}");
     let before = registry
         .invoke("user.hot.main", b"{}", &CancelToken::never())
         .expect("call the dll");
@@ -619,6 +622,19 @@ fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
     assert_eq!(
         registry.entry("user.hot").map(|e| e.state),
         Some(ExtensionState::Discovered)
+    );
+    assert!(
+        registry
+            .inspect("user.hot")
+            .expect("inspect after unload")
+            .shadow_files
+            .is_empty(),
+        "unload must clear the recorded shadow copy"
+    );
+    assert!(
+        !Path::new(&shadow[0]).exists(),
+        "unload must remove the shadow copy file: {:?}",
+        shadow
     );
     // Unload dropped the mapped library, so the artefact can be deleted (on
     // Windows a still-mapped dll refuses this) and no shadow copy is left.
@@ -2212,7 +2228,7 @@ fn fuzzed_extension_and_capability_ids_are_refused_by_name() {
     for (i, (bad, needle)) in bad_ids.iter().enumerate() {
         // Manifest id.
         let root = test_root(&format!("fuzz-manifest-id-{i}"));
-        let manifest = fuzz_manifest(*bad, json!({"kind":"solver","id":"user.fuzz.cap","mode":"add"}));
+        let manifest = fuzz_manifest(bad, json!({"kind":"solver","id":"user.fuzz.cap","mode":"add"}));
         let dir_name = format!("bad-manifest-id-{i}");
         write_fuzz_ext(
             &root,
@@ -2544,7 +2560,7 @@ fn a_wrap_chain_past_the_depth_limit_is_refused_by_name() {
                 "id": decl_id,
                 "mode":"wrap",
                 "target":"solver:builtin.vlm",
-                "priority": i as i32
+                "priority": i
             }]
         });
         let pack = json!({"capabilities":{decl_id: {}}});
@@ -2588,7 +2604,7 @@ fn a_wrap_chain_past_the_depth_limit_is_refused_by_name() {
                 "id": decl_id,
                 "mode":"wrap",
                 "target":"solver:builtin.vlm",
-                "priority": i as i32
+                "priority": i
             }]
         });
         let pack = json!({"capabilities":{decl_id: {}}});
@@ -2702,5 +2718,187 @@ fn a_pack_with_null_in_each_answer_slot_is_refused_by_field_name() {
     )
     .expect("valid answer runs");
     assert_eq!(out.receipt.headline_coefficients.cl, 0.1);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// P3 accounting (`Mods.md` §7.4): a loaded declarative pack and Rune module
+/// report the bytes each backend actually holds (`ext list` / the manager's
+/// RAM column), before load and after `unload` the figure is zero, and no
+/// shadow copy survives an unload.
+#[test]
+fn loaded_extensions_report_resident_memory_and_unload_releases_it() {
+    let root = test_root("accounting");
+    let rune_dir = root.join("extensions").join("user.account_rune");
+    scaffold_extension(&ScaffoldRequest {
+        id: "user.account_rune".to_string(),
+        name: None,
+        backend: BackendKind::Rune,
+        kind: CapabilityKind::parse("mcp_tool").expect("mcp_tool kind"),
+        mode: CapabilityMode::Add,
+        target: None,
+        out_dir: rune_dir.clone(),
+        description: Some("accounting gate".to_string()),
+        abi_path: None,
+    })
+    .expect("scaffold rune");
+    let pack_dir = root.join("extensions").join("user.account_pack");
+    scaffold_extension(&ScaffoldRequest {
+        id: "user.account_pack".to_string(),
+        name: None,
+        backend: BackendKind::Declarative,
+        kind: CapabilityKind::parse("mcp_tool").expect("mcp_tool kind"),
+        mode: CapabilityMode::Add,
+        target: None,
+        out_dir: pack_dir.clone(),
+        description: Some("accounting gate".to_string()),
+        abi_path: None,
+    })
+    .expect("scaffold declarative");
+
+    let rune_bytes = std::fs::read(rune_dir.join("mod.rn")).expect("read mod.rn").len() as u64;
+    let pack_bytes = std::fs::read(pack_dir.join("pack.json")).expect("read pack.json").len() as u64;
+    assert!(rune_bytes > 0 && pack_bytes > 0);
+
+    let mut registry = discovered(&root);
+    let summary = |registry: &ExtensionRegistry, id: &str| {
+        registry
+            .list(&[])
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("missing summary `{id}`"))
+    };
+    for id in ["user.account_rune", "user.account_pack"] {
+        let s = summary(&registry, id);
+        assert_eq!(s.state, ExtensionState::Discovered);
+        assert_eq!(s.memory_bytes, 0, "{id} holds nothing before load");
+        assert_eq!(s.vram_bytes, 0, "{id} holds no GPU grant");
+    }
+
+    // Rune: what it holds between calls is the module source.
+    registry.load("user.account_rune").expect("load rune");
+    let s = summary(&registry, "user.account_rune");
+    assert_eq!(s.state, ExtensionState::Loaded);
+    assert_eq!(s.memory_bytes, rune_bytes, "rune resident bytes");
+    assert_eq!(s.vram_bytes, 0);
+    assert!(registry
+        .inspect("user.account_rune")
+        .expect("inspect rune")
+        .shadow_files
+        .is_empty());
+    registry.unload("user.account_rune").expect("unload rune");
+    let s = summary(&registry, "user.account_rune");
+    assert_eq!(s.state, ExtensionState::Discovered);
+    assert_eq!(s.memory_bytes, 0, "unload must release the RAM figure");
+    assert_eq!(s.vram_bytes, 0);
+
+    // Declarative: the pack text (no kernels in the scaffold).
+    registry.load("user.account_pack").expect("load pack");
+    let s = summary(&registry, "user.account_pack");
+    assert_eq!(s.state, ExtensionState::Loaded);
+    assert_eq!(s.memory_bytes, pack_bytes, "declarative resident bytes");
+    assert_eq!(s.vram_bytes, 0);
+    assert!(registry
+        .inspect("user.account_pack")
+        .expect("inspect pack")
+        .shadow_files
+        .is_empty());
+    registry.unload("user.account_pack").expect("unload pack");
+    let s = summary(&registry, "user.account_pack");
+    assert_eq!(s.state, ExtensionState::Discovered);
+    assert_eq!(s.memory_bytes, 0);
+    assert_eq!(s.vram_bytes, 0);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// P3 script/reload timing (`Mods.md` §7.4): a pinned Rune module edited by
+/// hand is refused on reload naming both digests, the loaded module keeps
+/// answering, a fresh load is refused too, and `ext build` updates the pin so
+/// reload succeeds with the new bytes.
+#[test]
+fn reload_refuses_a_changed_pinned_module_naming_both_hashes_and_keeps_the_mod_loaded() {
+    let root = test_root("reload_pin");
+    let dir = root.join("extensions").join("user.pinned");
+    scaffold_extension(&ScaffoldRequest {
+        id: "user.pinned".to_string(),
+        name: None,
+        backend: BackendKind::Rune,
+        kind: CapabilityKind::parse("solver").expect("solver kind"),
+        mode: CapabilityMode::Add,
+        target: None,
+        out_dir: dir.clone(),
+        description: Some("reload pin gate".to_string()),
+        abi_path: None,
+    })
+    .expect("scaffold rune");
+    build_extension(&dir, &BuildOptions::default()).expect("build rune module");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("extension.json")).expect("read manifest"),
+    )
+    .expect("manifest json");
+    let pinned_sha = manifest["files"][0]["sha256"]
+        .as_str()
+        .expect("files[0].sha256")
+        .to_string();
+    let pinned_path = manifest["files"][0]["path"]
+        .as_str()
+        .expect("files[0].path")
+        .to_string();
+    let module_path = dir.join(&pinned_path);
+    let original = std::fs::read_to_string(&module_path).expect("read module");
+    assert!(original.contains("Replace this with your result."));
+    assert_eq!(
+        blackbird_ext_host::sha256_hex(original.as_bytes()),
+        pinned_sha,
+        "build must pin the module bytes on disk"
+    );
+
+    let mut registry = discovered(&root);
+    registry.load("user.pinned").expect("load pinned module");
+    let before = registry
+        .invoke("user.pinned.main", b"{}", &CancelToken::never())
+        .expect("invoke pinned module");
+    let before: serde_json::Value = serde_json::from_slice(&before).expect("json answer");
+    assert_eq!(before["note"], "Replace this with your result.");
+
+    let edited = original.replace("Replace this with your result.", "edited by hand");
+    std::fs::write(&module_path, &edited).expect("edit module");
+    let edited_sha = blackbird_ext_host::sha256_hex(edited.as_bytes());
+    assert_ne!(edited_sha, pinned_sha);
+
+    let err = registry.reload("user.pinned").expect_err("pin mismatch refused");
+    assert!(
+        matches!(err, ExtHostError::Pin { .. }),
+        "expected a Pin refusal, got {err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains(&pinned_sha), "old digest missing: {text}");
+    assert!(text.contains(&edited_sha), "new digest missing: {text}");
+    assert!(text.contains(&pinned_path), "path missing: {text}");
+    assert!(text.contains("ext build"), "remedy missing: {text}");
+    // A refused reload must not cost the working module.
+    assert_eq!(
+        registry.entry("user.pinned").map(|e| e.state),
+        Some(ExtensionState::Loaded)
+    );
+    let still = registry
+        .invoke("user.pinned.main", b"{}", &CancelToken::never())
+        .expect("the old module still answers");
+    let still: serde_json::Value = serde_json::from_slice(&still).expect("json answer");
+    assert_eq!(still["note"], "Replace this with your result.");
+
+    // A fresh process (fresh registry) also refuses to load the edited file.
+    let mut fresh = discovered(&root);
+    let err = fresh.load("user.pinned").expect_err("pin mismatch on load");
+    assert!(matches!(err, ExtHostError::Pin { .. }), "{err:?}");
+    assert_eq!(fresh.loaded_count(), 0);
+
+    // Positive control: rebuilding records the edited bytes and reload works.
+    build_extension(&dir, &BuildOptions::default()).expect("rebuild rune module");
+    registry.reload("user.pinned").expect("reload after rebuild");
+    let after = registry
+        .invoke("user.pinned.main", b"{}", &CancelToken::never())
+        .expect("invoke rebuilt module");
+    let after: serde_json::Value = serde_json::from_slice(&after).expect("json answer");
+    assert_eq!(after["note"], "edited by hand");
     std::fs::remove_dir_all(&root).ok();
 }
