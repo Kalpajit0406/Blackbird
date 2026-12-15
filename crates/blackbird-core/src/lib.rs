@@ -53,7 +53,7 @@ pub use scene::{sha256_hex, AirfoilSource};
 // themselves. `blackbird-solvers` builds the receipt and uses these names.
 pub use blackbird_ext_abi::{AppliedCapability, AppliedExtension};
 pub use scene::{
-    CaseScene, GateNote, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup,
+    CaseScene, ChtParams, GateNote, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup,
     MeshSizeField, LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry,
     RansModelChoice, RansParams, RansWallFunction, RigidBodySpec, RigidParams, RigidShapeSpec,
     RunReceipt,
