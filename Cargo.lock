@@ -434,6 +434,8 @@ version = "0.1.0"
 dependencies = [
  "blackbird-core",
  "blackbird-ext-abi",
+ "blackbird-gpu",
+ "blackbird-live",
  "blackbird-script",
  "blackbird-solvers",
  "libloading",
@@ -454,6 +456,7 @@ version = "0.1.0"
 dependencies = [
  "blackbird-core",
  "bytemuck",
+ "naga 31.0.1",
  "rayon",
  "serde",
  "serde_json",
