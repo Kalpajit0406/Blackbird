@@ -638,3 +638,102 @@ fn three_dimensional_inputs_are_refused_by_name() {
         Err(EmagError::DegenerateHexElement(0))
     ));
 }
+
+#[test]
+fn solver_and_maxwell_stress_refuse_bad_mesh_and_contour_inputs_by_name() {
+    // A doomed contour used to panic on an out-of-range triangle node id, and
+    // a non-finite node/current was reported as a singular matrix instead of
+    // naming the field. Collinear and bowtie contours used to be integrated
+    // with an arbitrary winding.
+    let (nx, x_max) = (4usize, 0.2_f64);
+    let (nodes, tris) = slab_mesh(nx, nx, x_max, x_max);
+    let mu = vec![1.0_f64; tris.len()];
+    let b = vec![[0.1_f64, 0.0]; tris.len()];
+    let flags: Vec<bool> = nodes
+        .iter()
+        .map(|p| p[0].abs() < 1e-15 || (p[0] - x_max).abs() < 1e-15)
+        .collect();
+    let jz = vec![0.0_f64; tris.len()];
+    let inside = [[0.03, 0.03], [0.17, 0.03], [0.17, 0.17], [0.03, 0.17]];
+
+    // A valid contour on the mesh integrates (the positive control).
+    assert!(maxwell_stress_force_torque_2d(&nodes, &tris, &mu, &b, &inside, [0.1, 0.1]).is_ok());
+
+    // Out-of-range triangle node id: refused by name, never an index panic.
+    let mut tris_bad = tris.clone();
+    tris_bad[0][1] = 9_999;
+    let err =
+        maxwell_stress_force_torque_2d(&nodes, &tris_bad, &mu, &b, &inside, [0.1, 0.1])
+            .unwrap_err();
+    assert!(matches!(err, EmagError::NodeIndexOutOfRange { .. }), "{err}");
+
+    // Non-finite torque reference point.
+    let err = maxwell_stress_force_torque_2d(&nodes, &tris, &mu, &b, &inside, [f64::NAN, 0.1])
+        .unwrap_err();
+    assert!(matches!(err, EmagError::BadAboutPoint(_, _)), "{err}");
+
+    // Self-intersecting bowtie: zero signed area, undefined outward normal.
+    let bowtie = [[0.03, 0.03], [0.17, 0.17], [0.17, 0.03], [0.03, 0.17]];
+    let err = maxwell_stress_force_torque_2d(&nodes, &tris, &mu, &b, &bowtie, [0.1, 0.1])
+        .unwrap_err();
+    assert!(matches!(err, EmagError::ZeroAreaContour { .. }), "{err}");
+
+    // Collinear corners.
+    let line = [[0.03, 0.05], [0.10, 0.05], [0.17, 0.05]];
+    let err = maxwell_stress_force_torque_2d(&nodes, &tris, &mu, &b, &line, [0.1, 0.1])
+        .unwrap_err();
+    assert!(matches!(err, EmagError::ZeroAreaContour { .. }), "{err}");
+
+    // Non-finite per-element field, and a bad permeability in an unsampled
+    // element, are refused before integration.
+    let mut b_bad = b.clone();
+    b_bad[0][1] = f64::INFINITY;
+    let err = maxwell_stress_force_torque_2d(&nodes, &tris, &mu, &b_bad, &inside, [0.1, 0.1])
+        .unwrap_err();
+    assert!(
+        matches!(err, EmagError::NonFiniteInput { field: "b_field_tesla", index: 0, .. }),
+        "{err}"
+    );
+    let mut mu_bad = mu.clone();
+    mu_bad[0] = -1.0;
+    let err = maxwell_stress_force_torque_2d(&nodes, &tris, &mu_bad, &b, &inside, [0.1, 0.1])
+        .unwrap_err();
+    assert!(matches!(err, EmagError::BadRelativePermeability(0, _)), "{err}");
+
+    // The 2D solver names a non-finite node and a non-finite current instead
+    // of reporting a singular system.
+    let mut nodes_bad = nodes.clone();
+    nodes_bad[3][1] = f64::NAN;
+    let err = solve_magnetostatics_2d(&nodes_bad, &tris, &mu, &jz, &flags).unwrap_err();
+    assert!(
+        matches!(err, EmagError::NonFiniteInput { field: "nodes y", index: 3, .. }),
+        "{err}"
+    );
+    let mut jz_bad = jz.clone();
+    jz_bad[2] = f64::NAN;
+    let err = solve_magnetostatics_2d(&nodes, &tris, &mu, &jz_bad, &flags).unwrap_err();
+    assert!(
+        matches!(err, EmagError::NonFiniteInput { field: "jz_a_m2", index: 2, .. }),
+        "{err}"
+    );
+
+    // The 3D solver names a non-finite node coordinate too.
+    let (nodes3, hexes) = hex_slab(1, 1.0, 0.1, 0.1);
+    let n = nodes3.len();
+    let mut nodes3_bad = nodes3;
+    nodes3_bad[0][2] = f64::NAN;
+    let d: Vec<bool> = (0..n).map(|i| i < 4 || i >= n - 4).collect();
+    let err = solve_magnetostatics_3d_scalar(
+        &nodes3_bad,
+        &hexes,
+        &vec![1.0; hexes.len()],
+        &vec![0.0; hexes.len()],
+        &d,
+        &vec![0.0; n],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, EmagError::NonFiniteInput { field: "nodes z", index: 0, .. }),
+        "{err}"
+    );
+}
