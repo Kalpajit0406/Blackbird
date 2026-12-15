@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
 bytemuck = { version = "1.25.2", features = ["derive"] }
+# Same pinned version `wgpu` links; validates a mod kernel before any buffer is
+# created, so a dispatch never hands invalid WGSL to the device.
+naga.workspace = true
 rayon = "1.12.0"
 serde.workspace = true
 serde_json.workspace = true
