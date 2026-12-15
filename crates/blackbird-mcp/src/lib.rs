@@ -6619,12 +6619,13 @@ mod tests {
             "model.step must be valid, errors: {:?}",
             mesh.report.errors
         );
-        let rel = (mesh.report.volume_m3 - summed).abs() / summed.abs().max(1e-30);
+        assert!(summed > 0.0, "summed part volume must be positive: {summed}");
+        let rel = (mesh.report.volume_m3 - summed).abs() / summed.abs();
         eprintln!(
             "vehicle STEP roundtrip: step_volume={:.9} summed_parts={summed:.9} rel={rel:.3e} triangles={} vertices={}",
             mesh.report.volume_m3, mesh.report.triangle_count, mesh.report.vertex_count
         );
-        assert!(summed > 0.0 && rel <= 0.01, "rel volume diff {rel}");
+        assert!(rel <= 0.01, "rel volume diff {rel}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
