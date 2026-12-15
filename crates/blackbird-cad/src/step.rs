@@ -3,8 +3,10 @@
 //! The writer mirrors the shape of a classic Open CASCADE AP214
 //! solid-BREP file (see `tests/fixtures/unit_box.step`): one
 //! `ADVANCED_FACE` per triangle over a `PLANE`, straight `LINE`
-//! edges shared between faces, a single `MANIFOLD_SOLID_BREP` /
-//! `CLOSED_SHELL`, and lengths declared in millimetres.
+//! edges shared between faces, one `MANIFOLD_SOLID_BREP` /
+//! `CLOSED_SHELL` per part under a single product and a single
+//! `ADVANCED_BREP_SHAPE_REPRESENTATION`, and lengths declared in
+//! millimetres.
 //!
 //! The reader is a small ISO-10303-21 (Part 21) lexer/parser plus
 //! a BREP resolver. It triangulates `PLANE` faces as fans and
@@ -203,6 +205,17 @@ fn wrap_ref_list(ids: &[usize]) -> String {
     out
 }
 
+/// One part prepared for writing: its solid-BREP name plus the
+/// millimetre geometry (per-part vertex indices stay local to the
+/// part, so coincident points in different solids never merge).
+struct PreparedPart {
+    name: String,
+    verts_mm: Vec<[f64; 3]>,
+    triangles: Vec<[usize; 3]>,
+    tri_geom: Vec<([f64; 3], [f64; 3])>,
+    edges: BTreeMap<(usize, usize), ()>,
+}
+
 /// Writes a validated mesh (in metres) as a STEP AP214 solid BREP
 /// in millimetres. One planar `ADVANCED_FACE` is emitted per
 /// triangle, mirroring the entity-graph shape of an Open CASCADE
@@ -213,54 +226,97 @@ pub fn write_step_ap214(
     mesh: &ValidatedMesh,
     product_name: &str,
 ) -> Result<(), CadError> {
+    write_step_ap214_parts(path, &[(product_name.to_string(), mesh)])
+}
+
+/// Writes several validated meshes (in metres) as ONE STEP AP214
+/// file in millimetres: a single product whose single
+/// `ADVANCED_BREP_SHAPE_REPRESENTATION` lists one
+/// `MANIFOLD_SOLID_BREP` (each with its own `CLOSED_SHELL`) per
+/// part, named by the part's name. Every part must have passed
+/// validation; an empty part list or any invalid part is refused
+/// before a file is created. The native reader concatenates all
+/// solids back into one mesh.
+pub fn write_step_ap214_parts(
+    path: &Path,
+    parts: &[(String, &ValidatedMesh)],
+) -> Result<(), CadError> {
     let refuse = |msg: String| {
         CadError::InvalidBody(format!("refusing to write STEP '{}': {msg}", path.display()))
     };
-    if !mesh.report.valid_for_solver {
-        return Err(refuse(format!(
-            "mesh is not valid for solver: {:?}",
-            mesh.report.errors
-        )));
+    if parts.is_empty() {
+        return Err(refuse(
+            "no parts supplied (at least one solid is required)".to_string(),
+        ));
     }
-    if mesh.vertices_m.is_empty() || mesh.triangles.is_empty() {
-        return Err(refuse("mesh contains zero vertices or triangles".to_string()));
-    }
-    let mut verts_mm: Vec<[f64; 3]> = Vec::with_capacity(mesh.vertices_m.len());
-    for v in &mesh.vertices_m {
-        if v.iter().any(|x| !x.is_finite()) {
-            return Err(refuse("mesh contains non-finite coordinates".to_string()));
+    let mut prepared: Vec<PreparedPart> = Vec::with_capacity(parts.len());
+    for (index, (part_name, mesh)) in parts.iter().enumerate() {
+        let label = if part_name.trim().is_empty() {
+            format!("part {}", index + 1)
+        } else {
+            part_name.clone()
+        };
+        if !mesh.report.valid_for_solver {
+            return Err(refuse(format!(
+                "part '{label}': mesh is not valid for solver: {:?}",
+                mesh.report.errors
+            )));
         }
-        verts_mm.push([v[0] * 1000.0, v[1] * 1000.0, v[2] * 1000.0]);
-    }
-    let mut tri_geom: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(mesh.triangles.len());
-    let mut edges: BTreeMap<(usize, usize), ()> = BTreeMap::new();
-    for tri in &mesh.triangles {
-        for &idx in tri {
-            if idx >= verts_mm.len() {
+        if mesh.vertices_m.is_empty() || mesh.triangles.is_empty() {
+            return Err(refuse(format!(
+                "part '{label}': mesh contains zero vertices or triangles"
+            )));
+        }
+        let mut verts_mm: Vec<[f64; 3]> = Vec::with_capacity(mesh.vertices_m.len());
+        for v in &mesh.vertices_m {
+            if v.iter().any(|x| !x.is_finite()) {
                 return Err(refuse(format!(
-                    "triangle references vertex index {idx} outside 0..{}",
-                    verts_mm.len()
+                    "part '{label}': mesh contains non-finite coordinates"
                 )));
             }
+            verts_mm.push([v[0] * 1000.0, v[1] * 1000.0, v[2] * 1000.0]);
         }
-        if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
-            return Err(refuse(format!("degenerate triangle {tri:?}")));
+        let mut tri_geom: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(mesh.triangles.len());
+        let mut edges: BTreeMap<(usize, usize), ()> = BTreeMap::new();
+        for tri in &mesh.triangles {
+            for &idx in tri {
+                if idx >= verts_mm.len() {
+                    return Err(refuse(format!(
+                        "part '{label}': triangle references vertex index {idx} outside 0..{}",
+                        verts_mm.len()
+                    )));
+                }
+            }
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+                return Err(refuse(format!("part '{label}': degenerate triangle {tri:?}")));
+            }
+            let (a, b, c) = (verts_mm[tri[0]], verts_mm[tri[1]], verts_mm[tri[2]]);
+            let normal = vnormalize(vcross(vsub(b, a), vsub(c, a)))
+                .ok_or_else(|| refuse(format!("part '{label}': degenerate triangle {tri:?}")))?;
+            let xdir = vnormalize(vsub(b, a))
+                .ok_or_else(|| refuse(format!("part '{label}': degenerate triangle {tri:?}")))?;
+            tri_geom.push((normal, xdir));
+            for k in 0..3 {
+                let (u, v) = (tri[k], tri[(k + 1) % 3]);
+                edges.insert((u.min(v), u.max(v)), ());
+            }
         }
-        let (a, b, c) = (verts_mm[tri[0]], verts_mm[tri[1]], verts_mm[tri[2]]);
-        let normal = vnormalize(vcross(vsub(b, a), vsub(c, a)))
-            .ok_or_else(|| refuse(format!("degenerate triangle {tri:?}")))?;
-        let xdir = vnormalize(vsub(b, a))
-            .ok_or_else(|| refuse(format!("degenerate triangle {tri:?}")))?;
-        tri_geom.push((normal, xdir));
-        for k in 0..3 {
-            let (u, v) = (tri[k], tri[(k + 1) % 3]);
-            edges.insert((u.min(v), u.max(v)), ());
-        }
+        prepared.push(PreparedPart {
+            name: label,
+            verts_mm,
+            triangles: mesh.triangles.clone(),
+            tri_geom,
+            edges,
+        });
     }
-    let product = if product_name.trim().is_empty() {
-        "blackbird-cad product".to_string()
+    // One product for the whole file: a single part names it (the
+    // historical `write_step_ap214` behaviour); several parts share
+    // the generic product name and keep their own names on their
+    // `MANIFOLD_SOLID_BREP` entities.
+    let product = if parts.len() == 1 && !parts[0].0.trim().is_empty() {
+        parts[0].0.clone()
     } else {
-        product_name.to_string()
+        "blackbird-cad product".to_string()
     };
     let quoted_product = step_quoted(&product);
 
@@ -279,8 +335,8 @@ pub fn write_step_ap214(
     let id_origin_point = w.reserve();
     let id_dir_z_global = w.reserve();
     let id_dir_x_global = w.reserve();
-    let id_manifold = w.reserve();
-    let id_closed_shell = w.reserve();
+    let id_manifolds: Vec<usize> = (0..prepared.len()).map(|_| w.reserve()).collect();
+    let id_closed_shells: Vec<usize> = (0..prepared.len()).map(|_| w.reserve()).collect();
 
     let mut dir_cache: DirectionCache = HashMap::new();
     dir_cache.insert((0.0f64.to_bits(), 0.0f64.to_bits(), 1.0f64.to_bits()), id_dir_z_global);
@@ -293,53 +349,63 @@ pub fn write_step_ap214(
         format!("AXIS2_PLACEMENT_3D('',#{id_origin_point},#{id_dir_z_global},#{id_dir_x_global})"),
     );
 
-    let mut cart_ids: Vec<usize> = Vec::with_capacity(verts_mm.len());
-    let mut vertex_point_ids: Vec<usize> = Vec::with_capacity(verts_mm.len());
-    for v in &verts_mm {
-        let cart = w.emit(format!(
-            "CARTESIAN_POINT('',({},{},{}))",
-            fmt_real(v[0]), fmt_real(v[1]), fmt_real(v[2])
-        ));
-        let vp = w.emit(format!("VERTEX_POINT('',#{cart})"));
-        cart_ids.push(cart);
-        vertex_point_ids.push(vp);
-    }
-
-    let mut edge_curve_ids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    for &(a, b) in edges.keys() {
-        let unit = vnormalize(vsub(verts_mm[b], verts_mm[a]))
-            .ok_or_else(|| refuse(format!("edge {a}-{b} has zero length")))?;
-        let dir = direction_id(&mut w, &mut dir_cache, unit);
-        let vector = w.emit(format!("VECTOR('',#{dir},1.)"));
-        let line = w.emit(format!("LINE('',#{},#{vector})", cart_ids[a]));
-        let curve = w.emit(format!(
-            "EDGE_CURVE('',#{},#{},#{line},.T.)",
-            vertex_point_ids[a], vertex_point_ids[b]
-        ));
-        edge_curve_ids.insert((a, b), curve);
-    }
-
-    let mut face_ids: Vec<usize> = Vec::with_capacity(mesh.triangles.len());
-    for (tri, &(normal, xdir)) in mesh.triangles.iter().zip(&tri_geom) {
-        let dz = direction_id(&mut w, &mut dir_cache, normal);
-        let dx = direction_id(&mut w, &mut dir_cache, xdir);
-        let axis = w.emit(format!(
-            "AXIS2_PLACEMENT_3D('',#{},#{dz},#{dx})",
-            cart_ids[tri[0]]
-        ));
-        let plane = w.emit(format!("PLANE('',#{axis})"));
-        let mut oriented_ids: Vec<usize> = Vec::with_capacity(3);
-        for k in 0..3 {
-            let (a, b) = (tri[k], tri[(k + 1) % 3]);
-            let key = (a.min(b), a.max(b));
-            let edge_curve = edge_curve_ids[&key];
-            let sense = if a == key.0 { ".T." } else { ".F." };
-            oriented_ids.push(w.emit(format!("ORIENTED_EDGE('',*,*,#{edge_curve},{sense})")));
+    // Geometry is emitted per part: each part keeps its own
+    // cartesian points, vertex points, edge curves and faces, and
+    // collects the face ids for its own CLOSED_SHELL. Only the
+    // direction cache (exact direction vectors) is shared.
+    let mut shell_face_ids: Vec<Vec<usize>> = Vec::with_capacity(prepared.len());
+    for part in &prepared {
+        let verts_mm = &part.verts_mm;
+        let mut cart_ids: Vec<usize> = Vec::with_capacity(verts_mm.len());
+        let mut vertex_point_ids: Vec<usize> = Vec::with_capacity(verts_mm.len());
+        for v in verts_mm {
+            let cart = w.emit(format!(
+                "CARTESIAN_POINT('',({},{},{}))",
+                fmt_real(v[0]), fmt_real(v[1]), fmt_real(v[2])
+            ));
+            let vp = w.emit(format!("VERTEX_POINT('',#{cart})"));
+            cart_ids.push(cart);
+            vertex_point_ids.push(vp);
         }
-        let loop_id = w.emit(format!("EDGE_LOOP('',{})", wrap_ref_list(&oriented_ids)));
-        let bound = w.emit(format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"));
-        let face = w.emit(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"));
-        face_ids.push(face);
+
+        let mut edge_curve_ids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for &(a, b) in part.edges.keys() {
+            let unit = vnormalize(vsub(verts_mm[b], verts_mm[a])).ok_or_else(|| {
+                refuse(format!("part '{}': edge {a}-{b} has zero length", part.name))
+            })?;
+            let dir = direction_id(&mut w, &mut dir_cache, unit);
+            let vector = w.emit(format!("VECTOR('',#{dir},1.)"));
+            let line = w.emit(format!("LINE('',#{},#{vector})", cart_ids[a]));
+            let curve = w.emit(format!(
+                "EDGE_CURVE('',#{},#{},#{line},.T.)",
+                vertex_point_ids[a], vertex_point_ids[b]
+            ));
+            edge_curve_ids.insert((a, b), curve);
+        }
+
+        let mut face_ids: Vec<usize> = Vec::with_capacity(part.triangles.len());
+        for (tri, &(normal, xdir)) in part.triangles.iter().zip(&part.tri_geom) {
+            let dz = direction_id(&mut w, &mut dir_cache, normal);
+            let dx = direction_id(&mut w, &mut dir_cache, xdir);
+            let axis = w.emit(format!(
+                "AXIS2_PLACEMENT_3D('',#{},#{dz},#{dx})",
+                cart_ids[tri[0]]
+            ));
+            let plane = w.emit(format!("PLANE('',#{axis})"));
+            let mut oriented_ids: Vec<usize> = Vec::with_capacity(3);
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                let key = (a.min(b), a.max(b));
+                let edge_curve = edge_curve_ids[&key];
+                let sense = if a == key.0 { ".T." } else { ".F." };
+                oriented_ids.push(w.emit(format!("ORIENTED_EDGE('',*,*,#{edge_curve},{sense})")));
+            }
+            let loop_id = w.emit(format!("EDGE_LOOP('',{})", wrap_ref_list(&oriented_ids)));
+            let bound = w.emit(format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"));
+            let face = w.emit(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"));
+            face_ids.push(face);
+        }
+        shell_face_ids.push(face_ids);
     }
 
     let id_context = w.reserve();
@@ -410,17 +476,28 @@ pub fn write_step_ap214(
         id_prod_def_context,
         format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{id_app_context},'design')"),
     );
+    let mut brep_items = format!("#{id_global_axis}");
+    for id in &id_manifolds {
+        brep_items.push_str(&format!(",#{id}"));
+    }
     w.set(
         id_brep_repr,
-        format!(
-            "ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{id_global_axis},#{id_manifold}),#{id_context})"
-        ),
+        format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',({brep_items}),#{id_context})"),
     );
-    w.set(id_manifold, format!("MANIFOLD_SOLID_BREP('',#{id_closed_shell})"));
-    w.set(
-        id_closed_shell,
-        format!("CLOSED_SHELL('',{})", wrap_ref_list(&face_ids)),
-    );
+    for (index, part) in prepared.iter().enumerate() {
+        w.set(
+            id_manifolds[index],
+            format!(
+                "MANIFOLD_SOLID_BREP({},#{})",
+                step_quoted(&part.name),
+                id_closed_shells[index]
+            ),
+        );
+        w.set(
+            id_closed_shells[index],
+            format!("CLOSED_SHELL('',{})", wrap_ref_list(&shell_face_ids[index])),
+        );
+    }
 
     let mut out = String::new();
     out.push_str("ISO-10303-21;\nHEADER;\n");
