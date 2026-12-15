@@ -8,6 +8,7 @@
 //! `blackbird-gpu`. Adapters handle `gpu_lbm_bench` themselves and reuse
 //! `build_receipt` plus `gpu_lbm_results` only through their own glue.
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, SolverChoice, sha256_hex};
@@ -25,18 +26,23 @@ use crate::aircraft::{
     propeller_engine_names,
 };
 use crate::extension::{parse_solver_answer, SceneExtensionHost};
+use crate::hook_wire::{HookId, HostHooks, HookAddresses, resolve_hook_addresses};
 use crate::neuralfoil::NeuralFoilSurrogate;
-use crate::panel_2d::{Panel2dConfig, solve_airfoil_2d};
-use crate::propulsion::{PropellerConfig, solve_propwash_vlm};
+use crate::panel_2d::{Panel2dConfig, solve_airfoil_2d_with_hooks};
+use crate::propulsion::{PropellerConfig, solve_propwash_vlm_with_hooks};
 use crate::rans::{RansConfig, RansError, RansModel, solve_rans_3d_cancellable};
+use crate::solver_closure::{
+    IblTransitionHook, Panel2dHooks, PostStallHook, PropulsionHooks, RansHooks,
+    StationIncidenceHook, TurbulenceClosureHook, VlmHooks, WakeVelocityHook, WallLawHook,
+};
 use crate::unsteady::{UnsteadyPitchConfig, solve_unsteady_pitch_gust};
 use crate::unstructured_rans::{
     UnstructuredFluidMesh, UnstructuredRansConfig, UnstructuredRansError,
-    solve_unstructured_rans_cancellable,
+    solve_unstructured_rans_cancellable_with_hooks,
 };
 use crate::vlm::{
-    VlmWingConfig, solve_vlm_wing, solve_vlm_wing_with_station_incidence,
-    solve_vlm_wing_with_stations,
+    VlmWingConfig, solve_vlm_wing_with_hooks, solve_vlm_wing_with_station_incidence_and_hooks,
+    solve_vlm_wing_with_stations_and_hooks,
 };
 
 #[derive(Debug, Error)]
@@ -1081,6 +1087,44 @@ where
         });
         (r, answer.headline(), answer.residual)
     } else {
+        // Which sub-solver hook slots a loaded extension answers, resolved once
+        // for this run. A hook call has to re-enter the host (`answer` is
+        // `&mut`), so the borrowing order is fixed: ask "who answers this slot?"
+        // with a shared borrow here, then put a `RefCell` around a reborrow of
+        // the host. Nothing answering = every hook is `None` = the exact
+        // unmodded solve, down to the receipt bytes.
+        let hook_addresses: HookAddresses = match host.as_deref() {
+            Some(h) => {
+                resolve_hook_addresses(h).map_err(|reason| SceneRunError::ExtensionRefused {
+                    address: "solver_closure".to_string(),
+                    reason,
+                })?
+            }
+            None => Default::default(),
+        };
+        let bridge = host.as_deref_mut().map(RefCell::new);
+        let hooks = HostHooks::new(bridge.as_ref(), cancel, &hook_addresses);
+        let panel_hooks = Panel2dHooks {
+            ibl_transition: hooks.has(HookId::IblTransition).then_some(&hooks as &dyn IblTransitionHook),
+            post_stall: hooks.has(HookId::PostStall).then_some(&hooks as &dyn PostStallHook),
+        };
+        let vlm_hooks = VlmHooks {
+            station_incidence: hooks
+                .has(HookId::StationIncidence)
+                .then_some(&hooks as &dyn StationIncidenceHook),
+        };
+        let propulsion_hooks = PropulsionHooks {
+            wake_velocity: hooks
+                .has(HookId::WakeVelocity)
+                .then_some(&hooks as &dyn WakeVelocityHook),
+        };
+        let rans_hooks = RansHooks {
+            turbulence_closure: hooks
+                .has(HookId::TurbulenceClosure)
+                .then_some(&hooks as &dyn TurbulenceClosureHook),
+            wall_law: hooks.has(HookId::WallLaw).then_some(&hooks as &dyn WallLawHook),
+        };
+
         match &scene.solver {
         SolverChoice::Panel2d => {
             let source = scene
@@ -1094,8 +1138,9 @@ where
                 n_crit: scene.operating_point.n_crit,
                 ..Default::default()
             };
-            let panel = solve_airfoil_2d(&foil, scene.operating_point.angle_of_attack_deg, &cfg)
-                .map_err(|e| SceneRunError::Panel(e.to_string()))?;
+            let panel =
+                solve_airfoil_2d_with_hooks(&foil, scene.operating_point.angle_of_attack_deg, &cfg, &panel_hooks)
+                    .map_err(|e| SceneRunError::Panel(e.to_string()))?;
             let nf = NeuralFoilSurrogate::default().predict_and_cross_check(
                 &foil,
                 scene.operating_point.angle_of_attack_deg,
@@ -1166,10 +1211,12 @@ where
                 reported_wing_angles(scene, (wing.sweep_deg, wing.dihedral_deg))?;
             let res = match (&planform, &station_incidence) {
                 (Some(stations), inc) => {
-                    solve_vlm_wing_with_stations(&cfg, stations, inc.as_deref())
+                    solve_vlm_wing_with_stations_and_hooks(&cfg, stations, inc.as_deref(), &vlm_hooks)
                 }
-                (None, Some(inc)) => solve_vlm_wing_with_station_incidence(&cfg, inc),
-                (None, None) => solve_vlm_wing(&cfg),
+                (None, Some(inc)) => {
+                    solve_vlm_wing_with_station_incidence_and_hooks(&cfg, inc, &vlm_hooks)
+                }
+                (None, None) => solve_vlm_wing_with_hooks(&cfg, &vlm_hooks),
             }
             .map_err(|e| SceneRunError::Vlm(e.to_string()))?;
             // The total angle each station is asked to fly at. `res.cl` is the
@@ -1320,7 +1367,7 @@ where
                 }
                 None => (to_vlm_config(wing, scene), to_propeller_config(propeller)),
             };
-            let mut res = solve_propwash_vlm(&prop_cfg, &wing_cfg)
+            let mut res = solve_propwash_vlm_with_hooks(&prop_cfg, &wing_cfg, &propulsion_hooks)
                 .map_err(|e| SceneRunError::Propwash(e.to_string()))?;
             // The slipstream is one engine's, not the aircraft's: name it.
             // A twin-engine assembly solves only its first propeller engine,
@@ -1489,7 +1536,12 @@ where
                     };
                     ucfg.validate()
                         .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
-                    let res = solve_unstructured_rans_cancellable(&mesh, &ucfg, cancel)
+                    let res = solve_unstructured_rans_cancellable_with_hooks(
+                &mesh,
+                &ucfg,
+                cancel,
+                &rans_hooks,
+            )
                         .map_err(|e| match e {
                             UnstructuredRansError::Cancelled { .. } => {
                                 SceneRunError::Cancelled(e.to_string())
@@ -1573,7 +1625,12 @@ where
                     .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
                     let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh2)
                         .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
-                    let res = solve_unstructured_rans_cancellable(&mesh, &ucfg, cancel)
+                    let res = solve_unstructured_rans_cancellable_with_hooks(
+                &mesh,
+                &ucfg,
+                cancel,
+                &rans_hooks,
+            )
                         .map_err(|e| match e {
                             UnstructuredRansError::Cancelled { .. } => {
                                 SceneRunError::Cancelled(e.to_string())
