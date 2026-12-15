@@ -684,21 +684,31 @@ mod tests {
         // it must agree with /proc/meminfo.
         let mb = query_system_ram_mb().expect("the OS answers the RAM query");
         assert!(mb >= 512, "a measured total below 512 MB is a failed query: {mb}");
+        // The two platforms are separated by `cfg` rather than an early
+        // `return`: a `return` inside a `cfg` block leaves the code after it
+        // unreachable on the other platform, which is a clippy error under
+        // `-D warnings` and made `--all-targets` red on Windows.
         #[cfg(not(target_os = "linux"))]
         {
             // Windows has no /proc/meminfo; the measured-total check is
             // the >= 512 MB gate above plus a repeat-read agreement.
-            assert_eq!(mb, query_system_ram_mb().expect("second RAM query"), "repeat RAM query must agree");
-            return;
+            assert_eq!(
+                mb,
+                query_system_ram_mb().expect("second RAM query"),
+                "repeat RAM query must agree"
+            );
         }
-        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
-        let total_kb: u64 = meminfo
-            .lines()
-            .find_map(|l| l.strip_prefix("MemTotal:"))
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(|s| s.parse().ok())
-            .expect("MemTotal line");
-        assert_eq!(mb, total_kb / 1024, "must be MemTotal in MB");
+        #[cfg(target_os = "linux")]
+        {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+            let total_kb: u64 = meminfo
+                .lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|s| s.parse().ok())
+                .expect("MemTotal line");
+            assert_eq!(mb, total_kb / 1024, "must be MemTotal in MB");
+        }
     }
 
     #[test]
