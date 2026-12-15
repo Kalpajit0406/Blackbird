@@ -32,6 +32,13 @@
 //! cannot carry a Rust closure. A table with a function the mod needs left
 //! as `None` answers a *refusal*, never a silent no-op: a mod that logs into
 //! nothing would look like it ran clean.
+//!
+//! `invoke_capability` answers `UNKNOWN_CAPABILITY` **by contract**
+//! (`Mods.md` section 2.2 / 3.1, P1-3), not as a stub: `wrap` is the one
+//! composition mechanism - the host calls the inner implementation and hands
+//! the mod `{args, inner}` - so a synchronous call back into the registry is
+//! refused with a log line naming the id and `wrap`. The WASM backend's
+//! `host.invoke` import gives the same answer.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -127,13 +134,14 @@ unsafe extern "C" fn host_vram_check(bytes: u64) -> u32 {
 
 /// Re-entry from a module into another capability.
 ///
-/// Not wired in this cycle: the registry's `evaluate` holds a mutable borrow
-/// of the extension it is calling, so a synchronous re-entry would need a
-/// second registry or interior mutability around the whole thing. A `wrap`
-/// capability does not need it — the host calls the inner implementation
-/// itself and hands the mod `{args, inner}` — so this answers
-/// [`status::UNKNOWN_CAPABILITY`] and says so in the log rather than
-/// pretending.
+/// Refused **by contract** (`Mods.md` section 2.2 / 3.1, P1-3), not a stub:
+/// `wrap` is the one composition mechanism — the host calls the inner
+/// implementation itself and hands the mod `{args, inner}` — so the host
+/// never re-enters the registry while a backend call is running. This
+/// answers [`status::UNKNOWN_CAPABILITY`] and says so in the log (naming the
+/// id and `wrap`), which is the same answer the WASM `host.invoke` import
+/// gives. The slot stays in the ABI so a v1 module always finds a callable
+/// function and a refusal it can report, never a missing pointer.
 unsafe extern "C" fn host_invoke_capability(
     id: *const u8,
     id_len: usize,
@@ -485,5 +493,77 @@ mod tests {
             unsafe { host_invoke_capability(std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null_mut()) },
             status::UNKNOWN_CAPABILITY
         );
+    }
+
+    /// Contract (`Mods.md` section 2.2, P1-3): `BbHostVTableV1.invoke_capability`
+    /// is a refusal by design, not an unwired promise. A call through the
+    /// installed slot answers `UNKNOWN_CAPABILITY`, logs the requested id and
+    /// names `wrap` as the composition mechanism. The WASM engine's
+    /// `host.invoke` gate (`wasm_tests.rs`) asserts the same answer.
+    #[test]
+    fn a_reentry_through_the_host_table_is_refused_by_contract() {
+        let table = build_host_table();
+        let call = table
+            .invoke_capability
+            .expect("the host table installs the re-entry slot");
+        let mut state = CallState {
+            cancel: std::ptr::null(),
+            vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+            logs: Vec::new(),
+        };
+        let previous = CURRENT.with(|c| c.replace(&mut state as *mut CallState));
+        let id = "solver:builtin.vlm";
+        let code = unsafe {
+            call(
+                id.as_ptr(),
+                id.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        CURRENT.with(|c| c.set(previous));
+        assert_eq!(code, status::UNKNOWN_CAPABILITY);
+        assert_eq!(state.logs.len(), 1, "{:?}", state.logs);
+        assert!(state.logs[0].contains(id), "{:?}", state.logs);
+        assert!(state.logs[0].contains("wrap"), "{:?}", state.logs);
+    }
+
+    /// Dropping a backend removes its shadow copy **and** the scratch
+    /// directory that held it.
+    ///
+    /// The lifecycle gate (`mods_gates.rs`) is `#[ignore]`d because it shells
+    /// out to cargo, so this check runs in the ordinary suite: a reloading
+    /// process must not leave `.blackbird/cache/<id>-g<n>/mod.dll` behind on
+    /// every generation. `lib: None` is the state after `shutdown` or a
+    /// failed map; the file is a plain file nothing has mapped, which is the
+    /// case where a `remove_file` failure in `Drop` would be a bug rather
+    /// than a Windows lock.
+    #[test]
+    fn dropping_a_backend_removes_its_shadow_copy_and_scratch_dir() {
+        let cache = std::env::temp_dir().join(format!("bb-native-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let dir = scratch_dir(&cache, "user.native", 7).expect("scratch dir");
+        let shadow = dir.join("mod.dll");
+        std::fs::write(&shadow, b"bytes that were mapped once").unwrap();
+        let backend = NativeBackend {
+            ext_id: "user.native".to_string(),
+            table: BbExtVTableV1::new(),
+            lib: None,
+            shadow_path: shadow.clone(),
+            _host_table: Box::new(build_host_table()),
+        };
+        drop(backend);
+        assert!(
+            !shadow.exists(),
+            "the shadow copy must be deleted: {}",
+            shadow.display()
+        );
+        assert!(
+            !dir.exists(),
+            "the scratch directory must be deleted: {}",
+            dir.display()
+        );
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }
