@@ -660,7 +660,7 @@ impl ExtensionsManager {
 
         if let Some(sel) = self.selected.clone() {
             ui.separator();
-            ui.label(format!("{sel}"));
+            ui.label(sel.as_str());
             match self.registry.as_ref().map(|r| r.inspect(&sel)) {
                 Some(Ok(detail)) => {
                     ui.label(format!(
@@ -1169,7 +1169,7 @@ pub fn compose_overlays(
             .map(|[r, g, b, a]| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0])
             .unwrap_or(crate::mesh_field::NEUTRAL_BODY_COLOUR);
         let normals = overlay_normals(out);
-        for i in 0..out.positions.len() {
+        for (i, normal) in normals.iter().enumerate() {
             let color = if !out.scalars.is_empty() {
                 let t = if (hi - lo).abs() < f32::EPSILON {
                     0.5
@@ -1190,7 +1190,7 @@ pub fn compose_overlays(
             };
             snap.mesh_vertices.push(crate::mesh_field::MeshVertex {
                 pos: out.positions[i],
-                normal: normals[i],
+                normal: *normal,
                 color,
                 // `x = 0.0`: an overlay is modelled geometry, not ground, so the
                 // shader's ground dissolve must never touch it.
