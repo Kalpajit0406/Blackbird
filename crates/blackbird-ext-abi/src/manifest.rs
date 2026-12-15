@@ -307,6 +307,81 @@ pub fn sealed_target_check(
     })
 }
 
+/// Characters an extension or capability id may use.
+///
+/// An id is a namespace and a name joined by `.` (`user.plasma_vlm`). It is
+/// also used as a directory name, an MCP tool suffix and a receipt key, so
+/// whitespace, path separators, non-ASCII characters and other punctuation
+/// are refused here rather than becoming a surprise in one of those places.
+fn id_chars_error(id: &str) -> Option<String> {
+    if id.chars().any(|c| c.is_whitespace()) {
+        return Some("contains whitespace".to_string());
+    }
+    if id.contains('/') || id.contains('\\') {
+        return Some("contains a path separator (`/` or `\\`)".to_string());
+    }
+    if let Some(ch) = id.chars().find(|c| !c.is_ascii()) {
+        return Some(format!(
+            "contains non-ASCII character `{ch}`: ids are ASCII so a path, tool name and \
+             receipt key agree everywhere"
+        ));
+    }
+    if let Some(ch) = id
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Some(format!(
+            "contains `{ch}`, which is not allowed in an id (use ASCII letters, digits, `.`, \
+             `_` and `-`)"
+        ));
+    }
+    if id.split('.').any(|segment| segment.is_empty()) {
+        return Some(
+            "has an empty namespace segment (a leading, trailing or doubled `.`)".to_string(),
+        );
+    }
+    None
+}
+
+/// Checks that `path` is a plain relative path inside the extension directory.
+///
+/// Used for a manifest's `entry`, its `files[].path` pins and a declarative
+/// kernel's `file`: each names something beside `extension.json`, never an
+/// absolute path, a drive-qualified path or a `..` escape. Backslashes are
+/// normalised so a Windows-style separator cannot bypass the check.
+pub fn validate_relative_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("path is empty".to_string());
+    }
+    if path.contains('\0') {
+        return Err("path contains a NUL byte".to_string());
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(format!(
+            "`{path}` is an absolute path: it must name a file inside the extension directory"
+        ));
+    }
+    if normalized.as_bytes().get(1) == Some(&b':') {
+        return Err(format!(
+            "`{path}` names a drive-qualified path: it must name a file inside the extension \
+             directory"
+        ));
+    }
+    if normalized.split('/').any(|segment| segment == "..") {
+        return Err(format!(
+            "`{path}` escapes the extension directory with `..`: it must name a file beside \
+             `extension.json`"
+        ));
+    }
+    if normalized.split('/').any(|segment| segment.is_empty()) {
+        return Err(format!(
+            "`{path}` has an empty path segment: it must name a file beside `extension.json`"
+        ));
+    }
+    Ok(())
+}
+
 /// One capability an extension provides.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -359,10 +434,10 @@ impl CapabilityDecl {
                 ),
             });
         }
-        if self.id.chars().any(|c| c.is_whitespace()) {
+        if let Some(reason) = id_chars_error(&self.id) {
             return Err(ExtError::BadManifest {
                 path: "<manifest>".to_string(),
-                reason: format!("{at}.id `{}` contains whitespace", self.id),
+                reason: format!("{at}.id `{}` {reason}", self.id),
             });
         }
         match (self.mode, &self.target) {
@@ -486,6 +561,9 @@ impl ExtensionManifest {
                 self.id
             )));
         }
+        if let Some(reason) = id_chars_error(&self.id) {
+            return Err(bad(format!("id `{}` {reason}", self.id)));
+        }
         if self.name.trim().is_empty() {
             return Err(bad("name is empty".to_string()));
         }
@@ -513,6 +591,11 @@ impl ExtensionManifest {
                         self.backend.as_str()
                     )));
                 }
+                if let Some(entry) = self.entry.as_deref() {
+                    validate_relative_path(entry).map_err(|reason| {
+                        bad(format!("entry `{entry}`: {reason}"))
+                    })?;
+                }
             }
         }
         if let Some(mb) = self.memory_budget_mb {
@@ -539,12 +622,9 @@ impl ExtensionManifest {
             if f.path.trim().is_empty() {
                 return Err(bad(format!("files[{i}].path is empty")));
             }
-            if f.path.starts_with('/') || f.path.contains("..") {
-                return Err(bad(format!(
-                    "files[{i}].path `{}` escapes the extension directory",
-                    f.path
-                )));
-            }
+            validate_relative_path(&f.path).map_err(|reason| {
+                bad(format!("files[{i}].path `{}`: {reason}", f.path))
+            })?;
             if f.sha256.len() != 64 || !f.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(bad(format!(
                     "files[{i}].sha256 is not 64 hex characters: pin the lower-case SHA-256 \
