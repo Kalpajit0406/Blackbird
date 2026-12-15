@@ -20,6 +20,7 @@ pub mod propulsion;
 pub mod rans;
 pub mod scene_run;
 pub mod solver_closure;
+pub mod structures;
 pub mod trim;
 pub mod unstructured_rans;
 pub mod unsteady;
@@ -62,6 +63,10 @@ pub use extension::{
 pub use scene_run::{
     ProgressEvent, SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, load_airfoil,
     run_scene, run_scene_cancellable, run_scene_with_events, run_scene_with_host,
+};
+pub use structures::{
+    StructuresError, parse_struct_scene, preflight_scene, run_structures_scene,
+    structures_materials_dir,
 };
 pub use hook_wire::{HookAddresses, HookId, HostHooks, resolve_hook_addresses};
 pub use solver_closure::{
