@@ -1,11 +1,16 @@
 //! CAD & mesh intake with mandatory validation checks.
 //! Never guesses units; every validated file produces a structured JSON report.
 //!
-//! Supported formats: STL, PLY, OBJ, and 3MF. All four go through the
-//! same checks: finite coordinates, degenerate triangles, watertight /
-//! manifold edges, positive signed volume (inward normals are flipped
-//! with a warning, never silently), and a centre of mass. The units
-//! flag is required for every format; it is never guessed from the file.
+//! Supported formats: STL, PLY, OBJ, 3MF, and STEP (AP214 solid
+//! BREP, read and written natively by the `step` module). All go
+//! through the same checks: finite coordinates, degenerate
+//! triangles, watertight / manifold edges, positive signed volume
+//! (inward normals are flipped with a warning, never silently),
+//! and a centre of mass. The units flag is required for every
+//! format; it is never guessed from the file — except STEP, whose
+//! files declare their own `LENGTH_UNIT`, which the reader applies
+//! to convert coordinates to metres (callers pass
+//! `CadUnits::Meters` for STEP; see `load_and_repair_mesh`).
 //!
 //! The default load only validates. Callers who ask for repair get
 //! small fixes (duplicate points, degenerate faces, flipped faces,
@@ -30,9 +35,11 @@ pub mod assembly;
 pub mod feature_tree;
 pub mod mates;
 pub mod sketch;
+pub mod step;
 pub mod step_brep;
 pub mod vehicles;
 pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
+pub use step::write_step_ap214;
 pub use step_brep::{
     BrepEditOp, StepConverter, build_brep_edit_script, build_step_export_script, edit_brep_external,
     export_step_external, import_step_external, validate_step_header,
@@ -57,7 +64,7 @@ pub enum CadError {
     MissingUnits,
     #[error("unknown mesh units '{0}'; use m, mm, cm, in, or ft (units are never guessed)")]
     UnknownUnits(String),
-    #[error("unsupported mesh format '{0}'; supported extensions: stl, ply, obj, 3mf")]
+    #[error("unsupported mesh format '{0}'; supported extensions: stl, ply, obj, 3mf, step, stp")]
     UnsupportedFormat(String),
     #[error("could not parse mesh file '{path}': {message}")]
     Parse { path: String, message: String },
@@ -194,9 +201,17 @@ fn read_file(path: &Path) -> Result<Vec<u8>, CadError> {
     })
 }
 
-/// Loads a mesh file (STL, PLY, OBJ, or 3MF, chosen by extension),
-/// enforces explicit units, runs all mandatory geometry checks, and
-/// returns a `ValidatedMesh`. No repair is applied.
+/// Loads a mesh file (STL, PLY, OBJ, 3MF, or STEP, chosen by
+/// extension), enforces explicit units, runs all mandatory
+/// geometry checks, and returns a `ValidatedMesh`. No repair is
+/// applied.
+///
+/// STEP exception: STEP files declare their own length unit, and
+/// the native STEP reader converts coordinates to metres itself.
+/// For `.step` / `.stp` files the declared file units are
+/// authoritative, so callers must pass `CadUnits::Meters`;
+/// validation never re-applies the caller's units to STEP
+/// coordinates (no double-scaling).
 pub fn load_and_validate_mesh(path: &Path, units: CadUnits) -> Result<ValidatedMesh, CadError> {
     load_and_repair_mesh(path, units, RepairOptions::default())
 }
@@ -205,6 +220,11 @@ pub fn load_and_validate_mesh(path: &Path, units: CadUnits) -> Result<ValidatedM
 /// recorded in `report.repairs`), then runs the same checks as a
 /// plain load. A repair that cannot make the mesh valid leaves the
 /// validation errors in the report; nothing is hidden.
+///
+/// For STEP files the declared `LENGTH_UNIT` is authoritative and
+/// coordinates arrive already in metres, so `units` must be
+/// `CadUnits::Meters` and is not re-applied (see
+/// `load_and_validate_mesh`).
 pub fn load_and_repair_mesh(
     path: &Path,
     units: CadUnits,
@@ -220,14 +240,26 @@ pub fn load_and_repair_mesh(
         "ply" => parse_ply,
         "obj" => parse_obj,
         "3mf" => parse_3mf,
+        "step" | "stp" => step::parse_step,
         other => return Err(CadError::UnsupportedFormat(other.to_string())),
     };
     let raw_bytes = read_file(path)?;
     let sha256 = file_sha256_hex(&raw_bytes);
+    // The STEP reader converts the file's declared LENGTH_UNIT to
+    // metres itself (see `step::parse_step`). Validating those
+    // coordinates with the caller's units would scale them twice,
+    // so STEP files are always validated as metres; the caller's
+    // `units` argument is not re-applied to them. Callers should
+    // pass `CadUnits::Meters` for STEP files.
+    let effective_units = if matches!(ext.as_str(), "step" | "stp") {
+        CadUnits::Meters
+    } else {
+        units
+    };
     Ok(validate_mesh(
         path,
         sha256,
-        units,
+        effective_units,
         parse(path, &raw_bytes)?,
         repair,
     ))
