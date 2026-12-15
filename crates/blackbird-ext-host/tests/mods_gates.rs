@@ -1,4 +1,4 @@
-//! The `Mods.md` §5 gates that need a real directory on disk.
+//! The `Mods.md` Â§5 gates that need a real directory on disk.
 //!
 //! Each test writes an extension into a temporary project root and drives the
 //! public API the CLI drives: `discover` -> `load` -> `run_scene_with_extensions`
@@ -14,7 +14,7 @@
 //! 3. `delete` and a sealed target are refused by name,
 //! 4. two equal-priority edits of one target are refused as ambiguous.
 //!
-//! The remaining §5 gates live beside the code they constrain: the WASM fuel
+//! The remaining Â§5 gates live beside the code they constrain: the WASM fuel
 //! and Rune timeout gates are in `wasm.rs` / `rune.rs`, the non-finite answer
 //! gate in `blackbird-solvers::extension`, and the SHA-256 baseline is also
 //! pinned by `blackbird-core`'s scene-hash tests.
@@ -127,7 +127,7 @@ fn extension_scene(extension: &str) -> CaseScene {
     .expect("valid scene")
 }
 
-/// Gate 1 (`Mods.md` §5, hash & baseline preservation): with nothing loaded,
+/// Gate 1 (`Mods.md` Â§5, hash & baseline preservation): with nothing loaded,
 /// the hosted path and the direct path produce the same results and the same
 /// receipt bytes.
 ///
@@ -171,7 +171,7 @@ fn an_unmodded_host_reproduces_the_direct_run_byte_for_byte() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// Gate 2 (`Mods.md` §5, policy & isolation): an `override` answers, and
+/// Gate 2 (`Mods.md` Â§5, policy & isolation): an `override` answers, and
 /// `unload` puts the first-party answer back bit for bit.
 ///
 /// The reversibility is the whole reason `override` is a *layer* rather than a
@@ -438,7 +438,7 @@ fn a_scene_naming_an_unloaded_extension_is_refused_with_the_remedy() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// Gate 4 (`Mods.md` §5, lean core build): the microkernel has **no**
+/// Gate 4 (`Mods.md` Â§5, lean core build): the microkernel has **no**
 /// first-party capability slots, and it still loads a mod, answers it, and
 /// returns to zero on unload.
 ///
@@ -536,7 +536,7 @@ fn walk_files(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Gate 3 (`Mods.md` §5, native `.dll` end-to-end): a loaded `.dll` survives a
+/// Gate 3 (`Mods.md` Â§5, native `.dll` end-to-end): a loaded `.dll` survives a
 /// rebuild of its own artefact, `reload` maps the new bytes, and `unload`
 /// releases the library so nothing is locked.
 ///
@@ -635,7 +635,7 @@ fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// P1-2 (`Mods.md` §7.2): a **user-built** `.wasm` mod, produced by the host's
+/// P1-2 (`Mods.md` Â§7.2): a **user-built** `.wasm` mod, produced by the host's
 /// own scaffold and builder, loads, answers, survives a rebuild with reload,
 /// carries a 100,000-element `f64` field through the host's bulk imports, and
 /// unloads.
@@ -699,7 +699,7 @@ fn a_user_built_wasm_mod_loads_answers_reloads_and_unloads() {
     // The rebuilt module answers the same capability with a new note *and*
     // moves 100,000 `f64` through `host.fill_f64` and `host.sum_f64`, so the
     // compiled module proves the bulk path too.
-    let rebuilt_source = r#"//! user.wasm_hot — rebuilt by the P1-2 gate.
+    let rebuilt_source = r#"//! user.wasm_hot â€” rebuilt by the P1-2 gate.
 use blackbird_ext_abi::export_wasm_extension;
 use blackbird_ext_abi::serde_json;
 
@@ -778,7 +778,7 @@ export_wasm_extension!(handle);
 }
 
 // ---------------------------------------------------------------------------
-// P1-4: the process backend's lifecycle (Mods.md §3.3, §7.2)
+// P1-4: the process backend's lifecycle (Mods.md Â§3.3, Â§7.2)
 // ---------------------------------------------------------------------------
 //
 // `ProcessBackend::start` runs the manifest `entry` directly, so the fixture is
@@ -1228,7 +1228,7 @@ fn a_line_past_the_budget_is_refused_in_both_directions() {
 }
 
 // ---------------------------------------------------------------------------
-// `blackbird verify --ext <id>` (Mods.md §3.5, §5)
+// `blackbird verify --ext <id>` (Mods.md Â§3.5, Â§5)
 // ---------------------------------------------------------------------------
 
 /// A rune extension whose answer is written verbatim.
@@ -1399,7 +1399,7 @@ fn overriding_a_built_in_verify_gate_is_refused_at_discovery() {
 /// `reload` exists for a rebuilt artefact, which is exactly when the manifest is
 /// most likely to be broken. Unloading first would answer "the mod you had is
 /// gone" to a question about a bad build, so the refusal has to come before any
-/// state moves — and the mod has to still answer afterwards.
+/// state moves â€” and the mod has to still answer afterwards.
 #[test]
 fn a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running() {
     let root = test_root("hot-reload");
@@ -1491,7 +1491,7 @@ fn a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running() 
 ///
 /// Discovery reads bytes (for the digest) and had its own `from_utf8` arm that
 /// dropped the detail, so `ext list` said only "extension.json is not valid
-/// UTF-8" — true, but silent about the mistake that produces it. PowerShell
+/// UTF-8" â€” true, but silent about the mistake that produces it. PowerShell
 /// 5.1's `>` and `Out-File -Encoding unicode` write UTF-16, which is how a
 /// hand-written manifest on this host becomes unloadable.
 #[test]
@@ -1536,7 +1536,7 @@ fn a_utf16_manifest_is_refused_by_discovery_naming_the_encode() {
 /// This is the case that made the BOM check insufficient: ASCII encoded as
 /// UTF-16LE with no BOM is a byte stream where every second byte is `0`, and
 /// `\0` is a legal code point, so `String::from_utf8` accepts it and serde
-/// answers `key must be a string at line 1 column 2` — a column pointing at
+/// answers `key must be a string at line 1 column 2` â€” a column pointing at
 /// the first interleaved character. The host refuses the bytes it can prove
 /// are not text (a NUL in a JSON document) rather than guessing the encoding.
 #[test]
@@ -1578,5 +1578,1129 @@ fn a_utf16_manifest_without_a_bom_is_refused_by_name_too() {
         "a serde column on interleaved bytes names nothing an operator can act \
          on: {reason}"
     );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A Rune module that speaks the `live_stepper` protocol (Mods.md Â§3.4):
+/// state is carried in the request and returned in the answer, `describe`
+/// reports `dt_s` and the initial state, `step` advances `x` by
+/// `dt_s * (2 + aoa)`, and `apply_parameter_update` stores a new `aoa` and
+/// reports the boundary-condition event. The arithmetic is the mod's own and
+/// deterministic, so two runs can be compared step for step.
+const RUNE_LIVE_STEPPER: &str = r##"
+pub fn main() {
+    let req = json::parse(BB_EXT_ARGS);
+    let op = req.get("op").unwrap();
+    if op == "describe" {
+        #{
+            "name": "rune_line",
+            "fidelity_label": "Rune test line stepper (reported numbers are the mod's own)",
+            "dt_s": 0.01,
+            "state": #{ "x": 0.0, "aoa": 0.0 }
+        }
+    } else if op == "step" {
+        let state = req.get("state").unwrap();
+        let x = state.get("x").unwrap();
+        let aoa = state.get("aoa").unwrap();
+        let dt = req.get("dt_s").unwrap();
+        let nx = x + dt * (2.0 + aoa);
+        #{
+            "state": #{ "x": nx, "aoa": aoa },
+            "monitors": #{
+                "residual_or_error": dt,
+                "primary_metric": nx,
+                "secondary_metric": aoa,
+                "mass_or_energy": 1.0,
+                "aux_metric": #{ "name": "nx_aux", "value": nx }
+            },
+            "field": #{ "ScalarTrace": #{ "label": "rune_line", "primary": nx, "secondary": aoa } }
+        }
+    } else {
+        let state = req.get("state").unwrap();
+        let x = state.get("x").unwrap();
+        let old_aoa = state.get("aoa").unwrap();
+        let update = req.get("update").unwrap();
+        let new_aoa = match update.get("AoA") {
+            Some(v) => v,
+            None => old_aoa
+        };
+        #{
+            "state": #{ "x": x, "aoa": new_aoa },
+            "events": [#{
+                "sim_time_s": req.get("sim_time_s").unwrap(),
+                "parameter": "aoa",
+                "old_value": old_aoa,
+                "new_value": new_aoa
+            }]
+        }
+    }
+}
+"##;
+
+/// A Rune module with a valid `describe` but a `step` answer carrying `null`
+/// in the numeric `monitors.primary_metric` slot â€” what a NaN or an infinity
+/// becomes when a mod writes its answer through a float-to-JSON step.
+const RUNE_LIVE_STEPPER_NULL_METRIC: &str = r##"
+pub fn main() {
+    let req = json::parse(BB_EXT_ARGS);
+    let op = req.get("op").unwrap();
+    if op == "describe" {
+        #{
+            "name": "bad_live",
+            "dt_s": 0.01,
+            "state": #{ "x": 0.0 }
+        }
+    } else {
+        json::parse("{\"state\":{\"x\":0.0},\"monitors\":{\"residual_or_error\":0.0,\"primary_metric\":null,\"secondary_metric\":0.0,\"mass_or_energy\":1.0},\"field\":{\"ScalarTrace\":{\"label\":\"bad\",\"primary\":0.0,\"secondary\":0.0}}}")
+    }
+}
+"##;
+
+fn wait_for_monitor(handle: &blackbird_live::LiveHandle, want_step: usize) -> blackbird_live::MonitorSample {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        for m in handle.poll_monitors() {
+            if m.step_index == want_step {
+                return m;
+            }
+        }
+        if let Some(err) = handle.last_error() {
+            panic!("live stepper failed before step {want_step}: {err}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the mod stepper's monitor at step {want_step}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wait_for_frame(handle: &blackbird_live::LiveHandle, want_step: usize) -> blackbird_live::LiveFrame {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(f) = handle.poll_latest_frame() {
+            if f.step_index >= want_step {
+                return f;
+            }
+        }
+        if let Some(err) = handle.last_error() {
+            panic!("live stepper failed before frame {want_step}: {err}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the mod stepper's frame at step {want_step}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Gate P2-1 (`Mods.md` Â§7.3): a mod `live_stepper` capability is selected,
+/// steps under `LiveHandle` with the fixed-step accumulator using the `dt_s`
+/// its `describe` reports, receives `apply_parameter_update`, and produces
+/// exactly the trajectory an equivalent direct call sequence produces.
+///
+/// This drives the shipped path: `discover` -> `load` -> `SharedLiveHost` ->
+/// `DynamicLiveStepper` -> `LiveHandle` -> the Rune capability, with the
+/// protocol request bytes JSON-encoded by `blackbird-live`.
+#[test]
+fn a_mod_live_stepper_steps_deterministically_under_the_live_handle() {
+    use std::sync::{Arc, Mutex};
+
+    use blackbird_ext_host::live_host::{loaded_live_steppers, SharedLiveHost};
+    use blackbird_live::dynamic::DynamicLiveStepper;
+    use blackbird_live::{
+        FixedDtAccumulator, LiveCommand, LiveFieldSnapshot, LiveHandle, LiveStepper,
+        ParameterUpdate,
+    };
+
+    let root = test_root("live-stepper");
+    write_rune_extension(&root, "user.live.line", "live_stepper", RUNE_LIVE_STEPPER);
+    let mut registry = discovered(&root);
+    registry.load("user.live.line").expect("load the live_stepper mod");
+    let choices = loaded_live_steppers(&registry);
+    assert_eq!(choices.len(), 1, "{choices:?}");
+    let address = choices[0].address.clone();
+    assert_eq!(address, "live_stepper:user.live.line.main");
+
+    let shared = Arc::new(Mutex::new(registry));
+    let host = SharedLiveHost::new(Arc::clone(&shared));
+
+    // Direct run: the bridge itself, stepped four times with an update after
+    // the third step.
+    let mut direct = host
+        .stepper(&address)
+        .expect("the mod's describe answer builds a dynamic stepper");
+    assert_eq!(direct.name(), "rune_line");
+    assert_eq!(direct.dt_s(), 0.01);
+    assert!(direct
+        .fidelity_label()
+        .contains("reported numbers are the mod's own"));
+    let mut direct_trace = Vec::new();
+    for _ in 1..=3 {
+        let out = direct.step().expect("direct step through the Rune mod");
+        direct_trace.push(out.monitors.primary_metric);
+    }
+    let events = direct
+        .apply_parameter_update(&ParameterUpdate::AoA(2.0))
+        .expect("the mod accepts AoA");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].parameter, "aoa");
+    assert_eq!(events[0].old_value, 0.0);
+    assert_eq!(events[0].new_value, 2.0);
+    let out4 = direct.step().expect("direct step after the update");
+    direct_trace.push(out4.monitors.primary_metric);
+    assert_eq!(direct.state()["aoa"].as_f64(), Some(2.0));
+
+    // The mod's own dt_s is what paces the accumulator (0.025 s frame = two
+    // 10 ms steps plus a 5 ms remainder, alpha 0.5).
+    let mut acc = FixedDtAccumulator::try_new(direct.dt_s()).expect("finite positive dt_s");
+    let (scheduled, alpha) = acc.advance(0.025, 1.0);
+    assert_eq!(scheduled, 2);
+    assert!((alpha - 0.5).abs() < 1e-12, "alpha = {alpha}");
+
+    // Live path: a fresh stepper on the worker thread, paced by `StepOnce`
+    // (the same code path a running worker uses with the accumulator).
+    let live_stepper: DynamicLiveStepper<SharedLiveHost> = host
+        .stepper(&address)
+        .expect("a fresh dynamic stepper for the live handle");
+    assert_eq!(live_stepper.dt_s(), direct.dt_s());
+    let handle = LiveHandle::spawn(live_stepper, false);
+    let mut live_trace = Vec::new();
+    for i in 1..=3_usize {
+        handle
+            .send(LiveCommand::StepOnce)
+            .expect("the live worker is alive");
+        let m = wait_for_monitor(&handle, i);
+        // The frame channel is depth 2 (the UI drains it each repaint); drain
+        // each step's frame so the next one is not dropped as stale.
+        let _frame = wait_for_frame(&handle, i);
+        let expected_t = i as f64 * 0.01;
+        assert!(
+            (m.sim_time_s - expected_t).abs() <= 1e-12,
+            "step {i} sim_time {}",
+            m.sim_time_s
+        );
+        live_trace.push(m.primary_metric);
+    }
+    handle
+        .send(LiveCommand::UpdateParam(ParameterUpdate::AoA(2.0)))
+        .expect("send the parameter update");
+    handle
+        .send(LiveCommand::StepOnce)
+        .expect("step after the update");
+    let m4 = wait_for_monitor(&handle, 4);
+    live_trace.push(m4.primary_metric);
+    let frame4 = wait_for_frame(&handle, 4);
+    assert!(
+        frame4
+            .bc_log
+            .iter()
+            .any(|e| e.parameter == "aoa" && e.new_value == 2.0),
+        "the worker must log the boundary-condition update the mod reported: {:?}",
+        frame4.bc_log
+    );
+    assert!(
+        frame4.fidelity_label.contains("reported numbers are the mod's own"),
+        "frame label: {}",
+        frame4.fidelity_label
+    );
+    assert_eq!(
+        frame4.field,
+        LiveFieldSnapshot::ScalarTrace {
+            label: "rune_line".to_string(),
+            primary: live_trace[3],
+            secondary: 2.0,
+        }
+    );
+    assert!(handle.last_error().is_none(), "{:?}", handle.last_error());
+    drop(handle);
+
+    // Trajectory equality: direct call sequence vs LiveHandle run, step for
+    // step; and the values are the mod's arithmetic (0.02, 0.04, 0.06, then
+    // 0.06 + 0.01 * (2 + 2) = 0.10).
+    assert_eq!(live_trace, direct_trace, "live and direct trajectories must agree");
+    let expected = [0.02, 0.04, 0.06, 0.10];
+    for (i, (got, want)) in live_trace.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-12,
+            "step {}: got {got}, want {want}",
+            i + 1
+        );
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate P2-1 (refusal): a mod that answers `null` (the JSON image of a
+/// non-finite number) in a numeric slot is refused by capability address and
+/// JSON path, the worker stops with that message, and no frame is emitted.
+#[test]
+fn a_mod_live_stepper_with_a_null_metric_is_refused_through_the_live_handle() {
+    use std::sync::{Arc, Mutex};
+
+    use blackbird_ext_host::live_host::{loaded_live_steppers, SharedLiveHost};
+    use blackbird_live::{LiveCommand, LiveHandle, LiveStepper};
+
+    let root = test_root("live-stepper-null");
+    write_rune_extension(
+        &root,
+        "user.live.bad",
+        "live_stepper",
+        RUNE_LIVE_STEPPER_NULL_METRIC,
+    );
+    let mut registry = discovered(&root);
+    registry.load("user.live.bad").expect("load the bad fixture");
+    let address = loaded_live_steppers(&registry)[0].address.clone();
+    assert_eq!(address, "live_stepper:user.live.bad.main");
+
+    let host = SharedLiveHost::new(Arc::new(Mutex::new(registry)));
+    let mut stepper = host
+        .stepper(&address)
+        .expect("the fixture's describe is valid, so the refusal is at step");
+    assert_eq!(stepper.dt_s(), 0.01);
+    let err = stepper
+        .step()
+        .expect_err("null in a numeric slot must be refused");
+    let direct = err.to_string();
+    assert!(direct.contains(&address), "{direct}");
+    assert!(direct.contains("monitors.primary_metric"), "{direct}");
+    assert!(direct.contains("non-finite"), "{direct}");
+
+    let stepper = host.stepper(&address).expect("fresh stepper for the worker");
+    let handle = LiveHandle::spawn(stepper, false);
+    handle
+        .send(LiveCommand::StepOnce)
+        .expect("step the bad mod once");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let reported = loop {
+        if let Some(e) = handle.last_error() {
+            break e;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the live worker never reported the refused step"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(
+        reported.contains("live_stepper `live_stepper:user.live.bad.main`"),
+        "{reported}"
+    );
+    assert!(
+        reported.contains("`monitors.primary_metric`"),
+        "the refusal must name the JSON path: {reported}"
+    );
+    assert!(reported.contains("non-finite"), "{reported}");
+    assert!(
+        handle.poll_latest_frame().is_none(),
+        "a refused step must not emit a frame"
+    );
+    drop(handle);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate P2-1 (unload restores the builtin): a mod overriding
+/// `live_stepper:builtin.poiseuille` answers that builtin slot while loaded,
+/// and `unload` removes the edit so the first-party stepper is what the
+/// builtin mode runs again.
+#[test]
+fn unloading_a_mod_live_stepper_override_restores_the_builtin_slot() {
+    use std::sync::{Arc, Mutex};
+
+    use blackbird_ext_host::live_host::{
+        edited_live_stepper, loaded_live_steppers, SharedLiveHost,
+    };
+    use blackbird_live::LiveStepper;
+
+    let root = test_root("live-stepper-override");
+    let dir = root.join("extensions").join("user.live.override");
+    write(
+        &dir.join("extension.json"),
+        &manifest_json(
+            "user.live.override",
+            "rune",
+            "mod.rn",
+            r#"{"kind":"live_stepper","id":"user.live.override.main","mode":"override",
+                 "target":"live_stepper:builtin.poiseuille","priority":0,
+                 "description":"verify-gate fixture"}"#,
+        ),
+    );
+    write(&dir.join("mod.rn"), RUNE_LIVE_STEPPER);
+
+    let mut registry = discovered(&root);
+    assert_eq!(
+        edited_live_stepper(&registry, "builtin.poiseuille"),
+        None,
+        "with nothing loaded the builtin poiseuille mode runs the first-party stepper"
+    );
+    registry.load("user.live.override").expect("load the override");
+    assert_eq!(
+        edited_live_stepper(&registry, "builtin.poiseuille").as_deref(),
+        Some("live_stepper:builtin.poiseuille"),
+        "a loaded override is what the builtin poiseuille slot answers"
+    );
+    let choices = loaded_live_steppers(&registry);
+    assert_eq!(choices.len(), 1, "{choices:?}");
+    assert_eq!(choices[0].address, "live_stepper:builtin.poiseuille");
+
+    let shared = Arc::new(Mutex::new(registry));
+    let host = SharedLiveHost::new(Arc::clone(&shared));
+    let stepper = host
+        .stepper("live_stepper:builtin.poiseuille")
+        .expect("the override answers the builtin slot's protocol");
+    assert_eq!(stepper.name(), "rune_line");
+
+    // Unloading removes the layer: the builtin slot is no longer edited, no
+    // mod choice is listed, and the registry refuses to dispatch the slot
+    // (the first-party stepper lives in `blackbird-live`).
+    {
+        let mut reg = shared.lock().expect("registry lock");
+        reg.unload("user.live.override").expect("unload the override");
+        assert_eq!(
+            edited_live_stepper(&reg, "builtin.poiseuille"),
+            None,
+            "unload restores the first-party stepper as the builtin mode's answer"
+        );
+        assert!(loaded_live_steppers(&reg).is_empty());
+    }
+    let err = host
+        .stepper("live_stepper:builtin.poiseuille")
+        .err()
+        .expect("after unload the builtin slot has no mod layer to call through the registry");
+    let text = err.to_string();
+    assert!(text.contains("live_stepper:builtin.poiseuille"), "{text}");
+    assert!(text.contains("no loaded extension"), "{text}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ---------------------------------------------------------------------------
+// P2-2: `gpu_kernel` dispatch under `VramBudget`
+// ---------------------------------------------------------------------------
+
+/// WGSL for the P2-2 gate: `dst[i] = src[i] * params.x + params.y`, with the
+/// standard group-0 bindings (0 read input, 1 read-write output, 2 uniform).
+const GATE_KERNEL_WGSL: &str = r#"@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<uniform> params: vec4<f32>;
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < arrayLength(&src)) {
+        dst[i] = src[i] * params.x + params.y;
+    }
+}
+"#;
+
+/// A declarative extension whose single capability is a `gpu_kernel`, with
+/// an optional `vram_budget_mb` override on the manifest.
+fn write_kernel_pack(root: &Path, id: &str, vram_budget_mb: Option<u64>) {
+    let decl_id = format!("{id}.k");
+    let mut manifest = json!({
+        "schema_version": "0.1.0",
+        "abi_version": 1,
+        "id": id,
+        "name": id,
+        "version": "0.1.0",
+        "description": "Mods.md section 5 gpu_kernel gate fixture",
+        "backend": "declarative",
+        "entry": "pack.json",
+        "capabilities": [{
+            "kind": "gpu_kernel",
+            "id": decl_id,
+            "mode": "add",
+            "priority": 0,
+            "description": "known linear kernel for the dispatch gate"
+        }],
+        "license": "MIT OR Apache-2.0"
+    });
+    if let Some(mb) = vram_budget_mb {
+        manifest["vram_budget_mb"] = json!(mb);
+    }
+    let mut kernels = serde_json::Map::new();
+    kernels.insert(
+        decl_id,
+        json!({
+            "entry_point": "main",
+            "workgroup": [2, 1, 1],
+            "wgsl": GATE_KERNEL_WGSL
+        }),
+    );
+    let pack = json!({ "kernels": kernels });
+    let dir = root.join("extensions").join(id);
+    write(
+        &dir.join("extension.json"),
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+    write(
+        &dir.join("pack.json"),
+        &serde_json::to_string_pretty(&pack).unwrap(),
+    );
+}
+
+/// Gate P2-2: a declarative mod's WGSL kernel dispatches through `wgpu` and
+/// the buffer comes back changed exactly as predicted.
+///
+/// The record answer (`{}` args) is unchanged and still carries the resolved
+/// source; the `{"dispatch": ...}` request runs the kernel under the
+/// extension's allowance and the governor, and malformed dispatch fields are
+/// refused by path before the GPU crate is called.
+#[test]
+fn a_declarative_mod_kernel_is_dispatched_through_wgpu_as_predicted() {
+    let root = test_root("gpu-kernel-dispatch");
+    write_kernel_pack(&root, "user.gate.kernel", None);
+    let mut registry = discovered(&root);
+    registry.load("user.gate.kernel").expect("load the kernel pack");
+    let never = CancelToken::never();
+    let address = "gpu_kernel:user.gate.kernel.k";
+
+    // The record answer is unchanged: it still carries the resolved source.
+    let record: serde_json::Value = serde_json::from_slice(
+        &registry
+            .invoke(address, b"{}", &never)
+            .expect("the record answers"),
+    )
+    .unwrap();
+    assert_eq!(record["entry_point"], "main");
+    assert!(record["wgsl"].as_str().unwrap().contains("arrayLength"));
+
+    let args = json!({
+        "dispatch": {
+            "input": [1.0, 2.0, 3.0, 4.0, 5.0],
+            "params": [2.0, 1.0],
+            "workgroups": [2, 1, 1]
+        }
+    });
+    let answer = match registry.invoke(address, &serde_json::to_vec(&args).unwrap(), &never) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        Err(e) if e.to_string().contains("no suitable GPU adapter") => {
+            eprintln!("skipped: no wgpu adapter on this host ({e})");
+            return;
+        }
+        Err(e) => panic!("kernel dispatch failed: {e}"),
+    };
+    assert_eq!(answer["dispatched"], true);
+    assert_eq!(answer["capability"], "user.gate.kernel.k");
+    assert_eq!(answer["entry_point"], "main");
+    assert_eq!(answer["workgroups"], json!([2, 1, 1]));
+    assert_eq!(answer["output"], json!([3.0, 5.0, 7.0, 9.0, 11.0]));
+    assert_eq!(answer["bytes_allocated"], json!(12 * 5 + 16));
+    assert!(!answer["adapter"].as_str().unwrap().is_empty());
+
+    // Refusals are by path, before the GPU crate is called.
+    let bad = json!({"dispatch": {"input": [1.0, null]}});
+    let err = registry
+        .invoke(address, &serde_json::to_vec(&bad).unwrap(), &never)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dispatch.input[1]"), "{err}");
+    assert!(err.contains("null"), "{err}");
+
+    let bad = json!({"dispatch": {"input": [1.0], "bogus": 1}});
+    let err = registry
+        .invoke(address, &serde_json::to_vec(&bad).unwrap(), &never)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dispatch.bogus"), "{err}");
+
+    let bad = json!({"dispatch": []});
+    let err = registry
+        .invoke(address, &serde_json::to_vec(&bad).unwrap(), &never)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dispatch must be an object"), "{err}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate P2-2 (budget): a dispatch past the extension's own VRAM allowance
+/// refuses by name with the shortfall before any adapter or buffer exists.
+///
+/// Needs no GPU: the refusal is arithmetic in `blackbird-gpu::kernel` ahead of
+/// the adapter lookup. The pack's manifest asks for 1 MiB; 100,000 input
+/// floats need `12 * 100_000 + 16 = 1,200,016` bytes.
+#[test]
+fn an_over_budget_mod_kernel_is_refused_by_name_before_allocation() {
+    let root = test_root("gpu-kernel-budget");
+    write_kernel_pack(&root, "user.gate.kernel_big", Some(1));
+    let mut registry = discovered(&root);
+    registry
+        .load("user.gate.kernel_big")
+        .expect("load the kernel pack");
+    let input = vec![0.0_f64; 100_000];
+    let args = json!({"dispatch": {"input": input}});
+    let err = registry
+        .invoke(
+            "gpu_kernel:user.gate.kernel_big.k",
+            &serde_json::to_vec(&args).unwrap(),
+            &CancelToken::never(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("gpu_kernel:user.gate.kernel_big.k"), "{err}");
+    assert!(err.contains("per-extension limit"), "{err}");
+    assert!(err.contains("shortfall"), "{err}");
+    assert!(err.contains("nothing was allocated"), "{err}");
+    // 1,200,016 bytes requested less 1,048,576 limit = 151,440 bytes = 0.14 MB.
+    assert!(err.contains("1.14 MB"), "{err}");
+    assert!(err.contains("1.00 MB"), "{err}");
+    assert!(err.contains("0.14 MB"), "{err}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ---------------------------------------------------------------------------
+// P3: manifest and pack fuzz list
+// ---------------------------------------------------------------------------
+
+fn fuzz_manifest(id: &str, capability: serde_json::Value) -> serde_json::Value {
+    json!({
+        "schema_version": "0.1.0",
+        "abi_version": 1,
+        "id": id,
+        "name": "fuzz fixture",
+        "version": "0.1.0",
+        "backend": "declarative",
+        "entry": "pack.json",
+        "capabilities": [capability]
+    })
+}
+
+fn write_fuzz_ext(root: &Path, dir_name: &str, manifest: &serde_json::Value, pack: Option<&str>) {
+    let dir = root.join("extensions").join(dir_name);
+    write(
+        &dir.join("extension.json"),
+        &serde_json::to_string_pretty(manifest).unwrap(),
+    );
+    if let Some(pack) = pack {
+        write(&dir.join("pack.json"), pack);
+    }
+}
+
+/// One refusal at discovery: the entry never appears and `rejected()` names
+/// the path and the reason.
+fn assert_discovery_refused(root: &Path, id: &str, needles: &[&str]) {
+    let registry = discovered(root);
+    assert!(
+        registry.entry(id).is_none(),
+        "a refused manifest must not produce an entry for `{id}`"
+    );
+    let rejected = registry.rejected();
+    assert_eq!(
+        rejected.len(),
+        1,
+        "expected one refused manifest for `{id}`, got {rejected:?}"
+    );
+    let text = &rejected[0].1;
+    for needle in needles {
+        assert!(
+            text.contains(needle),
+            "refusal for `{id}` must mention `{needle}`: {text}"
+        );
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// P3 fuzz list: ids with spaces, slashes, non-ASCII, empty segments and
+/// punctuation are refused; a valid namespaced id is the positive control.
+#[test]
+fn fuzzed_extension_and_capability_ids_are_refused_by_name() {
+    let bad_ids: &[(&str, &str)] = &[
+        ("user.bad id", "whitespace"),
+        ("user/bad.id", "path separator"),
+        ("user\\bad.id", "path separator"),
+        ("user.b\u{00e4}d", "non-ASCII"),
+        ("user..bad", "empty namespace segment"),
+        ("user.bad$", "not allowed in an id"),
+    ];
+    for (i, (bad, needle)) in bad_ids.iter().enumerate() {
+        // Manifest id.
+        let root = test_root(&format!("fuzz-manifest-id-{i}"));
+        let manifest = fuzz_manifest(*bad, json!({"kind":"solver","id":"user.fuzz.cap","mode":"add"}));
+        let dir_name = format!("bad-manifest-id-{i}");
+        write_fuzz_ext(
+            &root,
+            &dir_name,
+            &manifest,
+            Some(r#"{"capabilities":{"user.fuzz.cap":{}}}"#),
+        );
+        assert_discovery_refused(&root, bad, &[*needle]);
+    }
+    for (i, (bad, needle)) in bad_ids.iter().enumerate() {
+        // Capability id in an otherwise valid manifest.
+        let root = test_root(&format!("fuzz-cap-id-{i}"));
+        let manifest = fuzz_manifest("user.fuzz", json!({"kind":"solver","id":*bad,"mode":"add"}));
+        let dir_name = format!("bad-cap-id-{i}");
+        write_fuzz_ext(
+            &root,
+            &dir_name,
+            &manifest,
+            Some(r#"{"capabilities":{"user.fuzz.cap":{}}}"#),
+        );
+        assert_discovery_refused(&root, "user.fuzz", &[*needle]);
+    }
+
+    // Positive control: the same shape with ASCII ids and dots loads.
+    let root = test_root("fuzz-id-control");
+    let manifest = fuzz_manifest(
+        "user.fuzz.ok",
+        json!({"kind":"solver","id":"user.fuzz.ok.cap","mode":"add"}),
+    );
+    write_fuzz_ext(
+        &root,
+        "user.fuzz.ok",
+        &manifest,
+        Some(r#"{"capabilities":{"user.fuzz.ok.cap":{}}}"#),
+    );
+    let mut registry = discovered(&root);
+    registry.load("user.fuzz.ok").expect("valid id loads");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// P3 fuzz list: duplicate capability ids are refused, within one manifest
+/// and across two mods adding the same address.
+#[test]
+fn duplicate_capability_ids_are_refused_naming_the_address_and_owner() {
+    let root = test_root("fuzz-duplicate-same");
+    let manifest = json!({
+        "schema_version": "0.1.0",
+        "id": "user.fuzz.dup",
+        "name": "dup",
+        "version": "0.1.0",
+        "backend": "declarative",
+        "entry": "pack.json",
+        "capabilities": [
+            {"kind":"solver","id":"user.fuzz.dup.main","mode":"add"},
+            {"kind":"solver","id":"user.fuzz.dup.main","mode":"add"}
+        ]
+    });
+    write_fuzz_ext(
+        &root,
+        "user.fuzz.dup",
+        &manifest,
+        Some(r#"{"capabilities":{"user.fuzz.dup.main":{}}}"#),
+    );
+    let mut registry = discovered(&root);
+    let err = registry
+        .load("user.fuzz.dup")
+        .expect_err("duplicate capability ids inside one manifest must be refused")
+        .to_string();
+    assert!(err.contains("solver:user.fuzz.dup.main"), "{err}");
+    assert!(err.contains("already provided"), "{err}");
+    assert_eq!(registry.loaded_count(), 0, "nothing was installed");
+    std::fs::remove_dir_all(&root).ok();
+
+    let root = test_root("fuzz-duplicate-cross");
+    for id in ["user.fuzz.one", "user.fuzz.two"] {
+        let manifest = fuzz_manifest(
+            id,
+            json!({"kind":"solver","id":"user.fuzz.shared.cap","mode":"add"}),
+        );
+        write_fuzz_ext(
+            &root,
+            id,
+            &manifest,
+            Some(r#"{"capabilities":{"user.fuzz.shared.cap":{}}}"#),
+        );
+    }
+    let mut registry = discovered(&root);
+    registry.load("user.fuzz.one").expect("first add loads");
+    let err = registry
+        .load("user.fuzz.two")
+        .expect_err("a second add of one address must be refused")
+        .to_string();
+    assert!(err.contains("solver:user.fuzz.shared.cap"), "{err}");
+    assert!(err.contains("user.fuzz.one"), "{err}");
+    assert!(err.contains("user.fuzz.two"), "{err}");
+    assert_eq!(registry.loaded_count(), 1, "the first one stays loaded");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// P3 fuzz list: `entry`, `files[].path` and a declarative kernel's `file`
+/// all refuse absolute, drive-qualified, empty-segment and `..` paths.
+#[test]
+fn manifest_and_kernel_paths_refuse_traversal_and_absolute_forms() {
+    let bad_paths: &[(&str, &str)] = &[
+        ("../escape.json", "escapes the extension directory"),
+        ("..\\escape.json", "escapes the extension directory"),
+        ("/abs.json", "absolute path"),
+        ("C:/abs.json", "drive-qualified"),
+        ("C:\\abs.json", "drive-qualified"),
+        ("sub//pack.json", "empty path segment"),
+    ];
+    for (i, (bad, needle)) in bad_paths.iter().enumerate() {
+        // Manifest `entry`.
+        let root = test_root(&format!("fuzz-entry-{i}"));
+        let mut manifest = fuzz_manifest(
+            "user.fuzz.path",
+            json!({"kind":"solver","id":"user.fuzz.path.cap","mode":"add"}),
+        );
+        manifest["entry"] = json!(*bad);
+        write_fuzz_ext(
+            &root,
+            "user.fuzz.path",
+            &manifest,
+            Some(r#"{"capabilities":{"user.fuzz.path.cap":{}}}"#),
+        );
+        assert_discovery_refused(&root, "user.fuzz.path", &["entry", *needle]);
+    }
+    for (i, (bad, needle)) in bad_paths.iter().enumerate() {
+        // `files[].path` pin.
+        let root = test_root(&format!("fuzz-pin-{i}"));
+        let mut manifest = fuzz_manifest(
+            "user.fuzz.pin",
+            json!({"kind":"solver","id":"user.fuzz.pin.cap","mode":"add"}),
+        );
+        manifest["files"] = json!([{
+            "path": *bad,
+            "sha256": "0".repeat(64),
+            "size": 0
+        }]);
+        write_fuzz_ext(
+            &root,
+            "user.fuzz.pin",
+            &manifest,
+            Some(r#"{"capabilities":{"user.fuzz.pin.cap":{}}}"#),
+        );
+        assert_discovery_refused(&root, "user.fuzz.pin", &["files[0].path", *needle]);
+    }
+    for (i, (bad, needle)) in bad_paths.iter().enumerate() {
+        // Declarative kernel `file`.
+        let root = test_root(&format!("fuzz-kernel-file-{i}"));
+        let manifest = json!({
+            "schema_version": "0.1.0",
+            "id": "user.fuzz.kern",
+            "name": "kern",
+            "version": "0.1.0",
+            "backend": "declarative",
+            "entry": "pack.json",
+            "capabilities": [{"kind":"gpu_kernel","id":"user.fuzz.kern.k","mode":"add"}]
+        });
+        let pack = json!({"kernels":{"user.fuzz.kern.k":{"file": *bad}}});
+        write_fuzz_ext(
+            &root,
+            "user.fuzz.kern",
+            &manifest,
+            Some(&serde_json::to_string(&pack).unwrap()),
+        );
+        let mut registry = discovered(&root);
+        let err = registry
+            .load("user.fuzz.kern")
+            .expect_err("a kernel file outside the extension directory must be refused")
+            .to_string();
+        assert!(err.contains("file"), "{err}");
+        assert!(err.contains(*needle), "{err}");
+        assert_eq!(registry.loaded_count(), 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Positive control: a plain relative entry and kernel file load.
+    let root = test_root("fuzz-path-control");
+    let manifest = json!({
+        "schema_version": "0.1.0",
+        "id": "user.fuzz.okpath",
+        "name": "okpath",
+        "version": "0.1.0",
+        "backend": "declarative",
+        "entry": "sub/pack.json",
+        "capabilities": [{"kind":"gpu_kernel","id":"user.fuzz.okpath.k","mode":"add"}]
+    });
+    let pack = json!({"kernels":{"user.fuzz.okpath.k":{"file":"ok.wgsl"}}});
+    let dir = root.join("extensions").join("user.fuzz.okpath");
+    write(
+        &dir.join("extension.json"),
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+    write(&dir.join("sub").join("pack.json"), &serde_json::to_string_pretty(&pack).unwrap());
+    // `DeclarativePack::load` resolves a kernel `file` beside the pack file,
+    // so `sub/pack.json` looks for `sub/ok.wgsl`.
+    write(&dir.join("sub").join("ok.wgsl"), GATE_KERNEL_WGSL);
+    let mut registry = discovered(&root);
+    registry
+        .load("user.fuzz.okpath")
+        .expect("plain relative entry and kernel file load");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// P3 fuzz list: an unknown manifest or pack field, an oversized manifest,
+/// and a `wrap` on a sealed target are refused by name.
+#[test]
+fn unknown_fields_oversized_manifests_and_sealed_wraps_are_refused() {
+    // Unknown manifest field.
+    let root = test_root("fuzz-unknown-manifest");
+    let mut manifest = fuzz_manifest(
+        "user.fuzz.unknown",
+        json!({"kind":"solver","id":"user.fuzz.unknown.cap","mode":"add"}),
+    );
+    manifest["bogus_field"] = json!(true);
+    write_fuzz_ext(
+        &root,
+        "user.fuzz.unknown",
+        &manifest,
+        Some(r#"{"capabilities":{"user.fuzz.unknown.cap":{}}}"#),
+    );
+    assert_discovery_refused(&root, "user.fuzz.unknown", &["bogus_field"]);
+
+    // Unknown pack field.
+    let root = test_root("fuzz-unknown-pack");
+    let manifest = fuzz_manifest(
+        "user.fuzz.unknownpack",
+        json!({"kind":"solver","id":"user.fuzz.unknownpack.cap","mode":"add"}),
+    );
+    write_fuzz_ext(
+        &root,
+        "user.fuzz.unknownpack",
+        &manifest,
+        Some(r#"{"capabilities":{"user.fuzz.unknownpack.cap":{}},"bogus_pack_field":1}"#),
+    );
+    let mut registry = discovered(&root);
+    let err = registry
+        .load("user.fuzz.unknownpack")
+        .expect_err("unknown pack field must be refused")
+        .to_string();
+    assert!(err.contains("bogus_pack_field"), "{err}");
+    assert_eq!(registry.loaded_count(), 0);
+    std::fs::remove_dir_all(&root).ok();
+
+    // Oversized manifest.
+    let root = test_root("fuzz-oversized");
+    let mut manifest = fuzz_manifest(
+        "user.fuzz.big",
+        json!({"kind":"solver","id":"user.fuzz.big.cap","mode":"add"}),
+    );
+    manifest["description"] = json!("x".repeat(blackbird_ext_host::MAX_MANIFEST_BYTES));
+    write_fuzz_ext(
+        &root,
+        "user.fuzz.big",
+        &manifest,
+        Some(r#"{"capabilities":{"user.fuzz.big.cap":{}}}"#),
+    );
+    assert_discovery_refused(
+        &root,
+        "user.fuzz.big",
+        &[
+            "manifest limit",
+            &blackbird_ext_host::MAX_MANIFEST_BYTES.to_string(),
+            "bytes",
+        ],
+    );
+
+    // Wrap on a sealed target (override was covered earlier; wrap is a
+    // different mode and must not slip through).
+    for target in ["preflight:builtin.core", "preflight:bad_reynolds", "preflight:governor"] {
+        let root = test_root(&format!("fuzz-wrap-sealed-{}", target.replace(':', "-")));
+        let manifest = fuzz_manifest(
+            "user.fuzz.wraps",
+            json!({"kind":"preflight","id":"user.fuzz.wraps.cap","mode":"wrap","target":target}),
+        );
+        write_fuzz_ext(
+            &root,
+            "user.fuzz.wraps",
+            &manifest,
+            Some(r#"{"capabilities":{"user.fuzz.wraps.cap":{}}}"#),
+        );
+        assert_discovery_refused(&root, "user.fuzz.wraps", &["sealed", "wrap", target]);
+    }
+}
+
+/// P3 fuzz list: `delete` through upper- and mixed-case spellings is still
+/// refused with `UnsupportedMode` naming the spelling, never a generic serde
+/// "unknown variant".
+#[test]
+fn every_spelling_of_delete_mode_is_refused_by_name() {
+    for (i, spelling) in ["Delete", "DELETE", "DeLeTe"].iter().enumerate() {
+        let root = test_root(&format!("fuzz-delete-{i}"));
+        let manifest = fuzz_manifest(
+            "user.fuzz.del",
+            json!({"kind":"solver","id":"user.fuzz.del.cap","mode":spelling,"target":"solver:builtin.vlm"}),
+        );
+        write_fuzz_ext(
+            &root,
+            "user.fuzz.del",
+            &manifest,
+            Some(r#"{"capabilities":{"user.fuzz.del.cap":{}}}"#),
+        );
+        assert_discovery_refused(
+            &root,
+            "user.fuzz.del",
+            &[spelling, "not supported", "never delete"],
+        );
+    }
+}
+
+/// P3 fuzz list: a chain of wraps past `MAX_WRAP_DEPTH` refuses at invoke
+/// naming the depth; a short chain is not refused for depth.
+#[test]
+fn a_wrap_chain_past_the_depth_limit_is_refused_by_name() {
+    let root = test_root("fuzz-wrap-depth");
+    for i in 0..10 {
+        let id = format!("user.fuzz.wrap{i}");
+        let decl_id = format!("{id}.main");
+        let manifest = json!({
+            "schema_version": "0.1.0",
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "backend": "declarative",
+            "entry": "pack.json",
+            "capabilities": [{
+                "kind":"solver",
+                "id": decl_id,
+                "mode":"wrap",
+                "target":"solver:builtin.vlm",
+                "priority": i as i32
+            }]
+        });
+        let pack = json!({"capabilities":{decl_id: {}}});
+        write_fuzz_ext(
+            &root,
+            &id,
+            &manifest,
+            Some(&serde_json::to_string(&pack).unwrap()),
+        );
+    }
+    let mut registry = discovered(&root);
+    for i in 0..10 {
+        let id = format!("user.fuzz.wrap{i}");
+        registry.load(&id).unwrap_or_else(|e| panic!("load {id}: {e}"));
+    }
+    let err = registry
+        .invoke("solver:builtin.vlm", b"{}", &CancelToken::never())
+        .expect_err("a wrap chain past MAX_WRAP_DEPTH must be refused");
+    let text = err.to_string();
+    assert!(
+        text.contains(&format!("wrap chain is deeper than {}", blackbird_ext_host::MAX_WRAP_DEPTH)),
+        "{text}"
+    );
+    assert!(text.contains("configuration error"), "{text}");
+    std::fs::remove_dir_all(&root).ok();
+
+    // Positive control: two wraps are not refused for depth.
+    let root = test_root("fuzz-wrap-short");
+    for i in 0..2 {
+        let id = format!("user.fuzz.short{i}");
+        let decl_id = format!("{id}.main");
+        let manifest = json!({
+            "schema_version": "0.1.0",
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "backend": "declarative",
+            "entry": "pack.json",
+            "capabilities": [{
+                "kind":"solver",
+                "id": decl_id,
+                "mode":"wrap",
+                "target":"solver:builtin.vlm",
+                "priority": i as i32
+            }]
+        });
+        let pack = json!({"capabilities":{decl_id: {}}});
+        write_fuzz_ext(
+            &root,
+            &id,
+            &manifest,
+            Some(&serde_json::to_string(&pack).unwrap()),
+        );
+    }
+    let mut registry = discovered(&root);
+    registry.load("user.fuzz.short0").expect("load first wrap");
+    registry.load("user.fuzz.short1").expect("load second wrap");
+    let err = registry
+        .invoke("solver:builtin.vlm", b"{}", &CancelToken::never())
+        .expect_err("no builtin invoker is installed in this fixture")
+        .to_string();
+    assert!(
+        !err.contains("wrap chain is deeper"),
+        "a short chain must not trip the depth guard: {err}"
+    );
+    assert!(err.contains("nothing callable below it"), "{err}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// P3 fuzz list: a declarative pack answering `null` in each coefficient
+/// slot is refused through the run path by field name, not just `cl`.
+#[test]
+fn a_pack_with_null_in_each_answer_slot_is_refused_by_field_name() {
+    let fields = ["cl", "cd", "cm", "residual", "attached_flow"];
+    for (i, field) in fields.iter().enumerate() {
+        let root = test_root(&format!("fuzz-null-{i}"));
+        let id = "user.fuzz.null";
+        let decl_id = "user.fuzz.null.main";
+        let manifest = json!({
+            "schema_version": "0.1.0",
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "backend": "declarative",
+            "entry": "pack.json",
+            "capabilities": [{"kind":"solver","id": decl_id,"mode":"add"}]
+        });
+        let mut answer = json!({
+            "cl": 0.1,
+            "cd": 0.02,
+            "cm": 0.0,
+            "attached_flow": false,
+            "residual": 0.0,
+            "note": "recorded test answer, not a solve"
+        });
+        answer[*field] = serde_json::Value::Null;
+        let pack = json!({"capabilities":{decl_id: answer}});
+        write_fuzz_ext(
+            &root,
+            id,
+            &manifest,
+            Some(&serde_json::to_string(&pack).unwrap()),
+        );
+        let mut registry = discovered(&root);
+        registry.load(id).expect("a pack with a null answer still loads");
+        let err = run_scene_with_extensions(
+            &mut registry,
+            &extension_scene(id),
+            &root,
+            &CancelToken::never(),
+        )
+        .expect_err("a null answer slot must be refused")
+        .to_string();
+        assert!(
+            err.contains(&format!("`null` for `{field}`")),
+            "refusal must name `{field}`: {err}"
+        );
+        assert!(err.contains(id), "refusal must name the extension: {err}");
+        assert!(err.contains("non-finite"), "{err}");
+        assert_eq!(registry.loaded_count(), 1, "the host stays healthy");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Positive control: the same pack without a null runs and reports its
+    // recorded value.
+    let root = test_root("fuzz-null-control");
+    let id = "user.fuzz.nullok";
+    let decl_id = "user.fuzz.nullok.main";
+    let manifest = json!({
+        "schema_version": "0.1.0",
+        "id": id,
+        "name": id,
+        "version": "0.1.0",
+        "backend": "declarative",
+        "entry": "pack.json",
+        "capabilities": [{"kind":"solver","id": decl_id,"mode":"add"}]
+    });
+    let pack = json!({"capabilities":{decl_id:{
+        "cl": 0.1, "cd": 0.02, "cm": 0.0, "attached_flow": false,
+        "note": "recorded test answer, not a solve"
+    }}});
+    write_fuzz_ext(
+        &root,
+        id,
+        &manifest,
+        Some(&serde_json::to_string(&pack).unwrap()),
+    );
+    let mut registry = discovered(&root);
+    registry.load(id).expect("valid pack loads");
+    let out = run_scene_with_extensions(
+        &mut registry,
+        &extension_scene(id),
+        &root,
+        &CancelToken::never(),
+    )
+    .expect("valid answer runs");
+    assert_eq!(out.receipt.headline_coefficients.cl, 0.1);
     std::fs::remove_dir_all(&root).ok();
 }
