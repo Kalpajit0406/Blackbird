@@ -147,6 +147,8 @@ pub enum SceneRunError {
     ExtensionOutput { address: String, reason: String },
     #[error("rigid scene failed validation: {0}")]
     Rigid(String),
+    #[error("structures solve failed: {0}")]
+    Structures(String),
     #[error("cht solve failed: {0}")]
     Cht(String),
     #[error("result serialization failed: {0}")]
@@ -706,6 +708,19 @@ fn gate_note_for(scene: &CaseScene, results: &Value) -> blackbird_core::GateNote
                 ),
             }
         }
+        SolverChoice::Structures { .. } => {
+            gates_run.push(
+                "structural FEA solve completed (mesh, material, BCs and loads preflighted)"
+                    .to_string(),
+            );
+            reference = "the structural receipt's own case (displacement and stress)"
+                .to_string();
+            gates_skipped.push(
+                "structural benchmark vs closed-form reference: not checked on the shared path; \
+                 the standalone cases/structures_cantilever gate pins the comparison"
+                    .to_string(),
+            );
+        }
         other => {
             gates_run.push(format!("{} solve completed", other.name()));
         }
@@ -1020,7 +1035,11 @@ where
             "cancelled before the solve started".to_string(),
         ));
     }
-    let report = blackbird_core::preflight(scene);
+    // `preflight_scene` is core preflight unchanged for every solver except
+    // `structures`, where it appends the structural preflight (the payload
+    // is opaque to core). Same agreement rule: the first blocker stops the
+    // run with its code and message.
+    let report = crate::structures::preflight_scene(scene, project_root);
     if !report.ok {
         let first = report
             .blockers
@@ -1833,6 +1852,47 @@ where
                 .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
             r["rigid_headline_note"] = json!(
                 "rigid-body XPBD evolution: headline cl/cd/cm are 0.0 because this solver produces no aero coefficients, not because the bodies are force-free. The measured result is rigid.bodies (final positions/velocities) with steps, dt, contact and energy summary."
+            );
+            (r, headline, 0.0)
+        }
+        SolverChoice::Structures { scene: struct_scene } => {
+            // The structural FEA solver (`blackbird-structures`): the bridge
+            // parses the opaque payload through `StructScene::from_json_str`
+            // (schema version gate included) and runs its own preflight again
+            // as a backstop. Preflight above already refused a bad payload by
+            // name; a refusal here keeps the same `Preflight` shape.
+            let out = crate::structures::run_structures_scene(struct_scene, project_root)
+                .map_err(|e| match e {
+                    crate::structures::StructuresError::BadScene(message) => {
+                        SceneRunError::Preflight {
+                            code: "bad_structures_scene".to_string(),
+                            message,
+                        }
+                    }
+                    crate::structures::StructuresError::Preflight { code, message } => {
+                        SceneRunError::Preflight { code, message }
+                    }
+                    crate::structures::StructuresError::Solve(message) => {
+                        SceneRunError::Structures(message)
+                    }
+                })?;
+            // Structural FEA produces displacements, reactions and stresses,
+            // not lift/drag/moment: the headline aero coefficients stay zero
+            // with attached_flow false, the rigid/CHT/LBM rule. Zero here
+            // means "not produced", never a measured coefficient.
+            let headline = HeadlineCoefficients {
+                cl: 0.0,
+                cd: 0.0,
+                cm: 0.0,
+                attached_flow: false,
+            };
+            let mut r = base(&scene.solver);
+            r["structures"] = serde_json::to_value(&out.results)
+                .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
+            r["structures_receipt"] = serde_json::to_value(&out.receipt)
+                .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
+            r["structures_headline_note"] = json!(
+                "structural FEA: headline cl/cd/cm are 0.0 because this solver produces no aero coefficients, not because the structure is unloaded. The measured result is structures.max_displacement_m / max_abs_axial_stress_pa / max_von_mises_pa / load_path, with the structural receipt under structures_receipt (its scene_hash covers solver.structures.scene, not the enclosing case scene)."
             );
             (r, headline, 0.0)
         }
