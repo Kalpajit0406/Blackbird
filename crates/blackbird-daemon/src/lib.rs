@@ -2161,3 +2161,87 @@ mod tests {
         assert!(rec.receipt.is_none() && rec.results.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The structures solver queues and solves through the shared run path
+    /// (materials resolved beside the project root), reports zero aero
+    /// coefficients with `attached_flow=false`, and fails naming the
+    /// structural blocker when the scene references an unknown material.
+    #[test]
+    fn structures_scene_runs_and_fails_through_the_job_queue() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let dir = std::env::temp_dir().join("blackbird_daemon_structures_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let q = PersistentJobQueue::open(dir.join("jobs.json"), repo_root.clone()).unwrap();
+        let wait_done = |q: &PersistentJobQueue, id: &str| -> JobStatus {
+            for _ in 0..500 {
+                let s = q.get(id).unwrap().status;
+                if matches!(
+                    s,
+                    JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+                ) {
+                    return s;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            q.get(id).unwrap().status
+        };
+
+        let wrapper = std::fs::read_to_string(
+            repo_root
+                .join("cases")
+                .join("structures_parity")
+                .join("scene.json"),
+        )
+        .unwrap();
+        let id = q
+            .submit(CaseScene::from_json_str(&wrapper).unwrap(), false)
+            .unwrap();
+        assert_eq!(wait_done(&q, &id), JobStatus::Completed);
+        let rec = q.get(&id).unwrap();
+        let receipt = rec.receipt.as_ref().expect("receipt");
+        assert_eq!(receipt.solver, "structures");
+        let h = &receipt.headline_coefficients;
+        assert_eq!((h.cl, h.cd, h.cm, h.attached_flow), (0.0, 0.0, 0.0, false));
+        let results = rec.results.as_ref().expect("results");
+        let disp = results["structures"]["max_displacement_m"]
+            .as_f64()
+            .expect("max displacement");
+        assert!((disp - 0.0004).abs() < 0.00004, "tip displacement {disp}");
+        assert!(results["structures_headline_note"]
+            .as_str()
+            .expect("headline note")
+            .contains("no aero coefficients"));
+
+        let inner_raw = std::fs::read_to_string(
+            repo_root
+                .join("cases")
+                .join("structures_cantilever")
+                .join("scene.json"),
+        )
+        .unwrap();
+        let mut inner: serde_json::Value = serde_json::from_str(&inner_raw).unwrap();
+        inner["material"] = serde_json::json!("Unobtainium 9000");
+        let bad = serde_json::json!({
+            "schema_version": "0.1.0",
+            "case_name": "daemon_structures_bad_material",
+            "operating_point": {"angle_of_attack_deg": 0.0, "reynolds_number": 1.0},
+            "solver": {"kind": "structures", "scene": inner},
+        });
+        let bad_id = q
+            .submit(CaseScene::from_json_str(&bad.to_string()).unwrap(), false)
+            .unwrap();
+        assert_eq!(wait_done(&q, &bad_id), JobStatus::Failed);
+        let rec = q.get(&bad_id).unwrap();
+        assert!(
+            rec.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("missing_material"),
+            "{:?}",
+            rec.error
+        );
+        assert!(rec.receipt.is_none() && rec.results.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
