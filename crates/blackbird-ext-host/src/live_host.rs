@@ -220,7 +220,7 @@ mod tests {
     fn stepper_refuses_an_unknown_or_wrong_kind_address_by_name() {
         let root = temp_root("unknown");
         write_mod(&root, "user.live.host", CapabilityMode::Add, None);
-        let mut registry = discovered(&root);
+        let registry = discovered(&root);
         // `builtin.poiseuille` exists as a first-party slot with no layer:
         // the built-in stepper is not reachable through the registry.
         assert!(
