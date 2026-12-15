@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use blackbird_cad::ValidatedMesh;
+use blackbird_cad::{CadUnits, ValidatedMesh};
 use blackbird_core::scene::{MeshPhysicalGroup, MeshSpec};
 use blackbird_core::{MaterialAssignment, NamedSelection, SelectionTarget};
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,29 @@ impl StructMesh {
             return Err(MeshError::InvalidMesh(report.errors.join("; ")));
         }
         Ok(mesh)
+    }
+
+    /// Loads a CAD surface file (STL/PLY/OBJ/3MF, units given explicitly
+    /// and never guessed), validates it via `blackbird-cad`, and converts
+    /// the validated surface to a triangle `StructMesh`.
+    ///
+    /// I/O failures from `blackbird-cad` map to [`MeshError::Io`]; every
+    /// other CAD error (parse, unsupported format, unknown units) maps to
+    /// [`MeshError::InvalidMesh`] carrying the CAD error's [`Display`]
+    /// text, so no new error variant is needed.
+    pub fn from_cad_file(path: &Path, units: CadUnits) -> Result<Self, MeshError> {
+        let validated =
+            blackbird_cad::load_and_validate_mesh(path, units).map_err(|err| match err {
+                blackbird_cad::CadError::Io {
+                    path: cad_path,
+                    source,
+                } => MeshError::Io {
+                    path: cad_path,
+                    source,
+                },
+                other => MeshError::InvalidMesh(other.to_string()),
+            })?;
+        Self::from_cad_surface(&validated)
     }
 
     pub fn validate(&self) -> MeshValidationReport {
