@@ -1032,6 +1032,24 @@ pub enum SolverChoice {
         #[serde(default)]
         rigid: RigidParams,
     },
+    /// A structural FEA solve (`blackbird-structures::StructScene`) run
+    /// through the one scene path.
+    ///
+    /// `scene` is the structure scene itself as JSON. Core keeps it opaque
+    /// on purpose: `blackbird-structures` owns the schema and the preflight
+    /// (core cannot depend on it, because it depends on core), and
+    /// `blackbird-solvers` bridges it. Core's preflight checks only that the
+    /// payload is a JSON object; the full structural preflight runs through
+    /// `blackbird_solvers::preflight_scene`, which `run_scene`,
+    /// `blackbird scene validate` and the script host call.
+    ///
+    /// Like `rigid` and `cht`, it produces no aero coefficients: the headline
+    /// cl/cd/cm stay zero with `attached_flow` false and the results carry a
+    /// `structures` block plus a note naming the measured structural values.
+    /// Never written for an old scene and never demo-eligible.
+    Structures {
+        scene: serde_json::Value,
+    },
     /// A solver contributed by a loaded extension.
     ///
     /// The core knows nothing about the physics behind `extension`: it
@@ -1077,14 +1095,16 @@ impl SolverChoice {
     /// `rigid` produces no aero coefficients, so the demo never
     /// auto-selects it either; the demo stays the 6 solved CPU solvers.
     /// `cht` likewise produces temperatures and a heat flux, not aero
-    /// coefficients. An `extension` solver needs its extension loaded,
-    /// which the demo cannot promise, so it is never auto-selected.
+    /// coefficients, and `structures` produces displacements and stresses.
+    /// An `extension` solver needs its extension loaded, which the demo
+    /// cannot promise, so it is never auto-selected.
     pub fn is_demo_eligible(&self) -> bool {
         !matches!(
             self,
             SolverChoice::GpuLbmBench { .. }
                 | SolverChoice::Rigid { .. }
                 | SolverChoice::Cht { .. }
+                | SolverChoice::Structures { .. }
                 | SolverChoice::Extension { .. }
         )
     }
@@ -1118,6 +1138,9 @@ impl SolverChoice {
             SolverChoice::Cht {
                 cht: Default::default(),
             },
+            SolverChoice::Structures {
+                scene: serde_json::Value::Null,
+            },
         ]
         .iter()
         .filter(|s| s.is_demo_eligible())
@@ -1136,6 +1159,7 @@ impl SolverChoice {
             SolverChoice::LbmPoiseuilleCpu { .. } => "lbm_poiseuille_cpu",
             SolverChoice::GpuLbmBench { .. } => "gpu_lbm_bench",
             SolverChoice::Rigid { .. } => "rigid",
+            SolverChoice::Structures { .. } => "structures",
             // The tag, not the identity: the id lives in the receipt's
             // `solver` label, which is a `String`. `name()` is used where a
             // fixed word is wanted (demo tables, error text).
