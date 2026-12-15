@@ -546,6 +546,7 @@ dependencies = [
  "anyhow",
  "blackbird-core",
  "blackbird-rigid",
+ "blackbird-structures",
  "faer",
  "nalgebra",
  "ndarray",
