@@ -275,7 +275,7 @@ fn check<T>(ptr: usize, len: usize) -> Result<(), BulkError> {
         return Err(BulkError::TooLong { len });
     }
     let align = std::mem::align_of::<T>();
-    if ptr % align != 0 {
+    if !ptr.is_multiple_of(align) {
         return Err(BulkError::Misaligned { ptr, align });
     }
     Ok(())
