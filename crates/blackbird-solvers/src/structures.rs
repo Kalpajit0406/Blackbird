@@ -94,9 +94,9 @@ pub fn preflight_scene(scene: &CaseScene, project_root: &Path) -> PreflightRepor
             report.blockers.push(PreflightIssue {
                 code: "bad_structures_scene".to_string(),
                 message: format!(
-                    "solver.structures.scene does not parse as a blackbird-structures scene: \
-                     {message}; fix the field named, or compare with \
-                     cases/structures_cantilever/scene.json"
+                    "solver.scene (with solver.kind = \"structures\") does not parse as a \
+                     blackbird-structures scene: {message}; fix the field named, or compare \
+                     with cases/structures_cantilever/scene.json"
                 ),
             });
             report.ok = false;
