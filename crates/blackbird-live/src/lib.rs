@@ -13,12 +13,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod cylinder;
+pub mod dynamic;
 pub mod fsi;
 pub mod phase_l5;
 pub mod poiseuille;
 pub mod structures;
 pub mod uvlm;
 pub mod verify;
+
+pub use dynamic::{DynamicLiveStepper, LiveStepperHost, LiveStepperRequest};
 
 #[derive(Debug, Error)]
 pub enum LiveError {
