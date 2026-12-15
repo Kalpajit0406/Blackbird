@@ -55,6 +55,61 @@ fn module_surface_all_functions_work() {
     assert!(out.logs.len() >= 2);
 }
 
+/// P2-1: a Rune-extension capability receives its arguments as the JSON
+/// string `BB_EXT_ARGS`. `json::parse` / `json::stringify` are the one way a
+/// Rune mod can read a structured request and answer one, so the exact wire
+/// shape the `live_stepper` protocol uses is round-tripped through a script.
+/// `json` reaches no file, process or network (`std::fs`/`std::net` stay
+/// uninstalled), and a malformed payload is a script error, not a host abort.
+#[test]
+fn json_module_round_trips_the_live_stepper_protocol_request() {
+    let src = r#"
+        pub fn main() {
+            let req = json::parse("{\"op\":\"step\",\"dt_s\":0.01,\"step_index\":3,\"sim_time_s\":0.03,\"state\":{\"x\":0.25,\"aoa\":2.0}}");
+            let op = req.get("op").unwrap();
+            let state = req.get("state").unwrap();
+            let x = state.get("x").unwrap();
+            let dt = req.get("dt_s").unwrap();
+            let missing_is_none = req.get("nope").is_none();
+            let answer = #{
+                "op": op,
+                "next_x": x + dt,
+                "missing_is_none": missing_is_none,
+                "label": "rune_line",
+                "nested": #{ "ok": true },
+                "list": [1, 2.5],
+            };
+            json::stringify(answer)
+        }
+    "#;
+    let out = run_script(src, None, &default_cfg()).expect("json round trip should run");
+    let text = out
+        .return_value
+        .as_str()
+        .expect("stringify returns a string");
+    let parsed: serde_json::Value = serde_json::from_str(text).expect("stringify emits JSON");
+    assert_eq!(parsed["op"], "step");
+    assert_eq!(parsed["missing_is_none"], true);
+    assert_eq!(parsed["label"], "rune_line");
+    assert_eq!(parsed["nested"]["ok"], true);
+    assert_eq!(parsed["list"][1], 2.5);
+    let next_x = parsed["next_x"].as_f64().expect("next_x is a number");
+    assert!((next_x - 0.26).abs() <= 1e-12, "next_x = {next_x}");
+
+    // Malformed JSON is a named script error the mod can be refused on, not
+    // a host panic.
+    let bad = r#"pub fn main() { json::parse("{not json") }"#;
+    assert!(
+        run_script(bad, None, &default_cfg()).is_err(),
+        "a malformed payload must fail the script"
+    );
+
+    // The module is data conversion only: paths and processes stay unavailable.
+    let escape = r#"pub fn main() { std::fs::read_to_string("C:/Windows/win.ini") }"#;
+    let report = check_script(escape).expect("admission check runs");
+    assert!(!report.valid, "std::fs must stay blocked at admission");
+}
+
 #[test]
 fn a_scene_the_cli_would_refuse_is_not_reported_valid_to_a_script() {
     // `scene::validate()` used to answer `"valid": true` for every scene: it
