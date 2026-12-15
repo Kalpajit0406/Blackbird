@@ -510,6 +510,35 @@ fn script_can_choose_vlm_solver_and_submit() {
 }
 
 #[test]
+fn script_submits_a_structures_scene_through_the_shared_run_path() {
+    let src = r#"
+        pub fn main() {
+            let sc = scene::load("cases/structures_parity/scene.json");
+            let v = scene::validate();
+            let id = run::submit(sc);
+            let res = run::results(id);
+            #{
+                valid: v.valid,
+                solver: res.receipt.solver,
+                attached: res.receipt.headline_coefficients.attached_flow,
+                disp: res.results.structures.max_displacement_m,
+            }
+        }
+    "#;
+    assert!(check_script(src).expect("admission check should pass").valid);
+    let cfg = ScriptConfig {
+        wall_clock_timeout_ms: 30_000,
+        ..default_cfg()
+    };
+    let out = run_script(src, None, &cfg).expect("structures script should run");
+    assert_eq!(out.return_value["valid"], true);
+    assert_eq!(out.return_value["solver"], "structures");
+    assert_eq!(out.return_value["attached"], false);
+    let disp = out.return_value["disp"].as_f64().expect("max displacement");
+    assert!((disp - 0.0004).abs() < 0.00004, "tip displacement {disp}");
+}
+
+#[test]
 fn admission_requires_a_callable_pub_fn_main() {
     // A private `fn main` compiled and passed admission, then `run`
     // failed with Rune's `Missing entry 'main' with hash '0x…'`.
