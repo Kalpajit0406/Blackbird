@@ -18,9 +18,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use blackbird_core::{CancelToken, CaseScene, RunReceipt};
-use blackbird_solvers::{SceneRunError, build_receipt, gpu_lbm_params, run_scene_cancellable};
+use blackbird_solvers::{
+    SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, run_scene_cancellable,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// A scene executor an adapter may install on the queue.
+///
+/// # Why this is a seam and not a dependency
+///
+/// `blackbird-ext-host` depends on this crate (scripts submit jobs), so this
+/// crate cannot depend on it back. The queue therefore owns job bookkeeping and
+/// nothing else, and the crates that own *both* the queue and the extension host
+/// ([`blackbird_mcp`], the CLI) install a closure here. A `run.submit` then runs
+/// through the same extension host an interactive `run` does, instead of solving
+/// an unmodded scene inside a modded process and reporting it as the same case.
+///
+/// With no executor installed the queue calls
+/// [`run_scene_cancellable`] directly: the byte-identical pre-extension path.
+pub type SceneExecutor = Arc<
+    dyn Fn(&CaseScene, &Path, &CancelToken) -> Result<SceneRunOutput, SceneRunError>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -284,6 +305,9 @@ pub struct PersistentJobQueue {
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     execution_slots: Arc<ExecutionSlots>,
     config: DaemonConfig,
+    /// Installed by an adapter that owns an extension host; `None` runs the
+    /// direct `run_scene_cancellable` path.
+    scene_executor: Arc<Mutex<Option<SceneExecutor>>>,
 }
 
 impl PersistentJobQueue {
@@ -325,7 +349,15 @@ impl PersistentJobQueue {
             }
             let raw = std::fs::read_to_string(&state_file)?;
             if !raw.trim().is_empty() {
-                jobs = serde_json::from_str(&raw)?;
+                // A store that does not parse is the same class of problem as
+                // one that parses but disagrees with itself, and the caller
+                // needs the same two things: which file, and what to do. A
+                // bare `JSON error: … at line 3 column 4` names neither, and
+                // it is the shape a hand-edited store produces most often.
+                jobs = serde_json::from_str(&raw).map_err(|e| DaemonError::CorruptStore {
+                    state: state_file.display().to_string(),
+                    detail: format!("the store does not parse as JSON: {e}"),
+                })?;
             }
         }
         validate_job_store(&state_file, &jobs)?;
@@ -350,6 +382,7 @@ impl PersistentJobQueue {
             jobs: Arc::new(Mutex::new(jobs)),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             execution_slots: ExecutionSlots::new(config.max_concurrent_gpu_jobs),
+            scene_executor: Arc::new(Mutex::new(None)),
             config,
         };
         if recovered_interrupted {
@@ -362,6 +395,18 @@ impl PersistentJobQueue {
     /// bound is the execution-slot count).
     pub fn config(&self) -> DaemonConfig {
         self.config
+    }
+
+    /// Installs the executor every queued scene runs through.
+    ///
+    /// Called by an adapter that owns both this queue and an extension host
+    /// (see [`SceneExecutor`]). Installing one makes `run.submit` reach the same
+    /// host an interactive `run` does; not installing one is the direct path.
+    /// Takes `&self` because the queue lives behind an `Arc` in every adapter.
+    pub fn set_scene_executor(&self, executor: SceneExecutor) {
+        if let Ok(mut slot) = self.scene_executor.lock() {
+            *slot = Some(executor);
+        }
     }
 
     fn persist(&self) -> Result<(), DaemonError> {
@@ -448,6 +493,7 @@ impl PersistentJobQueue {
         let state_file = self.state_file.clone();
         let root = self.project_root.clone();
         let execution_slots = self.execution_slots.clone();
+        let scene_executor = self.scene_executor.clone();
         let jid = job_id.clone();
 
         std::thread::spawn(move || {
@@ -488,7 +534,10 @@ impl PersistentJobQueue {
             }
 
             let token = CancelToken::from_flag(cancel_flag.clone());
-            let res = execute_scene(&scene, &scene_hash, &jid, &root, &token);
+            // Taken and released before the solve: the executor is cloned out
+            // of the lock so a long solve never holds it.
+            let executor = scene_executor.lock().ok().and_then(|g| g.clone());
+            let res = execute_scene(&scene, &scene_hash, &jid, &root, &token, executor.as_ref());
             let mut g = match lock_named(&jobs, "jobs", &state_file) {
                 Ok(g) => g,
                 Err(_) => return,
@@ -1106,6 +1155,7 @@ fn execute_scene(
     job_id: &str,
     project_root: &Path,
     cancel: &CancelToken,
+    executor: Option<&SceneExecutor>,
 ) -> Result<(RunReceipt, serde_json::Value, f64), String> {
     // GPU bench stays at the adapter level (see scene_run docs).
     if let Some(lbm) = gpu_lbm_params(scene) {
@@ -1138,7 +1188,11 @@ fn execute_scene(
         let receipt = receipt.map_err(|e| e.to_string())?;
         return Ok((receipt, results, 0.0));
     }
-    let mut out = run_scene_cancellable(scene, project_root, cancel).map_err(|e| match e {
+    let run = match executor {
+        Some(run) => run(scene, project_root, cancel),
+        None => run_scene_cancellable(scene, project_root, cancel),
+    };
+    let mut out = run.map_err(|e| match e {
         // Keep the cancellation wording the solver produced (iterations
         // done, result discarded) as the job's error.
         SceneRunError::Cancelled(msg) => msg,
@@ -1774,10 +1828,16 @@ mod tests {
         let state = dir.join("jobs.json");
         std::fs::write(&state, "{ this is not json").unwrap();
         let opened = PersistentJobQueue::open(state, dir.clone());
+        let text = match &opened {
+            Ok(_) => panic!("a corrupt queue file must not be silently discarded"),
+            Err(e) => e.to_string(),
+        };
         assert!(
-            matches!(opened, Err(DaemonError::Json(_))),
-            "a corrupt queue file must not be silently discarded"
+            matches!(opened, Err(DaemonError::CorruptStore { .. })),
+            "a corrupt store is one class of failure, so it answers one variant: {text}"
         );
+        assert!(text.contains("jobs.json"), "{text}");
+        assert!(text.contains("move it aside"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2006,3 +2066,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+
+    /// A store that does not parse names the file and the remedy.
+    ///
+    /// Every other corruption path in this file answers `CorruptStore` with
+    /// the state path in it. An unparseable store used to escape as
+    /// `DaemonError::Json` through `?`, so the operator saw
+    /// `JSON error: invalid type: map, expected a string at line 3 column 4`
+    /// with no filename — and a hand-edited store is exactly how that happens.
+    #[test]
+    fn an_unparseable_store_names_the_file_and_the_remedy() {
+        let dir = std::env::temp_dir().join("blackbird_daemon_unparseable_store");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("jobs.json");
+        // A list where the store expects a map keyed by job id.
+        std::fs::write(&state, "{\n  \"jobs\": [ {\"job_id\": \"job-1\"} ]\n}").unwrap();
+        let err = match PersistentJobQueue::open(state.clone(), dir.clone()) {
+            Ok(_) => panic!("a store that does not parse must refuse to open"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(
+            matches!(err, DaemonError::CorruptStore { .. }),
+            "the refusal must be CorruptStore, not a bare JSON error: {text}"
+        );
+        assert!(
+            text.contains("jobs.json"),
+            "the refusal must name the file: {text}"
+        );
+        assert!(
+            text.contains("move it aside"),
+            "the refusal must name the remedy: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The seam that makes `run.submit` extension-aware: a queued scene runs
+    /// through whatever executor the adapter installed, not through the
+    /// hard-coded direct path. Without this, an MCP `run.submit` inside a
+    /// modded server would solve the unmodded scene and report it as the same
+    /// case.
+    #[test]
+    fn a_queued_job_runs_through_the_installed_executor() {
+        let dir = std::env::temp_dir().join("blackbird_daemon_executor_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let q = PersistentJobQueue::open(dir.join("jobs.json"), dir.clone()).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        q.set_scene_executor(Arc::new(move |scene, _root, _cancel| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            // The scene the executor is handed is the submitted one, whole.
+            assert_eq!(scene.case_name, "executor");
+            // A distinct error proves the executor ran instead of the solver:
+            // the solver would have completed this scene.
+            Err(SceneRunError::Serialize(
+                "the executor ran this scene, not the solver".to_string(),
+            ))
+        }));
+        let scene_json = r#"{"schema_version":"0.1.0","case_name":"executor","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":500000.0}}"#;
+        let jid = q
+            .submit(CaseScene::from_json_str(scene_json).unwrap(), false)
+            .unwrap();
+        let mut status = q.get(&jid).unwrap().status;
+        for _ in 0..200 {
+            status = q.get(&jid).unwrap().status;
+            if matches!(
+                status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the installed executor was never called"
+        );
+        let rec = q.get(&jid).unwrap();
+        assert_eq!(status, JobStatus::Failed);
+        assert_eq!(rec.status, JobStatus::Failed);
+        assert!(
+            rec.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("the executor ran this scene"),
+            "{:?}",
+            rec.error
+        );
+        // A failed job keeps no receipt and no results: nothing to mistake for
+        // a solve.
+        assert!(rec.receipt.is_none() && rec.results.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
