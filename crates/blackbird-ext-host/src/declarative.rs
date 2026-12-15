@@ -63,24 +63,37 @@ fn default_workgroup() -> [u32; 3] {
 }
 
 impl KernelRecord {
-    pub fn source(&self) -> Result<&str, ExtHostError> {
+    /// The kernel's WGSL: inline (`wgsl`) or read from `file` beside the pack.
+    ///
+    /// Returns the *reason* rather than an `ExtHostError`, because this type
+    /// does not know which extension it belongs to: a caller that built the
+    /// error here could only fill the id with an empty string, and a refusal
+    /// reading ``for `` ` `` names nothing an operator can act on. `validate`
+    /// wraps these reasons with [`DeclarativePack::bad`], which knows the id.
+    ///
+    /// The record is never rewritten, so `ext inspect` shows the `file` the
+    /// author wrote. Rewriting it — `file` kept, `wgsl` filled in from the
+    /// file — made this function refuse its own resolved state as "states both
+    /// `wgsl` and `file`", so **every** `file`-only kernel failed to load.
+    pub fn resolve_source(&self, dir: &Path) -> Result<String, String> {
         match (&self.wgsl, &self.file) {
-            (Some(src), None) => Ok(src),
-            (None, Some(_)) => Err(ExtHostError::Backend {
-                id: String::new(),
-                backend: "declarative".to_string(),
-                reason: "kernel has a `file` that was not read".to_string(),
-            }),
-            (Some(_), Some(_)) => Err(ExtHostError::Backend {
-                id: String::new(),
-                backend: "declarative".to_string(),
-                reason: "kernel states both `wgsl` and `file`: give one, not both".to_string(),
-            }),
-            (None, None) => Err(ExtHostError::Backend {
-                id: String::new(),
-                backend: "declarative".to_string(),
-                reason: "kernel states neither `wgsl` nor `file`: it has no source".to_string(),
-            }),
+            (Some(src), None) => Ok(src.clone()),
+            (Some(_), Some(_)) => {
+                Err("kernel states both `wgsl` and `file`: give one, not both".to_string())
+            }
+            (None, None) => {
+                Err("kernel states neither `wgsl` nor `file`: it has no source".to_string())
+            }
+            (None, Some(file)) => {
+                if file.starts_with('/') || file.contains("..") {
+                    return Err(format!(
+                        "`file` is `{file}`: a kernel file must name a path inside the \
+                         extension directory"
+                    ));
+                }
+                read_text(&dir.join(file))
+                    .map_err(|e| format!("`file` is `{file}`, which could not be read: {e}"))
+            }
         }
     }
 }
@@ -200,24 +213,17 @@ impl DeclarativePack {
             }
             self.expect_kind(id, CapabilityKind::AssetPack, "color_maps")?;
         }
-        // Kernels: read the source (inline or file), then validate it.
-        let mut kernels = std::mem::take(&mut self.file.kernels);
-        for (id, record) in kernels.iter_mut() {
-            if let Some(file) = &record.file {
-                let path = self.dir.join(file);
-                if file.starts_with('/') || file.contains("..") {
-                    return Err(self.bad(format!(
-                        "kernels[{id}].file `{file}` escapes the extension directory"
-                    )));
-                }
-                let src = read_text(&path)?;
-                self.resident_bytes += src.len() as u64;
-                record.wgsl = Some(src);
-            }
-            let src = record.source()?.to_string();
+        // Kernels: read the source (inline or file), then validate it. Taken
+        // out and put back so `resident_bytes` can be charged while iterating.
+        let kernels = std::mem::take(&mut self.file.kernels);
+        for (id, record) in &kernels {
+            let src = record
+                .resolve_source(&self.dir)
+                .map_err(|e| self.bad(format!("kernels[{id}]: {e}")))?;
+            self.resident_bytes += src.len() as u64;
             validate_wgsl(&src, &record.entry_point)
                 .map_err(|e| self.bad(format!("kernels[{id}] (`{}`): {e}", record.entry_point)))?;
-            if record.workgroup.iter().any(|n| *n == 0) {
+            if record.workgroup.contains(&0) {
                 return Err(self.bad(format!(
                     "kernels[{id}].workgroup is {:?}: a zero-sized dimension dispatches nothing",
                     record.workgroup
@@ -351,7 +357,18 @@ impl ExtensionBackend for DeclarativePack {
                     let kernel = self.file.kernels.get(capability).ok_or_else(|| {
                         self.bad(format!("kernels[{capability}] is missing"))
                     })?;
-                    serde_json::to_value(kernel).map_err(|e| self.bad(e.to_string()))?
+                    let mut answer =
+                        serde_json::to_value(kernel).map_err(|e| self.bad(e.to_string()))?;
+                    // The record is answered as its author wrote it, so the
+                    // resolved source is added beside it: a caller holding
+                    // `file` alone could not read it, because the path is
+                    // relative to the extension directory and not to the
+                    // caller's working directory.
+                    let source = kernel
+                        .resolve_source(&self.dir)
+                        .map_err(|e| self.bad(format!("kernels[{capability}]: {e}")))?;
+                    answer["wgsl"] = serde_json::Value::String(source);
+                    answer
                 }
                 _ => {
                     if let Some(lut) = self.file.color_maps.get(capability) {
@@ -477,7 +494,6 @@ pub fn declarative_capability(kind: CapabilityKind, id: &str) -> blackbird_ext_a
 /// A refusal this module raises before a backend exists — every path here
 /// goes through [`ExtHostError::Backend`], which names the extension and the
 /// backend, so an operator can tell a bad pack from a bad manifest.
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +602,83 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             .unwrap_err()
             .to_string();
         assert!(err.contains("not one of this pack's capabilities"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+
+    /// A kernel given as a `file` loads, and the refusal names the extension.
+    ///
+    /// Two defects lived here. `validate` read the file into `record.wgsl` and
+    /// left `record.file` set, so the very next resolution step saw both
+    /// fields populated and refused its own work as "states both `wgsl` and
+    /// `file`" — which meant **every** `file`-only kernel was unloadable, while
+    /// the inline form worked. And the refusal escaped as an `ExtHostError`
+    /// built without the extension id, so the operator read ``for `` `` and had
+    /// nothing to search for.
+    #[test]
+    fn a_kernel_read_from_a_file_loads_and_is_answered_with_its_source() {
+        let dir = std::env::temp_dir().join(format!("bb-pack-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kernel.wgsl"), GOOD_KERNEL).unwrap();
+        let path = dir.join("pack.json");
+        std::fs::write(
+            &path,
+            r#"{"kernels": {"user.pack.k": {"entry_point": "main", "file": "kernel.wgsl"}}}"#,
+        )
+        .unwrap();
+        let manifest = manifest_with(&[("user.pack.k", CapabilityKind::GpuKernel)]);
+        let mut pack = DeclarativePack::load(&manifest, &path)
+            .expect("a kernel given as a file must load: this was the bug");
+        // The record stays as its author wrote it, so `ext inspect` shows the
+        // file rather than a copy of its text.
+        let record = pack.kernel("user.pack.k").unwrap();
+        assert_eq!(record.file.as_deref(), Some("kernel.wgsl"));
+        assert!(
+            record.wgsl.is_none(),
+            "validate must not rewrite the record it is validating"
+        );
+        assert!(pack.memory_bytes() > 0, "the file's bytes are resident");
+
+        // The answer carries the resolved source: a caller holding `file` alone
+        // could not read it, because the path is relative to the extension
+        // directory and not to the caller's working directory.
+        let never = blackbird_core::CancelToken::never();
+        let mut ctx = InvokeContext {
+            extension_id: "user.pack",
+            capability: "user.pack.k",
+            cancel: &never,
+            vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+            logs: Vec::new(),
+        };
+        let answer = pack.invoke("user.pack.k", b"{}", &mut ctx).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(value["entry_point"], "main");
+        assert_eq!(value["file"], "kernel.wgsl");
+        assert!(
+            value["wgsl"].as_str().unwrap().contains("global_invocation_id"),
+            "the answer must carry the source it validated: {value}"
+        );
+
+        // A `file` that names another directory is refused by name, with the
+        // extension id in the message.
+        std::fs::write(
+            &path,
+            r#"{"kernels": {"user.pack.k": {"file": "../escape.wgsl"}}}"#,
+        )
+        .unwrap();
+        let err = DeclarativePack::load(&manifest, &path).unwrap_err().to_string();
+        assert!(err.contains("inside the extension directory"), "{err}");
+        assert!(err.contains("user.pack"), "{err}");
+
+        // A `file` that does not exist is refused naming the path attempted.
+        std::fs::write(
+            &path,
+            r#"{"kernels": {"user.pack.k": {"file": "absent.wgsl"}}}"#,
+        )
+        .unwrap();
+        let err = DeclarativePack::load(&manifest, &path).unwrap_err().to_string();
+        assert!(err.contains("absent.wgsl"), "{err}");
+        assert!(err.contains("user.pack"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
