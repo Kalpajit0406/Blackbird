@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a solver bug, crash, preflight issue, or verification gate failure
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in **Project Blackbird**. Please fill out the details below so we can reproduce it.
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Affected Crate / Surface
+      options:
+        - blackbird-core
+        - blackbird-cad
+        - blackbird-solvers
+        - blackbird-gpu
+        - blackbird-structures
+        - blackbird-live
+        - blackbird-cluster
+        - blackbird-circuit
+        - blackbird-emag
+        - blackbird-opt
+        - blackbird-script / blackbird-ext-host
+        - blackbird-cli / blackbird-mcp / blackbird-daemon
+        - blackbird-ui
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS, Rust Toolchain & GPU Tier
+      description: e.g. Windows 11 MSVC / Rust 1.98.1 / RTX 3050 6 GB (or Ubuntu 24.04 / CPU fallback)
+      placeholder: "Windows 11, Rust 1.98.1, RTX 3050 6 GB"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit Hash
+      description: Output of `git rev-parse --short HEAD`
+      placeholder: "1fe9ae3"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / Command
+      description: Exact command (`blackbird run ...`, `cargo-msvc.ps1 ...`) and minimal scene JSON or inputs
+      placeholder: |
+        .\scripts\cargo-msvc.ps1 run --release --bin blackbird -- ...
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Expected vs Actual Behavior & Logs
+      description: Paste any error diagnostics, panic output, or `blackbird verify` mismatch
+    validations:
+      required: true
