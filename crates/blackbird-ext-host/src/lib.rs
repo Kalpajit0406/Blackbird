@@ -89,20 +89,46 @@ pub use scene_host::{
 /// what stops `validate` from passing a directory `load` then refuses.
 pub fn validate_extension_dir(dir: &Path) -> Result<ExtensionManifest, ExtHostError> {
     let manifest_path = dir.join(builder::MANIFEST_NAME);
-    let raw = std::fs::read(&manifest_path).map_err(|e| ExtHostError::io(&manifest_path, e))?;
-    let text = String::from_utf8(raw).map_err(|_| ExtHostError::Backend {
-        id: dir.display().to_string(),
-        backend: "manifest".to_string(),
-        reason: format!(
-            "{} is not valid UTF-8; an extension manifest is a JSON text file",
-            manifest_path.display()
-        ),
-    })?;
+    let raw = read_manifest_bytes(&manifest_path)?;
+    let text = decode_text(&manifest_path, &raw)?;
     let manifest =
         ExtensionManifest::from_json_str(&text, &manifest_path.display().to_string())?;
     manifest.validate()?;
     registry::verify_file_pins(&manifest, dir)?;
     Ok(manifest)
+}
+
+/// The largest `extension.json` the host will read.
+///
+/// A manifest is a small JSON description of a mod (id, backend, capability
+/// list, pins), not its data. Without a ceiling `discover` read an arbitrary
+/// file into memory before parsing it; one megabyte is generous for the
+/// schema and refuses a mistyped `--ext` or a runaway generator by name.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Reads a manifest file with the size ceiling applied before the allocation.
+///
+/// The metadata check refuses an oversized file without reading it; the
+/// length re-check after `read` covers a file that grew between the two.
+pub(crate) fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>, ExtHostError> {
+    let meta = std::fs::metadata(path).map_err(|e| ExtHostError::io(path, e))?;
+    let len = meta.len();
+    if len > MAX_MANIFEST_BYTES as u64 {
+        return Err(ExtHostError::ManifestTooLarge {
+            path: path.display().to_string(),
+            bytes: len,
+            limit: MAX_MANIFEST_BYTES,
+        });
+    }
+    let bytes = std::fs::read(path).map_err(|e| ExtHostError::io(path, e))?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ExtHostError::ManifestTooLarge {
+            path: path.display().to_string(),
+            bytes: bytes.len() as u64,
+            limit: MAX_MANIFEST_BYTES,
+        });
+    }
+    Ok(bytes)
 }
 
 /// GPU bytes an extension may ask the governor for when its manifest does
@@ -247,6 +273,18 @@ pub enum ExtHostError {
          UTF-8 (`-Encoding utf8NoBOM` in PowerShell 5.1)"
     )]
     NulByte { path: String, offset: usize },
+
+    /// An `extension.json` (or another manifest file) is past the byte limit.
+    #[error(
+        "`{path}` is {bytes} bytes, past the {limit}-byte extension manifest limit: a \
+         manifest is a small JSON description of the mod, not its data; move tables into \
+         the pack or entry file"
+    )]
+    ManifestTooLarge {
+        path: String,
+        bytes: u64,
+        limit: usize,
+    },
 }
 
 impl ExtHostError {
