@@ -221,6 +221,10 @@ pub const MAX_RANS_ITERATIONS: usize = 100_000;
 pub const MAX_LBM_CPU_CELLS: usize = 1_000_000;
 pub const MAX_LBM_CPU_STEPS: u32 = 10_000_000;
 pub const MAX_UNSTEADY_STEPS: usize = 1_000_000;
+/// Mirror of `blackbird_solvers::cht::MAX_CHT_CELLS` (core cannot depend on
+/// solvers, so the value is repeated here): the CHT solve factors a dense
+/// `n x n` system, and the solver refuses above this cap.
+pub const MAX_CHT_CELLS: usize = 2048;
 pub const MAX_TERRAIN_SAMPLES: usize = 1_000_000;
 /// Per-field cap on aircraft component tessellation counts (wing
 /// chord points, fuselage/nacelle stations and radial points,
@@ -506,6 +510,70 @@ impl Default for RansParams {
 
 fn default_rans_first_height_m() -> f64 {
     5.0e-4
+}
+
+/// Conjugate heat transfer (CHT) scene parameters.
+///
+/// Field-for-field the config of the built-in solver
+/// (`blackbird_solvers::cht::ChtConfig`, reached from `scene_run`): a solid
+/// wall of `wall_thickness_m` with conductivity `k_solid_w_mk`, held at
+/// `t_base_k` on the base and convecting (`h_conv_w_m2k`) to a fluid at
+/// `t_fluid_inf_k`. Every field defaults, so `{"kind":"cht"}` is the shipped
+/// aluminium-wall case the solver's own tests use; a stated field replaces
+/// only itself. Physical validity (positive finite values, at least two
+/// solid cells) is refused by name in preflight and by the solver.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChtParams {
+    #[serde(default = "default_cht_wall_thickness_m")]
+    pub wall_thickness_m: f64,
+    #[serde(default = "default_cht_k_solid_w_mk")]
+    pub k_solid_w_mk: f64,
+    #[serde(default = "default_cht_h_conv_w_m2k")]
+    pub h_conv_w_m2k: f64,
+    #[serde(default = "default_cht_t_base_k")]
+    pub t_base_k: f64,
+    #[serde(default = "default_cht_t_fluid_inf_k")]
+    pub t_fluid_inf_k: f64,
+    #[serde(default = "default_cht_n_solid_cells")]
+    pub n_solid_cells: usize,
+}
+
+impl Default for ChtParams {
+    fn default() -> Self {
+        Self {
+            wall_thickness_m: default_cht_wall_thickness_m(),
+            k_solid_w_mk: default_cht_k_solid_w_mk(),
+            h_conv_w_m2k: default_cht_h_conv_w_m2k(),
+            t_base_k: default_cht_t_base_k(),
+            t_fluid_inf_k: default_cht_t_fluid_inf_k(),
+            n_solid_cells: default_cht_n_solid_cells(),
+        }
+    }
+}
+
+fn default_cht_wall_thickness_m() -> f64 {
+    0.02
+}
+
+fn default_cht_k_solid_w_mk() -> f64 {
+    160.0
+}
+
+fn default_cht_h_conv_w_m2k() -> f64 {
+    250.0
+}
+
+fn default_cht_t_base_k() -> f64 {
+    400.0
+}
+
+fn default_cht_t_fluid_inf_k() -> f64 {
+    288.15
+}
+
+fn default_cht_n_solid_cells() -> usize {
+    20
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -945,6 +1013,10 @@ pub enum SolverChoice {
         #[serde(default)]
         rans: RansParams,
     },
+    Cht {
+        #[serde(default)]
+        cht: ChtParams,
+    },
     LbmPoiseuilleCpu {
         #[serde(default = "default_cpu_lbm")]
         lbm: LbmParams,
@@ -1004,13 +1076,15 @@ impl SolverChoice {
     /// benchmark, not a case type, so the demo never auto-selects it.
     /// `rigid` produces no aero coefficients, so the demo never
     /// auto-selects it either; the demo stays the 6 solved CPU solvers.
-    /// An `extension` solver needs its extension loaded, which the demo
-    /// cannot promise, so it is never auto-selected.
+    /// `cht` likewise produces temperatures and a heat flux, not aero
+    /// coefficients. An `extension` solver needs its extension loaded,
+    /// which the demo cannot promise, so it is never auto-selected.
     pub fn is_demo_eligible(&self) -> bool {
         !matches!(
             self,
             SolverChoice::GpuLbmBench { .. }
                 | SolverChoice::Rigid { .. }
+                | SolverChoice::Cht { .. }
                 | SolverChoice::Extension { .. }
         )
     }
@@ -1041,6 +1115,9 @@ impl SolverChoice {
             SolverChoice::Rigid {
                 rigid: Default::default(),
             },
+            SolverChoice::Cht {
+                cht: Default::default(),
+            },
         ]
         .iter()
         .filter(|s| s.is_demo_eligible())
@@ -1055,6 +1132,7 @@ impl SolverChoice {
             SolverChoice::Propwash { .. } => "propwash",
             SolverChoice::Unsteady { .. } => "unsteady",
             SolverChoice::Rans { .. } => "rans",
+            SolverChoice::Cht { .. } => "cht",
             SolverChoice::LbmPoiseuilleCpu { .. } => "lbm_poiseuille_cpu",
             SolverChoice::GpuLbmBench { .. } => "gpu_lbm_bench",
             SolverChoice::Rigid { .. } => "rigid",
@@ -2077,9 +2155,63 @@ mod tests {
             lbm: Default::default()
         }
         .is_demo_eligible());
+        assert!(!SolverChoice::Cht {
+            cht: Default::default()
+        }
+        .is_demo_eligible());
         assert_eq!(
             SolverChoice::demo_eligible_solver_names(),
             vec!["panel_2d", "vlm", "propwash", "unsteady", "rans", "lbm_poiseuille_cpu"]
+        );
+    }
+
+    #[test]
+    fn solver_choice_cht_round_trips_and_defaults() {
+        // Bare tag: every field defaults, like the `rans` variant's default.
+        let bare: SolverChoice = serde_json::from_str(r#"{"kind":"cht"}"#).unwrap();
+        assert_eq!(
+            bare,
+            SolverChoice::Cht {
+                cht: ChtParams::default()
+            }
+        );
+        assert_eq!(bare.name(), "cht");
+        assert_eq!(bare.label(), "cht");
+
+        // Stated fields map field-for-field onto the solver's ChtConfig.
+        let raw = r#"{"kind":"cht","cht":{"wall_thickness_m":0.02,"k_solid_w_mk":160.0,"h_conv_w_m2k":250.0,"t_base_k":400.0,"t_fluid_inf_k":288.15,"n_solid_cells":20}}"#;
+        let stated: SolverChoice = serde_json::from_str(raw).unwrap();
+        let SolverChoice::Cht { cht } = &stated else {
+            panic!("expected the cht solver");
+        };
+        assert_eq!(cht.wall_thickness_m, 0.02);
+        assert_eq!(cht.k_solid_w_mk, 160.0);
+        assert_eq!(cht.h_conv_w_m2k, 250.0);
+        assert_eq!(cht.t_base_k, 400.0);
+        assert_eq!(cht.t_fluid_inf_k, 288.15);
+        assert_eq!(cht.n_solid_cells, 20);
+
+        // Round trip: serializes back under the same tag and parses equal.
+        let out = serde_json::to_string(&stated).unwrap();
+        assert!(out.contains(r#""kind":"cht""#), "{out}");
+        let back: SolverChoice = serde_json::from_str(&out).unwrap();
+        assert_eq!(stated, back);
+
+        // A partial block defaults the unstated fields.
+        let partial: SolverChoice =
+            serde_json::from_str(r#"{"kind":"cht","cht":{"n_solid_cells":5}}"#).unwrap();
+        let SolverChoice::Cht { cht } = &partial else {
+            panic!("expected the cht solver");
+        };
+        assert_eq!(cht.n_solid_cells, 5);
+        assert_eq!(cht.k_solid_w_mk, ChtParams::default().k_solid_w_mk);
+
+        // Unknown fields still fail loudly (deny_unknown_fields).
+        assert!(
+            serde_json::from_str::<SolverChoice>(
+                r#"{"kind":"cht","cht":{"bogus":1.0}}"#
+            )
+            .is_err()
         );
     }
 
