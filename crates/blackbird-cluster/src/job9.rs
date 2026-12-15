@@ -229,9 +229,9 @@ pub struct VtkFileInfo {
 /// header line, a `BINARY` body (this reader takes ASCII, and guessing at
 /// binary layout would corrupt the extrema), a missing `DATASET` line, or
 /// a scalar block whose values are not numbers. The declared count is
-/// *not* trusted silently: when the parsed scalar count disagrees with a
-/// `SCALARS` block that declares a tuple count, the mismatch is named in
-/// the returned error rather than averaged over.
+/// *not* trusted silently: when the parsed scalar count disagrees with
+/// `POINT_DATA`/`CELL_DATA` × the `SCALARS` component count, the mismatch is
+/// named in the returned error rather than averaged over.
 pub fn parse_field_vtk_file(text: &str) -> Result<VtkFileInfo, ClusterError> {
     let mut lines = text.lines();
     let first = lines.next().unwrap_or("").trim();
@@ -256,7 +256,7 @@ pub fn parse_field_vtk_file(text: &str) -> Result<VtkFileInfo, ClusterError> {
     let mut dataset: Option<String> = None;
     let mut point_count: Option<usize> = None;
     let mut scalar_name: Option<String> = None;
-    let mut scalar_tuples: Option<usize> = None;
+    let mut scalar_components: Option<usize> = None;
     let mut values: Vec<f64> = Vec::new();
     let mut in_scalars = false;
     for line in lines {
@@ -284,13 +284,20 @@ pub fn parse_field_vtk_file(text: &str) -> Result<VtkFileInfo, ClusterError> {
                     point_count = Some(n);
                 }
                 "SCALARS" => {
+                    // `SCALARS name dataType numComp`: the optional third
+                    // token is the **number of components per tuple**, not a
+                    // tuple count. The tuple count is the `POINT_DATA` /
+                    // `CELL_DATA` number; reading the component count as the
+                    // tuple count refused every valid file with more than
+                    // one value (`declares 1 tuples but the file carries 4`).
                     let name = rest.split_whitespace().next().unwrap_or("");
-                    let tuples = rest.split_whitespace().nth(2);
+                    let components = rest.split_whitespace().nth(2);
                     scalar_name = Some(name.to_string());
-                    scalar_tuples = match tuples {
-                        Some(t) => Some(t.parse().map_err(|_| {
+                    scalar_components = match components {
+                        Some(c) => Some(c.parse().map_err(|_| {
                             ClusterError::VtkParse(format!(
-                                "SCALARS {scalar_name:?} tuple count {t:?} is not a number"
+                                "SCALARS {} component count {c:?} is not a number",
+                                scalar_name.as_deref().unwrap_or("")
                             ))
                         })?),
                         None => None,
@@ -318,10 +325,14 @@ pub fn parse_field_vtk_file(text: &str) -> Result<VtkFileInfo, ClusterError> {
     let dataset = dataset.ok_or_else(|| {
         ClusterError::VtkParse("no DATASET line in the VTK header".to_string())
     })?;
-    if let (Some(want), Some(name)) = (scalar_tuples, scalar_name.as_deref()) {
+    // Expected values = declared tuples (POINT_DATA / CELL_DATA) × components
+    // per tuple (SCALARS third token, 1 when omitted).
+    let components = scalar_components.unwrap_or(1);
+    if let (Some(tuples), Some(name)) = (point_count, scalar_name.as_deref()) {
+        let want = tuples.saturating_mul(components.max(1));
         if want > 0 && values.len() != want {
             return Err(ClusterError::VtkParse(format!(
-                "SCALARS {name:?} declares {want} tuples but the file carries {} values",
+                "SCALARS {name:?} declares {tuples} tuples but the file carries {} values",
                 values.len()
             )));
         }
