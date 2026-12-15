@@ -72,8 +72,15 @@ pub type BbProgressFn = unsafe extern "C" fn(fraction: f64, phase: *const u8, ph
 /// how a runner gets an out-of-memory abort instead of a refusal.
 pub type BbVramCheckFn = unsafe extern "C" fn(bytes: u64) -> u32;
 
-/// `invoke_capability(id, args_json, out)` — call another capability
-/// through the host (so a mod can wrap the thing it overrides).
+/// `invoke_capability(id, args_json, out)` — the ABI's re-entry slot.
+///
+/// **Refused by contract** (`Mods.md` section 2.2 / 3.1, P1-3): it answers
+/// [`status::UNKNOWN_CAPABILITY`] (`-2`) and logs why. Composition is `wrap`:
+/// the host calls the inner implementation itself and passes the mod
+/// `{"args", "inner"}`. The slot stays in the v1 table so a module always
+/// finds a callable function and a refusal it can report, never a missing
+/// pointer; the WASM `host.invoke` import and `blackbird-ext-host`'s native
+/// table give the same answer.
 pub type BbInvokeCapabilityFn = unsafe extern "C" fn(
     id: *const u8,
     id_len: usize,
