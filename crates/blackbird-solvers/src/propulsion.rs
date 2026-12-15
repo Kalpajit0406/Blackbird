@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::solver_closure::{
+    HookError, PropulsionHooks, WakeVelocityEdit, WakeVelocityPoint, require_at_least,
+};
 use crate::vlm::{VlmWingConfig, solve_vlm_wing, solve_vlm_wing_with_station_incidence};
 
 /// Smallest freestream this BEMT integrates with the axial-momentum form.
@@ -163,6 +166,10 @@ pub enum PropulsionError {
     },
     #[error(transparent)]
     Wing(#[from] crate::vlm::VlmError),
+    /// A sub-solver hook refused, or answered with something the solver cannot
+    /// use. The solve stops; it never falls back to the unmodded wake.
+    #[error("{0}")]
+    Hook(#[from] HookError),
 }
 
 impl PropulsionError {
@@ -344,6 +351,11 @@ pub struct BemtResult {
     /// outside the band that section is valid over.
     #[serde(default)]
     pub section: BemtSectionReport,
+    /// What a [`WakeVelocityHook`] changed, when one ran.
+    ///
+    /// Absent on an unmodded solve, so an unmodded result keeps its exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_note: Option<String>,
 }
 
 fn default_regime() -> String {
@@ -401,7 +413,11 @@ pub struct PropwashWingResult {
 /// returns the ratio in [`BemtResult::momentum_thrust_ratio`]. That ratio is
 /// the closure's own residual: a hover solve that does not satisfy momentum
 /// theory reports a ratio away from 1 instead of a plausible-looking thrust.
-fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, PropulsionError> {
+fn bemt_integrate(
+    cfg: &PropellerConfig,
+    hover: bool,
+    hooks: PropulsionHooks<'_>,
+) -> Result<BemtResult, PropulsionError> {
     let omega = cfg.rpm * 2.0 * std::f64::consts::PI / 60.0;
     let r_tip = cfg.radius_m;
     let n_r = 24usize;
@@ -416,6 +432,10 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
     let mut a_area_sum = 0.0_f64;
     let mut v_i_area_sum = 0.0_f64;
     let mut weight_sum = 0.0_f64;
+    // The induction at each element, kept so a wake hook can see the profile the
+    // blade-element integration produced rather than a single mean.
+    let mut element_r = Vec::with_capacity(n_r);
+    let mut element_v_i = Vec::with_capacity(n_r);
 
     for i in 0..n_r {
         let r = cfg.hub_radius_m + (i as f64 + 0.5) * dr;
@@ -545,6 +565,9 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
         };
         let w_rel = (v_ax * v_ax + v_tan * v_tan).sqrt();
 
+        element_r.push(r);
+        element_v_i.push(if hover { a * omega_r } else { v_inf * a });
+
         let q_dyn = 0.5 * cfg.rho_kg_m3 * w_rel * w_rel * cfg.chord_m * b * dr;
         thrust += q_dyn * cn;
         torque += q_dyn * ct * r;
@@ -596,6 +619,28 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
             + (v_inf * v_inf + 2.0 * thrust.max(0.0) / (cfg.rho_kg_m3 * area)).sqrt());
     let actuator_disk_slipstream = v_inf + 2.0 * v_ind_disk;
 
+    // The wake hook edits the far-wake speed the propwash superposition feeds
+    // the wing. The blade-element thrust and torque are already integrated and
+    // are not editable here: this hook moves the air behind the rotor, not the
+    // force on the blades.
+    let mut hook_note = None;
+    let mut mean_slipstream = mean_slipstream;
+    if let Some(hk) = hooks.wake_velocity {
+        let edit = hk.adjust(&WakeVelocityPoint {
+            regime: if hover { "hover" } else { "axial" },
+            freestream_m_s: cfg.freestream_m_s,
+            rpm: cfg.rpm,
+            radius_m: cfg.radius_m,
+            hub_radius_m: cfg.hub_radius_m,
+            n_elements: n_r,
+            element_r_m: &element_r,
+            element_induced_velocity_m_s: &element_v_i,
+            mean_slipstream_m_s: mean_slipstream,
+            actuator_disk_slipstream_m_s: actuator_disk_slipstream,
+        })?;
+        apply_wake_edit(hk.name(), &edit, &mut mean_slipstream, &mut hook_note)?;
+    }
+
     // The hover closure's own residual, measured rather than asserted.
     let (momentum_thrust_n, momentum_thrust_ratio) = if hover {
         let ratio = if thrust.abs() > 1e-9 {
@@ -644,7 +689,36 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
                    the lift band edge rests on a linearisation that has run out."
                 .to_string(),
         },
+        hook_note,
     })
+}
+
+/// Applies a [`WakeVelocityHook`]'s edit, checking every number at the seam.
+fn apply_wake_edit(
+    hook: &str,
+    edit: &WakeVelocityEdit,
+    mean_slipstream_m_s: &mut f64,
+    note: &mut Option<String>,
+) -> Result<(), HookError> {
+    if let Some(v) = edit.mean_slipstream_m_s {
+        *mean_slipstream_m_s = require_at_least(
+            hook,
+            "mean_slipstream_m_s",
+            v,
+            0.0,
+            "a wake speed cannot be negative; the sign of a thrust axis belongs to the \
+             geometry, not to a speed magnitude",
+        )?;
+    }
+    if let Some(text) = &edit.note {
+        let existing = note.take().unwrap_or_default();
+        *note = Some(if existing.is_empty() {
+            format!("{hook}: {text}")
+        } else {
+            format!("{existing}; {hook}: {text}")
+        });
+    }
+    Ok(())
 }
 
 /// Hover/climb BEMT: same blade-element integration, hover induction form.
@@ -653,15 +727,34 @@ fn bemt_integrate(cfg: &PropellerConfig, hover: bool) -> Result<BemtResult, Prop
 /// [`MIN_FREESTREAM_M_S`]; a direct call is also legal and forces the hover
 /// form at any inflow, which is useful for a slow-flight check.
 pub fn solve_hover_bemt(cfg: &PropellerConfig) -> Result<BemtResult, PropulsionError> {
+    solve_hover_bemt_with_hooks(cfg, &PropulsionHooks::none())
+}
+
+/// [`solve_hover_bemt`] with typed sub-solver hooks attached.
+///
+/// The only hook a BEMT solve calls is [`WakeVelocityHook`], which edits the
+/// far-wake speed the propwash superposition feeds to the wing.
+pub fn solve_hover_bemt_with_hooks(
+    cfg: &PropellerConfig,
+    hooks: &PropulsionHooks<'_>,
+) -> Result<BemtResult, PropulsionError> {
     cfg.validate()?;
-    bemt_integrate(cfg, true)
+    bemt_integrate(cfg, true, *hooks)
 }
 
 /// Actuator-disk solve with the branch chosen by inflow speed.
 pub fn solve_bemt_actuator_disk(cfg: &PropellerConfig) -> Result<BemtResult, PropulsionError> {
+    solve_bemt_actuator_disk_with_hooks(cfg, &PropulsionHooks::none())
+}
+
+/// [`solve_bemt_actuator_disk`] with typed sub-solver hooks attached.
+pub fn solve_bemt_actuator_disk_with_hooks(
+    cfg: &PropellerConfig,
+    hooks: &PropulsionHooks<'_>,
+) -> Result<BemtResult, PropulsionError> {
     cfg.validate()?;
     let hover = cfg.freestream_m_s < MIN_FREESTREAM_M_S;
-    bemt_integrate(cfg, hover)
+    bemt_integrate(cfg, hover, *hooks)
 }
 
 /// One point on a propeller map: the performance at one advance ratio.
@@ -748,7 +841,20 @@ pub fn solve_propwash_vlm(
     prop: &PropellerConfig,
     wing: &VlmWingConfig,
 ) -> Result<PropwashWingResult, PropulsionError> {
-    let bemt = solve_bemt_actuator_disk(prop)?;
+    solve_propwash_vlm_with_hooks(prop, wing, &PropulsionHooks::none())
+}
+
+/// [`solve_propwash_vlm`] with typed sub-solver hooks attached.
+///
+/// The wake hook changes `mean_slipstream_m_s`, which is exactly the number the
+/// dynamic-pressure ratio `(V_wake / V_inf)^2` is built from, so a modded wake
+/// changes the propwash lift.
+pub fn solve_propwash_vlm_with_hooks(
+    prop: &PropellerConfig,
+    wing: &VlmWingConfig,
+    hooks: &PropulsionHooks<'_>,
+) -> Result<PropwashWingResult, PropulsionError> {
+    let bemt = solve_bemt_actuator_disk_with_hooks(prop, hooks)?;
     let clean = solve_vlm_wing(wing)
         .map_err(|e| PropulsionError::invalid("wing geometry", e.to_string()))?;
 
@@ -1331,5 +1437,199 @@ mod tests {
                 && tilted.stations.iter().any(|s| s.profile == 0.0),
             "the jet must cover part of the span, not all or none of it"
         );
+    }
+}
+
+/// Sub-solver hooks: the seam `blackbird-ext-host` reaches through a
+/// `solver_closure` capability.
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use crate::solver_closure::WakeVelocityHook;
+
+    const HOOK: &str = "test.wake";
+
+    fn prop() -> PropellerConfig {
+        PropellerConfig {
+            freestream_m_s: 18.0,
+            ..Default::default()
+        }
+    }
+
+    fn json<T: Serialize>(v: &T) -> String {
+        serde_json::to_string(v).expect("a propulsion result serializes")
+    }
+
+    /// Doubles the far-wake speed: a jet twice as fast is four times the
+    /// dynamic pressure, so the propwash lift has to rise.
+    struct DoubleWake;
+
+    impl WakeVelocityHook for DoubleWake {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn adjust(&self, p: &WakeVelocityPoint<'_>) -> Result<WakeVelocityEdit, HookError> {
+            assert_eq!(p.element_r_m.len(), p.n_elements);
+            assert_eq!(p.element_induced_velocity_m_s.len(), p.n_elements);
+            assert!(p.n_elements > 1);
+            assert!(p.element_induced_velocity_m_s.iter().all(|v| v.is_finite()));
+            Ok(WakeVelocityEdit {
+                mean_slipstream_m_s: Some(2.0 * p.mean_slipstream_m_s),
+                note: Some("wake doubled by test.wake".to_string()),
+            })
+        }
+    }
+
+    struct NegativeWake;
+
+    impl WakeVelocityHook for NegativeWake {
+        fn name(&self) -> &str {
+            "test.negative"
+        }
+        fn adjust(&self, _p: &WakeVelocityPoint<'_>) -> Result<WakeVelocityEdit, HookError> {
+            Ok(WakeVelocityEdit {
+                mean_slipstream_m_s: Some(-5.0),
+                note: None,
+            })
+        }
+    }
+
+    struct NanWake;
+
+    impl WakeVelocityHook for NanWake {
+        fn name(&self) -> &str {
+            "test.nan"
+        }
+        fn adjust(&self, _p: &WakeVelocityPoint<'_>) -> Result<WakeVelocityEdit, HookError> {
+            Ok(WakeVelocityEdit {
+                mean_slipstream_m_s: Some(f64::NAN),
+                note: None,
+            })
+        }
+    }
+
+    struct Refuses;
+
+    impl WakeVelocityHook for Refuses {
+        fn name(&self) -> &str {
+            "test.refuses"
+        }
+        fn adjust(&self, _p: &WakeVelocityPoint<'_>) -> Result<WakeVelocityEdit, HookError> {
+            Err(HookError::refused("test.refuses", "no wake model above this advance ratio"))
+        }
+    }
+
+    #[test]
+    fn no_hooks_is_the_old_bemt_and_propwash_bit_for_bit() {
+        let p = prop();
+        let old = solve_bemt_actuator_disk(&p).unwrap();
+        let new = solve_bemt_actuator_disk_with_hooks(&p, &PropulsionHooks::none()).unwrap();
+        assert_eq!(json(&old), json(&new));
+
+        let hover = PropellerConfig {
+            freestream_m_s: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            json(&solve_hover_bemt(&hover).unwrap()),
+            json(&solve_hover_bemt_with_hooks(&hover, &PropulsionHooks::none()).unwrap())
+        );
+
+        let wing = VlmWingConfig::default();
+        assert_eq!(
+            json(&solve_propwash_vlm(&p, &wing).unwrap()),
+            json(
+                &solve_propwash_vlm_with_hooks(&p, &wing, &PropulsionHooks::none()).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn a_wake_edit_reaches_the_propwash_lift_and_notes_itself() {
+        let p = prop();
+        let wing = VlmWingConfig::default();
+        let base = solve_propwash_vlm(&p, &wing).unwrap();
+        assert!(base.bemt.hook_note.is_none());
+        let hooked = solve_propwash_vlm_with_hooks(
+            &p,
+            &wing,
+            &PropulsionHooks {
+                wake_velocity: Some(&DoubleWake),
+            },
+        )
+        .unwrap();
+        assert!(
+            (hooked.bemt.mean_slipstream_m_s - 2.0 * base.bemt.mean_slipstream_m_s).abs() < 1e-12,
+            "the edit must land on the reported wake: {} vs {}",
+            hooked.bemt.mean_slipstream_m_s,
+            2.0 * base.bemt.mean_slipstream_m_s
+        );
+        assert!(
+            hooked.propwash_cl > base.propwash_cl,
+            "a faster jet is more dynamic pressure over the wing: {} vs {}",
+            hooked.propwash_cl,
+            base.propwash_cl
+        );
+        // The blade forces are not the hook's to change.
+        assert_eq!(hooked.bemt.thrust_n, base.bemt.thrust_n);
+        assert_eq!(hooked.bemt.power_w, base.bemt.power_w);
+        assert_eq!(
+            hooked.bemt.hook_note.as_deref(),
+            Some("test.wake: wake doubled by test.wake")
+        );
+    }
+
+    #[test]
+    fn a_negative_wake_is_refused() {
+        let p = prop();
+        let err = solve_bemt_actuator_disk_with_hooks(
+            &p,
+            &PropulsionHooks {
+                wake_velocity: Some(&NegativeWake),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mean_slipstream_m_s"), "{err}");
+        assert!(matches!(
+            err,
+            PropulsionError::Hook(HookError::BadValue {
+                field: "mean_slipstream_m_s",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_nan_wake_is_refused_naming_the_field() {
+        let p = prop();
+        let err = solve_bemt_actuator_disk_with_hooks(
+            &p,
+            &PropulsionHooks {
+                wake_velocity: Some(&NanWake),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("test.nan"), "{err}");
+        assert!(matches!(
+            err,
+            PropulsionError::Hook(HookError::BadValue { .. })
+        ));
+    }
+
+    #[test]
+    fn a_hook_refusal_stops_the_solve_naming_the_hook() {
+        let p = prop();
+        let err = solve_bemt_actuator_disk_with_hooks(
+            &p,
+            &PropulsionHooks {
+                wake_velocity: Some(&Refuses),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("test.refuses"), "{err}");
+        assert!(matches!(
+            err,
+            PropulsionError::Hook(HookError::Refused { .. })
+        ));
     }
 }
