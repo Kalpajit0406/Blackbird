@@ -224,6 +224,13 @@ pub fn equivalent_reversed_stress(
 /// material such as aluminium, whose S-N curve keeps falling. `sigma_ar == 0`
 /// gives a non-finite life because there is no cycle to count.
 pub fn sn_cycles_for_stress(sn: &[SnPoint], sigma_ar: f64) -> f64 {
+    // A NaN/infinity amplitude matched none of the comparisons below and fell
+    // through to the last tabulated life, reporting a finite cycle count for
+    // an undefined stress. Return a non-finite life instead (the caller's
+    // `damage += count / n_f` then stays undefined rather than under-reporting).
+    if !sigma_ar.is_finite() {
+        return f64::NAN;
+    }
     if sigma_ar <= 0.0 {
         return f64::INFINITY;
     }
@@ -243,6 +250,12 @@ pub fn sn_cycles_for_stress(sn: &[SnPoint], sigma_ar: f64) -> f64 {
     for w in pts.windows(2) {
         let s0 = w[0].stress_amplitude_pa;
         let s1 = w[1].stress_amplitude_pa;
+        // A flat endurance plateau (s0 == s1) has no log-log slope; testing
+        // it used to divide 0 by 0 when sigma_ar equalled the plateau stress.
+        // Positive, decreasing brackets only; a validated curve is that.
+        if !(s0 > 0.0 && s1 > 0.0) || s1 >= s0 {
+            continue;
+        }
         if sigma_ar <= s0 && sigma_ar >= s1 {
             let t = (sigma_ar.ln() - s0.ln()) / (s1.ln() - s0.ln());
             let log_n = w[0].cycles.ln() + t * (w[1].cycles.ln() - w[0].cycles.ln());
@@ -260,6 +273,16 @@ pub fn run_fatigue_analysis(
         return Err(FatigueError::InvalidInput(
             "stress_history_pa must contain at least 2 points".into(),
         ));
+    }
+    // A non-finite sample in the middle of the history was silently skipped by
+    // the turning-point comparison (every comparison with NaN is false), which
+    // changed the cycle count instead of reporting the bad sample. Name it.
+    for (i, &value) in scene.stress_history_pa.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(FatigueError::InvalidInput(format!(
+                "stress_history_pa[{i}] is not finite: {value}"
+            )));
+        }
     }
     let mat = load_material(&scene.material, materials_dir)?;
     let strength = mat.require_strength()?;
@@ -370,6 +393,55 @@ mod tests {
             equivalent_reversed_stress(amp, mean, YS, UTS, MeanStressModel::None).unwrap(),
             amp
         );
+    }
+
+    #[test]
+    fn sn_interpolation_brackets_a_decreasing_curve_and_never_divides_by_zero() {
+        let sn = vec![
+            SnPoint { cycles: 1.0e4, stress_amplitude_pa: 1.5e8 },
+            SnPoint { cycles: 1.0e7, stress_amplitude_pa: 1.0e8 },
+            SnPoint { cycles: 1.0e9, stress_amplitude_pa: 1.0e8 },
+        ];
+        // Log-log midpoint between 1e4 and 1e7 cycles.
+        let mid = sn_cycles_for_stress(&sn, (1.5e8_f64 * 1.0e8).sqrt());
+        let want = (1.0e4_f64 * 1.0e7).sqrt();
+        assert!((mid - want).abs() / want < 1e-12, "mid {mid} want {want}");
+        // Clamped at the tabulated ends (shortest and runout life). The
+        // plateau stress is the runout stress, so it returns the runout life.
+        assert_eq!(sn_cycles_for_stress(&sn, 2.0e8), 1.0e4);
+        assert_eq!(sn_cycles_for_stress(&sn, 1.0e8), 1.0e9);
+        // A mid-curve plateau stress still interpolates finitely.
+        let mid_plateau = vec![
+            SnPoint { cycles: 1.0e4, stress_amplitude_pa: 1.5e8 },
+            SnPoint { cycles: 1.0e5, stress_amplitude_pa: 1.2e8 },
+            SnPoint { cycles: 1.0e7, stress_amplitude_pa: 1.2e8 },
+            SnPoint { cycles: 1.0e9, stress_amplitude_pa: 1.0e8 },
+        ];
+        let at_plateau = sn_cycles_for_stress(&mid_plateau, 1.2e8);
+        assert!(at_plateau.is_finite() && at_plateau > 0.0, "plateau life {at_plateau}");
+        // Undefined inputs do not fall through to a made-up finite life.
+        assert!(sn_cycles_for_stress(&sn, f64::NAN).is_nan());
+        assert_eq!(sn_cycles_for_stress(&sn, -1.0), f64::INFINITY);
+        assert_eq!(sn_cycles_for_stress(&sn, 0.0), f64::INFINITY);
+    }
+
+    #[test]
+    fn a_non_finite_stress_history_is_refused_naming_its_index() {
+        for (i, bad) in [f64::NAN, f64::INFINITY].into_iter().enumerate() {
+            let mut history = vec![0.0, 1.0e7, 2.0e7, 1.0e7];
+            history[i + 1] = bad;
+            let scene = FatigueScene {
+                case_name: "bad_history".into(),
+                material: "Steel 4340".into(),
+                mean_stress_model: MeanStressModel::Goodman,
+                stress_history_pa: history,
+            };
+            let err = run_fatigue_analysis(&scene, None).expect_err("non-finite sample must refuse");
+            assert!(
+                err.to_string().contains(&format!("stress_history_pa[{}]", i + 1)),
+                "error should name the index: {err}"
+            );
+        }
     }
 
     #[test]
