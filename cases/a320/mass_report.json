@@ -1,0 +1,509 @@
+{
+  "parts": [
+    {
+      "name": "fuselage",
+      "kind": "fuselage",
+      "material": "Al 6061-T6",
+      "volume_m3": 392.9573195065252,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        17.657332116970096,
+        -1.59777852813478e-17,
+        -5.319826684562226e-17
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": [
+        "engine internals and cockpit interior inside the fuselage"
+      ]
+    },
+    {
+      "name": "wing_right",
+      "kind": "wing",
+      "material": "Al 7075-T6",
+      "volume_m3": 20.17919202268695,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        15.313926302346966,
+        5.585212723362655,
+        0.06721256590798391
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": []
+    },
+    {
+      "name": "wing_left",
+      "kind": "wing",
+      "material": "Al 7075-T6",
+      "volume_m3": 20.17919202268695,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        15.313926302346966,
+        -5.585212723362655,
+        0.06721256590798391
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": []
+    },
+    {
+      "name": "aileron_right",
+      "kind": "control-surface",
+      "material": "Al 7075-T6",
+      "volume_m3": 0.12431383198430847,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        13.7097885766946,
+        11.99435157242146,
+        1.0649032872081645
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": [
+        "hinge brackets and actuator"
+      ]
+    },
+    {
+      "name": "aileron_left",
+      "kind": "control-surface",
+      "material": "Al 7075-T6",
+      "volume_m3": 0.12431383198430847,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        13.7097885766946,
+        -11.99435157242146,
+        1.0649032872081645
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": [
+        "hinge brackets and actuator"
+      ]
+    },
+    {
+      "name": "tailplane_right",
+      "kind": "tailplane",
+      "material": "Al 7075-T6",
+      "volume_m3": 3.9172252798861105,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        32.34696135933998,
+        2.2864529044297535,
+        0.678000894679026
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": []
+    },
+    {
+      "name": "tailplane_left",
+      "kind": "tailplane",
+      "material": "Al 7075-T6",
+      "volume_m3": 3.9172252798861105,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        32.34696135933998,
+        -2.2864529044297535,
+        0.678000894679026
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": []
+    },
+    {
+      "name": "elevator_right",
+      "kind": "control-surface",
+      "material": "Al 7075-T6",
+      "volume_m3": 0.3901395440161635,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        31.23791067268539,
+        2.7981502777598823,
+        0.8982309041912204
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": [
+        "hinge brackets and actuator"
+      ]
+    },
+    {
+      "name": "elevator_left",
+      "kind": "control-surface",
+      "material": "Al 7075-T6",
+      "volume_m3": 0.3901395440161635,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        31.23791067268539,
+        -2.7981502777598823,
+        0.8982309041912204
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": [
+        "hinge brackets and actuator"
+      ]
+    },
+    {
+      "name": "fin",
+      "kind": "fin",
+      "material": "Al 7075-T6",
+      "volume_m3": 12.237501182004715,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        30.167511264764368,
+        -0.07986630084357801,
+        4.215428178793283
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": []
+    },
+    {
+      "name": "rudder",
+      "kind": "control-surface",
+      "material": "Al 7075-T6",
+      "volume_m3": 0.9009705179454838,
+      "density_kg_m3": null,
+      "mass_kg": null,
+      "center_of_mass_m": [
+        28.522115426277143,
+        -0.03865929786181651,
+        4.679520492653724
+      ],
+      "watertight": true,
+      "valid_for_solver": true,
+      "not_modelled": [
+        "hinge brackets and actuator"
+      ]
+    }
+  ],
+  "by_material": [],
+  "total_mass_kg": 0.0,
+  "total_volume_m3": 0.0,
+  "centre_of_mass_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "missing_density": [
+    "fuselage (Al 6061-T6)",
+    "wing_right (Al 7075-T6)",
+    "wing_left (Al 7075-T6)",
+    "aileron_right (Al 7075-T6)",
+    "aileron_left (Al 7075-T6)",
+    "tailplane_right (Al 7075-T6)",
+    "tailplane_left (Al 7075-T6)",
+    "elevator_right (Al 7075-T6)",
+    "elevator_left (Al 7075-T6)",
+    "fin (Al 7075-T6)",
+    "rudder (Al 7075-T6)"
+  ],
+  "bbox": [
+    {
+      "name": "fuselage",
+      "min_m": [
+        0.0,
+        -2.07,
+        -2.07
+      ],
+      "max_m": [
+        37.57,
+        2.07,
+        2.07
+      ],
+      "size_m": [
+        37.57,
+        4.14,
+        4.14
+      ]
+    },
+    {
+      "name": "wing_right",
+      "min_m": [
+        13.5,
+        0.0,
+        -0.237191914481887
+      ],
+      "max_m": [
+        22.750108958139236,
+        17.05,
+        1.59466020761297
+      ],
+      "size_m": [
+        9.250108958139236,
+        17.05,
+        1.831852122094857
+      ]
+    },
+    {
+      "name": "wing_left",
+      "min_m": [
+        13.5,
+        -17.05,
+        -0.237191914481887
+      ],
+      "max_m": [
+        22.750108958139236,
+        0.0,
+        1.59466020761297
+      ],
+      "size_m": [
+        9.250108958139236,
+        17.05,
+        1.831852122094857
+      ]
+    },
+    {
+      "name": "aileron_right",
+      "min_m": [
+        20.72415,
+        9.377500000000001,
+        0.802395473378064
+      ],
+      "max_m": [
+        22.64113243532109,
+        16.1975,
+        1.4450374898585783
+      ],
+      "size_m": [
+        1.9169824353210885,
+        6.82,
+        0.6426420164805142
+      ]
+    },
+    {
+      "name": "aileron_left",
+      "min_m": [
+        20.72415,
+        -16.1975,
+        0.802395473378064
+      ],
+      "max_m": [
+        22.64113243532109,
+        -9.377500000000001,
+        1.4450374898585783
+      ],
+      "size_m": [
+        1.9169824353210885,
+        6.82,
+        0.6426420164805142
+      ]
+    },
+    {
+      "name": "tailplane_right",
+      "min_m": [
+        30.8,
+        0.0,
+        0.5133059382536647
+      ],
+      "max_m": [
+        36.41012292713145,
+        5.9,
+        0.8939175884904711
+      ],
+      "size_m": [
+        5.610122927131446,
+        5.9,
+        0.38061165023680643
+      ]
+    },
+    {
+      "name": "tailplane_left",
+      "min_m": [
+        30.8,
+        -5.9,
+        0.5133059382536647
+      ],
+      "max_m": [
+        36.41012292713145,
+        0.0,
+        0.8939175884904711
+      ],
+      "size_m": [
+        5.610122927131446,
+        5.9,
+        0.38061165023680643
+      ]
+    },
+    {
+      "name": "elevator_right",
+      "min_m": [
+        32.44544827586207,
+        0.885,
+        0.6615054802769903
+      ],
+      "max_m": [
+        35.06621212118478,
+        5.605,
+        1.1802335037716176
+      ],
+      "size_m": [
+        2.6207638453227133,
+        4.720000000000001,
+        0.5187280234946273
+      ]
+    },
+    {
+      "name": "elevator_left",
+      "min_m": [
+        32.44544827586207,
+        -5.605,
+        0.6615054802769903
+      ],
+      "max_m": [
+        35.06621212118478,
+        -0.885,
+        1.1802335037716176
+      ],
+      "size_m": [
+        2.6207638453227133,
+        4.720000000000001,
+        0.5187280234946273
+      ]
+    },
+    {
+      "name": "fin",
+      "min_m": [
+        28.0,
+        -0.3915774095732848,
+        0.6209999999999999
+      ],
+      "max_m": [
+        37.020145277518985,
+        0.15451756685343754,
+        10.49
+      ],
+      "size_m": [
+        9.020145277518985,
+        0.5460949764267223,
+        9.869
+      ]
+    },
+    {
+      "name": "rudder",
+      "min_m": [
+        30.27403573629082,
+        -0.15334385252770313,
+        1.6078999999999999
+      ],
+      "max_m": [
+        34.22549833389478,
+        0.04496580904792519,
+        9.5031
+      ],
+      "size_m": [
+        3.951462597603957,
+        0.19830966157562832,
+        7.8952
+      ]
+    }
+  ],
+  "not_modelled": [
+    [
+      "fuselage",
+      "engine internals and cockpit interior inside the fuselage"
+    ],
+    [
+      "aileron_right",
+      "hinge brackets and actuator"
+    ],
+    [
+      "aileron_left",
+      "hinge brackets and actuator"
+    ],
+    [
+      "elevator_right",
+      "hinge brackets and actuator"
+    ],
+    [
+      "elevator_left",
+      "hinge brackets and actuator"
+    ],
+    [
+      "rudder",
+      "hinge brackets and actuator"
+    ]
+  ],
+  "stl_reload_watertight": [
+    [
+      "fuselage",
+      true
+    ],
+    [
+      "wing_right",
+      true
+    ],
+    [
+      "wing_left",
+      true
+    ],
+    [
+      "aileron_right",
+      true
+    ],
+    [
+      "aileron_left",
+      true
+    ],
+    [
+      "tailplane_right",
+      true
+    ],
+    [
+      "tailplane_left",
+      true
+    ],
+    [
+      "elevator_right",
+      true
+    ],
+    [
+      "elevator_left",
+      true
+    ],
+    [
+      "fin",
+      true
+    ],
+    [
+      "rudder",
+      true
+    ]
+  ],
+  "expected_bbox_m": [
+    [
+      0.0,
+      -17.05,
+      -2.07
+    ],
+    [
+      37.57,
+      17.05,
+      10.49
+    ]
+  ],
+  "bbox_difference_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "overall_length_m": 37.57,
+  "overall_span_m": 34.1,
+  "overall_height_m": 12.56,
+  "wing_area_m2": 122.5202310505378,
+  "mean_chord_m": 3.5929686525084397,
+  "aspect_ratio": 9.490759118143991,
+  "metrics_missing": []
+}
