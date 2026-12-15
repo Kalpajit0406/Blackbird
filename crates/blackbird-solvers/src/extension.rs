@@ -79,6 +79,7 @@ pub fn builtin_solver_address(solver: &SolverChoice) -> Option<&'static str> {
         SolverChoice::Propwash { .. } => "solver:builtin.propwash",
         SolverChoice::Unsteady { .. } => "solver:builtin.unsteady",
         SolverChoice::Rans { .. } => "solver:builtin.rans",
+        SolverChoice::Cht { .. } => "solver:builtin.cht",
         SolverChoice::LbmPoiseuilleCpu { .. } => "solver:builtin.lbm_cpu",
         SolverChoice::GpuLbmBench { .. } => "solver:builtin.gpu_lbm_bench",
         SolverChoice::Rigid { .. } => "solver:builtin.rigid",
