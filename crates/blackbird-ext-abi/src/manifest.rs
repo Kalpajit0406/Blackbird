@@ -282,23 +282,29 @@ pub fn sealed_target_check(
     if !mode.is_edit() {
         return Ok(());
     }
-    let core = target.split_once(':').map_or(target, |(_, rest)| rest);
-    let sealed = SEALED_TARGETS
-        .iter()
-        .find(|s| **s == core || **s == target);
-    match sealed {
-        None => Ok(()),
-        Some(name) => Err(ExtError::SealedTarget {
-            ext: ext_id.to_string(),
-            target: target.to_string(),
-            mode: mode.as_str().to_string(),
-            reason: format!(
-                "`{name}` is a sealed core invariant: extensions may add capabilities and edit \
-                 around core behaviour, but a core safety check, budget or receipt contract \
-                 cannot be replaced (AGENTS.md §4, Mods.md §2.2)"
-            ),
-        }),
+    if !crate::is_sealed_target(target) {
+        return Ok(());
     }
+    // One authority decides what is sealed (`crate::is_sealed_target`); this
+    // function only turns that answer into the message a manifest author
+    // needs. It used to keep its own copy of the match, which meant a prefix
+    // rule added to one would be silently missing from the other.
+    let core = target.split_once(':').map_or(target, |(_, rest)| rest);
+    let named = SEALED_TARGETS
+        .iter()
+        .find(|s| **s == core || **s == target)
+        .copied()
+        .unwrap_or(core);
+    Err(ExtError::SealedTarget {
+        ext: ext_id.to_string(),
+        target: target.to_string(),
+        mode: mode.as_str().to_string(),
+        reason: format!(
+            "`{named}` is a sealed core invariant: extensions may add capabilities and edit \
+             around core behaviour, but a core safety check, budget or receipt contract \
+             cannot be replaced (AGENTS.md §4, Mods.md §2.2)"
+        ),
+    })
 }
 
 /// One capability an extension provides.
@@ -551,6 +557,22 @@ impl ExtensionManifest {
 
     /// Parses and validates in one step.
     pub fn from_json_str(text: &str, path: &str) -> Result<Self, ExtError> {
+        // A UTF-8 byte-order mark is the one Windows mistake that produces a
+        // message nobody can act on: `serde_json` sees the leading U+FEFF as a
+        // non-whitespace character and reports `expected value at line 1
+        // column 1`, which reads like an empty file. Name it instead, with
+        // the fix.
+        if text.starts_with('\u{feff}') {
+            return Err(ExtError::BadManifest {
+                path: path.to_string(),
+                reason: "the file starts with a UTF-8 byte-order mark (U+FEFF), which JSON does \
+                         not allow before the opening `{`; re-save it as UTF-8 *without* a BOM \
+                         (PowerShell: `Set-Content -Encoding utf8NoBOM`, or \
+                         `[System.IO.File]::WriteAllText($path, $text, (New-Object \
+                         System.Text.UTF8Encoding($false)))`)"
+                    .to_string(),
+            });
+        }
         // Pre-scan the modes so `"mode": "delete"` answers
         // `UnsupportedMode` naming the mode rather than a serde
         // "unknown variant" a reader has to decode.
@@ -620,6 +642,14 @@ impl AppliedCapability {
 pub struct AppliedExtension {
     pub id: String,
     pub version: String,
+    /// Lower-case hex SHA-256 of the `extension.json` that was loaded.
+    ///
+    /// A version string is a claim and the hash is the bytes (the same rule
+    /// [`blackbird_core::scene::SceneExtensionPin`] states for pins). Without
+    /// it in the receipt, a run cannot be re-checked against the manifest it
+    /// actually used: two `0.1.0` manifests are not the same file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     pub backend: BackendKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<AppliedCapability>,
@@ -897,6 +927,38 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_with_a_byte_order_mark_is_refused_by_name_not_by_column() {
+        // A BOM is a valid UTF-8 character and an invalid JSON prefix, so
+        // `serde_json` reports `expected value at line 1 column 1`, which reads
+        // like an empty file. The refusal has to name the BOM and the fix.
+        let text = format!(
+            "\u{feff}{}",
+            r#"{"id": "user.test", "name": "Test", "version": "0.1.0",
+                "backend": "rune", "entry": "mod.rn",
+                "capabilities": [{"kind": "solver", "id": "user.test.main", "mode": "add"}]}"#
+        );
+        let err = ExtensionManifest::from_json_str(&text, "extension.json").unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("byte-order mark"),
+            "the refusal must name the BOM: {message}"
+        );
+        assert!(
+            !message.contains("line 1 column 1"),
+            "the raw serde message is the bug this exists to replace: {message}"
+        );
+        assert!(
+            message.contains("utf8NoBOM") || message.contains("without* a BOM"),
+            "the refusal must name the fix: {message}"
+        );
+        // The same bytes without the mark parse, so the check is about the
+        // mark and not about the fixture being wrong.
+        let clean = text.trim_start_matches('\u{feff}');
+        ExtensionManifest::from_json_str(clean, "extension.json")
+            .expect("the same manifest without a BOM must parse");
+    }
+
+    #[test]
     fn addresses_round_trip_and_bad_ones_are_named() {
         for kind in ALL_CAPABILITY_KINDS {
             let addr = capability_address(kind, "user.thing");
@@ -918,6 +980,7 @@ mod tests {
         let add = AppliedExtension {
             id: "user.a".to_string(),
             version: "0.1.0".to_string(),
+            manifest_sha256: None,
             backend: BackendKind::Declarative,
             capabilities: vec![AppliedCapability {
                 kind: CapabilityKind::Solver,
