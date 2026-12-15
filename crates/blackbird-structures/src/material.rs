@@ -426,6 +426,22 @@ impl MaterialRecord {
                     ),
                 });
             }
+            // Life must not lengthen as the stress amplitude rises: an S-N
+            // curve whose stress column increases with cycles made every
+            // interpolation bracket miss and silently reported the last
+            // point's life. A flat runout plateau (equal stress) is allowed.
+            if w[1].stress_amplitude_pa > w[0].stress_amplitude_pa {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "sn_curve",
+                    reason: format!(
+                        "point {} stress_amplitude_pa ({}) must not exceed point {i} stress_amplitude_pa ({}) at a longer life",
+                        i + 1,
+                        w[1].stress_amplitude_pa,
+                        w[0].stress_amplitude_pa
+                    ),
+                });
+            }
         }
         Ok(pts)
     }
@@ -752,6 +768,19 @@ mod tests {
         );
         let err = rec.require_sn_curve().unwrap_err();
         assert!(err.to_string().contains("cycles"), "unexpected: {err}");
+
+        // Cycles rise but stress rises too: no bracket would match.
+        let rec = inline(
+            r#""sn_curve":[{"cycles":1e4,"stress_amplitude_pa":1.0e8},{"cycles":1e5,"stress_amplitude_pa":1.5e8}]"#,
+        );
+        let err = rec.require_sn_curve().unwrap_err();
+        assert!(err.to_string().contains("stress_amplitude_pa"), "unexpected: {err}");
+
+        // A flat endurance plateau is physical and must still pass.
+        let rec = inline(
+            r#""sn_curve":[{"cycles":1e4,"stress_amplitude_pa":1.5e8},{"cycles":1e7,"stress_amplitude_pa":1.0e8},{"cycles":1e9,"stress_amplitude_pa":1.0e8}]"#,
+        );
+        rec.require_sn_curve().expect("a flat runout plateau is valid");
     }
 
     /// The shipped database must pass the same checks it is served through.
