@@ -51,7 +51,7 @@
 use std::path::Path;
 
 use blackbird_ext_abi::c_abi::status;
-use blackbird_ext_abi::{BackendKind, ExtensionManifest};
+use blackbird_ext_abi::{BbSliceF64, BbSliceMutF64, BackendKind, ExtensionManifest};
 use wasmi::{Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 use crate::registry::{ExtensionBackend, InvokeContext};
@@ -64,6 +64,13 @@ use crate::{ExtHostError, DEFAULT_MEMORY_BUDGET_MB};
 /// few seconds — the point is that it *stops*, with a message, rather than
 /// freezing a `blackbird run`.
 pub const WASM_FUEL_PER_CALL: u64 = 2_000_000_000;
+
+/// One WebAssembly linear-memory page, in bytes.
+///
+/// `Memory::size` answers pages; every budget, limit and reported figure in
+/// this module and its trait is bytes, so the conversion lives in one named
+/// constant instead of a `65536` at each call site.
+pub const WASM_PAGE_BYTES: u64 = 65_536;
 
 /// A cancel token pointer installed for one call.
 ///
@@ -124,6 +131,29 @@ impl WasmBackend {
     fn with_fuel_budget(mut self, fuel: u64) -> Self {
         self.fuel_per_call = fuel;
         self
+    }
+
+    /// Reads one `f64` out of the module's memory. Test-only: it is how a gate
+    /// observes a value the module *stored*, without asking the module to
+    /// format a float into JSON (which would test the formatting, not the
+    /// transfer).
+    #[cfg(test)]
+    fn read_f64_at(&self, offset: usize) -> f64 {
+        let mut buffer = [0u8; 8];
+        self.memory
+            .read(&self.store, offset, &mut buffer)
+            .expect("the test reads a range the module owns");
+        f64::from_le_bytes(buffer)
+    }
+
+    /// Reads one `i32` out of the module's memory. Test-only, as `read_f64_at`.
+    #[cfg(test)]
+    fn read_i32_at(&self, offset: usize) -> i32 {
+        let mut buffer = [0u8; 4];
+        self.memory
+            .read(&self.store, offset, &mut buffer)
+            .expect("the test reads a range the module owns");
+        i32::from_le_bytes(buffer)
     }
 
     pub fn load(
@@ -246,6 +276,59 @@ impl WasmBackend {
                 },
             )
             .map_err(|e| bad(format!("could not provide `host.invoke`: {e}")))?;
+        // Bulk `f64` transfer: the two imports below are the only place a mod's
+        // linear memory is viewed as `f64` rather than bytes, and they are what
+        // make a 100k-element field cheap. The view is built through the ABI's
+        // own [`BbSliceF64`] / [`BbSliceMutF64`], so the alignment, length and
+        // null checks are the ones a native mod gets, not a second copy with a
+        // different opinion. A refused view is *reported* - a `NaN` return for
+        // the read, `-1` for the write, plus a log line naming the reason - so
+        // a module cannot mistake a refused range for a zero-length field.
+        linker
+            .func_wrap(
+                "host",
+                "sum_f64",
+                |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> f64 {
+                    match f64_view(&caller, ptr, len) {
+                        Ok(values) => values.iter().sum(),
+                        Err(reason) => {
+                            caller
+                                .data_mut()
+                                .logs
+                                .push(format!("error: host.sum_f64 refused: {reason}"));
+                            f64::NAN
+                        }
+                    }
+                },
+            )
+            .map_err(|e| bad(format!("could not provide `host.sum_f64`: {e}")))?;
+        linker
+            .func_wrap(
+                "host",
+                "fill_f64",
+                |mut caller: Caller<'_, WasmState>,
+                 ptr: i32,
+                 len: i32,
+                 first: f64|
+                 -> i32 {
+                    match f64_view_mut(&mut caller, ptr, len) {
+                        Ok(values) => {
+                            for (i, slot) in values.iter_mut().enumerate() {
+                                *slot = first + i as f64;
+                            }
+                            values.len() as i32
+                        }
+                        Err(reason) => {
+                            caller
+                                .data_mut()
+                                .logs
+                                .push(format!("error: host.fill_f64 refused: {reason}"));
+                            -1
+                        }
+                    }
+                },
+            )
+            .map_err(|e| bad(format!("could not provide `host.fill_f64`: {e}")))?;
 
         let instance: Instance = linker
             .instantiate_and_start(&mut store, &module)
@@ -326,10 +409,87 @@ fn read_caller(caller: &Caller<'_, WasmState>, ptr: i32, len: i32) -> Vec<u8> {
     // answer: a module that names a range outside its own memory has a bug,
     // and an empty log line is better than a panic in the host.
     let mut buffer = vec![0u8; len as usize];
-    match memory.read(&*caller, ptr as usize, &mut buffer) {
+    match memory.read(caller, ptr as usize, &mut buffer) {
         Ok(()) => buffer,
         Err(_) => Vec::new(),
     }
+}
+
+/// Views `len` `f64` values at `ptr` in the module's own memory.
+///
+/// The range is bounds-checked against the module's live memory and then handed
+/// to [`BbSliceF64`], which refuses a null-with-length, an overlong length and
+/// an unaligned address. Nothing here constructs a reference the ABI would have
+/// refused: a module is arbitrary code, and a `&[f64]` at an odd address is
+/// undefined behaviour that no check afterwards can undo.
+fn f64_view<'a>(
+    caller: &'a Caller<'_, WasmState>,
+    ptr: i32,
+    len: i32,
+) -> Result<&'a [f64], String> {
+    let (offset, count) = f64_range(caller, ptr, len)?;
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return Err("the module exports no `memory`".to_string());
+    };
+    let data = memory.data(caller);
+    let view = BbSliceF64 {
+        ptr: data[offset..].as_ptr() as *const f64,
+        len: count,
+    };
+    // SAFETY: `offset + count * 8 <= data.len()` was checked in `f64_range`,
+    // and `BbSliceF64::as_slice` checks the alignment before building a slice.
+    unsafe { view.as_slice() }.map_err(|e| e.to_string())
+}
+
+/// As [`f64_view`], mutably, for an import that writes into the module's field.
+fn f64_view_mut<'a>(
+    caller: &'a mut Caller<'_, WasmState>,
+    ptr: i32,
+    len: i32,
+) -> Result<&'a mut [f64], String> {
+    let (offset, count) = {
+        // The bounds check needs a shared borrow; it is released before the
+        // mutable one below.
+        let shared: &Caller<'_, WasmState> = caller;
+        f64_range(shared, ptr, len)?
+    };
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return Err("the module exports no `memory`".to_string());
+    };
+    let data = memory.data_mut(caller);
+    let view = BbSliceMutF64 {
+        ptr: data[offset..].as_mut_ptr() as *mut f64,
+        len: count,
+    };
+    // SAFETY: as `f64_view`; `data_mut` gives exclusive access to the module's
+    // memory for this call, and the range was checked against its length.
+    unsafe { view.as_mut_slice() }.map_err(|e| e.to_string())
+}
+
+/// The bounds half of the view: where the run starts and how many values fit.
+fn f64_range(caller: &Caller<'_, WasmState>, ptr: i32, len: i32) -> Result<(usize, usize), String> {
+    if ptr < 0 {
+        return Err(format!("offset {ptr} is negative"));
+    }
+    if len < 0 {
+        return Err(format!("length {len} is negative"));
+    }
+    let bytes = (len as usize)
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or_else(|| format!("length {len} overflows a byte count"))?;
+    let end = (ptr as usize)
+        .checked_add(bytes)
+        .ok_or_else(|| format!("offset {ptr} plus {bytes} bytes overflows"))?;
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return Err("the module exports no `memory`".to_string());
+    };
+    let available = memory.data(caller).len();
+    if end > available {
+        return Err(format!(
+            "{len} f64 at {ptr} needs {end} bytes but the module's memory is {available} bytes"
+        ));
+    }
+    Ok((ptr as usize, len as usize))
 }
 
 impl ExtensionBackend for WasmBackend {
@@ -442,7 +602,10 @@ impl ExtensionBackend for WasmBackend {
     }
 
     fn memory_bytes(&self) -> u64 {
-        self.memory.size(&self.store)
+        // `Memory::size` is in WebAssembly pages, and the trait contract (and
+        // the manager's RAM column) is bytes. Returning the page count made a
+        // 1 MiB module show as `16 B` of resident memory.
+        self.memory.size(&self.store) * WASM_PAGE_BYTES
     }
 }
 
@@ -625,6 +788,193 @@ mod tests {
             .invoke("user.wasm.thing", b"{}", &mut ctx)
             .expect_err("a bad offset must be refused");
         assert!(err.to_string().contains("reading the answer"), "{err}");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// Gate (Mods.md §5): a 100,000-element `f64` field crosses the boundary
+    /// through the ABI's own slice views, in both directions, and the numbers
+    /// arrive exactly.
+    ///
+    /// The module fills 800 KB of its own memory from the host
+    /// (`host.fill_f64`, the mutable [`BbSliceMutF64`] view), hands the same
+    /// range back to the host (`host.sum_f64`, the [`BbSliceF64`] view), and
+    /// stores what came back. The test reads the module's memory and compares
+    /// against the closed-form answer: a byte-copy path that dropped, truncated
+    /// or mis-strided the run cannot produce 4,999,950,000.
+    #[test]
+    fn a_hundred_thousand_f64_cross_the_boundary_through_the_abi_slice_views() {
+        let bulk = r#"
+(module
+  (import "host" "sum_f64" (func $sum (param i32 i32) (result f64)))
+  (import "host" "fill_f64" (func $fill (param i32 i32 f64) (result i32)))
+  (memory (export "memory") 16)
+  (func (export "bb_alloc") (param $n i32) (result i32) (i32.const 512))
+  (func (export "bb_invoke")
+    (param i32) (param i32) (param i32) (param i32) (param $out i32) (result i32)
+    ;; 100_000 f64 at 8192 (8-aligned): 800_000 bytes, ending at 808_192 inside
+    ;; the 16-page (1_048_576 byte) memory. Everything the host writes into this
+    ;; module lands at 512 (the allocator) or below 64 (scratch), so the field
+    ;; is never overwritten by the call's own bookkeeping.
+    (local $written i32)
+    (local.set $written (call $fill (i32.const 8192) (i32.const 100000) (f64.const 0)))
+    ;; What the host wrote: the sum must be 0+1+...+99_999.
+    (f64.store (i32.const 8) (call $sum (i32.const 8192) (i32.const 100000)))
+    ;; The write's own report, so the test can tell a refusal (-1) from a
+    ;; short write.
+    (i32.store (i32.const 16) (local.get $written))
+    ;; A deliberately misaligned address at the same run: the ABI view must
+    ;; refuse it, and a refusal is a NaN plus a log line, never a number.
+    (f64.store (i32.const 24) (call $sum (i32.const 8193) (i32.const 100000)))
+    ;; A range that runs off the end of memory: refused the same way.
+    (f64.store (i32.const 32) (call $sum (i32.const 8192) (i32.const 200000)))
+    ;; Answer {"ok":true} at 64.
+    (i32.store8 (i32.const 64) (i32.const 123))
+    (i32.store8 (i32.const 65) (i32.const 34))
+    (i32.store8 (i32.const 66) (i32.const 111))
+    (i32.store8 (i32.const 67) (i32.const 107))
+    (i32.store8 (i32.const 68) (i32.const 34))
+    (i32.store8 (i32.const 69) (i32.const 58))
+    (i32.store8 (i32.const 70) (i32.const 116))
+    (i32.store8 (i32.const 71) (i32.const 114))
+    (i32.store8 (i32.const 72) (i32.const 117))
+    (i32.store8 (i32.const 73) (i32.const 101))
+    (i32.store8 (i32.const 74) (i32.const 125))
+    (i32.store (local.get $out) (i32.const 64))
+    (i32.store (i32.add (local.get $out) (i32.const 4)) (i32.const 11))
+    (i32.const 0))
+)"#;
+        let path = write_module("bulk-f64", bulk);
+        let mut backend = WasmBackend::load(&manifest(), &path, &path.parent().unwrap().join("cache"))
+            .expect("the bulk-transfer module loads");
+        let mut ctx = InvokeContext {
+            extension_id: "user.wasm",
+            capability: "user.wasm.thing",
+            cancel: &blackbird_core::CancelToken::never(),
+            vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+            logs: Vec::new(),
+        };
+        let out = backend
+            .invoke("user.wasm.thing", b"{}", &mut ctx)
+            .expect("the module answers");
+        assert_eq!(out, br#"{"ok":true}"#);
+
+        // 100,000 values written, so the transfer was not silently short.
+        assert_eq!(
+            backend.read_i32_at(16),
+            100_000,
+            "fill_f64 reported a write other than 100,000 elements"
+        );
+        // sum(0..100_000) exactly, in f64 (every term is an integer below 2^53,
+        // so the sum is exact and the comparison is bit-level).
+        assert_eq!(
+            backend.read_f64_at(8).to_bits(),
+            4_999_950_000.0_f64.to_bits(),
+            "the 100k f64 round trip did not arrive exactly"
+        );
+        // The first and last element, read straight out of the module's memory,
+        // are the ones the host wrote - the view and the module agree on the
+        // stride.
+        assert_eq!(backend.read_f64_at(8192), 0.0);
+        assert_eq!(backend.read_f64_at(8192 + 99_999 * 8), 99_999.0);
+
+        // Both refusals are visible: NaN at the answer, and a log line naming
+        // the reason. A refused range must never read as a zero-length field.
+        assert!(
+            backend.read_f64_at(24).is_nan(),
+            "a misaligned range must be refused, not summed"
+        );
+        assert!(
+            backend.read_f64_at(32).is_nan(),
+            "a range past the end of memory must be refused, not summed"
+        );
+        let logs = ctx.logs.join("\n");
+        assert!(logs.contains("not aligned"), "{logs}");
+        assert!(logs.contains("but the module's memory is"), "{logs}");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// Gate (Mods.md §5): the memory cap is enforced by the store's limiter, so
+    /// a module cannot `memory.grow` past the budget it declared.
+    ///
+    /// `memory.grow` reports failure as `-1` rather than trapping, which is the
+    /// shape a module sees; the test asserts both halves - the module was told
+    /// no, and the memory really stayed inside its page budget.
+    #[test]
+    fn a_module_cannot_grow_past_its_memory_budget() {
+        let grower = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "bb_alloc") (param $n i32) (result i32) (i32.const 512))
+  (func (export "bb_invoke")
+    (param i32) (param i32) (param i32) (param i32) (param $out i32) (result i32)
+    ;; 4096 pages is 256 MiB: far past the 1 MiB budget the manifest states.
+    (i32.store (i32.const 8) (memory.grow (i32.const 4096)))
+    ;; Growing to exactly the ceiling is allowed: 1 page is committed and 15
+    ;; more reach the 16-page (1 MiB) budget, so this answers the old page
+    ;; count. The limiter is a total, and a total permits the last page.
+    (i32.store (i32.const 12) (memory.grow (i32.const 15)))
+    ;; One page past the ceiling is refused, which is the half that matters:
+    ;; the module asked for a page it does not have and was told no.
+    (i32.store (i32.const 20) (memory.grow (i32.const 1)))
+    ;; Answer {"ok":true} at 8192.
+    (i32.store8 (i32.const 8192) (i32.const 123))
+    (i32.store8 (i32.const 8193) (i32.const 34))
+    (i32.store8 (i32.const 8194) (i32.const 111))
+    (i32.store8 (i32.const 8195) (i32.const 107))
+    (i32.store8 (i32.const 8196) (i32.const 34))
+    (i32.store8 (i32.const 8197) (i32.const 58))
+    (i32.store8 (i32.const 8198) (i32.const 116))
+    (i32.store8 (i32.const 8199) (i32.const 114))
+    (i32.store8 (i32.const 8200) (i32.const 117))
+    (i32.store8 (i32.const 8201) (i32.const 101))
+    (i32.store8 (i32.const 8202) (i32.const 125))
+    (i32.store (local.get $out) (i32.const 8192))
+    (i32.store (i32.add (local.get $out) (i32.const 4)) (i32.const 11))
+    (i32.const 0))
+)"#;
+        let path = write_module("grower", grower);
+        let mut m = manifest();
+        m.memory_budget_mb = Some(1);
+        let mut backend =
+            WasmBackend::load(&m, &path, &path.parent().unwrap().join("cache")).unwrap();
+        let mut ctx = InvokeContext {
+            extension_id: "user.wasm",
+            capability: "user.wasm.thing",
+            cancel: &blackbird_core::CancelToken::never(),
+            vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+            logs: Vec::new(),
+        };
+        let out = backend
+            .invoke("user.wasm.thing", b"{}", &mut ctx)
+            .expect("the module answers without being killed");
+        assert_eq!(out, br#"{"ok":true}"#);
+        assert_eq!(
+            backend.read_i32_at(8),
+            -1,
+            "a 256 MiB grow must be refused under a 1 MiB budget"
+        );
+        // The module asked for 15 more pages with a 1 MiB (16 page) budget and
+        // one page already committed. The limiter is a ceiling on the total, so
+        // reaching exactly 16 pages is allowed: `memory.grow` answers the old
+        // page count.
+        assert_eq!(
+            backend.read_i32_at(12),
+            1,
+            "growing to exactly the budget must be allowed"
+        );
+        // And one page past the ceiling is refused.
+        assert_eq!(
+            backend.read_i32_at(20),
+            -1,
+            "a page past the budget must be refused"
+        );
+        let pages = backend.memory_bytes() / WASM_PAGE_BYTES;
+        assert_eq!(
+            pages, 16,
+            "memory is {pages} pages, not the 16-page (1 MiB) budget the limiter allows"
+        );
+        // `memory_bytes` is bytes, not pages: a 16-page module is 1 MiB.
+        assert_eq!(backend.memory_bytes(), 16 * WASM_PAGE_BYTES);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
