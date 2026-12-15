@@ -3794,3 +3794,133 @@ Pinned: `verify_schema_version 1.0.0`.
 All numbers above were printed by `cargo test --locked --release` (and the
 `--nocapture` runs named in each row) under `CARGO_TARGET_DIR=C:b-target`.
 Items 11-15, 19 and 20 are still not started and stay marked not done.
+
+## Measured today: The extension system (`Mods.md`, 2026-12-15)
+
+`Mods.md` is implemented as a fixed microkernel plus a loader: `blackbird-ext-abi`
+holds the contract (manifest, capability table, frozen C vtables, `UiSpec`,
+bulk views) and `blackbird-ext-host` is the only place a mod runs. Every row
+below was printed by a test or a command named in the row. Nothing is inferred
+from the design, and the three rows that are not end-to-end proven say so.
+
+### Baseline preservation (the rule that outranks the feature)
+
+| gate | measured | result |
+|---|---|---|
+| an unmodded run is byte-identical | `an_unmodded_host_reproduces_the_direct_run_byte_for_byte`: same receipt JSON, same `results_hash`, no `extensions_applied` key, the `SceneRunOutput` compared byte for byte against the direct `run_scene` | pass |
+| an empty registry intercepts nothing | `an_empty_registry_intercepts_nothing_and_reports_no_provenance`: `has_edits()` false, no provenance record, the answer is the solver's own | pass |
+| every new scene field is absent-or-skipped | `solver`, `mesh`, `terrain`, `wind`, `named_selections`, `material_assignments` and `aircraft` are `skip_serializing_if`-guarded; the scene-hash repeat contract in the `scene` verify group still passes after the additions | pass |
+| `verify` without `--ext` is unchanged | release binary: the report has no `extensions` key at all, and the run is `all_green` in 18.6 s | pass |
+
+### Policy and isolation contracts
+
+| gate | measured | result |
+|---|---|---|
+| `delete` is refused | `a_delete_mode_is_refused_by_name` (host) and `a_manifest_json_with_a_delete_mode_is_refused_before_schema_parsing` (abi): the message names the mode, not a serde "unknown variant", because the mode pre-scan runs before schema parsing | pass |
+| a sealed core invariant cannot be edited | `a_sealed_target_cannot_be_overridden` and `overriding_a_built_in_verify_gate_is_refused_at_discovery`: `registry.entry(id)` is `None` and the directory is in `registry.rejected()`, so a refused override never appears in `list()` | pass |
+| an equal-priority clash is ambiguous, never "last wins" | `two_equal_priority_overrides_are_refused_as_ambiguous` | pass |
+| a stated priority decides | `a_stated_priority_order_is_accepted_and_the_higher_priority_answers` | pass |
+| `unload` restores the exact baseline | `an_override_answers_then_unload_restores_the_exact_baseline`: cl 0.9 while loaded, the lattice's own cl after unload, bit-identical | pass |
+| a non-finite answer is refused by name | `a_mod_that_answers_a_non_finite_number_is_refused`; on the release binary a `null` coefficient is refused **by field name** with the advice to guard the division, and a JSON list is refused as "not a JSON object but a list" | pass |
+| a wrong `files[]` pin names both hashes | release binary: the refusal prints the recorded hash and the hash on disk | pass |
+| an unsatisfiable pin refuses before any solve | `a_pin_that_cannot_be_satisfied_refuses_the_run_before_any_solve`; a scene naming an unloaded extension gets `a_scene_naming_an_unloaded_extension_is_refused_with_the_remedy` | pass |
+
+### Backends
+
+| backend | measured | result |
+|---|---|---|
+| declarative pack | the fixture that answers a recorded `cl`/`cd`/`cm` with a `note` saying it is not a solved case; drives the override, priority, ambiguity and unload gates | pass |
+| rune | composed source admitted through the same `blackbird-script` sandbox and budgets as `script check`, one function shared by `load` and `invoke` | pass |
+| native `.dll` | `a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock`: shadow copy per generation, rebuild while loaded, reload, unload, scratch dir gone | **built, not run in this cycle** — the test is `#[ignore]`d because it shells out to cargo; it has not been run on this host since the `Drop` cleanup change |
+| wasm (`wasmi`) | six `Mods.md` §5 gates green in the default build **and** under `--features wasmtime-jit`, including `the_reported_wasm_engine_is_the_one_that_runs`; 100k `f64` transfer through `BbSliceF64`/`BbSliceMutF64` (`bb_alloc` → 512, scratch at 8/16/24/32, answer at 64, 100k field at 8192), memory-cap enforcement on a grow | pass in the interpreter |
+| `wasmtime-jit` | declared, pinned, and **not wired**: enabling the feature still runs `wasmi`, and `WASM_ENGINE` / `wasm_engine_note()` say so on `BootReport.wasm_engine` | pass (reported as such) |
+| process | child speaking `blackbird-ext-proc/1` on stdio with `PROCESS_CALL_TIMEOUT`; lookup and a refused view both answer, the refusal also logging the reason | built |
+
+### Hot reload and discovery
+
+| gate | measured | result |
+|---|---|---|
+| reload re-reads the manifest | `a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running`: a rebuild rewrites the artefact **and** its `files[]` pin, so `load` takes the manifest from disk first | pass |
+| a refused reload keeps the mod | same gate: a manifest that no longer parses refuses naming `extension.json`, the entry stays `Loaded`, and the capability still answers 0.25; a renamed `id` refuses naming both ids and the restart, and the mod still answers | pass |
+| a good reload is a swap, not a pile-up | same gate: after moving the capability to `user.hot.second`, `solver:user.hot.main` no longer resolves | pass |
+| a UTF-8 BOM is refused by name | `a_manifest_with_a_byte_order_mark_is_refused_by_name_not_by_column` (abi) and `ext_list_reports_a_refused_manifest_without_booting` (CLI): the message names the mark and the `-Encoding utf8NoBOM` fix instead of `expected value at line 1 column 1` | pass |
+| discovery refusals are visible without booting | the same CLI gate: `ext list` with no `--boot` reports `rejected_manifests`, read from `registry.rejected()` rather than the boot report | pass |
+| a manifest that is not text is refused by name, in both encodings | `a_utf16_manifest_is_refused_by_discovery_naming_the_encode` (BOM → "not valid UTF-8 at offset 0") and `a_utf16_manifest_without_a_bom_is_refused_by_name_too` (no BOM → "contains a NUL byte at offset 1"); live: `ext list` prints the PowerShell 5.1 cause and `-Encoding utf8NoBOM` for each, and the two are told apart | pass |
+
+### Adapters
+
+| gate | measured | result |
+|---|---|---|
+| lean core build | `scripts/lean-build-gate.ps1`: the full build reports **52** first-party slots and boots them; the `core-only` build reports **0** slots; a `.dll` and a `.rn` mod load, solve and unload on it; the full release binary is restored in `finally` | pass |
+| `verify --ext` | release binary, exit 0 for a passing gate; `{"passed": "true"}` (a string) **fails** with the shape named; a mod with no gate fails with "nothing was checked"; `--ext user.liar,user.nogate` names both; a sealed `verify_gate:builtin.canonical` is refused at discovery; the extension half lives under an `extensions` key, never as a `VerifyGroup` | pass |
+| MCP: `run.submit` reaches the host | `a_submitted_scene_runs_through_the_extension_host`: a declarative override answers cl **0.777**, the receipt carries `extensions_applied[0].id`, the results carry the namespaced `extension_solver`, and `gate_note.gates_skipped` carries `MODDED` | pass |
+| MCP: a bad mod cannot stop the server | `a_broken_mod_is_reported_and_never_stops_the_server_booting`: a manifest that does not parse is listed in `rejected_manifests`, and a sealed-target override is absent from `extensions`, while `McpServer::new` succeeds and `ext.list` answers | pass |
+| `ext call` validates before booting | a malformed `--args` refuses before the profile boots, so a typo cannot compile WASM modules or start a child process first; `--args` and `--args-file` together is a clap conflict (exit 2) | pass |
+
+### Suite counts measured this cycle
+
+| suite | result |
+|---|---|
+| `blackbird-ext-abi --lib` | 25 passed |
+| `blackbird-ext-host --lib` | 41 passed |
+| `blackbird-ext-host --test mods_gates` | 16 passed, 1 ignored (the native `.dll` build) |
+| `blackbird-solvers --lib` (hook threading) | 214 passed, 3 ignored; 29 of them are the `hook_tests` group |
+| `blackbird-circuit --lib` (`device_hook`) | 44 passed, 9 hook tests |
+| `blackbird-daemon --lib` (`SceneExecutor` seam, store refusal) | 16 passed |
+| `blackbird-mcp --lib` | 35 passed |
+| `blackbird-ui --lib` | 157 passed |
+| `blackbird-cli --test cli_integration` | 41 passed |
+| workspace clippy `-D warnings` | exit 0 |
+| release `blackbird verify` | exit 0, `all_green` / `phase_0_all_green` / `tier_all_green` / `live_all_green` |
+
+### Honest limits
+
+- A **user-built** `.wasm` mod is not end-to-end proven on this host: producing
+  one needs `rustup target add wasm32-wasip1`, and only
+  `x86_64-pc-windows-msvc` is installed here. The interpreter and its bulk
+  transfer are gated with hand-written WAT fixtures, so what is unproven is the
+  build step, not the runtime.
+- The native `.dll` lifecycle gate is `#[ignore]`d (it shells out to cargo) and
+  has not been re-run since the `Drop`-based shadow-copy cleanup landed. Status:
+  `built`.
+- `wasmtime-jit` is declared and pinned but deliberately not wired. Do not
+  describe it as a second engine.
+- The Extensions Manager window's visual feel is unverified: a headless test can
+  reach its API, not its appearance. Same caveat as the cloud deck.
+
+### Defects found by this audit, and their gates
+
+Five refusals were wrong in ways that only a *positive control* or a real
+corrupt file exposes. All five are fixed, and each has a gate that fails if it
+comes back.
+
+| defect | symptom a user saw | gate | fix |
+|---|---|---|---|
+| a `file`-based WGSL kernel could never load | ``for ``: kernel states both `wgsl` and `file` `` — on a pack that states only `file`, because `validate` read the file *into* `record.wgsl` and left `record.file` set, so the next resolution refused its own work | `a_kernel_read_from_a_file_loads_and_is_answered_with_its_source` | `KernelRecord::resolve_source(&dir)` reads the file without rewriting the record; the record stays as authored, and the `gpu_kernel` answer adds the resolved source beside `file` |
+| a refusal from a `KernelRecord` named no extension | the same message, with the extension id **empty**, so there was nothing to search for | same gate (asserts `user.pack` in the message) | `resolve_source` returns `Result<_, String>` (a reason, not an `ExtHostError` this type cannot fill correctly) and `validate` wraps it with `DeclarativePack::bad`, which knows the id |
+| an unparseable job store leaked a bare serde message | `JSON error: invalid type: map, expected a string at line 3 column 4` — no filename, no remedy, and a different enum variant from every other corruption | `an_unparseable_store_names_the_file_and_the_remedy`, and `corrupt_state_file_fails_loudly_instead_of_starting_empty` tightened from `DaemonError::Json` to `CorruptStore` | the parse at open is wrapped in `DaemonError::CorruptStore { state, detail }`, so the file and "move it aside to start fresh" both appear |
+| a non-UTF-8 text file named no file and no cause | `extension backend `file` for ``: …` — the extension id was **empty** because `read_text` does not know which extension asked, and the cause (UTF-16) was not named | `a_non_utf8_text_file_names_the_file_and_the_byte` | `ExtHostError::NotUtf8 { path, valid_up_to }` names the file, the offset, and the PowerShell causes; discovery uses the same refusal instead of its own `"extension.json is not valid UTF-8"` arm |
+| a UTF-16 manifest **without** a BOM reached serde | `key must be a string at line 1 column 2` — a column pointing at the first interleaved character, on bytes that are *legal UTF-8* (`\0` is a code point), so the UTF-8 check could not catch them | `a_utf16_manifest_without_a_bom_is_refused_by_name_too` (asserts the fixture **is** valid UTF-8, so the gate would pass vacuously otherwise) | `decode_text` refuses a NUL byte as a property of the bytes (`ExtHostError::NulByte`), names UTF-16 as the cause and `-Encoding utf8NoBOM` as the fix, and never re-interprets the bytes; UTF-8 validity is checked first, so a *BOM'd* file still gets the more precise "not UTF-8 at offset 0" |
+
+Two further refusals were correct but terse, and now name the field to fix:
+
+- `ext build` on a manifest whose `entry` names a missing file answered
+  `os error 2` with the path. It now says `` `entry` names `mod.rn`, which is
+  not a file at …: the host reads this file when the extension loads, so create
+  it or point `entry` at the file you meant ``, for the three backends that read
+  their entry (`declarative`, `rune`, `process`) — the same standard the
+  `process` arm already held itself to.
+- `ext call` with malformed `--args` booted the whole profile before refusing.
+  Argument validation now runs before `flags.host()`, so a typo cannot compile
+  WASM modules or start a child process first.
+
+Verified unchanged by the same pass: a scene pinning an unknown extension
+(`extension 'user.does_not_exist' is not known to this host`), a scene pinning a
+discovered extension that declares no `solver` capability (names the declared
+kinds and three alternative call paths), a kernel that `naga` rejects (caret
+diagnostic at the exact source column), and a colour map that is not 256 rows
+(names the count and why 256 is required).
+
+Positive controls matter here: the `file`-kernel bug was found **only** because
+a valid kernel was loaded after the invalid ones. Three refusals in a row prove
+the refusal path works; they do not prove the success path does.
