@@ -85,12 +85,9 @@ impl KernelRecord {
                 Err("kernel states neither `wgsl` nor `file`: it has no source".to_string())
             }
             (None, Some(file)) => {
-                if file.starts_with('/') || file.contains("..") {
-                    return Err(format!(
-                        "`file` is `{file}`: a kernel file must name a path inside the \
-                         extension directory"
-                    ));
-                }
+                blackbird_ext_abi::validate_relative_path(file).map_err(|reason| {
+                    format!("`file` is `{file}`: a kernel file must name a path inside the extension directory ({reason})")
+                })?;
                 read_text(&dir.join(file))
                     .map_err(|e| format!("`file` is `{file}`, which could not be read: {e}"))
             }
@@ -313,6 +310,151 @@ impl DeclarativePack {
         self.file.kernels.get(id)
     }
 
+    /// Dispatches a `gpu_kernel` capability on `wgpu` after the governor
+    /// check.
+    ///
+    /// The request names the buffers explicitly: `dispatch.input` (required,
+    /// a non-empty array of finite numbers), `dispatch.params` (optional, at
+    /// most 4 finite numbers, padded with zeros) and `dispatch.workgroups`
+    /// (optional `[x, y, z]`; the record's `workgroup` grid when absent).
+    /// Every malformed field is refused by path before the GPU crate is
+    /// called; the budget refusal names the capability address, which limit
+    /// bound (per-extension allowance or the governor's 5,000 MB ceiling)
+    /// and the shortfall in MB. The kernel binds `src`/`dst`/`params` at
+    /// bindings 0/1/2 of group 0 — see `blackbird_gpu::kernel`.
+    fn dispatch_kernel(
+        &self,
+        capability: &str,
+        kernel: &KernelRecord,
+        source: &str,
+        dispatch: &serde_json::Value,
+        ctx: &mut InvokeContext<'_>,
+    ) -> Result<serde_json::Value, ExtHostError> {
+        if ctx.cancelled() {
+            return Err(self.bad(format!("kernels[{capability}]: call cancelled before dispatch")));
+        }
+        let fields = dispatch.as_object().ok_or_else(|| {
+            self.bad(format!(
+                "kernels[{capability}].dispatch must be an object with `input` (required), \
+                 `params` (optional, at most 4 numbers) and `workgroups` (optional, [x, y, z]); \
+                 found {}",
+                json_kind(dispatch)
+            ))
+        })?;
+        for key in fields.keys() {
+            if !matches!(key.as_str(), "input" | "params" | "workgroups") {
+                return Err(self.bad(format!(
+                    "kernels[{capability}].dispatch.{key} is not a dispatch field: allowed \
+                     fields are input, params and workgroups"
+                )));
+            }
+        }
+        let input_value = fields.get("input").ok_or_else(|| {
+            self.bad(format!(
+                "kernels[{capability}].dispatch.input is missing: a dispatch needs an array \
+                 of numbers (at least one f32)"
+            ))
+        })?;
+        let input_array = input_value.as_array().ok_or_else(|| {
+            self.bad(format!(
+                "kernels[{capability}].dispatch.input is {}: expected an array of numbers",
+                json_kind(input_value)
+            ))
+        })?;
+        let mut input = Vec::with_capacity(input_array.len());
+        for (i, item) in input_array.iter().enumerate() {
+            input.push(
+                finite_f32(item, &format!("dispatch.input[{i}]"))
+                    .map_err(|e| self.bad(format!("kernels[{capability}].{e}")))?,
+            );
+        }
+        let mut params = [0.0_f32; 4];
+        if let Some(value) = fields.get("params") {
+            let arr = value.as_array().ok_or_else(|| {
+                self.bad(format!(
+                    "kernels[{capability}].dispatch.params is {}: expected an array of at most \
+                     4 numbers",
+                    json_kind(value)
+                ))
+            })?;
+            if arr.len() > 4 {
+                return Err(self.bad(format!(
+                    "kernels[{capability}].dispatch.params has {} entries: the uniform is a \
+                     vec4<f32>, so at most 4",
+                    arr.len()
+                )));
+            }
+            for (i, item) in arr.iter().enumerate() {
+                params[i] = finite_f32(item, &format!("dispatch.params[{i}]"))
+                    .map_err(|e| self.bad(format!("kernels[{capability}].{e}")))?;
+            }
+        }
+        let workgroups = match fields.get("workgroups") {
+            None => kernel.workgroup,
+            Some(value) => {
+                let arr = value.as_array().ok_or_else(|| {
+                    self.bad(format!(
+                        "kernels[{capability}].dispatch.workgroups is {}: expected [x, y, z]",
+                        json_kind(value)
+                    ))
+                })?;
+                if arr.len() != 3 {
+                    return Err(self.bad(format!(
+                        "kernels[{capability}].dispatch.workgroups has {} entries: expected \
+                         exactly three integers [x, y, z]",
+                        arr.len()
+                    )));
+                }
+                let mut g = [0_u32; 3];
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(n) = item.as_u64() else {
+                        return Err(self.bad(format!(
+                            "kernels[{capability}].dispatch.workgroups[{i}] is {}: expected a \
+                             non-negative integer",
+                            json_kind(item)
+                        )));
+                    };
+                    g[i] = u32::try_from(n).map_err(|_| {
+                        self.bad(format!(
+                            "kernels[{capability}].dispatch.workgroups[{i}] is {n}, past \
+                             u32::MAX"
+                        ))
+                    })?;
+                }
+                g
+            }
+        };
+        let address = format!("gpu_kernel:{capability}");
+        let request = blackbird_gpu::KernelDispatchRequest {
+            address: &address,
+            wgsl: source,
+            entry_point: &kernel.entry_point,
+            workgroups,
+            input: &input,
+            params,
+            extension_limit_bytes: ctx.vram_limit_bytes,
+        };
+        // The governor's sealed ceiling; the extension's own allowance reaches
+        // here as `vram_limit_bytes`, and `dispatch_kernel` refuses against
+        // the tighter of the two before requesting an adapter or buffer.
+        let governor = blackbird_core::VramBudget::default();
+        let out = blackbird_gpu::dispatch_kernel(&request, &governor)
+            .map_err(|e| self.bad(format!("kernels[{capability}]: {e}")))?;
+        ctx.log(format!(
+            "kernel `{capability}` dispatched {}x{}x{} workgroups on {} ({} bytes)",
+            out.workgroups[0], out.workgroups[1], out.workgroups[2], out.adapter, out.bytes_allocated
+        ));
+        Ok(serde_json::json!({
+            "dispatched": true,
+            "capability": capability,
+            "entry_point": kernel.entry_point,
+            "workgroups": out.workgroups,
+            "bytes_allocated": out.bytes_allocated,
+            "adapter": out.adapter,
+            "output": out.output,
+        }))
+    }
+
     /// The panel a `ui_panel:` capability answers with.
     pub fn ui(&self, id: &str) -> Option<&UiSpec> {
         self.file.ui.get(id)
@@ -357,8 +499,6 @@ impl ExtensionBackend for DeclarativePack {
                     let kernel = self.file.kernels.get(capability).ok_or_else(|| {
                         self.bad(format!("kernels[{capability}] is missing"))
                     })?;
-                    let mut answer =
-                        serde_json::to_value(kernel).map_err(|e| self.bad(e.to_string()))?;
                     // The record is answered as its author wrote it, so the
                     // resolved source is added beside it: a caller holding
                     // `file` alone could not read it, because the path is
@@ -367,8 +507,14 @@ impl ExtensionBackend for DeclarativePack {
                     let source = kernel
                         .resolve_source(&self.dir)
                         .map_err(|e| self.bad(format!("kernels[{capability}]: {e}")))?;
-                    answer["wgsl"] = serde_json::Value::String(source);
-                    answer
+                    if let Some(dispatch) = args.get("dispatch") {
+                        self.dispatch_kernel(capability, kernel, &source, dispatch, ctx)?
+                    } else {
+                        let mut answer =
+                            serde_json::to_value(kernel).map_err(|e| self.bad(e.to_string()))?;
+                        answer["wgsl"] = serde_json::Value::String(source);
+                        answer
+                    }
                 }
                 _ => {
                     if let Some(lut) = self.file.color_maps.get(capability) {
@@ -401,6 +547,53 @@ impl ExtensionBackend for DeclarativePack {
 
     fn memory_bytes(&self) -> u64 {
         self.resident_bytes
+    }
+}
+
+/// A short JSON-variant name for a refusal message.
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
+/// Reads one finite `f32` from a JSON value, naming the path on refusal.
+///
+/// `null` is refused explicitly because it is the JSON image of a non-finite
+/// number; a magnitude that overflows `f32` is refused too instead of
+/// becoming `inf` in the buffer.
+fn finite_f32(value: &serde_json::Value, path: &str) -> Result<f32, String> {
+    match value {
+        serde_json::Value::Number(n) => {
+            let Some(x) = n.as_f64() else {
+                return Err(format!("{path} is `{n}`: expected a finite number"));
+            };
+            if !x.is_finite() {
+                return Err(format!(
+                    "{path} is {x}: a non-finite number cannot be a kernel value"
+                ));
+            }
+            let v = x as f32;
+            if !v.is_finite() {
+                return Err(format!(
+                    "{path} is {x}, which does not fit in a finite f32"
+                ));
+            }
+            Ok(v)
+        }
+        serde_json::Value::Null => Err(format!(
+            "{path} is null: null is how a non-finite number is written in JSON, and a kernel \
+             value must be finite"
+        )),
+        other => Err(format!(
+            "{path} is {}: expected a finite number",
+            json_kind(other)
+        )),
     }
 }
 
