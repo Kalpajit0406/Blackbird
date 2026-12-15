@@ -83,6 +83,7 @@ pub fn builtin_solver_address(solver: &SolverChoice) -> Option<&'static str> {
         SolverChoice::LbmPoiseuilleCpu { .. } => "solver:builtin.lbm_cpu",
         SolverChoice::GpuLbmBench { .. } => "solver:builtin.gpu_lbm_bench",
         SolverChoice::Rigid { .. } => "solver:builtin.rigid",
+        SolverChoice::Structures { .. } => "solver:builtin.structures",
         // An extension solver has no first-party implementation to intercept;
         // its address comes from the host's own resolution.
         SolverChoice::Extension { .. } => return None,
