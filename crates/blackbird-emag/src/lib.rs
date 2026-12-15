@@ -49,6 +49,20 @@ pub enum EmagError {
     BadRelativePermeability(usize, f64),
     #[error("linear solve produced a non-finite A_z; the assembled system is singular")]
     SingularSystem,
+    #[error("{field}[{index}] is not finite: {value}")]
+    NonFiniteInput {
+        field: &'static str,
+        index: usize,
+        value: f64,
+    },
+    #[error("Maxwell-stress torque reference point about = ({0}, {1}) is not finite")]
+    BadAboutPoint(f64, f64),
+    #[error(
+        "Maxwell-stress contour has zero signed area ({signed_area}) for its extent {extent}: \
+         its corners are collinear or the loop is self-intersecting, so the outward normal \
+         cannot be determined"
+    )]
+    ZeroAreaContour { signed_area: f64, extent: f64 },
     #[error("bad eddy-current input: {field} = {value} must be finite and > 0")]
     BadEddyInput { field: &'static str, value: f64 },
     #[error(
@@ -155,6 +169,29 @@ pub fn solve_magnetostatics_2d(
         let mu_r = mu_rel[e];
         if !(mu_r.is_finite() && mu_r > 0.0) {
             return Err(EmagError::BadRelativePermeability(e, mu_r));
+        }
+    }
+    // A non-finite node coordinate or current density used to reach the
+    // assembly, produce a NaN matrix and be reported as `SingularSystem`
+    // ("the assembled system is singular"), which names the wrong cause.
+    for (i, p) in nodes.iter().enumerate() {
+        for (c, &v) in p.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(EmagError::NonFiniteInput {
+                    field: if c == 0 { "nodes x" } else { "nodes y" },
+                    index: i,
+                    value: v,
+                });
+            }
+        }
+    }
+    for (e, &jz) in jz_a_m2.iter().enumerate() {
+        if !jz.is_finite() {
+            return Err(EmagError::NonFiniteInput {
+                field: "jz_a_m2",
+                index: e,
+                value: jz,
+            });
         }
     }
 
@@ -356,22 +393,56 @@ pub fn maxwell_stress_force_torque_2d(
             got: b_field_tesla.len(),
         });
     }
+    if !(about[0].is_finite() && about[1].is_finite()) {
+        return Err(EmagError::BadAboutPoint(about[0], about[1]));
+    }
+    // `find_element` indexes `nodes` with the triangle's node ids, so an
+    // out-of-range id used to panic inside the contour integration; refuse it
+    // with the same named error the 2D solver returns.
+    for (e, t) in tris.iter().enumerate() {
+        for &nd in t {
+            if nd >= nodes.len() {
+                return Err(EmagError::NodeIndexOutOfRange {
+                    element: e,
+                    node: nd,
+                    node_count: nodes.len(),
+                });
+            }
+        }
+    }
+    for (i, p) in nodes.iter().enumerate() {
+        for (c, &v) in p.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(EmagError::NonFiniteInput {
+                    field: if c == 0 { "nodes x" } else { "nodes y" },
+                    index: i,
+                    value: v,
+                });
+            }
+        }
+    }
+    for (e, &mu_r) in mu_rel.iter().enumerate() {
+        if !(mu_r.is_finite() && mu_r > 0.0) {
+            return Err(EmagError::BadRelativePermeability(e, mu_r));
+        }
+    }
+    for (e, &[bx, by]) in b_field_tesla.iter().enumerate() {
+        if !(bx.is_finite() && by.is_finite()) {
+            return Err(EmagError::NonFiniteInput {
+                field: "b_field_tesla",
+                index: e,
+                value: if !bx.is_finite() { bx } else { by },
+            });
+        }
+    }
     for (i, p) in contour.iter().enumerate() {
         if !(p[0].is_finite() && p[1].is_finite()) {
             return Err(EmagError::BadContourPoint(i));
         }
     }
 
-    // Signed area picks the winding so the caller does not have to.
-    let mut signed_area = 0.0_f64;
-    for s in 0..contour.len() {
-        let a = contour[s];
-        let b = contour[(s + 1) % contour.len()];
-        signed_area += a[0] * b[1] - b[0] * a[1];
-    }
-    let winding = if signed_area >= 0.0 { 1.0 } else { -1.0 };
-
-    // Characteristic length of the contour, for the inward nudge.
+    // Characteristic length of the contour, for the inward nudge and for the
+    // relative zero-area test.
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for p in contour {
         lo[0] = lo[0].min(p[0]);
@@ -390,6 +461,21 @@ pub fn maxwell_stress_force_torque_2d(
             height: hi[1] - lo[1],
         });
     }
+
+    // Signed area picks the winding so the caller does not have to. A contour
+    // whose area is zero to round-off (collinear corners, or a self-
+    // intersecting bowtie) has no defined winding: picking a sign anyway
+    // integrated a force from an arbitrary normal.
+    let mut signed_area = 0.0_f64;
+    for s in 0..contour.len() {
+        let a = contour[s];
+        let b = contour[(s + 1) % contour.len()];
+        signed_area += a[0] * b[1] - b[0] * a[1];
+    }
+    if signed_area.abs() <= 1e-12 * extent * extent {
+        return Err(EmagError::ZeroAreaContour { signed_area, extent });
+    }
+    let winding = if signed_area >= 0.0 { 1.0 } else { -1.0 };
     let nudge = extent * 1e-7;
 
     let mut force = [0.0_f64; 2];
@@ -412,9 +498,6 @@ pub fn maxwell_stress_force_torque_2d(
             x: sample[0],
             y: sample[1],
         })?;
-        if !(mu_rel[e].is_finite() && mu_rel[e] > 0.0) {
-            return Err(EmagError::BadRelativePermeability(e, mu_rel[e]));
-        }
         let mu = MU_0 * mu_rel[e];
         let [bx, by] = b_field_tesla[e];
         let b2 = bx * bx + by * by;
@@ -542,6 +625,21 @@ pub fn solve_magnetostatics_3d_scalar(
             elements: hexes.len(),
             got: rho_m_a_m2.len(),
         });
+    }
+    for (i, p) in nodes.iter().enumerate() {
+        for (c, &v) in p.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(EmagError::NonFiniteInput {
+                    field: match c {
+                        0 => "nodes x",
+                        1 => "nodes y",
+                        _ => "nodes z",
+                    },
+                    index: i,
+                    value: v,
+                });
+            }
+        }
     }
     for (e, h) in hexes.iter().enumerate() {
         for &nd in h {
