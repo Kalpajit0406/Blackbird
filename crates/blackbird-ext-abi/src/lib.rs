@@ -45,10 +45,10 @@ pub mod ui_spec;
 pub use bulk::{BbBytes, BbOwnedBytes, BbSliceF64, BbSliceMutF64, BbSliceU32};
 pub use c_abi::{BbExtVTableV1, BbHostVTableV1};
 pub use manifest::{
-    capability_address, parse_capability_address, sealed_target_check, AppliedCapability,
-    AppliedExtension, BackendKind, CapabilityDecl, CapabilityKind, CapabilityMode, ExtError,
-    ExtensionManifest, ExtFilePin, ALL_CAPABILITY_KINDS, EXT_ABI_VERSION, EXT_SCHEMA_VERSION,
-    SEALED_TARGETS,
+    capability_address, parse_capability_address, sealed_target_check, validate_relative_path,
+    AppliedCapability, AppliedExtension, BackendKind, CapabilityDecl, CapabilityKind, CapabilityMode,
+    ExtError, ExtensionManifest, ExtFilePin, ALL_CAPABILITY_KINDS, EXT_ABI_VERSION,
+    EXT_SCHEMA_VERSION, SEALED_TARGETS,
 };
 pub use ui_spec::{UiAction, UiOverlayOutput, UiSpec, UiWidget};
 
