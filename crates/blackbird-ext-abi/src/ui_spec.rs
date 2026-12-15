@@ -146,7 +146,9 @@ impl UiSpec {
                              {min}, {max}, {value})"
                         ));
                     }
-                    if !(min < max) {
+                    // Both are finite by the check above, so `>=` and
+                    // "not below" are the same set: a NaN cannot reach here.
+                    if min >= max {
                         return Err(format!(
                             "ui_spec.widget `{id}`: min {min} is not below max {max}"
                         ));
