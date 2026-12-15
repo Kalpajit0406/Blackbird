@@ -23,6 +23,12 @@ pub enum OptError {
     BadSampleCount(usize),
     #[error("sample {index} has {got} dimensions, expected {want}")]
     SampleDimension { index: usize, got: usize, want: usize },
+    #[error("sample {index} has no coordinates; a surrogate needs at least one design dimension")]
+    EmptySample { index: usize },
+    #[error("sample {index} coordinate {coord} is not finite: {value}")]
+    NonFiniteSample { index: usize, coord: usize, value: f64 },
+    #[error("query coordinate {coord} is not finite: {value}")]
+    NonFiniteQuery { coord: usize, value: f64 },
     #[error("sample count {samples} does not match value count {values}")]
     SampleValueMismatch { samples: usize, values: usize },
     #[error("value {index} is not finite: {value}")]
@@ -135,6 +141,9 @@ impl RbfSurrogate {
             return Err(OptError::BadShapeParameter(c_shape));
         }
         let want = samples[0].len();
+        if want == 0 {
+            return Err(OptError::EmptySample { index: 0 });
+        }
         for (index, sample) in samples.iter().enumerate() {
             if sample.len() != want {
                 return Err(OptError::SampleDimension {
@@ -142,6 +151,14 @@ impl RbfSurrogate {
                     got: sample.len(),
                     want,
                 });
+            }
+            // A non-finite coordinate used to reach the distance matrix, turn
+            // it into NaN and be reported as `SingularSystem`, which names the
+            // wrong cause and hides which sample carried the bad number.
+            for (coord, &value) in sample.iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(OptError::NonFiniteSample { index, coord, value });
+                }
             }
         }
         for (index, &value) in values.iter().enumerate() {
@@ -185,6 +202,11 @@ impl RbfSurrogate {
         let want = first.len();
         if x.len() != want {
             return Err(OptError::QueryDimension { got: x.len(), want });
+        }
+        for (coord, &value) in x.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(OptError::NonFiniteQuery { coord, value });
+            }
         }
         let value: f64 = self
             .centers
@@ -500,6 +522,21 @@ mod tests {
         assert!(matches!(
             RbfSurrogate::fit(&[vec![0.0]], &[f64::NAN], 0.5),
             Err(OptError::NonFiniteValue { index: 0, .. })
+        ));
+        // A non-finite coordinate used to poison the matrix and be reported as
+        // a singular system; a zero-dimensional sample is not a design point.
+        assert_eq!(
+            RbfSurrogate::fit(&[vec![]], &[1.0], 0.5).unwrap_err(),
+            OptError::EmptySample { index: 0 }
+        );
+        assert!(matches!(
+            RbfSurrogate::fit(&[vec![0.0, 1.0], vec![1.0, f64::NAN]], &[0.0, 1.0], 0.5),
+            Err(OptError::NonFiniteSample { index: 1, coord: 1, .. })
+        ));
+        let finite_fit = RbfSurrogate::fit(&[vec![0.0], vec![1.0]], &[0.0, 1.0], 0.5).unwrap();
+        assert!(matches!(
+            finite_fit.predict(&[f64::INFINITY]),
+            Err(OptError::NonFiniteQuery { coord: 0, .. })
         ));
         // Two identical centres make the interpolation matrix singular.
         assert_eq!(
