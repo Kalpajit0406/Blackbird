@@ -15,6 +15,7 @@ pub mod job5_blocked;
 pub mod job5_particles;
 pub mod job6_scale;
 pub mod job7_geometry;
+pub mod kernel;
 pub mod lbm;
 pub mod verify;
 pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData, VelocityField3d};
@@ -32,6 +33,11 @@ pub use job7_geometry::{
     marching_cubes_mesh, mesh_signed_volume, mesh_total_area, voxelize_mesh_gpu,
 };
 pub use job5_particles::{q_criterion_2d, q_criterion_3d, q_isosurface_cells};
+pub use kernel::{
+    KernelBudgetBound, KernelBudgetRefusal, KernelDispatchOutput, KernelDispatchRequest,
+    check_kernel_budget, dispatch_kernel, kernel_dispatch_bytes,
+    MAX_KERNEL_WORKGROUPS_PER_DIM,
+};
 pub use verify::verify_tier;
 
 use std::future::Future;
@@ -82,6 +88,11 @@ pub enum GpuError {
     Cancelled(String),
     #[error(transparent)]
     Governor(#[from] GovernorError),
+    /// A mod `gpu_kernel` dispatch needs more GPU memory than its
+    /// per-extension allowance or the governor ceiling permits. Refused
+    /// before any adapter, device or buffer exists.
+    #[error("{0}")]
+    KernelBudgetExceeded(Box<kernel::KernelBudgetRefusal>),
     #[error(transparent)]
     Mesh(#[from] crate::job4_mesh::MeshError),
 }
