@@ -4410,6 +4410,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A structures scene carries its FEA payload as opaque JSON in
+    /// `solver.scene`; `run.submit` must reach `blackbird-structures` through
+    /// the one run path (not report it as unknown), and must refuse a bad
+    /// structural scene with the structural preflight's own code.
+    #[test]
+    fn run_submit_solves_a_structures_scene_and_refuses_bad_payloads() {
+        let dir = ext_root("structures");
+        // The materials library is resolved beside the project root.
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        for entry in std::fs::read_dir(repo.join("materials")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                std::fs::copy(entry.path(), dir.join("materials").join(entry.file_name()))
+                    .unwrap();
+            }
+        }
+        let inner_raw = std::fs::read_to_string(
+            repo.join("cases")
+                .join("structures_cantilever")
+                .join("scene.json"),
+        )
+        .unwrap();
+        let inner: Value = serde_json::from_str(&inner_raw).unwrap();
+
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let call = |id: u32, tool: &str, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+        let payload = |resp: &Value| -> Value {
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str(text).unwrap()
+        };
+        let submit_and_wait = |scene: Value| -> Value {
+            let sub = call(1, "run.submit", json!({"scene": scene}));
+            assert!(sub.get("error").is_none(), "run.submit: {sub}");
+            let task_id = payload(&sub)["task_id"].as_str().unwrap().to_string();
+            let mut status = String::new();
+            for _ in 0..400 {
+                let st = payload(&call(2, "run.status", json!({"task_id": task_id})));
+                status = st["status"].as_str().unwrap_or_default().to_string();
+                if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let out = payload(&call(3, "run.results", json!({"task_id": task_id})));
+            assert_eq!(status, "completed", "structures submit: {out}");
+            out
+        };
+
+        let out = submit_and_wait(json!({
+            "schema_version": "0.1.0",
+            "case_name": "mcp_structures_parity",
+            "operating_point": {"angle_of_attack_deg": 0.0, "reynolds_number": 1.0},
+            "solver": {"kind": "structures", "scene": inner},
+        }));
+        assert_eq!(out["receipt"]["solver"], "structures", "{out}");
+        let headline = &out["receipt"]["headline_coefficients"];
+        assert_eq!(headline["cl"], 0.0, "{out}");
+        assert_eq!(headline["cd"], 0.0, "{out}");
+        assert_eq!(headline["cm"], 0.0, "{out}");
+        assert_eq!(headline["attached_flow"], false, "{out}");
+        let disp = out["results"]["structures"]["max_displacement_m"]
+            .as_f64()
+            .unwrap();
+        assert!((disp - 0.0004).abs() < 0.00004, "tip displacement {disp}");
+        assert!(out["results"]["structures_headline_note"]
+            .as_str()
+            .unwrap()
+            .contains("no aero coefficients"));
+
+        // A parsed scene with an unknown material is refused at preflight with
+        // the structural code: the job fails naming the blocker instead of
+        // completing with zero output.
+        let mut bad_inner = inner.clone();
+        bad_inner["material"] = json!("Unobtainium 9000");
+        let bad = json!({
+            "schema_version": "0.1.0",
+            "case_name": "mcp_structures_missing_material",
+            "operating_point": {"angle_of_attack_deg": 0.0, "reynolds_number": 1.0},
+            "solver": {"kind": "structures", "scene": bad_inner},
+        });
+        let sub = call(10, "run.submit", json!({"scene": bad}));
+        assert!(sub.get("error").is_none(), "run.submit: {sub}");
+        let task_id = payload(&sub)["task_id"].as_str().unwrap().to_string();
+        let mut status = String::new();
+        let mut error = String::new();
+        for _ in 0..200 {
+            let st = payload(&call(11, "run.status", json!({"task_id": task_id})));
+            status = st["status"].as_str().unwrap_or_default().to_string();
+            if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                error = st["error"].as_str().unwrap_or_default().to_string();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if status == "completed" {
+            let out = payload(&call(12, "run.results", json!({"task_id": task_id})));
+            panic!("a structures scene with an unknown material must not complete: {out}");
+        }
+        assert!(
+            error.contains("missing_material"),
+            "the failed job must name the structural blocker: status={status} error={error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn selection_list_dispatches_on_fixture_scene() {
         let dir = std::env::temp_dir().join("blackbird_mcp_test_selection");
