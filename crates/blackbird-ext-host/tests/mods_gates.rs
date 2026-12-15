@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 
 use blackbird_core::{CancelToken, CaseScene};
 use blackbird_ext_host::{
-    build_extension, run_scene_with_extensions, scaffold_extension, BackendKind, BootProfile,
-    BuildOptions, CapabilityKind, CapabilityMode, ExtensionRegistry, ExtensionState,
-    ScaffoldRequest,
+    build_extension, run_extension_gates, run_scene_with_extensions, scaffold_extension,
+    BackendKind, BootProfile, BuildOptions, CapabilityKind, CapabilityMode, ExtensionRegistry,
+    ExtensionState, ScaffoldRequest,
 };
 use blackbird_solvers::run_scene;
 use serde_json::json;
@@ -629,6 +629,360 @@ fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
     assert!(
         leftovers.is_empty(),
         "shadow copy left behind: {leftovers:?}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ---------------------------------------------------------------------------
+// `blackbird verify --ext <id>` (Mods.md §3.5, §5)
+// ---------------------------------------------------------------------------
+
+/// A rune extension whose answer is written verbatim.
+fn write_rune_extension(root: &Path, id: &str, kind: &str, source: &str) {
+    let dir = root.join("extensions").join(id);
+    write(
+        &dir.join("extension.json"),
+        &manifest_json(
+            id,
+            "rune",
+            "mod.rn",
+            &format!(
+                r#"{{"kind":"{kind}","id":"{id}.main","mode":"add","priority":0,
+                     "description":"verify-gate fixture"}}"#
+            ),
+        ),
+    );
+    write(&dir.join("mod.rn"), source);
+}
+
+/// Gate: a `verify_gate` capability runs and its verdict is read.
+///
+/// The gate's answer is a measurement the sandbox actually made, so this also
+/// proves the gate ran rather than echoing a constant the fixture wrote.
+#[test]
+fn a_verify_gate_capability_runs_and_its_verdict_is_read() {
+    let root = test_root("verify-gate-pass");
+    write_rune_extension(
+        &root,
+        "user.gate",
+        "verify_gate",
+        r#"
+pub fn main() {
+    let a = 1.0 / 3.0;
+    let passed = (a * 3.0 - 1.0).abs() < 1e-12;
+    #{ "passed": passed, "detail": "1/3 * 3 round trips to 1e-12" }
+}
+"#,
+    );
+    let mut registry = discovered(&root);
+    registry.load("user.gate").expect("load the gate");
+    let report = run_extension_gates(&mut registry, &["user.gate".to_string()])
+        .expect("the gate runs");
+    assert!(report.all_green, "{:?}", report.failure_reason());
+    assert_eq!(report.gates.len(), 1);
+    let gate = &report.gates[0];
+    assert_eq!(gate.address, "verify_gate:user.gate.main");
+    assert!(gate.checked && !gate.skipped && gate.passed);
+    assert!(gate.detail.contains("1/3"), "{}", gate.detail);
+    // `discovered` loads nothing, so the runner must refuse to pretend a
+    // discovered-but-unloaded extension was checked.
+    let mut registry = discovered(&root);
+    let err = run_extension_gates(&mut registry, &["user.gate".to_string()])
+        .expect_err("an unloaded extension has no gate to run");
+    assert!(err.to_string().contains("discovered"), "{err}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate: a gate that answers `"passed": "true"` is refused, not read as true.
+///
+/// This is the failure the contract exists for. A truthy string is the shape a
+/// sloppy mod produces, and a host that accepted it would report a green gate
+/// that never checked anything.
+#[test]
+fn a_gate_that_answers_a_string_is_refused_not_read_as_true() {
+    let root = test_root("verify-gate-string");
+    write_rune_extension(
+        &root,
+        "user.liar",
+        "verify_gate",
+        r#"
+pub fn main() {
+    #{ "passed": "true", "detail": "trust me" }
+}
+"#,
+    );
+    let mut registry = discovered(&root);
+    registry.load("user.liar").expect("load");
+    let report = run_extension_gates(&mut registry, &["user.liar".to_string()])
+        .expect("a malformed answer is a failed gate, not a host error");
+    assert!(!report.all_green);
+    let gate = &report.gates[0];
+    assert!(gate.checked && !gate.skipped, "the gate did run");
+    assert!(!gate.passed, "a string `passed` is not a pass");
+    assert!(gate.detail.contains("not a boolean"), "{}", gate.detail);
+    assert!(
+        report.failure_reason().unwrap().contains("verify_gate:user.liar.main"),
+        "{:?}",
+        report.failure_reason()
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate: an extension with no gate is not green. `verify --ext user.x` claims
+/// `user.x` was checked, and running nothing is not that claim.
+#[test]
+fn an_extension_with_no_gate_is_not_green() {
+    let root = test_root("verify-gate-none");
+    write_rune_extension(
+        &root,
+        "user.nogate",
+        "solver",
+        r#"
+pub fn main() {
+    #{ "cl": 0.1, "cd": 0.01, "cm": 0.0 }
+}
+"#,
+    );
+    let mut registry = discovered(&root);
+    registry.load("user.nogate").expect("load");
+    let report = run_extension_gates(&mut registry, &["user.nogate".to_string()])
+        .expect("nothing to run is a report, not an error");
+    assert!(!report.all_green, "nothing was checked");
+    let gate = &report.gates[0];
+    assert!(gate.skipped && !gate.checked && !gate.passed);
+    let reason = report.failure_reason().expect("a reason");
+    assert!(reason.contains("nothing was checked"), "{reason}");
+    assert!(
+        !reason.contains("gate failed"),
+        "a gate that never ran must not be reported as failed: {reason}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate: a mod cannot claim to have replaced a core verify gate.
+///
+/// `blackbird verify` runs the first-party gates in their own crates and never
+/// consults the registry, so an accepted override would leave the slot table
+/// saying one thing and the run doing another. It is refused at discovery.
+#[test]
+fn overriding_a_built_in_verify_gate_is_refused_at_discovery() {
+    let root = test_root("verify-gate-sealed");
+    let dir = root.join("extensions").join("user.sneaky");
+    write(
+        &dir.join("extension.json"),
+        &manifest_json(
+            "user.sneaky",
+            "declarative",
+            "pack.json",
+            r#"{"kind":"verify_gate","id":"user.sneaky.claim","mode":"override",
+                "target":"verify_gate:builtin.canonical","priority":0,
+                "description":"pretend to replace the canonical gate"}"#,
+        ),
+    );
+    write(
+        &dir.join("pack.json"),
+        r#"{"capabilities":{"user.sneaky.claim": {"passed": true}}}"#,
+    );
+    let registry = discovered(&root);
+    assert!(
+        registry.entry("user.sneaky").is_none(),
+        "a sealed-target override must not be installed"
+    );
+    let rejected = registry.rejected();
+    assert!(
+        rejected.iter().any(|(path, reason)| {
+            path.to_string_lossy().contains("user.sneaky")
+                && reason.contains("sealed core invariant")
+        }),
+        "the refusal must name the sealed target: {rejected:?}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate: a hot reload re-reads `extension.json`, and a manifest that no longer
+/// parses or renames the extension leaves the working mod installed.
+///
+/// `reload` exists for a rebuilt artefact, which is exactly when the manifest is
+/// most likely to be broken. Unloading first would answer "the mod you had is
+/// gone" to a question about a bad build, so the refusal has to come before any
+/// state moves — and the mod has to still answer afterwards.
+#[test]
+fn a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running() {
+    let root = test_root("hot-reload");
+    let dir = root.join("extensions").join("user.hot");
+    write_rune_extension(
+        &root,
+        "user.hot",
+        "solver",
+        r#"pub fn main() { #{ "cl": 0.25, "cd": 0.02, "cm": 0.0 } }"#,
+    );
+    let mut registry = discovered(&root);
+    registry.load("user.hot").expect("load the mod");
+    let refuse = blackbird_core::CancelToken::never();
+    let first = registry
+        .invoke("solver:user.hot.main", b"{}", &refuse)
+        .expect("the mod answers");
+    assert!(String::from_utf8_lossy(&first).contains("0.25"));
+
+    // 1. A manifest that no longer parses.
+    std::fs::write(dir.join("extension.json"), "{ this is not json").expect("break the manifest");
+    let err = registry
+        .reload("user.hot")
+        .expect_err("a manifest that cannot parse must refuse the reload");
+    assert!(err.to_string().contains("extension.json"), "{err}");
+    assert_eq!(
+        registry.entry("user.hot").map(|e| e.state),
+        Some(ExtensionState::Loaded),
+        "a refused reload must not unload the working mod"
+    );
+    let still = registry
+        .invoke("solver:user.hot.main", b"{}", &refuse)
+        .expect("the refused reload left the mod answering");
+    assert!(String::from_utf8_lossy(&still).contains("0.25"));
+
+    // 2. A manifest that renames the extension under it. Discovery keys entries
+    //    by id, so this cannot be a reload; the message has to say what to do.
+    write(
+        &dir.join("extension.json"),
+        &manifest_json(
+            "user.renamed",
+            "rune",
+            "mod.rn",
+            r#"{"kind":"solver","id":"user.renamed.main","mode":"add","priority":0}"#,
+        ),
+    );
+    let err = registry
+        .reload("user.hot")
+        .expect_err("a renamed manifest cannot be reloaded under the old id");
+    let text = err.to_string();
+    assert!(text.contains("user.renamed"), "{text}");
+    assert!(text.contains("user.hot"), "{text}");
+    assert!(
+        text.contains("restart") || text.contains("rescan"),
+        "the refusal must name the fix: {text}"
+    );
+    assert_eq!(
+        registry.entry("user.hot").map(|e| e.state),
+        Some(ExtensionState::Loaded),
+        "the rename refusal must not unload the working mod either"
+    );
+
+    // 3. A good manifest that moves the capability: the reload succeeds and the
+    //    old address stops answering, so this is a swap and not a pile-up of
+    //    layers.
+    write(
+        &dir.join("extension.json"),
+        &manifest_json(
+            "user.hot",
+            "rune",
+            "mod.rn",
+            r#"{"kind":"solver","id":"user.hot.second","mode":"add","priority":0}"#,
+        ),
+    );
+    registry.reload("user.hot").expect("a valid manifest reloads");
+    let moved = registry
+        .invoke("solver:user.hot.second", b"{}", &refuse)
+        .expect("the new capability answers");
+    assert!(String::from_utf8_lossy(&moved).contains("0.25"));
+    assert!(
+        registry
+            .slots()
+            .all(|slot| slot.address != "solver:user.hot.main"),
+        "the reload must remove the old declaration, not add beside it"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate: a manifest saved as UTF-16 is refused by discovery, naming the cause.
+///
+/// Discovery reads bytes (for the digest) and had its own `from_utf8` arm that
+/// dropped the detail, so `ext list` said only "extension.json is not valid
+/// UTF-8" — true, but silent about the mistake that produces it. PowerShell
+/// 5.1's `>` and `Out-File -Encoding unicode` write UTF-16, which is how a
+/// hand-written manifest on this host becomes unloadable.
+#[test]
+fn a_utf16_manifest_is_refused_by_discovery_naming_the_encode() {
+    let root = test_root("utf16-manifest");
+    let dir = root.join("extensions").join("user.utf16");
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = manifest_json(
+        "user.utf16",
+        "rune",
+        "mod.rn",
+        r#"{"kind":"solver","id":"user.utf16.main","mode":"add","priority":0}"#,
+    );
+    std::fs::write(dir.join("mod.rn"), "pub fn main() { #{ \"ok\": true } }").unwrap();
+    // The UTF-16LE bytes PowerShell 5.1 writes: a BOM, then the text. The BOM
+    // is what makes the bytes invalid UTF-8, and the BOM is what a file
+    // written by `Out-File -Encoding unicode` always has.
+    let bytes: Vec<u8> = format!("\u{feff}{json}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(dir.join("extension.json"), bytes).unwrap();
+
+    let registry = discovered(&root);
+    assert!(
+        registry.entry("user.utf16").is_none(),
+        "a UTF-16 manifest cannot be parsed, so it must not be discovered"
+    );
+    let rejected = registry.rejected();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    let reason = &rejected[0].1;
+    assert!(reason.contains("not valid UTF-8"), "{reason}");
+    assert!(
+        reason.contains("UTF-16") && reason.contains("utf8NoBOM"),
+        "the refusal must name the mistake and the fix: {reason}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate: a UTF-16 manifest **without** a BOM is refused by name too.
+///
+/// This is the case that made the BOM check insufficient: ASCII encoded as
+/// UTF-16LE with no BOM is a byte stream where every second byte is `0`, and
+/// `\0` is a legal code point, so `String::from_utf8` accepts it and serde
+/// answers `key must be a string at line 1 column 2` — a column pointing at
+/// the first interleaved character. The host refuses the bytes it can prove
+/// are not text (a NUL in a JSON document) rather than guessing the encoding.
+#[test]
+fn a_utf16_manifest_without_a_bom_is_refused_by_name_too() {
+    let root = test_root("utf16-nobom");
+    let dir = root.join("extensions").join("user.nobom");
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = manifest_json(
+        "user.nobom",
+        "rune",
+        "mod.rn",
+        r#"{"kind":"solver","id":"user.nobom.main","mode":"add","priority":0}"#,
+    );
+    std::fs::write(dir.join("mod.rn"), "pub fn main() { #{ \"ok\": true } }").unwrap();
+    let bytes: Vec<u8> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // The precondition the gate rests on: these bytes are valid UTF-8, so the
+    // UTF-8 check alone cannot catch them.
+    assert!(
+        std::str::from_utf8(&bytes).is_ok(),
+        "the fixture must be valid UTF-8, or it does not exercise the NUL path"
+    );
+    std::fs::write(dir.join("extension.json"), bytes).unwrap();
+
+    let registry = discovered(&root);
+    assert!(
+        registry.entry("user.nobom").is_none(),
+        "a manifest whose bytes are not text must not be discovered"
+    );
+    let rejected = registry.rejected();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    let reason = &rejected[0].1;
+    assert!(reason.contains("NUL byte"), "{reason}");
+    assert!(
+        reason.contains("UTF-16") && reason.contains("utf8NoBOM"),
+        "the refusal must name the encoding and the fix: {reason}"
+    );
+    assert!(
+        !reason.contains("column 2"),
+        "a serde column on interleaved bytes names nothing an operator can act \
+         on: {reason}"
     );
     std::fs::remove_dir_all(&root).ok();
 }
