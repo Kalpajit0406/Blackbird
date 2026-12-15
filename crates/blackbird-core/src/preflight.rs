@@ -2918,10 +2918,10 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
             if !struct_scene.is_object() {
                 blockers.push(PreflightIssue {
                     code: "bad_structures_scene".to_string(),
-                    message: "solver.structures.scene must be a JSON object holding a \
-                              blackbird-structures StructScene (schema_version, case_name, \
-                              material, mesh, loads/BCs): set `solver.scene` to that object, \
-                              or use `blackbird struct run` on a standalone structures scene"
+                    message: "solver.scene (with solver.kind = \"structures\") must be a JSON \
+                              object holding a blackbird-structures StructScene (schema_version, \
+                              case_name, material, mesh, loads/BCs): set `solver.scene` to that \
+                              object, or use `blackbird struct run` on a standalone structures scene"
                         .to_string(),
                 });
             } else {
