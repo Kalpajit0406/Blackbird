@@ -15,11 +15,11 @@ license.workspace = true
 default = ["wasm-wasmi", "native-dll", "builtins"]
 builtins = []
 wasm-wasmi = ["dep:wasmi"]
-# Cranelift JIT for a mod whose kernels dominate a run. Declared, pinned in
-# the workspace, and **not wired in this cycle**: enabling it still runs
-# `wasmi`. It exists so a build can name the intent without a second ABI,
-# and so the dependency pin is exercised by `cargo fetch`.
-wasmtime-jit = ["wasm-wasmi"]
+# Cranelift JIT for a mod whose kernels dominate a run. Selecting it is a
+# Cargo feature decision, not a host flag: with `wasmtime-jit` on, a `.wasm`
+# extension runs on `wasmtime` instead of the `wasmi` interpreter, behind the
+# same module ABI, host imports and limits. The default build compiles no JIT.
+wasmtime-jit = ["dep:wasmtime"]
 native-dll = ["dep:libloading"]
 
 [dependencies]
@@ -35,6 +35,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wasmi = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The WASM backend's tests write their fixtures as WAT so the module under
