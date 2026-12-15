@@ -2343,7 +2343,7 @@ fn run_cli() -> Result<()> {
         Commands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
         Commands::Report { group } => cmd_report(group.as_deref()),
         Commands::Verify { group, cases, list_groups } => {
-            cmd_verify(group.as_deref(), cases.as_deref(), list_groups)
+            cmd_verify(group.as_deref(), cases.as_deref(), list_groups, &ext_flags)
         }
         Commands::Live { action } => match action {
             LiveCommands::Cylinder { frames } => cmd_live_cylinder(frames),
@@ -3980,7 +3980,12 @@ fn parse_verify_cases(cases: Option<&str>) -> Result<Option<Vec<String>>> {
     }
 }
 
-fn cmd_verify(group: Option<&str>, cases: Option<&str>, list_groups: bool) -> Result<()> {
+fn cmd_verify(
+    group: Option<&str>,
+    cases: Option<&str>,
+    list_groups: bool,
+    ext_flags: &ExtFlags,
+) -> Result<()> {
     if list_groups {
         let groups: Vec<serde_json::Value> = VerifyGroup::all()
             .iter()
@@ -4010,8 +4015,33 @@ fn cmd_verify(group: Option<&str>, cases: Option<&str>, list_groups: bool) -> Re
     }
     let groups = parse_verify_groups(group)?;
     let cases = parse_verify_cases(cases)?;
-    let (report, all_green, fail_group) =
+    let (mut report, mut all_green, core_fail_group) =
         build_verify_report_for(&groups, cases.as_deref())?;
+    let mut fail_group = core_fail_group.to_string();
+
+    // `blackbird verify --ext <id>` (Mods.md §3.5): run that extension's own
+    // gates beside the core groups. Without `--ext` no host is booted at all,
+    // so the default report is byte-identical to the one written before
+    // extensions existed, and a mod sitting in `extensions/` cannot change a
+    // core verdict. The two halves are reported separately: the extension
+    // group is not one of the `VerifyGroup`s, because a mod's gates are the
+    // mod's claims, not the repository's.
+    if !ext_flags.ext.is_empty() {
+        let mut host = ext_flags.host()?;
+        let gates = blackbird_ext_host::run_extension_gates(&mut host.registry, &ext_flags.ext)?;
+        report["extensions"] = gates.to_json();
+        if !gates.all_green {
+            all_green = false;
+            let reason = gates
+                .failure_reason()
+                .unwrap_or_else(|| "an extension gate failed".to_string());
+            fail_group = if core_fail_group == "none" {
+                reason
+            } else {
+                format!("{core_fail_group} (and {reason})")
+            };
+        }
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     if !all_green {
         anyhow::bail!("verification failed in group: {fail_group}");
@@ -6200,6 +6230,9 @@ fn cmd_ext_list(flags: &ExtFlags, filter: Option<&str>, boot: bool) -> Result<()
     let out = serde_json::json!({
         "profile": host.registry.profile().as_str(),
         "booted": host.report.is_some(),
+        // Which engine a `.wasm` mod would run on. Always present, because it
+        // is a property of the binary, not of the listing.
+        "wasm_engine": blackbird_ext_host::wasm_engine_note(),
         "modded": host.registry.has_edits(),
         "loaded_count": host.registry.loaded_count(),
         "discovered_count": extensions.len(),
@@ -6209,7 +6242,22 @@ fn cmd_ext_list(flags: &ExtFlags, filter: Option<&str>, boot: bool) -> Result<()
         "capabilities": ext_slots_json(&host.registry),
         "edits": host.registry.edit_report(),
         "refused_loads": host.report.as_ref().map(|r| &r.refused),
-        "rejected_manifests": host.report.as_ref().map(|r| &r.rejected_manifests),
+        // Discovery refusals come from the registry, not from the boot report:
+        // `ext list` does not boot by default, and reading them off a report
+        // that was never built printed `null` while a manifest on disk had
+        // been refused. "Found 5, refused 1" is a different world from
+        // "found 5", so the refusal has to be in the default output.
+        "rejected_manifests": host
+            .registry
+            .rejected()
+            .iter()
+            .map(|(path, reason)| {
+                serde_json::json!({
+                    "id": path.display().to_string(),
+                    "reason": reason,
+                })
+            })
+            .collect::<Vec<_>>(),
         "note": if host.report.is_some() {
             "booted: `state` is the state this process is in after loading"
         } else {
@@ -6473,7 +6521,6 @@ fn cmd_ext_call(
     args: Option<String>,
     args_file: Option<&Path>,
 ) -> Result<()> {
-    let host = flags.host()?;
     let text = match (args, args_file) {
         (Some(text), _) => text,
         (None, Some(path)) => {
@@ -6492,9 +6539,13 @@ fn cmd_ext_call(
         (None, None) => "{}".to_string(),
     };
     // Validate without reserializing: the bytes the mod receives are exactly
-    // the bytes the caller wrote, so a number keeps its digits.
-    serde_json::from_str::<serde_json::Value>(&text)
-        .context("the capability arguments must be JSON (an object is the usual shape)")?;
+    // the bytes the caller wrote, so a number keeps its digits. This happens
+    // *before* the boot, because booting compiles WASM modules and can start
+    // child processes; a typo in an argument must not do any of that first.
+    serde_json::from_str::<serde_json::Value>(&text).with_context(|| {
+        format!("the arguments to `{address}` must be JSON (an object is the usual shape)")
+    })?;
+    let host = flags.host()?;
     let mut registry = host.registry;
     let answer = registry
         .invoke(address, text.as_bytes(), &blackbird_core::CancelToken::never())
