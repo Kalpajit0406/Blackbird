@@ -240,7 +240,9 @@ impl ScriptHostState {
     /// run that `blackbird scene validate` refuses. The report here is the
     /// preflight report itself, so a script that wants to gate on it reads
     /// `.valid` or `.preflight.blockers` and gets the same blockers, codes and
-    /// messages the CLI prints.
+    /// messages the CLI prints. It goes through `preflight_scene`, so a
+    /// structures scene gets the structural blockers too, under the script
+    /// host's project root (where `materials/` is looked up).
     pub fn validate_active_scene(&self) -> Result<serde_json::Value, String> {
         self.check_deadline()?;
         let scene = self
@@ -249,7 +251,7 @@ impl ScriptHostState {
             .ok_or_else(|| "no active scene loaded".to_string())?;
         let hash = scene.canonical_hash().map_err(|e| e.to_string())?;
         let atmo = scene.atmosphere.evaluate().map_err(|e| e.to_string())?;
-        let report = blackbird_core::preflight(scene);
+        let report = blackbird_solvers::preflight_scene(scene, &self.config.project_root);
         Ok(serde_json::json!({
             "valid": report.ok,
             "scene_hash": hash,
