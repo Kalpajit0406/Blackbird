@@ -42,6 +42,7 @@
 
 pub mod builder;
 pub mod declarative;
+pub mod live_host;
 pub mod native;
 pub mod process;
 pub mod registry;
