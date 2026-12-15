@@ -682,17 +682,10 @@ impl ExtensionRegistry {
             if !manifest_path.is_file() {
                 continue;
             }
-            let raw = match std::fs::read(&manifest_path) {
+            let raw = match crate::read_manifest_bytes(&manifest_path) {
                 Ok(bytes) => bytes,
-                Err(source) => {
-                    self.rejected.push((
-                        manifest_path.clone(),
-                        ExtHostError::Io {
-                            path: manifest_path.display().to_string(),
-                            source,
-                        }
-                        .to_string(),
-                    ));
+                Err(e) => {
+                    self.rejected.push((manifest_path.clone(), e.to_string()));
                     continue;
                 }
             };
@@ -931,14 +924,10 @@ impl ExtensionRegistry {
             }
         };
         let manifest_path = dir.join("extension.json");
-        let raw = std::fs::read(&manifest_path).map_err(|e| ExtHostError::io(&manifest_path, e))?;
-        let text = std::str::from_utf8(&raw).map_err(|_| ExtHostError::Backend {
-            id: id.to_string(),
-            backend: "manifest".to_string(),
-            reason: format!("{} is not valid UTF-8", manifest_path.display()),
-        })?;
+        let raw = crate::read_manifest_bytes(&manifest_path)?;
+        let text = crate::decode_text(&manifest_path, &raw)?;
         let manifest =
-            ExtensionManifest::from_json_str(text, &manifest_path.display().to_string())?;
+            ExtensionManifest::from_json_str(&text, &manifest_path.display().to_string())?;
         let digest = sha256_hex(&raw);
         let disabled = dir.join(DISABLED_MARKER).is_file();
         let entry = self.entries.get_mut(id).expect("checked above");
@@ -1706,23 +1695,20 @@ struct Planned {
 /// A path is refused when it escapes the extension directory: `files` is a
 /// list of files *beside the manifest*, and a pin that names `../../etc` is
 /// naming something else.
-pub(crate) fn verify_file_pins(manifest: &ExtensionManifest, dir: &Path) -> Result<(), ExtHostError> {    for pin in &manifest.files {
-        let rel = pin.path.replace('\\', "/");
-        let escapes = rel.starts_with('/')
-            || rel
-                .split('/')
-                .any(|segment| segment == ".." || segment.is_empty());
-        if escapes {
-            return Err(ExtHostError::Pin {
+pub(crate) fn verify_file_pins(manifest: &ExtensionManifest, dir: &Path) -> Result<(), ExtHostError> {
+    for pin in &manifest.files {
+        blackbird_ext_abi::validate_relative_path(&pin.path).map_err(|reason| {
+            ExtHostError::Pin {
                 id: manifest.id.clone(),
                 reason: format!(
                     "`files[].path` is `{}`, which is not a plain path inside the extension \
                      directory: pins name files beside `extension.json` (for example \
-                     `\"path\": \"mod.wasm\"`)",
+                     `\"path\": \"mod.wasm\"`) ({reason})",
                     pin.path
                 ),
-            });
-        }
+            }
+        })?;
+        let rel = pin.path.replace('\\', "/");
         let path = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if !path.is_file() {
             return Err(ExtHostError::Pin {
