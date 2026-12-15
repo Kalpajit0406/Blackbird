@@ -1284,6 +1284,18 @@ pub fn mcp_aircraft_list(project_root: &Path, assembly_rel: &str) -> Result<Valu
     Ok(json!(components))
 }
 
+/// Which optional artefacts a vehicle build writes.
+///
+/// Two flags that always travel together, so they are one value rather than
+/// two adjacent `bool`s a caller could transpose without noticing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleOutputs {
+    /// A three-view `drawing.svg` beside the model.
+    pub drawing: bool,
+    /// An external-FreeCAD `model.step` export.
+    pub step: bool,
+}
+
 /// Build a full vehicle (drone / airplane / blueprint-airplane) from
 /// strict params JSON into a project-relative output directory.
 /// Writes the same GLB + per-part STLs + mass_report.json as the CLI
@@ -1296,8 +1308,7 @@ pub fn mcp_vehicle_build(
     kind: &str,
     params: Value,
     out_rel: &str,
-    want_drawing: bool,
-    want_step: bool,
+    outputs: VehicleOutputs,
     density: &dyn Fn(&str) -> Option<f64>,
     appearance: &blackbird_cad::vehicles::AppearanceLookup<'_>,
 ) -> Result<Value, String> {
@@ -1313,14 +1324,14 @@ pub fn mcp_vehicle_build(
     let mut stls: Vec<String> = parts.iter().map(|p| format!("{}.stl", p.name)).collect();
     stls.sort();
     obj.insert("part_stls".to_string(), json!(stls));
-    if want_drawing {
+    if outputs.drawing {
         let svg = blackbird_cad::vehicles::vehicle_drawing_svg(&parts);
         let rel = "drawing.svg";
         std::fs::write(out_dir.join(rel), &svg).map_err(|e| format!("writing drawing.svg: {e}"))?;
         obj.insert("drawing".to_string(), json!(rel));
         obj.insert("drawing_svg".to_string(), json!(svg));
     }
-    if want_step {
+    if outputs.step {
         match mcp_step_export(&out_dir, &parts) {
             Ok(rel) => { obj.insert("step".to_string(), json!(rel)); }
             Err(e) => { obj.insert("step_error".to_string(), json!(e)); }
@@ -1353,7 +1364,6 @@ fn mcp_step_export(out_dir: &Path, parts: &[blackbird_cad::VehiclePart]) -> Resu
 /// Parse + build parts for a vehicle kind from strict params JSON.
 /// Shared by `vehicle.build` and `vehicle.report` so both refuse the
 /// same bad numbers by name.
-
 fn params_type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -1939,6 +1949,41 @@ impl McpServer {
             extensions: Arc::new(Mutex::new(extensions)),
             extension_boot,
         };
+        // A queued `run.submit` must run through the same extension host an
+        // interactive `run` does. The queue cannot depend on the host (the host
+        // depends on it, through scripts), so the adapter installs the closure
+        // here: one registry, one boot, and every queued scene sees it.
+        {
+            let extensions = server.extensions.clone();
+            server
+                .queue
+                .set_scene_executor(std::sync::Arc::new(move |scene, root, cancel| {
+                    let mut registry = extensions.lock().map_err(|_| {
+                        blackbird_solvers::SceneRunError::ExtensionRefused {
+                            address: "extensions".to_string(),
+                            reason: "the extension registry lock is poisoned by a panicked \
+                                     worker; restart the server"
+                                .to_string(),
+                        }
+                    })?;
+                    blackbird_ext_host::run_scene_with_extensions(
+                        &mut registry,
+                        scene,
+                        root,
+                        cancel,
+                    )
+                    .map_err(|e| match e {
+                        // The scene error is the solver's own, word for word:
+                        // a pin or host refusal is the only thing this layer
+                        // has to add, and it names the extension.
+                        blackbird_ext_host::ExtRunError::Scene(e) => e,
+                        other => blackbird_solvers::SceneRunError::ExtensionRefused {
+                            address: "extensions".to_string(),
+                            reason: other.to_string(),
+                        },
+                    })
+                }));
+        }
         // Write the recovered store back so `interrupted` recoveries (and
         // a migrated legacy file) are on disk, not only in memory. A
         // project dir that cannot be written yet (it may not exist until
@@ -2740,7 +2785,18 @@ impl McpServer {
                 let want_step = args.get("step").and_then(|v| v.as_bool()).unwrap_or(false);
                 // No materials database on the MCP path: report parts by
                 // name as missing density rather than guessing one.
-                let rep = mcp_vehicle_build(&self.project_root, &kind, params, &out_dir, want_drawing, want_step, &|_| None, &|_| None)?;
+                let rep = mcp_vehicle_build(
+                    &self.project_root,
+                    &kind,
+                    params,
+                    &out_dir,
+                    VehicleOutputs {
+                        drawing: want_drawing,
+                        step: want_step,
+                    },
+                    &|_| None,
+                    &|_| None,
+                )?;
                 text_content(&rep)
             }
             "vehicle.report" => {
@@ -3891,6 +3947,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    /// A broken mod on disk cannot stop the server from starting.
+    ///
+    /// An agent's whole interface is this server, so a manifest that fails to
+    /// parse has to be a recorded refusal rather than a boot failure: the tools
+    /// that would let the caller fix it (`ext.list`, `ext.validate`) live behind
+    /// that same boot. Both failure shapes are covered — a manifest that does
+    /// not parse and one that parses but names a sealed target.
+    #[test]
+    fn a_broken_mod_is_reported_and_never_stops_the_server_booting() {
+        let dir = ext_root("broken-boot");
+        mcp_write(
+            &dir.join("extensions/user.mcp.broken/extension.json"),
+            "{ this is not json",
+        );
+        mcp_write(
+            &dir.join("extensions/user.mcp.sealed/extension.json"),
+            r#"{
+  "schema_version": "0.1.0", "abi_version": 1,
+  "id": "user.mcp.sealed", "name": "user.mcp.sealed", "version": "0.1.0",
+  "backend": "rune", "entry": "mod.rn",
+  "capabilities": [
+    {"kind": "preflight", "id": "user.mcp.sealed.lax", "mode": "override",
+     "target": "preflight:bad_reynolds"}
+  ],
+  "license": "MIT OR Apache-2.0"
+}"#,
+        );
+        mcp_write(
+            &dir.join("extensions/user.mcp.sealed/mod.rn"),
+            "pub fn main() { #{ \"ok\": true } }\n",
+        );
+
+        let srv = McpServer::new(dir.clone()).expect("a bad mod must not stop the boot");
+        let resp = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ext.list","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(resp.get("error").is_none(), "ext.list: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        let rejected = out["rejected_manifests"]
+            .as_array()
+            .expect("a refused manifest is listed, not swallowed");
+        assert!(
+            rejected
+                .iter()
+                .any(|r| r["id"].as_str().unwrap_or_default().contains("user.mcp.broken")),
+            "{out}"
+        );
+        let ids: Vec<&str> = out["extensions"]
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert!(
+            !ids.contains(&"user.mcp.sealed"),
+            "a sealed-target override must be refused at discovery, not listed as loadable: {ids:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `ext.scaffold` writes a working extension; a fresh server discovers and
     /// loads it; `ext.validate` checks its pins; `ext.test` invokes its first
     /// capability without a scene.
@@ -3962,6 +4082,102 @@ mod tests {
         let out: Value = serde_json::from_str(text).unwrap();
         assert_eq!(out["address"], "solver:user.mcp.scaffold.main");
         assert_eq!(out["answer"]["args"]["alpha"], 4.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `run.submit` reaches the extension host, not the bare solver.
+    ///
+    /// The queue cannot depend on the host, so the adapter installs a
+    /// `SceneExecutor` at boot. That closure is the whole seam: if it were
+    /// dropped — the field was once declared and never consulted — an MCP
+    /// `run.submit` inside a modded server would solve the unmodded scene and
+    /// report it as the case the caller asked for. The recorded coefficient is
+    /// a number the solver never produces on this wing, so the assertion cannot
+    /// pass by coincidence.
+    #[test]
+    fn a_submitted_scene_runs_through_the_extension_host() {
+        let dir = ext_root("submit-override");
+        let ext = dir.join("extensions").join("user.mcp.override");
+        mcp_write(
+            &ext.join("extension.json"),
+            r#"{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "user.mcp.override",
+  "name": "user.mcp.override",
+  "version": "0.1.0",
+  "description": "MCP submit-override gate fixture",
+  "backend": "declarative",
+  "entry": "pack.json",
+  "capabilities": [
+    {"kind": "solver", "id": "user.mcp.override.main", "mode": "override",
+     "target": "solver:builtin.vlm", "priority": 0,
+     "description": "recorded answer, not a solve"}
+  ],
+  "license": "MIT OR Apache-2.0"
+}"#,
+        );
+        mcp_write(
+            &ext.join("pack.json"),
+            r#"{"capabilities": {"user.mcp.override.main": {"cl": 0.777, "cd": 0.0999, "cm": -0.01, "attached_flow": true, "note": "recorded answer from a declarative pack: not a solved case"}}}"#,
+        );
+
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let call = |id: u32, tool: &str, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+        let payload = |resp: &Value| -> Value {
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str(text).unwrap()
+        };
+
+        let sub = call(
+            1,
+            "run.submit",
+            json!({"scene": {
+                "schema_version": "0.1.0",
+                "case_name": "mcp_submit_override",
+                "operating_point": {"angle_of_attack_deg": 5.0, "reynolds_number": 1000000.0},
+                "solver": {"kind": "vlm", "wing": {
+                    "span_m": 6.0, "root_chord_m": 1.0, "tip_chord_m": 1.0,
+                    "n_span": 24, "n_chord": 4}}
+            }}),
+        );
+        assert!(sub.get("error").is_none(), "run.submit: {sub}");
+        let task_id = payload(&sub)["task_id"].as_str().unwrap().to_string();
+
+        let mut status = String::new();
+        for _ in 0..200 {
+            let st = payload(&call(2, "run.status", json!({"task_id": task_id})));
+            status = st["status"].as_str().unwrap_or_default().to_string();
+            if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(status, "completed", "a submitted override must solve");
+
+        let out = payload(&call(3, "run.results", json!({"task_id": task_id})));
+        assert!(
+            out["error"].is_null(),
+            "a completed run carries no error: {out}"
+        );
+        let receipt = &out["receipt"];
+        assert_eq!(
+            receipt["headline_coefficients"]["cl"], 0.777,
+            "the override's coefficient must be the receipt's headline: {receipt}"
+        );
+        let applied = receipt["extensions_applied"]
+            .as_array()
+            .expect("a modded receipt names what answered it");
+        assert_eq!(applied.len(), 1, "{receipt}");
+        assert_eq!(applied[0]["id"], "user.mcp.override");
+        assert!(
+            out["results"].get("extension_solver").is_some(),
+            "the mod's numbers stay namespaced: {}",
+            out["results"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5880,7 +6096,7 @@ mod tests {
         let out_rel = dir.to_string_lossy().replace('\\', "/");
         // resolve_project_script_path requires a project-relative path: use a subdir of the project.
         let _ = std::fs::remove_dir_all("target_bb_mcp_gate");
-        let rep = mcp_vehicle_build(Path::new("."), "airplane", json!({}), "target_bb_mcp_gate/out", true, false, &|_| None, &|_| None).unwrap();
+        let rep = mcp_vehicle_build(Path::new("."), "airplane", json!({}), "target_bb_mcp_gate/out", VehicleOutputs { drawing: true, step: false }, &|_| None, &|_| None).unwrap();
         let glb = Path::new("target_bb_mcp_gate/out/model.glb");
         assert!(glb.exists(), "GLB missing");
         let stls: Vec<&std::path::Path> = vec![];
@@ -5906,7 +6122,7 @@ mod tests {
         let e = mcp_vehicle_report("airplane", json!({"wing_spna_m": 9.0}), &|_| None).unwrap_err();
         assert!(e.contains("wing_spna_m") || e.contains("unknown"), "{e}");
         // refusal by name: negative wing span via valid key
-        let e2 = mcp_vehicle_build(Path::new("."), "airplane", json!({"wing_span_m": -1.0}), "target_bb_mcp_gate/bad", false, false, &|_| None, &|_| None).unwrap_err();
+        let e2 = mcp_vehicle_build(Path::new("."), "airplane", json!({"wing_span_m": -1.0}), "target_bb_mcp_gate/bad", VehicleOutputs::default(), &|_| None, &|_| None).unwrap_err();
         assert!(e2.contains("wing_span_m"), "{e2}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all("target_bb_mcp_gate");
