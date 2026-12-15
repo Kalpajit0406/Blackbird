@@ -163,6 +163,27 @@ pub fn build_extension(dir: &Path, opts: &BuildOptions) -> Result<BuildReport, E
     let mut command_line = None;
     let mut built_path: Option<PathBuf> = None;
 
+    // A declarative pack, a Rune module and a process program are *read*, not
+    // produced, so a missing entry is a manifest pointing at nothing. The OS
+    // error alone (`os error 2`) names a path but not the field that chose it,
+    // so the refusal says which manifest key to fix.
+    if matches!(
+        manifest.backend,
+        BackendKind::Declarative | BackendKind::Rune | BackendKind::Process
+    ) && !entry_path.is_file()
+    {
+        return Err(ExtHostError::Backend {
+            id: manifest.id.clone(),
+            backend: manifest.backend.as_str().to_string(),
+            reason: format!(
+                "`entry` names `{entry_name}`, which is not a file at {}: the host reads this \
+                 file when the extension loads, so create it or point `entry` at the file you \
+                 meant",
+                entry_path.display()
+            ),
+        });
+    }
+
     match manifest.backend {
         BackendKind::Declarative => {
             // Loading the pack *is* validating it: the loader refuses a
@@ -183,17 +204,6 @@ pub fn build_extension(dir: &Path, opts: &BuildOptions) -> Result<BuildReport, E
             ));
         }
         BackendKind::Process => {
-            if !entry_path.is_file() {
-                return Err(ExtHostError::Backend {
-                    id: manifest.id.clone(),
-                    backend: "process".to_string(),
-                    reason: format!(
-                        "{} is not a file: a `process` extension's entry is the program the \
-                         host runs, so it must exist beside extension.json",
-                        entry_path.display()
-                    ),
-                });
-            }
             notes.push(
                 "`process` extension: nothing compiled. The child is started when the extension \
                  loads, not when it builds."
@@ -712,13 +722,13 @@ mod tests {
         let picked = choose_artefact(&[b.clone(), a.clone()], "user_pack.dll", "user_pack.dll", false);
         assert_eq!(picked, Some(a));
         assert_eq!(
-            choose_artefact(&[b.clone()], "mod.dll", "user_pack.dll", false),
+            choose_artefact(std::slice::from_ref(&b), "mod.dll", "user_pack.dll", false),
             None,
             "an artefact that is neither the entry nor the package is a refusal, not a guess"
         );
         // One `.wasm` is unambiguous.
         assert_eq!(
-            choose_artefact(&[b.clone()], "mod.wasm", "mod.wasm", true),
+            choose_artefact(std::slice::from_ref(&b), "mod.wasm", "mod.wasm", true),
             Some(b)
         );
     }
