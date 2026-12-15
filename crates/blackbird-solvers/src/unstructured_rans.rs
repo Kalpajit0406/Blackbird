@@ -32,6 +32,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::rans::RansModel;
+use crate::solver_closure::{
+    HookError, RansHooks, TurbulenceClosureHook, TurbulenceClosurePoint, WallLawHook, WallLawPoint,
+    require_at_least, require_span,
+};
 
 use blackbird_core::CancelToken;
 
@@ -112,6 +116,11 @@ pub enum UnstructuredRansError {
     DisconnectedCell(usize),
     #[error("cell {0} has no momentum coefficient (it is bounded only by zero-flux boundaries); add an inlet or a wall, or the velocity there is not determined")]
     UnderDeterminedCell(usize),
+    /// A sub-solver hook refused, or answered with something the solver cannot
+    /// use. The solve stops; it never falls back to the built-in closure or law,
+    /// which would report a modded run as an unmodded one.
+    #[error("{0}")]
+    Hook(#[from] HookError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1455,7 +1464,19 @@ impl TurbulenceState {
 
     /// `nu_t` from the transported variables: `nu_tilde * fv1` for SA, the
     /// SST `a1 k / max(a1 omega, S F2)` for k-omega.
-    fn refresh_nu_t(&mut self, nu: f64, strain: &[f64], wall_dist: &[f64]) {
+    ///
+    /// A [`TurbulenceClosureHook`] may replace the array. Its output is checked
+    /// at the seam: a non-negative, finite entry per cell, and no entry above the
+    /// solver's own ceiling. A value past the ceiling is refused rather than
+    /// silently clipped, so a closure that needs more eddy viscosity than this
+    /// run allows fails loudly instead of running as a different closure.
+    fn refresh_nu_t(
+        &mut self,
+        nu: f64,
+        strain: &[f64],
+        wall_dist: &[f64],
+        hook: Option<&dyn TurbulenceClosureHook>,
+    ) -> Result<(), HookError> {
         let bound = MAX_EDDY_VISCOSITY_RATIO * nu;
         for i in 0..self.nu_t.len() {
             let value = match self.model {
@@ -1477,6 +1498,51 @@ impl TurbulenceState {
             };
             self.nu_t[i] = value.clamp(0.0, bound);
         }
+        if let Some(hk) = hook {
+            // SA does not transport `k` or `omega`, so those slices are empty
+            // rather than carrying the closure's initialised values: a hook must
+            // not mistake an initial guess for a measured field.
+            let (k_slice, om_slice): (&[f64], &[f64]) = match self.model {
+                RansModel::SpalartAllmaras => (&[], &[]),
+                RansModel::KOmegaSst => (&self.k, &self.omega),
+            };
+            let point = TurbulenceClosurePoint {
+                model: turbulence_closure_name(self.model),
+                nu_m2_s: nu,
+                strain_inv_s: strain,
+                wall_distance_m: wall_dist,
+                k_m2_s2: k_slice,
+                omega_per_s: om_slice,
+                nu_t_builtin_m2_s: &self.nu_t,
+            };
+            let edit = hk.eddy_viscosity(&point)?;
+            if let Some(values) = edit.nu_t_m2_s {
+                require_span(hk.name(), "nu_t_m2_s", &values, self.nu_t.len())?;
+                for (i, val) in values.into_iter().enumerate() {
+                    let checked = require_at_least(
+                        hk.name(),
+                        "nu_t_m2_s",
+                        val,
+                        0.0,
+                        "an eddy viscosity cannot be negative",
+                    )?;
+                    if checked > bound {
+                        return Err(HookError::bad_value(
+                            hk.name(),
+                            "nu_t_m2_s",
+                            checked,
+                            format!(
+                                "entry {i} is above this run's eddy-viscosity ceiling {bound:.3e} \
+                                 m^2/s ({MAX_EDDY_VISCOSITY_RATIO} * nu); a closure that needs more \
+                                 than that is not this run's closure"
+                            ),
+                        ));
+                    }
+                    self.nu_t[i] = checked;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1528,7 +1594,8 @@ fn wall_shear_coefficient(
     mu_eff: f64,
     nu: f64,
     law: WallLaw,
-) -> WallShear {
+    hook: Option<&dyn WallLawHook>,
+) -> Result<WallShear, HookError> {
     let u_t_mag = dot(u_tang, u_tang).sqrt();
     let diffuse = mu_eff / dist * area;
     // The friction velocity is measured for **every** wall face, whatever law is
@@ -1538,19 +1605,19 @@ fn wall_shear_coefficient(
     // sit. The scalable clamp is the law's own choice of `y+`, so the
     // *measurement* keeps the unclamped value for `Diffuse` and `Log`.
     let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu, law.is_scalable());
-    if law == WallLaw::Diffuse {
-        return WallShear {
+    let mut shear = if law == WallLaw::Diffuse {
+        WallShear {
             coefficient: diffuse,
             u_tau,
             y_plus,
             from_wall_function: false,
-        };
-    }
-    // A zero tangential speed has no log-law solution: `u_tau` enters as
-    // `u_tau ln(u_tau)`, whose only root would be zero, and dividing by
-    // `u_t_mag` to build `c` would be a `0/0`. The diffusion term is what the
-    // sublayer gives, and it is the right answer at a not-yet-started flow.
-    if y_plus > law.min_y_plus() && u_t_mag > 1e-12 && u_tau > 0.0 {
+        }
+    } else if y_plus > law.min_y_plus() && u_t_mag > 1e-12 && u_tau > 0.0 {
+        // A zero tangential speed has no log-law solution: `u_tau` enters as
+        // `u_tau ln(u_tau)`, whose only root would be zero, and dividing by
+        // `u_t_mag` to build `c` would be a `0/0`. The diffusion term is what
+        // the sublayer gives, and it is the right answer at a not-yet-started
+        // flow.
         WallShear {
             coefficient: area * u_tau * u_tau / u_t_mag,
             u_tau,
@@ -1564,7 +1631,35 @@ fn wall_shear_coefficient(
             y_plus,
             from_wall_function: false,
         }
+    };
+    // The wall-law hook replaces the one number both consumers use (the
+    // body-force integral and the implicit momentum diagonal), so the two cannot
+    // disagree about which law ran. The `y+` measurement stands: a hook cannot
+    // move a cell.
+    if let Some(hk) = hook {
+        let edit = hk.shear_coefficient(&WallLawPoint {
+            law: law.name(),
+            u_tangential_m_s: u_tang,
+            area_m2: area,
+            wall_distance_m: dist,
+            mu_eff_pa_s: mu_eff,
+            nu_m2_s: nu,
+            coefficient_builtin: shear.coefficient,
+            u_tau_m_s: shear.u_tau,
+            y_plus: shear.y_plus,
+        })?;
+        if let Some(c) = edit.coefficient {
+            shear.coefficient = require_at_least(
+                hk.name(),
+                "coefficient",
+                c,
+                0.0,
+                "a wall shear coefficient cannot be negative: it would drive the flow instead of \
+                 resisting it",
+            )?;
+        }
     }
+    Ok(shear)
 }
 
 /// Tangential wall traction on one boundary face, in newtons: the force the
@@ -1576,7 +1671,8 @@ fn wall_traction(
     dist: f64,
     nu: f64,
     law: WallLaw,
-) -> [f64; 3] {
+    hook: Option<&dyn WallLawHook>,
+) -> Result<[f64; 3], HookError> {
     let n_area = face.normal_area;
     let n2 = dot(n_area, n_area);
     let u_normal = if n2 > 0.0 { dot(u_own, n_area) / n2 } else { 0.0 };
@@ -1585,8 +1681,8 @@ fn wall_traction(
         u_own[1] - u_normal * n_area[1],
         u_own[2] - u_normal * n_area[2],
     ];
-    let c = wall_shear_coefficient(u_tang, face.area, dist, mu_eff, nu, law).coefficient;
-    [c * u_tang[0], c * u_tang[1], c * u_tang[2]]
+    let c = wall_shear_coefficient(u_tang, face.area, dist, mu_eff, nu, law, hook)?.coefficient;
+    Ok([c * u_tang[0], c * u_tang[1], c * u_tang[2]])
 }
 
 fn face_velocity(face: &FvmFace, u: &[f64], v: &[f64], w: &[f64], freestream: f64) -> [f64; 3] {
@@ -1639,7 +1735,7 @@ fn face_distances(mesh: &UnstructuredFluidMesh) -> Result<Vec<f64>, Unstructured
         // vector pointing away from the cell it couples to would make the
         // coefficient negative and the two-point term anti-diffusive.
         let (orth, _) = face_diffusion_parts(face, d, dist);
-        if !(orth > 0.0) || !orth.is_finite() {
+        if !orth.is_finite() || orth <= 0.0 {
             return Err(UnstructuredRansError::InvertedFaceCoupling {
                 index: fid,
                 dot: orth,
@@ -1775,7 +1871,7 @@ const LSQ_PIVOT_RTOL: f64 = 1e-12;
 /// partial pivoting. `None` means the matrix does not determine its answer.
 fn solve_small(mut a: [[f64; 3]; 3], mut b: [f64; 3], n: usize) -> Option<[f64; 3]> {
     let scale = (0..n).map(|i| a[i][i].abs()).fold(0.0_f64, f64::max);
-    if !(scale > 0.0) || !scale.is_finite() {
+    if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
     for col in 0..n {
@@ -1793,10 +1889,13 @@ fn solve_small(mut a: [[f64; 3]; 3], mut b: [f64; 3], n: usize) -> Option<[f64; 
             b.swap(piv, col);
         }
         let d = a[col][col];
-        for c in col..n {
-            a[col][c] /= d;
+        for v in a[col][col..n].iter_mut() {
+            *v /= d;
         }
         b[col] /= d;
+        // The pivot row is copied out so the elimination below can borrow one
+        // row mutably and read the other without splitting the array by hand.
+        let pivot_row = a[col];
         for r in 0..n {
             if r == col {
                 continue;
@@ -1805,8 +1904,8 @@ fn solve_small(mut a: [[f64; 3]; 3], mut b: [f64; 3], n: usize) -> Option<[f64; 
             if factor == 0.0 {
                 continue;
             }
-            for c in col..n {
-                a[r][c] -= factor * a[col][c];
+            for (x, p) in a[r][col..n].iter_mut().zip(&pivot_row[col..n]) {
+                *x -= factor * p;
             }
             b[r] -= factor * b[col];
         }
@@ -2112,6 +2211,7 @@ fn advance_turbulence(
     sweeps: usize,
     second_order: bool,
     turb: &mut TurbulenceState,
+    closure_hook: Option<&dyn TurbulenceClosureHook>,
 ) -> Result<(), UnstructuredRansError> {
     let n = mesh.cells.len();
     let gradients = least_squares_velocity_gradients(mesh, cell_faces, face_vel)?;
@@ -2122,7 +2222,7 @@ fn advance_turbulence(
         strain[i] = s;
         vorticity[i] = o;
     }
-    turb.refresh_nu_t(nu, &strain, wall_dist);
+    turb.refresh_nu_t(nu, &strain, wall_dist, closure_hook)?;
 
     let k_inlet = 1e-4 * freestream * freestream;
     let omega_inlet = (10.0 * k_inlet / nu).clamp(OMEGA_FLOOR, OMEGA_CEILING);
@@ -2247,7 +2347,7 @@ fn advance_turbulence(
                 .for_each(|v| *v = v.clamp(OMEGA_FLOOR, OMEGA_CEILING));
         }
     }
-    turb.refresh_nu_t(nu, &strain, wall_dist);
+    turb.refresh_nu_t(nu, &strain, wall_dist, closure_hook)?;
     Ok(())
 }
 
@@ -2462,6 +2562,11 @@ pub struct UnstructuredRansResult {
     /// Zero when the sublayer diffusion answered every face.
     #[serde(default)]
     pub max_wall_friction_velocity_m_s: f64,
+    /// What a sub-solver hook changed, when one ran.
+    ///
+    /// Absent on an unmodded solve, so an unmodded result keeps its exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_note: Option<String>,
     pub vtk_legacy: String,
     pub receipt_note: String,
 }
@@ -2580,11 +2685,31 @@ pub fn grid_study_verdict(
 }
 
 /// Runs cell-centred unstructured FVM SIMPLE RANS on an imported `UnstructuredFluidMesh`.
+///
+/// No sub-solver hooks: this is the unmodded solve, and
+/// [`solve_unstructured_rans_with_hooks`] with [`RansHooks::none`] is the same
+/// call to the last bit (pinned by `no_hooks_is_the_old_solve_bit_for_bit`).
 pub fn solve_unstructured_rans(
     mesh: &UnstructuredFluidMesh,
     cfg: &UnstructuredRansConfig,
 ) -> Result<UnstructuredRansResult, UnstructuredRansError> {
-    solve_unstructured_rans_cancellable(mesh, cfg, &CancelToken::never())
+    solve_unstructured_rans_with_hooks(mesh, cfg, &RansHooks::none())
+}
+
+/// [`solve_unstructured_rans`] with typed sub-solver hooks attached.
+///
+/// The two hooks a RANS solve calls are [`TurbulenceClosureHook`], which replaces
+/// the eddy viscosity the closure transports, and [`WallLawHook`], which replaces
+/// the wall shear coefficient one face at a time. Both are checked at the seam:
+/// a non-finite or negative number, a wrong-length array, or a value past the
+/// solver's own ceiling stops the solve with [`UnstructuredRansError::Hook`]
+/// rather than falling back to the built-in answer.
+pub fn solve_unstructured_rans_with_hooks(
+    mesh: &UnstructuredFluidMesh,
+    cfg: &UnstructuredRansConfig,
+    hooks: &RansHooks<'_>,
+) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    solve_unstructured_rans_cancellable_with_hooks(mesh, cfg, &CancelToken::never(), hooks)
 }
 
 /// [`solve_unstructured_rans`] with cooperative cancellation: the token is
@@ -2595,6 +2720,17 @@ pub fn solve_unstructured_rans_cancellable(
     cfg: &UnstructuredRansConfig,
     cancel: &CancelToken,
 ) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    solve_unstructured_rans_cancellable_with_hooks(mesh, cfg, cancel, &RansHooks::none())
+}
+
+/// [`solve_unstructured_rans_cancellable`] with typed sub-solver hooks attached.
+pub fn solve_unstructured_rans_cancellable_with_hooks(
+    mesh: &UnstructuredFluidMesh,
+    cfg: &UnstructuredRansConfig,
+    cancel: &CancelToken,
+    hooks: &RansHooks<'_>,
+) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    let hooks = *hooks;
     let n = mesh.cells.len();
     if n == 0 {
         return Err(UnstructuredRansError::EmptyCells);
@@ -2902,7 +3038,8 @@ pub fn solve_unstructured_rans_cancellable(
                             nu_eff,
                             nu,
                             wall_law,
-                        );
+                            hooks.wall_law,
+                        )?;
                         // Every wall face is binned whether the function fired or
                         // not: a caller needs to know where the first cells are,
                         // which a wall-function-on flag does not answer.
@@ -3215,6 +3352,7 @@ pub fn solve_unstructured_rans_cancellable(
             TURBULENCE_SWEEPS,
             cfg.use_second_order_convection,
             &mut turb,
+            hooks.turbulence_closure,
         )?;
 
         residual_history.push(velocity_change / freestream);
@@ -3274,7 +3412,8 @@ pub fn solve_unstructured_rans_cancellable(
             dist,
             nu,
             wall_law,
-        );
+            hooks.wall_law,
+        )?;
         for k in 0..3 {
             f_pressure[k] += p_force[k];
             f_viscous[k] += tau[k];
@@ -3427,7 +3566,8 @@ pub fn solve_unstructured_rans_cancellable(
                 face_dist[fid],
                 nu,
                 wall_law,
-            );
+                hooks.wall_law,
+            )?;
             // `tau` is the force the fluid exerts on the wall. The balance needs
             // the traction the wall exerts on the fluid, which is its negative.
             surface_x -= tau[0];
@@ -3548,9 +3688,26 @@ pub fn solve_unstructured_rans_cancellable(
         wall_y_plus_verdict: wall_diag_stats.verdict(),
         wall_law: wall_law.name().to_string(),
         max_wall_friction_velocity_m_s: wall_diag_stats.max_u_tau,
+        hook_note: rans_hook_note(hooks),
         vtk_legacy,
         receipt_note,
     })
+}
+
+/// Names every sub-solver hook that ran, for the result's own `hook_note`.
+fn rans_hook_note(hooks: RansHooks<'_>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(h) = hooks.turbulence_closure {
+        parts.push(format!("{}: eddy viscosity replaced", h.name()));
+    }
+    if let Some(h) = hooks.wall_law {
+        parts.push(format!("{}: wall shear coefficient replaced", h.name()));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
 }
 
 fn export_vtk_legacy(
@@ -4480,7 +4637,8 @@ mod tests {
         let diffuse_expected = mu_eff / dist * area;
 
         // Diffuse: the sublayer coefficient, with no friction velocity to report.
-        let d = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Diffuse);
+        let d = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Diffuse, None)
+            .expect("no hook is attached, so the coefficient cannot fail");
         assert!((d.coefficient - diffuse_expected).abs() < 1e-18);
         assert!(!d.from_wall_function);
         // It still *measures*: the histogram has to describe the mesh even when
@@ -4493,7 +4651,8 @@ mod tests {
         );
 
         // Log: this cell is in the buffer layer, so the classic law declines it.
-        let l = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Log);
+        let l = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Log, None)
+            .expect("no hook is attached, so the coefficient cannot fail");
         assert!(
             l.y_plus > WALL_SCALABLE_MIN_Y_PLUS && l.y_plus < WALL_FUNCTION_MIN_Y_PLUS,
             "the fixture must sit in the buffer layer, y+ = {}",
@@ -4507,7 +4666,8 @@ mod tests {
         assert!(l.u_tau > 0.0, "the friction velocity is still measured and reported");
 
         // Scalable: the same cell is covered.
-        let s = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Scalable);
+        let s = wall_shear_coefficient(u_tang, area, dist, mu_eff, nu, WallLaw::Scalable, None)
+            .expect("no hook is attached, so the coefficient cannot fail");
         assert_eq!(s.y_plus, l.y_plus, "the reported y+ is the cell's own");
         assert!(s.from_wall_function, "the scalable law must cover the buffer layer");
         assert!(s.u_tau > 0.0);
@@ -4522,10 +4682,12 @@ mod tests {
 
         // In the log layer all three agree with the log law (diffuse excepted
         // only in that it is a different closure).
-        let far = wall_shear_coefficient(u_tang, area, 0.2, mu_eff, nu, WallLaw::Log);
+        let far = wall_shear_coefficient(u_tang, area, 0.2, mu_eff, nu, WallLaw::Log, None)
+            .expect("no hook is attached, so the coefficient cannot fail");
         assert!(far.y_plus > WALL_FUNCTION_MIN_Y_PLUS, "y+ = {}", far.y_plus);
         assert!(far.from_wall_function);
-        let far_s = wall_shear_coefficient(u_tang, area, 0.2, mu_eff, nu, WallLaw::Scalable);
+        let far_s = wall_shear_coefficient(u_tang, area, 0.2, mu_eff, nu, WallLaw::Scalable, None)
+            .expect("no hook is attached, so the coefficient cannot fail");
         assert!(far_s.from_wall_function);
         assert!(
             (far.coefficient - far_s.coefficient).abs() < 1e-15,
@@ -5011,9 +5173,9 @@ mod tests {
                 orth * d[1] / dist + tan[1],
                 orth * d[2] / dist + tan[2],
             ];
-            for k in 0..3 {
+            for (k, (got, want)) in rebuilt.iter().zip(face.normal_area.iter()).enumerate() {
                 assert!(
-                    (rebuilt[k] - face.normal_area[k]).abs() < 1e-12,
+                    (got - want).abs() < 1e-12,
                     "face {fid}: the two parts do not add back to the face vector on axis {k}"
                 );
             }
@@ -5179,5 +5341,322 @@ mod tests {
             src.contains("UnstructuredRansError::InvertedFaceCoupling"),
             "the inverted-face refusal must be raised"
         );
+    }
+}
+
+/// Sub-solver hooks: the seam `blackbird-ext-host` reaches through a
+/// `solver_closure` capability.
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use crate::solver_closure::{
+        RansHooks, TurbulenceClosureEdit, TurbulenceClosureHook, TurbulenceClosurePoint,
+        WallLawEdit, WallLawHook, WallLawPoint,
+    };
+
+    fn channel_mesh() -> UnstructuredFluidMesh {
+        UnstructuredFluidMesh::from_gmsh_msh2(&UnstructuredFluidMesh::generate_channel_msh2(
+            12, 6, 2.0, 0.5,
+        ))
+        .expect("the generator's own mesh parses")
+    }
+
+    fn cfg(model: RansModel) -> UnstructuredRansConfig {
+        UnstructuredRansConfig {
+            model,
+            reynolds: 1000.0,
+            freestream_u: 1.0,
+            ref_area: 2.0,
+            ref_chord: 0.5,
+            iterations: 30,
+            moment_ref_m: [0.0; 3],
+            inlet_pressure_pa: None,
+            target_mass_flow: None,
+            use_wall_function: false,
+            scalable_wall_function: false,
+            use_second_order_convection: false,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
+        }
+    }
+
+    fn json(r: &UnstructuredRansResult) -> String {
+        serde_json::to_string(r).expect("a RANS result serializes")
+    }
+
+    /// The closure hook that holds the eddy viscosity at zero: a laminar run of
+    /// the same equations.
+    struct ZeroEddyViscosity;
+
+    impl TurbulenceClosureHook for ZeroEddyViscosity {
+        fn name(&self) -> &str {
+            "test.laminar"
+        }
+        fn eddy_viscosity(
+            &self,
+            p: &TurbulenceClosurePoint<'_>,
+        ) -> Result<TurbulenceClosureEdit, HookError> {
+            assert_eq!(p.nu_t_builtin_m2_s.len(), p.strain_inv_s.len());
+            assert_eq!(p.wall_distance_m.len(), p.strain_inv_s.len());
+            assert!(p.nu_m2_s > 0.0);
+            assert!(p.model.contains("SST") || p.model.contains("Spalart"), "{}", p.model);
+            Ok(TurbulenceClosureEdit {
+                nu_t_m2_s: Some(vec![0.0; p.strain_inv_s.len()]),
+            })
+        }
+    }
+
+    /// A closure hook that returns the wrong number of cells.
+    struct WrongLength;
+
+    impl TurbulenceClosureHook for WrongLength {
+        fn name(&self) -> &str {
+            "test.wrong-length"
+        }
+        fn eddy_viscosity(
+            &self,
+            _p: &TurbulenceClosurePoint<'_>,
+        ) -> Result<TurbulenceClosureEdit, HookError> {
+            Ok(TurbulenceClosureEdit {
+                nu_t_m2_s: Some(vec![1e-6; 1]),
+            })
+        }
+    }
+
+    struct NegativeEddy;
+
+    impl TurbulenceClosureHook for NegativeEddy {
+        fn name(&self) -> &str {
+            "test.negative"
+        }
+        fn eddy_viscosity(
+            &self,
+            p: &TurbulenceClosurePoint<'_>,
+        ) -> Result<TurbulenceClosureEdit, HookError> {
+            let mut v = vec![0.0; p.strain_inv_s.len()];
+            v[0] = -1.0e-6;
+            Ok(TurbulenceClosureEdit { nu_t_m2_s: Some(v) })
+        }
+    }
+
+    /// A wall-law hook that doubles the built-in shear coefficient.
+    struct DoubleShear;
+
+    impl WallLawHook for DoubleShear {
+        fn name(&self) -> &str {
+            "test.wall"
+        }
+        fn shear_coefficient(&self, p: &WallLawPoint<'_>) -> Result<WallLawEdit, HookError> {
+            assert!(p.area_m2 > 0.0);
+            assert!(p.wall_distance_m > 0.0);
+            assert!(["off", "log", "scalable"].contains(&p.law), "{}", p.law);
+            Ok(WallLawEdit {
+                coefficient: Some(2.0 * p.coefficient_builtin),
+            })
+        }
+    }
+
+    struct NegativeShear;
+
+    impl WallLawHook for NegativeShear {
+        fn name(&self) -> &str {
+            "test.negative-shear"
+        }
+        fn shear_coefficient(&self, _p: &WallLawPoint<'_>) -> Result<WallLawEdit, HookError> {
+            Ok(WallLawEdit {
+                coefficient: Some(-1.0),
+            })
+        }
+    }
+
+    struct Refuses;
+
+    impl WallLawHook for Refuses {
+        fn name(&self) -> &str {
+            "test.refuses"
+        }
+        fn shear_coefficient(&self, _p: &WallLawPoint<'_>) -> Result<WallLawEdit, HookError> {
+            Err(HookError::refused(
+                "test.refuses",
+                "this wall model is only defined above y+ 30",
+            ))
+        }
+    }
+
+    #[test]
+    fn no_hooks_is_the_old_solve_bit_for_bit() {
+        let mesh = channel_mesh();
+        for model in [RansModel::SpalartAllmaras, RansModel::KOmegaSst] {
+            let c = cfg(model);
+            let old = solve_unstructured_rans(&mesh, &c).unwrap();
+            let new = solve_unstructured_rans_with_hooks(&mesh, &c, &RansHooks::none()).unwrap();
+            assert_eq!(json(&old), json(&new), "{model:?}");
+            assert!(new.hook_note.is_none(), "an unmodded solve carries no hook note");
+        }
+    }
+
+    #[test]
+    fn a_zero_eddy_viscosity_hook_runs_the_channel_laminar() {
+        let mesh = channel_mesh();
+        let c = cfg(RansModel::KOmegaSst);
+        let base = solve_unstructured_rans(&mesh, &c).unwrap();
+        assert!(
+            base.max_eddy_viscosity_ratio > 0.01,
+            "the baseline must carry eddy viscosity, got {}",
+            base.max_eddy_viscosity_ratio
+        );
+        let laminar = solve_unstructured_rans_with_hooks(
+            &mesh,
+            &c,
+            &RansHooks {
+                turbulence_closure: Some(&ZeroEddyViscosity),
+                wall_law: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            laminar.max_eddy_viscosity_ratio, 0.0,
+            "a zero-eddy-viscosity hook must leave no eddy viscosity behind"
+        );
+        assert!(
+            (laminar.cd_viscous - base.cd_viscous).abs() > 1e-9,
+            "holding the closure laminar must change the viscous drag: {} vs {}",
+            laminar.cd_viscous,
+            base.cd_viscous
+        );
+        assert!(
+            laminar
+                .hook_note
+                .as_deref()
+                .is_some_and(|s| s.contains("test.laminar")),
+            "{:?}",
+            laminar.hook_note
+        );
+    }
+
+    #[test]
+    fn a_wall_law_override_changes_the_drag_and_notes_itself() {
+        let mesh = channel_mesh();
+        let c = cfg(RansModel::KOmegaSst);
+        let base = solve_unstructured_rans(&mesh, &c).unwrap();
+        let hooked = solve_unstructured_rans_with_hooks(
+            &mesh,
+            &c,
+            &RansHooks {
+                turbulence_closure: None,
+                wall_law: Some(&DoubleShear),
+            },
+        )
+        .unwrap();
+        assert!(
+            (hooked.cd - base.cd).abs() > 1e-9,
+            "a doubled wall shear must change the channel drag: {} vs {}",
+            hooked.cd,
+            base.cd
+        );
+        assert_eq!(
+            hooked.hook_note.as_deref(),
+            Some("test.wall: wall shear coefficient replaced")
+        );
+        // The y+ histogram is a mesh property: the hook cannot move a cell.
+        assert_eq!(
+            hooked.wall_cells_measured, base.wall_cells_measured,
+            "the wall-law hook must not change how many faces were measured"
+        );
+    }
+
+    #[test]
+    fn a_wrong_length_eddy_viscosity_is_refused_with_both_counts() {
+        let mesh = channel_mesh();
+        let c = cfg(RansModel::KOmegaSst);
+        let err = solve_unstructured_rans_with_hooks(
+            &mesh,
+            &c,
+            &RansHooks {
+                turbulence_closure: Some(&WrongLength),
+                wall_law: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                UnstructuredRansError::Hook(HookError::WrongLength { got: 1, .. })
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("nu_t_m2_s"), "{err}");
+    }
+
+    #[test]
+    fn a_negative_eddy_viscosity_is_refused() {
+        let mesh = channel_mesh();
+        let c = cfg(RansModel::KOmegaSst);
+        let err = solve_unstructured_rans_with_hooks(
+            &mesh,
+            &c,
+            &RansHooks {
+                turbulence_closure: Some(&NegativeEddy),
+                wall_law: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be negative"),
+            "{err}"
+        );
+        assert!(matches!(
+            err,
+            UnstructuredRansError::Hook(HookError::BadValue {
+                field: "nu_t_m2_s",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_negative_wall_coefficient_is_refused() {
+        let mesh = channel_mesh();
+        let c = cfg(RansModel::KOmegaSst);
+        let err = solve_unstructured_rans_with_hooks(
+            &mesh,
+            &c,
+            &RansHooks {
+                turbulence_closure: None,
+                wall_law: Some(&NegativeShear),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be negative"),
+            "{err}"
+        );
+        assert!(matches!(
+            err,
+            UnstructuredRansError::Hook(HookError::BadValue {
+                field: "coefficient",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_hook_refusal_stops_the_solve_naming_the_hook() {
+        let mesh = channel_mesh();
+        let c = cfg(RansModel::KOmegaSst);
+        let err = solve_unstructured_rans_with_hooks(
+            &mesh,
+            &c,
+            &RansHooks {
+                turbulence_closure: None,
+                wall_law: Some(&Refuses),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("test.refuses"), "{err}");
+        assert!(matches!(
+            err,
+            UnstructuredRansError::Hook(HookError::Refused { .. })
+        ));
     }
 }
