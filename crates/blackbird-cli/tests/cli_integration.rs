@@ -2579,3 +2579,283 @@ fn verify_cases_subset_runs_named_cases_labelled() {
     let rigid = listed["groups"].as_array().unwrap().iter().find(|g| g["name"] == "rigid").unwrap();
     assert!(rigid["cases"].as_array().unwrap().iter().any(|c| c == "rigid_free_fall"), "{listed}");
 }
+
+// ---------------------------------------------------------------------------
+// Extensions (Mods.md §5): the CLI surface an agent parses
+// ---------------------------------------------------------------------------
+
+/// A scene that asks a named extension for its answer.
+fn write_extension_scene(dir: &Path, ext_id: &str) {
+    std::fs::write(
+        dir.join("scene.json"),
+        format!(
+            r#"{{
+  "schema_version": "0.1.0",
+  "case_name": "cli-ext-run",
+  "operating_point": {{ "angle_of_attack_deg": 3.0, "reynolds_number": 1000000.0 }},
+  "solver": {{ "kind": "extension", "extension": "{ext_id}", "params": {{}} }}
+}}"#
+        ),
+    )
+    .expect("write the extension scene");
+}
+
+/// `ext list` names the WASM engine and the first-party slot table, and boots
+/// nothing.
+///
+/// The engine is a property of the binary, not of the listing, so it is
+/// reported either way; `booted: false` is what keeps a query from compiling
+/// modules or starting child processes as a side effect.
+#[test]
+fn ext_list_names_the_engine_and_the_first_party_slot_table() {
+    let dir = temp_dir("ext-list");
+    let out = run(&dir, &["ext", "list"]);
+    let report = assert_ok(&out, "ext list");
+    assert_eq!(report["booted"], false, "a listing must not boot the profile");
+    let engine = report["wasm_engine"].as_str().expect("wasm_engine");
+    assert!(engine.starts_with("wasmi"), "{engine}");
+    assert_eq!(
+        report["capabilities"]
+            .as_array()
+            .expect("capabilities is a list")
+            .len(),
+        52,
+        "the standard build carries one slot per first-party capability"
+    );
+    assert!(
+        report["extensions"].as_array().expect("list").is_empty(),
+        "a fresh project has no mods"
+    );
+    assert_eq!(report["loaded_count"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ext run` loads, solves through the extension, unloads, and prints the counts
+/// that prove each step happened.
+///
+/// The scene's `solver` names the extension, so this also proves the run reached
+/// the host: a core-only process that never loaded it refuses by name instead.
+#[test]
+fn ext_run_loads_solves_and_unloads_with_the_counts_that_prove_it() {
+    let dir = temp_dir("ext-run");
+    let scaffold = run(
+        &dir,
+        &[
+            "ext",
+            "scaffold",
+            "user.probe",
+            "--out",
+            "ext-root/user.probe",
+            "--kind",
+            "solver",
+        ],
+    );
+    assert_ok(&scaffold, "ext scaffold");
+    std::fs::write(
+        dir.join("ext-root/user.probe/mod.rn"),
+        "pub fn main() {\n    #{ \"cl\": 0.42, \"cd\": 0.013, \"cm\": -0.05 }\n}\n",
+    )
+    .expect("write the mod's answer");
+    write_extension_scene(&dir, "user.probe");
+
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "run",
+            "scene.json",
+            "--load",
+            "user.probe",
+        ],
+    );
+    let report = assert_ok(&out, "ext run");
+    let life = &report["lifecycle"];
+    assert_eq!(life["profile"], "core");
+    assert_eq!(life["loaded_at_boot"], 0, "a core profile loads nothing alone");
+    assert_eq!(life["loaded_after_load"], 1);
+    assert_eq!(life["unloaded"][0], "user.probe");
+    assert_eq!(life["loaded_at_end"], 0, "the baseline must be restored");
+    assert_eq!(report["receipt"]["solver"], "extension:user.probe");
+    assert_eq!(report["results"]["extension_solver"]["cl"], 0.42);
+    assert_eq!(
+        report["receipt"]["extensions_applied"][0]["id"], "user.probe",
+        "provenance must name the mod that answered"
+    );
+
+    let kept = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "run",
+            "scene.json",
+            "--load",
+            "user.probe",
+            "--keep",
+        ],
+    );
+    let report = assert_ok(&kept, "ext run --keep");
+    assert_eq!(report["lifecycle"]["loaded_at_end"], 1);
+    assert!(report["lifecycle"]["unloaded"]
+        .as_array()
+        .expect("unloaded")
+        .is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `verify --ext <id>` runs that extension's gate and nothing else changes.
+///
+/// Without `--ext` no host is booted, so a mod sitting in `extensions/` cannot
+/// alter a core verdict and the report has no `extensions` key at all.
+#[test]
+fn verify_runs_an_extensions_gate_under_ext_and_only_under_ext() {
+    let dir = temp_dir("ext-verify");
+    let scaffold = run(
+        &dir,
+        &[
+            "ext",
+            "scaffold",
+            "user.gate",
+            "--out",
+            "ext-root/user.gate",
+            "--kind",
+            "verify_gate",
+        ],
+    );
+    assert_ok(&scaffold, "scaffold a verify gate");
+    std::fs::write(
+        dir.join("ext-root/user.gate/mod.rn"),
+        "pub fn main() {\n    #{ \"passed\": true, \"detail\": \"the sandbox counted\" }\n}\n",
+    )
+    .expect("write the gate");
+
+    let plain = run(
+        &dir,
+        &["verify", "--group", "canonical", "--cases", "poiseuille"],
+    );
+    let report = assert_ok(&plain, "verify without --ext");
+    assert!(
+        report.get("extensions").is_none(),
+        "an unmodded verify must not grow a key"
+    );
+
+    let gated = run(
+        &dir,
+        &[
+            "--ext-dir",
+            "ext-root",
+            "verify",
+            "--ext",
+            "user.gate",
+            "--group",
+            "canonical",
+            "--cases",
+            "poiseuille",
+        ],
+    );
+    let report = assert_ok(&gated, "verify --ext");
+    assert_eq!(report["extensions"]["all_green"], true);
+    let gate = &report["extensions"]["gates"][0];
+    assert_eq!(gate["checked"], true);
+    assert_eq!(gate["skipped"], false);
+    assert_eq!(gate["passed"], true);
+    assert_eq!(gate["address"], "verify_gate:user.gate.main");
+    assert!(report["all_green"].as_bool().expect("all_green"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mod cannot claim to edit a sealed core invariant, and the refusal names it.
+#[test]
+fn ext_scaffold_refuses_a_target_that_is_a_sealed_core_invariant() {
+    let dir = temp_dir("ext-sealed");
+    let out = run(
+        &dir,
+        &[
+            "ext",
+            "scaffold",
+            "user.sneaky",
+            "--out",
+            "ext-root/user.sneaky",
+            "--kind",
+            "preflight",
+            "--mode",
+            "override",
+            "--target",
+            "preflight:bad_reynolds",
+        ],
+    );
+    let text = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert!(
+        !out.status.success(),
+        "a sealed target must be refused, got:\n{text}"
+    );
+    assert!(text.contains("sealed"), "the refusal must say sealed:\n{text}");
+    assert!(
+        text.contains("bad_reynolds"),
+        "the refusal must name the target:\n{text}"
+    );
+    assert!(
+        !dir.join("ext-root/user.sneaky/extension.json").exists(),
+        "a refused scaffold must write nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A manifest the loader refuses is still reported by the default `ext list`.
+///
+/// Before this, discovery refusals were read off the boot report, which is
+/// `None` unless `--boot` is passed: a directory with a UTF-8 BOM manifest was
+/// counted as "found 5" while the sixth was silently gone. A user who has just
+/// written a mod needs to see the refusal in the plain listing, with the fix.
+#[test]
+fn ext_list_reports_a_refused_manifest_without_booting() {
+    let dir = temp_dir("ext-rejected");
+    // A valid mod beside a broken one, so the report has to keep both facts.
+    let good = run(
+        &dir,
+        &[
+            "ext", "scaffold", "user.good", "--out", "ext-root/user.good", "--kind", "solver",
+        ],
+    );
+    assert_ok(&good, "scaffold the good mod");
+    std::fs::create_dir_all(dir.join("ext-root/user.broken")).expect("create the broken dir");
+    // A UTF-8 BOM is a legal character and an illegal JSON prefix.
+    std::fs::write(
+        dir.join("ext-root/user.broken/extension.json"),
+        "\u{feff}{\"id\": \"user.broken\"}",
+    )
+    .expect("write the BOM manifest");
+
+    let out = run(&dir, &["--ext-dir", "ext-root", "ext", "list"]);
+    let report = assert_ok(&out, "ext list with a refused manifest");
+    assert_eq!(report["booted"], false, "the listing still must not boot");
+    let rejected = report["rejected_manifests"]
+        .as_array()
+        .expect("rejected_manifests is a list");
+    assert_eq!(rejected.len(), 1, "{report}");
+    let id = rejected[0]["id"].as_str().expect("the refused path");
+    assert!(id.contains("user.broken"), "{id}");
+    let reason = rejected[0]["reason"].as_str().expect("the reason");
+    assert!(
+        reason.contains("byte-order mark"),
+        "the refusal must name the BOM, not a JSON column: {reason}"
+    );
+    let ids: Vec<&str> = report["extensions"]
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"user.good"),
+        "a refused manifest must not hide the ones that load: {ids:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
