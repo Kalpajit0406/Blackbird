@@ -69,3 +69,7 @@ benchmark, not a validated body-flow solve.
 Project Blackbird is dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 
 Anyone is free to use, modify, and distribute this software (including for commercial or academic purposes), provided you **retain the copyright and attribution notices** mentioning **Kalpajit Bepary** and **Project Blackbird** as specified in [NOTICE](NOTICE), [LICENSE-MIT](LICENSE-MIT), and [LICENSE-APACHE](LICENSE-APACHE) (Section 4(d)).
+
+## Contributing & Community
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for build/test instructions, solver & licensing rules, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards.
