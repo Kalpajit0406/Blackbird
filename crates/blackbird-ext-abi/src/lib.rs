@@ -77,5 +77,19 @@ pub const MODDED_MARKER: &str = "MODDED";
 /// or a `sealed:*` id (`sealed:governor`).
 pub fn is_sealed_target(target: &str) -> bool {
     let core = target.split_once(':').map_or(target, |(_, rest)| rest);
-    SEALED_TARGETS.iter().any(|sealed| *sealed == core || *sealed == target)
+    if SEALED_TARGETS.iter().any(|sealed| *sealed == core || *sealed == target) {
+        return true;
+    }
+    // Every first-party verify gate is sealed, by prefix rather than by ten
+    // entries. `blackbird verify` runs those gates in their own crates and
+    // never through the registry, so a mod that "replaced" one would be
+    // recorded as an override and never consulted: the run would still be the
+    // unmodded gate while the host's slot table said otherwise. An extension
+    // may *add* a `verify_gate` and `blackbird verify --ext <id>` runs it.
+    if let Some((kind, id)) = target.split_once(':') {
+        if kind == "verify_gate" && id.starts_with("builtin.") {
+            return true;
+        }
+    }
+    false
 }
