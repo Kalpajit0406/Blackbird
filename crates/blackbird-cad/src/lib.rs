@@ -39,7 +39,7 @@ pub mod step;
 pub mod step_brep;
 pub mod vehicles;
 pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
-pub use step::write_step_ap214;
+pub use step::{write_step_ap214, write_step_ap214_parts};
 pub use step_brep::{
     BrepEditOp, StepConverter, build_brep_edit_script, build_step_export_script, edit_brep_external,
     export_step_external, import_step_external, validate_step_header,
