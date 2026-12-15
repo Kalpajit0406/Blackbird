@@ -197,10 +197,10 @@ Labels follow `AGENTS.md` §2: `design-only` / `draft` / `built` /
 | Area | State | Evidence |
 |---|---|---|
 | `blackbird-ext-abi` (manifest, capability table, C vtables, bulk views, `UiSpec`, `sdk`, `MODDED_MARKER`) | run-proven | 25 lib tests; a BOM manifest is refused by name |
-| Discovery, 52 first-party slots, `(priority DESC, id ASC)` resolution, ambiguity refusal | run-proven | `mods_gates` 34 passed, 2 ignored (27 + 7 P3 fuzz gates); sealed override refused at discovery |
+| Discovery, 53 first-party slots, `(priority DESC, id ASC)` resolution, ambiguity refusal | run-proven | `mods_gates` 36 passed, 2 ignored (27 + 7 P3 fuzz + accounting + reload-pin gates); sealed override refused at discovery |
 | Sealed core invariants (`is_sealed_target`, incl. the `verify_gate:builtin.*` prefix) | run-proven | `a_sealed_target_cannot_be_overridden`, `overriding_a_built_in_verify_gate_is_refused_at_discovery` |
 | Byte-identical baseline (no `extensions_applied` on an unmodded run) | run-proven | `an_unmodded_host_reproduces_the_direct_run_byte_for_byte` |
-| Hot reload (`refresh_manifest` on `load`; `reload` validates before unloading; native shadow copy) | run-proven | `a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running` |
+| Hot reload (`refresh_manifest` on `load`; `reload` validates manifest + `files[]` pins before unloading; native shadow copy) | run-proven | `a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running`; `reload_refuses_a_changed_pinned_module_naming_both_hashes_and_keeps_the_mod_loaded` (a hand-edited pinned `.rn` names both digests while the old module keeps answering; `ext build` + reload updates it) |
 | Declarative and Rune backends | run-proven | override/unload, priority, ambiguity and pin gates |
 | Process backend lifecycle | run-proven | `a_process_mod_answers_and_bad_lines_are_refused_naming_them` (echo, `ok:false` error text, garbage quoted with the extension, wrong response id), `a_dead_child_is_refused_and_stays_refused` (EOF refusal, then `the child is gone` in < 2 s), `a_call_past_its_timeout_kills_the_child_and_refuses` (250 ms injected timeout; the real PID is gone), `a_cancelled_call_kills_the_child` (cancelled inside one 20 ms poll slice against the 120 s timeout; PID gone), `unloading_a_process_extension_kills_its_child` (`unload` and a bare `Drop`), `a_line_past_the_budget_is_refused_in_both_directions` (request refused before the child sees it, child still answers; oversize response refused and the child marked gone); JSON-lines only, 16 MiB line cap (P1-4) |
 | Native `.dll` backend | run-proven | `a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock` (`--ignored`, Dell host through the cargo wrapper): load, invoke, rebuild while loaded, reload, unload, shadow/scratch dir gone; the non-ignored `dropping_a_backend_removes_its_shadow_copy_and_scratch_dir` covers the `Drop` cleanup without cargo |
@@ -213,11 +213,13 @@ Labels follow `AGENTS.md` §2: `design-only` / `draft` / `built` /
 | `gpu_kernel` dispatch (`blackbird-gpu::kernel`, declarative `dispatch` request, budget gate) | run-proven | P2-2 gates: `blackbird-gpu --lib` `kernel::tests::a_known_kernel_changes_a_buffer_as_predicted` (WGSL `dst[i] = src[i] * params.x + params.y`, input `[1..5]`, params `[2, 1]`, grid `[2, 1, 1]` on the Dell host's wgpu adapter → `[3, 5, 7, 9, 11]`, `bytes_allocated = 76`), `an_over_budget_kernel_is_refused_by_name_with_the_shortfall` (300 MiB request vs the 256 MiB default per-extension allowance: `KernelBudgetExceeded`, bound `Extension`, requested 314,572,816 / limit 268,435,456 / shortfall 46,137,360 bytes, message names `gpu_kernel:user.gate.big`, `per-extension limit`, `shortfall`, `nothing was allocated`; a 136-byte dispatch with a 64-byte allowance refuses the same way before the adapter lookup), `the_governor_ceiling_binds_when_the_extension_allowance_is_higher` (a governor with 0 bytes remaining refuses inside the 8 GiB extension allowance naming the `governor limit`), `bad_inputs_are_refused_before_any_allocation` (`input[1]` NaN, bad WGSL, missing entry point), `the_buffer_byte_count_is_three_f32_buffers_plus_the_uniform`; `mods_gates` `a_declarative_mod_kernel_is_dispatched_through_wgpu_as_predicted` (a declarative pack's `gpu_kernel:user.gate.kernel.k`: `{}` still answers the record + resolved `wgsl`; `{"dispatch": …}` answers `dispatched: true`, output `[3, 5, 7, 9, 11]`, `bytes_allocated: 76`, non-empty `adapter`; `dispatch.input[1]` null, unknown `dispatch.bogus` and non-object `dispatch` refused by path) and `an_over_budget_mod_kernel_is_refused_by_name_before_allocation` (manifest `vram_budget_mb: 1`, 100,000 floats = 1,200,016 bytes → refusal names `gpu_kernel:user.gate.kernel_big.k`, `per-extension limit`, `shortfall`, `1.14 MB`, `1.00 MB`, `0.14 MB`); `blackbird-gpu --lib` 67 passed; `mods_gates` 27 passed / 2 ignored; `blackbird-ext-host --lib` 49 passed / 1 ignored |
 | Mod colour-map LUT palette (`ColorMap` asset packs, P2-3) | run-proven | Gate `a_mod_color_lut_is_offered_selectable_and_removed_on_unload` (`blackbird-ui --lib`): a declarative pack `asset_pack:user.lut_probe.rainbow` with row `i` = `[i, 255-i, 7, 255]` is offered by `ExtensionsManager::color_maps()` after standard boot (`ext_id`, `address`, `name`, 256 rows); `ColorMap::from_mod_lut` names it `user.lut_probe.rainbow (mod user.lut_probe)`, has no project spelling (`builtin_project_str() == None`), maps `t = (i + 0.5)/255` to row `i` at `i = 0, 1, 64, 128, 254, 255` and clamps outside `[0, 1]`; a 255-row LUT is refused by `from_mod_lut` and `parse_color_lut` naming `255` and `256`; `unload` empties `color_maps()`, load re-offers it, the previously built palette keeps its own table, and `ColorMap::Viridis` is unchanged. Gate `a_mod_lut_colours_a_scalar_and_leaves_builtins_unchanged` (`mesh_field` tests): `scalar_colour` through a mod LUT picks row 127 at the midpoint (no host interpolation), clamps both ends, uses the mid on a zero span, keeps `BlueWhiteRed` midpoint `[1, 1, 1, 1]` and refuses a 10-row LUT. The palette ComboBox in `main.rs` offers `manager.color_maps()` entries (`<decl> (mod <ext>)`), selects through `from_mod_lut`, logs the source, and the `colour_bar` paints the selected ramp. `blackbird-ui --lib` 161 passed (159 before the 2 P2-3 gates) |
 | Overlay reload/unload restoration and picking isolation (P2-4) | run-proven | `--extensions-probe` on the debug binary (2026-12-16, exit 0, `.done` `ext_probe done ok=true ver=1 restored=true modded=false loaded=0 overlays=0 fp=24f2a4e86bfbb621 base_fp=24f2a4e86bfbb621 failures=none`): load `ver=2`, `overlays=1`, `modded=true`, `fp=dd030881a5bfc4be`, 3786 vs 3783 vertices; unload returns the **same base `Arc`**, `ver=1`, `fp=24f2a4e86bfbb621`; reload after moving the triangle (`shift=0.35`) keeps 3786 vertices and changes `fp` to `5ece3dac74b2848e`; final unload restores `ver=1 fp=24f2a4e86bfbb621`. Strengthened headless gate `the_probe_fixture_marks_modded_draws_an_overlay_and_leaves_picking_alone` (`blackbird-ui --bin blackbird-ui`): `pick_positions`/`pick_tris`/`pick_cp` lengths unchanged by compose; a `probe_mesh` ray through the overlay's own centroid along its normal (the wing is below, so the base miss is the positive control) misses on the base, on the composed snapshot and on the reloaded composite; an empty overlay set composed at the base version equals the base bit-identically in fingerprint, version, vertex count, pick length and bbox; unload after reload restores the base. `blackbird-ui --bin blackbird-ui` 29 passed, `--lib` 161 passed |
-| P3 hardening: golden scene hashes + manifest/pack fuzz list | run-proven | `blackbird-cli --test scene_hashes` 2 passed: 15 shipped `cases/**/scene.json` hashed (`cases/structures_cantilever/scene.json` is a `StructScene`, the rest `CaseScene`), recorded in `cases/scene_hashes.json`, `RECORD_SCENE_HASHES=1` rewrites, plus a whitespace/key-order invariance and value-sensitivity gate. Manifest/pack fuzz gates (7 in `mods_gates.rs`): id charset (extension + capability), duplicate capability ids (same manifest and cross-mod), `entry`/`files[].path`/kernel `file` traversal and absolute/drive forms, unknown manifest and pack fields, 1 MiB manifest cap (`MAX_MANIFEST_BYTES`), sealed `wrap` targets, `Delete`/`DELETE`/`DeLeTe` mode spellings, wrap chain past `MAX_WRAP_DEPTH = 8`, and `null` in each of `cl`/`cd`/`cm`/`residual`/`attached_flow`. Three gaps fixed: id charset check, `validate_relative_path` on `entry`/pins/kernel `file`, `MAX_MANIFEST_BYTES` read cap, and `attached_flow` null check. `mods_gates` 34 passed / 2 ignored; `blackbird-ext-host --lib` 49 passed / 1 ignored |
+| P3 hardening: golden hashes, manifest/pack fuzz list, refusal surface, accounting, script/reload timing | run-proven | `blackbird-cli --test scene_hashes` 2 passed: 15 shipped `cases/**/scene.json` hashed at the P3 run (now 16 with `cases/structures_parity/scene.json`; `cases/structures_cantilever/scene.json` is a `StructScene`, the rest `CaseScene`), recorded in `cases/scene_hashes.json`, `RECORD_SCENE_HASHES=1` rewrites, plus whitespace/key-order invariance and value-sensitivity gates. Manifest/pack fuzz gates (7 in `mods_gates.rs`): id charset (extension + capability), duplicate capability ids, `entry`/`files[].path`/kernel `file` traversal and absolute/drive forms, unknown fields, 1 MiB manifest cap, sealed `wrap`, `Delete` spellings, wrap depth, `null` in each answer slot. Refusal surface: 8 new `cli_integration` tests (`--ext` unknown/conflict, disable→load and unload states, call before load, reload discovered, validate across roots incl. refused manifests, inspect refused manifest, list filter/`discovered_count`/`filter_note`, `--boot` memory). Accounting: `ExtensionBackend::shadow_files` recorded on load and cleared/removed on unload; Rune `memory_bytes` = module source (no 16 MiB per-call allowance), declarative = pack + kernel sources, VRAM 0; gates `loaded_extensions_report_resident_memory_and_unload_releases_it` + CLI `ext_list_boot_reports_the_loaded_mods_resident_memory`; ignored native gate re-run with shadow-file assertions passed. Script/reload timing: runaway Rune refusal names `instruction_budget: 10000000` or `5000 ms` and a healthy module answers after; `reload` validates manifest+pins before unload and a pinned `.rn` edit refuses naming both digests while the loaded module still answers (`reload_refuses_a_changed_pinned_module_naming_both_hashes_and_keeps_the_mod_loaded`). Five gaps fixed across the three items (rejection naming, unloaded-provider hint, list filter counts, Rune resident figure, pin-before-unload). Measured: `mods_gates` 36 passed / 2 ignored; `blackbird-ext-host --lib` 49 passed / 1 ignored |
 | `run_scene` one-path dispatch incl. `SolverChoice::Extension` | run-proven | scene bridge tests + `verify` scene group |
-| CLI `ext` surface (`scaffold`, `build`, `load`, `unload`, `reload`, `list`, `inspect`, `call`, `validate`, `disable`/`enable`, `run`, profiles) | run-proven | 41 CLI integration tests |
-| Lean `core-only` packaging (52 → 0 slots, load/solve/unload) | run-proven | `scripts/lean-build-gate.ps1` |
-| MCP (`ext.list`, `ext.test`, `ext.*`, `run.submit` reaching the host) | run-proven | 35 lib tests, incl. the cl 0.777 override through `run.submit` |
+| `structures` through the shared run path | run-proven | `SolverChoice::Structures { scene }` carries the `blackbird-structures` scene as opaque JSON; `blackbird_solvers::preflight_scene` delegates to core preflight and appends the structural preflight (materials from `<project_root>/materials`, else cwd `materials`); `run_structures_scene` returns `structures` + `structures_receipt` + `structures_headline_note` with zero headline coefficients and `attached_flow=false`, never demo-eligible; `solver:builtin.structures` and the `builtin.structures` slot. Gates: `cli_integration::structures_solver_runs_through_the_shared_scene_path` (validate + run + deterministic rerun + `--profile core` bit-identical + `bad_structures_scene` + `missing_material`), `run_submit_solves_a_structures_scene_and_refuses_bad_payloads` (`blackbird-mcp --lib`), `script_submits_a_structures_scene_through_the_shared_run_path` (`blackbird-script`), `structures_scene_runs_and_fails_through_the_job_queue` (`blackbird-daemon --lib`), `cases/structures_parity/scene.json` in `cases/scene_hashes.json` (now 16 entries; existing 15 hashes unchanged). Measured: `cli_integration` 50 passed; `scene_hashes` 2 passed; `blackbird-mcp --lib` 40 passed; `blackbird-script --test scripting_suite` 21 passed; `blackbird-daemon --lib` 17 passed |
+| Deeper `blackbird-emag` and `blackbird-data` public-API suites | run-proven | `crates/blackbird-emag/tests/emag_suite.rs` 5 passed: skin depth/loss scaling laws + all 6 `BadEddyInput` field refusals; 2D two-layer slab vs piecewise analytic (40x40: A 3.9e-3, By 2.0e-2, Bx 7.2e-3, E 2.6e-3 relative, all shrinking with h); Maxwell-stress force vs integrated Lorentz force and `J^2` scaling; 3D charged slab analytic + convergence (Phi/B errors at rounding, energy rel 2.55e-3 at nx=20 → 6.37e-4 at nx=40); 3D refusals by name. `crates/blackbird-data/tests/data_suite.rs` 6 passed: parser unit conversion + source hash + malformed payloads; freeze/load round-trip + tamper detection; frozen validation and live-fetch refusal before I/O; ERA5 credential check; committed weather samples verify; provenance `deny_unknown_fields` |
+| CLI `ext` surface (`scaffold`, `build`, `load`, `unload`, `reload`, `list`, `inspect`, `call`, `validate`, `disable`/`enable`, `run`, profiles) | run-proven | 50 CLI integration tests (49 + 1 structures shared-path test) |
+| Lean `core-only` packaging (52 → 0 slots at the last lean-gate run; 53 slots after `builtin.structures` was added, not re-run since) | run-proven | `scripts/lean-build-gate.ps1` |
+| MCP (`ext.list`, `ext.test`, `ext.*`, `run.submit` reaching the host) | run-proven | 40 lib tests, incl. the cl 0.777 override through `run.submit` and the structures shared-path gate |
 | UI Extensions Manager, `UiSpec` host, viewport overlays, `MODDED` badge | run-proven (headless host probe + screenshots viewed) | `blackbird-ui --extensions-probe <log>` on the debug binary: exit 0, `.done` `ok=true`; base `ver=1 fp=24f2a4e86bfbb621`; loaded `ver=2 overlays=1 loaded=1 modded=true fp=dd030881a5bfc4be vertex_count=3786 base=3783`; unloaded back to the **same `Arc`**, `ver=1 fp=24f2a4e86bfbb621`; reload after rewriting the pack with `shift=0.35` keeps 3,786 vertices but moves the geometry (`fp=5ece3dac74b2848e`), and unload again restores the base. Four screenshots (`ui_ext_{base,loaded,unloaded,reloaded}.png`, 1000x650): base clean; loaded shows the orange `MODDED` badge and the overlay triangle in the 3D view; reloaded shows the Extensions Manager window with `reload user.ui_probe: ok` / `unload user.ui_probe: ok` and the moved overlay; no egui ID-clash warnings. `blackbird-ui --lib` 161 passed incl. `the_extensions_manager_window_paints_no_id_clash` and the 2 P2-3 palette gates; probe re-run after P2-3/P2-4: exit 0, same fingerprints |
 | `verify --ext` | run-proven | release binary: pass, string verdict fails, no-gate fails, combined names both, no `extensions` key without `--ext` |
 | Workspace gates | run-proven | clippy `-D warnings` exit 0; release `blackbird verify` exit 0, `all_green` |
@@ -320,7 +322,8 @@ finds real bugs is: a refusal case, a **positive control**, and then the
 corrupt file a real user would produce.
 
 - **Golden scene hashes for every case — DONE:** `crates/blackbird-cli/tests/scene_hashes.rs`
-  walks every `cases/**/scene.json` (15 files; `cases/structures_cantilever/scene.json`
+  walks every `cases/**/scene.json` (15 files then; 16 now with
+  `cases/structures_parity/scene.json`; `cases/structures_cantilever/scene.json`
   is a `StructScene`, the rest are `CaseScene`, which is why the gate lives in
   `blackbird-cli` where both schemas are visible), compares `canonical_hash()`
   against `cases/scene_hashes.json`, and has an opt-in `RECORD_SCENE_HASHES=1`
@@ -352,20 +355,126 @@ corrupt file a real user would produce.
   (10 wraps refused naming `MAX_WRAP_DEPTH`; 2 wraps reach "nothing callable
   below it"), `a_pack_with_null_in_each_answer_slot_is_refused_by_field_name`
   (`cl`, `cd`, `cm`, `residual`, `attached_flow`, host stays loaded, positive
-  control answers 0.1). Measured: `mods_gates` 34 passed / 2 ignored (27 + 7);
+  control answers 0.1). Measured at this item: `mods_gates` 34 passed / 2
+  ignored (27 + 7; now 36 with the accounting and reload-pin gates below);
   `blackbird-ext-host --lib` 49 passed / 1 ignored; `blackbird-ext-abi` lib
   green.
-- **CLI/refusal surface:** `--ext` naming an unknown id; `ext disable` then
-  `load`; `enable` on a never-discovered id; `ext validate` across several
-  roots; `ext unload` of something not loaded; `reload` of a discovered but
-  never loaded mod; `ext call` on a capability that is not loaded; `ext
-  inspect` on a rejected manifest; `ext list --filter` with no match.
-- **Accounting:** per-extension resident-memory/VRAM numbers reported by `ext
-  list` and the manager match what the backend holds, and drop to zero on
-  `unload`; the shadow copy is gone after `unload`.
-- **Script/reload timing:** Rune runaway timeout leaves the host healthy and
-  answers the refusal naming the budget; reload-pin mismatch after editing a
-  `.rn` names both hashes.
+- **CLI/refusal surface — DONE:** every verb now names the real cause and
+  the recipe. `ExtensionRegistry` gained `rejection_for(id)` and
+  `unknown_extension(id)`: `load`/`unload`/`enable`/`disable`/`inspect`/
+  `reload` on a manifest discovery refused say `refused at discovery` with
+  the reason (e.g. byte-order mark, NUL byte) and the path, instead of "not
+  known to this host"; an unknown id keeps the `ext list` remedy.
+  `unloaded_provider` makes `ext call` on a capability that discovery found
+  but nothing loaded name the declaring extension, its state (`discovered` /
+  `disabled`) and `blackbird ext load <id>` (or drop `--profile core`), for
+  both the full address and the bare-id shorthand; an address no extension
+  declares still says so. `ext list` adds `matched`, `discovered_count` and
+  `filter_note` (a no-match filter keeps the unfiltered total and explains
+  the filter, exit 0). `ext validate` walks every `--ext-dir` root and
+  includes manifests discovery refused (a single refused id validates its
+  own directory). `ext load`/`unload`/`reload`/`enable`/`disable` report
+  `state_before`. Gates in `crates/blackbird-cli/tests/cli_integration.rs`
+  (8 new, **49 passed**): `ext_flag_refusals_and_profile_conflicts_name_the_id_and_the_fix`
+  (`--ext user.missing` names the id/list; `--profile core --ext` refused),
+  `ext_disable_blocks_load_and_unknown_ids_are_named` (unload of a
+  discovered/disabled mod says nothing to unload; disable marker blocks load
+  with `ext enable`; enable removes the marker and load answers; positive
+  unload of a loaded mod reports `state_before: loaded` → `discovered`; every
+  verb on `user.ghost` names it), `ext_call_before_load_names_the_discovered_extension_and_its_load_command`
+  (address + bare id; unknown address still "no discovered extension
+  declares"), `ext_reload_of_a_discovered_but_never_loaded_mod_loads_it`
+  (`state_before: discovered`), `ext_validate_checks_every_root_and_includes_refused_manifests`
+  (`checked: 3`, refused row names byte-order mark, exit non-zero, id route,
+  two valid roots, missing `--ext-dir` named), `ext_inspect_on_a_refused_manifest_names_the_refusal`
+  (inspect + load name the refusal; valid control inspects),
+  `ext_list_filter_no_match_reports_the_unfiltered_total` (0 matched / 2
+  discovered + note; match and unfiltered controls).
+- **Accounting — DONE:** `ExtensionBackend::shadow_files()` (default empty;
+  native reports its per-generation shadow copy) and the registry records
+  those on `load`; `unload` clears the list and removes any file, and
+  `inspect().shadow_files` names them while loaded (`native.rs` also keeps
+  its `Drop` cleanup). `RuneBackend::memory_bytes` now reports the module
+  source it actually holds (`self.source.len()`) instead of adding the
+  16 MiB per-call sandbox allowance, which was never resident memory; the
+  declarative backend reports pack text + kernel sources
+  (`resident_bytes`); VRAM stays 0 (a mod kernel's GPU allocation is
+  per-call and released on return). Gates: `loaded_extensions_report_resident_memory_and_unload_releases_it`
+  (`mods_gates.rs`: declarative and Rune mods show `memory_bytes == 0` /
+  `vram_bytes == 0` before load, the exact source/pack byte count while
+  loaded, `0` after `unload`, empty `shadow_files`), CLI
+  `ext_list_boot_reports_the_loaded_mods_resident_memory` (no boot →
+  discovered 0; `--boot` → loaded with the module's source size),
+  and the `--ignored` native gate now asserts `inspect().shadow_files` holds
+  one existing file while loaded, is empty after `unload`, and the file is
+  gone (re-run on the Dell host: **passed**). Measured: `mods_gates`
+  **36 passed / 2 ignored**; `blackbird-ext-host --lib` **49 passed / 1
+  ignored**; `cli_integration` **49 passed**.
+- **Script/reload timing — DONE:** `rune::tests::a_runaway_module_times_out_and_the_host_stays_healthy`
+  now requires the refusal to name the concrete configured limit
+  (`script budget exceeded (instruction_budget: 10000000)` or
+  `script wall-clock timeout exceeded (5000 ms)`, using
+  `ScriptConfig::default()`), then loads and invokes a second healthy module
+  on the same host after the runaway and confirms the looping module is
+  still refused. `reload` now re-reads the manifest, runs
+  `manifest.validate()` and `verify_file_pins` **before** `unload`, so a
+  hand-edited pinned `.rn` refuses with `ExtHostError::Pin` naming the pinned
+  SHA-256, the edited file's digest, the path and the `blackbird ext build`
+  remedy while the previously loaded module keeps answering; a fresh
+  `load` refuses the same way, and `ext build` rewrites the pin so `reload`
+  succeeds with the new bytes. Gate:
+  `reload_refuses_a_changed_pinned_module_naming_both_hashes_and_keeps_the_mod_loaded`
+  (`mods_gates.rs`, passed).
+- **Shared-path follow-ups — DONE:** two queued items closed after the
+  extension system landed.
+  - *Structures parity through the one run path:* `SolverChoice::Structures
+    { scene }` (opaque `serde_json::Value` in `blackbird-core::scene`, since
+    core cannot depend on `blackbird-structures`), core preflight
+    `bad_structures_scene` + warning `operating_point_not_consumed`;
+    `blackbird-solvers` now depends on `blackbird-structures` (acyclic) and
+    `crates/blackbird-solvers/src/structures.rs` owns `parse_struct_scene`,
+    `structures_materials_dir` (`<project_root>/materials`, else cwd
+    `materials`), `preflight_scene` (core preflight unchanged for all other
+    solvers, structural blockers/warnings appended for `structures`) and
+    `run_structures_scene`; `scene_run` runs the preflight bridge, dispatches
+    the payload, returns `structures` / `structures_receipt` /
+    `structures_headline_note` with zero headline coefficients and
+    `attached_flow = false`, never demo-eligible; `SceneRunError::Structures`;
+    `solver:builtin.structures` address + `builtin.structures` slot (slots
+    52 → 53); CLI `scene validate` and `selection add/remove`, and the script
+    host's `validate_active_scene`, call `blackbird_solvers::preflight_scene`.
+    Fixture `cases/structures_parity/scene.json` (wraps
+    `cases/structures_cantilever/scene.json`), golden entry added
+    (`cases/scene_hashes.json` 15 → 16; existing hashes unchanged).
+    Measured: `cli_integration` 50 passed (`structures_solver_runs_through_the_shared_scene_path`:
+    validate + run, tip displacement ≈ 4.0e-4 m, zero aero headline,
+    deterministic rerun, `--profile core` bit-identical, `bad_structures_scene`
+    on a non-object payload, `missing_material` on an unknown material);
+    `blackbird-mcp --lib` 40 passed
+    (`run_submit_solves_a_structures_scene_and_refuses_bad_payloads`);
+    `blackbird-script --test scripting_suite` 21 passed
+    (`script_submits_a_structures_scene_through_the_shared_run_path`);
+    `blackbird-daemon --lib` 17 passed
+    (`structures_scene_runs_and_fails_through_the_job_queue`);
+    `blackbird-cli --test scene_hashes` 2 passed over 16 files. Honest
+    limits: the structural solve's own benchmark comparison stays the
+    standalone `cases/structures_cantilever` gate (the shared path's
+    `gates_note` says so); the lean `core-only` gate was last run at 52
+    slots and has not been re-run since `builtin.structures` was added.
+  - *Deeper `blackbird-emag` / `blackbird-data` tests:*
+    `crates/blackbird-emag/tests/emag_suite.rs` 5 passed — skin depth/loss
+    scaling laws plus all six `BadEddyInput` field refusals; 2D two-layer
+    slab vs the piecewise analytic solution (40x40: A rel 3.9e-3, By 2.0e-2,
+    Bx 7.2e-3, E 2.6e-3, all shrinking with h; the square domain restores
+    y-resolution — a one-row strip gave a spurious Bx from the triangulation);
+    Maxwell-stress force/torque vs integrated Lorentz force and `J^2`
+    scaling; 3D charged slab (Phi/B errors at rounding, energy rel 2.55e-3 at
+    nx=20 → 6.37e-4 at nx=40); 3D refusals by name.
+    `crates/blackbird-data/tests/data_suite.rs` 6 passed — parser unit
+    conversion + source hash + malformed payloads; freeze/load round-trip +
+    tamper detection; frozen validation and live-fetch refusal before I/O;
+    ERA5 credential check; committed weather samples verify; provenance
+    `deny_unknown_fields`.
 
 ### 7.5 Order of work and the next milestone
 
