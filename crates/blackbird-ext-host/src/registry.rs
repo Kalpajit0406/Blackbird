@@ -325,6 +325,14 @@ pub struct BootReport {
     pub refused: Vec<FailureRecord>,
     pub rejected_manifests: Vec<FailureRecord>,
     pub modded: bool,
+    /// The WASM engine this process runs, as [`crate::wasm_engine_note`]
+    /// words it.
+    ///
+    /// A `.wasm` mod's answer depends on the engine, so which one ran belongs
+    /// in the boot record beside the profile. Defaulted on deserialize so a
+    /// report written before this field existed still parses.
+    #[serde(default)]
+    pub wasm_engine: String,
 }
 
 /// One refusal, with the path or id that caused it.
@@ -412,7 +420,7 @@ impl ExtensionRegistry {
             label: "project".to_string(),
             path: project_root.join(".blackbird").join("extensions"),
         });
-        let mut registry = Self {
+        let registry = Self {
             project_root,
             cache_dir,
             roots,
@@ -426,9 +434,14 @@ impl ExtensionRegistry {
         // `builtins` is on by default. A `core-only` build turns it off, which
         // is what `Mods.md` §5 gate 4 asks for: a binary with no first-party
         // slot table, which must still load a `.dll` and a `.rn` mod, solve,
-        // unload and return to zero.
+        // unload and return to zero. The shadowing keeps the `mut` honest in
+        // both configurations instead of warning in one.
         #[cfg(feature = "builtins")]
-        registry.register_builtin_capabilities();
+        let registry = {
+            let mut registry = registry;
+            registry.register_builtin_capabilities();
+            registry
+        };
         registry
     }
 
@@ -683,13 +696,15 @@ impl ExtensionRegistry {
                     continue;
                 }
             };
-            let text = match String::from_utf8(raw.clone()) {
+            // The bytes are read here (the digest is taken over them), so the
+            // decode is here too — but through the shared `decode_text`, which
+            // refuses a non-UTF-8 file *and* a UTF-16 one without a BOM by
+            // name. Rolling the check locally is how `ext list` came to say
+            // only "extension.json is not valid UTF-8".
+            let text = match crate::decode_text(&manifest_path, &raw) {
                 Ok(t) => t,
-                Err(_) => {
-                    self.rejected.push((
-                        manifest_path.clone(),
-                        "extension.json is not valid UTF-8".to_string(),
-                    ));
+                Err(e) => {
+                    self.rejected.push((manifest_path.clone(), e.to_string()));
                     continue;
                 }
             };
@@ -788,6 +803,7 @@ impl ExtensionRegistry {
                 })
                 .collect(),
             modded: self.has_edits(),
+            wasm_engine: crate::wasm_engine_note().to_string(),
         })
     }
 
@@ -1065,7 +1081,16 @@ impl ExtensionRegistry {
     }
 
     /// `unload` then `load`, as one step, for hot reload.
+    ///
+    /// The manifest is re-read and validated **before** the unload. `reload`
+    /// exists for a rebuilt artefact, and a rebuild is exactly when the
+    /// manifest is most likely to be broken; unloading first would cost the
+    /// caller the mod that is currently working, which is the same fault as a
+    /// partly installed extension. `refresh_manifest` writes the entry only on
+    /// success, so a refused manifest leaves the loaded extension installed and
+    /// still answering.
     pub fn reload(&mut self, id: &str) -> Result<(), ExtHostError> {
+        self.refresh_manifest(id)?;
         if self.entries.get(id).map(|e| e.is_loaded()).unwrap_or(false) {
             self.unload(id)?;
         }
@@ -1258,6 +1283,10 @@ impl ExtensionRegistry {
             out.push(AppliedExtension {
                 id: id.clone(),
                 version: entry.manifest.version.clone(),
+                // The bytes, not just the claim. `check_pins` compares a
+                // stated hash against this one, so the same digest has to be
+                // in the receipt for a run to be re-checkable afterwards.
+                manifest_sha256: Some(entry.manifest_sha256.clone()),
                 backend: entry.manifest.backend,
                 capabilities: caps,
             });
