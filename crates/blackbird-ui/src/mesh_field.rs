@@ -12,6 +12,7 @@ use blackbird_core::Airfoil;
 use blackbird_live::{LiveFieldSnapshot, LiveFrame};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
+use std::sync::Arc;
 
 pub const MAX_DISPLAY_TRIS: usize = 200_000;
 /// Wireframe triangle budget for the display snapshot. Each edge is a
@@ -78,8 +79,8 @@ pub struct MeshVertex {
     /// ground quad or the terrain). The shader chooses the procedural texture's
     /// frequency from this: a material's wear pattern should have a consistent
     /// cell count across the *body*, while the ground's should have one across
-    /// the *scene*. A single scene-wide frequency cannot do both — a 240 m
-    /// terrain and a 6 m wing in one scene differ by 40x — so the two classes are
+    /// the *scene*. A single scene-wide frequency cannot do both ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a 240 m
+    /// terrain and a 6 m wing in one scene differ by 40x ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so the two classes are
     /// separated here. `y` is reserved and currently always `0.0`.
     ///
     /// This was a `uv` channel holding world/chord coordinates that no code
@@ -181,12 +182,12 @@ pub struct DisplaySnapshot {
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
     /// Span of the ground receiver (the terrain, when the case has one, or the
-    /// shadow-catcher quad), metres — measured from the emitted vertices, so it
+    /// shadow-catcher quad), metres ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â measured from the emitted vertices, so it
     /// is whatever was actually drawn rather than a re-derived guess.
     ///
     /// The shader derives the ground's procedural texture cell size from this.
-    /// A body and its ground cannot share a texel density — a 6 m wing over a
-    /// 240 m terrain differ by 40x — so the two scales travel separately and
+    /// A body and its ground cannot share a texel density ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a 6 m wing over a
+    /// 240 m terrain differ by 40x ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so the two scales travel separately and
     /// this is the only place the scene side is known.
     pub ground_extent_m: f32,
     /// Bounds of the ground receiver as drawn: the terrain when the case has
@@ -420,19 +421,131 @@ impl DisplaySnapshot {
     }
 }
 
+/// One 256-row RGBA ramp supplied by a loaded mod `asset_pack` capability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModLut {
+    /// Extension that supplied the ramp, e.g. `user.paint`.
+    pub ext_id: String,
+    /// The capability's declaration id, e.g. `rainbow` (address
+    /// `asset_pack:<ext_id>.<decl_id>`).
+    pub decl_id: String,
+    rows: [[u8; 4]; 256],
+}
+
+/// A scalar-to-colour ramp: one of the three built-in maps or a 256-row LUT a
+/// loaded mod supplied.
+///
+/// The associated constants keep the old spelling (`ColorMap::Viridis`, ...)
+/// at every call site. A mod LUT owns its table, so `ColorMap` is no longer
+/// `Copy`; [`ColorMap::from_mod_lut`] is the only constructor for one and
+/// refuses any row count but 256. The colour lookup for a mod ramp is the same
+/// rule an overlay's own `colormap_lut` uses: the 256 rows are the ramp, and a
+/// scalar truncates to a row index (`(t * 255) as usize`), so the host never
+/// interpolates a table the mod already filled in. `name()` names the mod the
+/// ramp came from; a project file still spells only the built-in maps
+/// ([`ColorMap::builtin_project_str`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorMap {
+    kind: ColorMapKind,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ColorMap {
+enum BuiltinColorMap {
     Viridis,
     Turbo,
     BlueWhiteRed,
 }
 
-impl ColorMap {
-    pub fn name(self) -> &'static str {
+impl BuiltinColorMap {
+    fn name(self) -> &'static str {
         match self {
-            ColorMap::Viridis => "Viridis",
-            ColorMap::Turbo => "Turbo",
-            ColorMap::BlueWhiteRed => "Blue-White-Red",
+            BuiltinColorMap::Viridis => "Viridis",
+            BuiltinColorMap::Turbo => "Turbo",
+            BuiltinColorMap::BlueWhiteRed => "Blue-White-Red",
+        }
+    }
+
+    fn project_str(self) -> &'static str {
+        match self {
+            BuiltinColorMap::Viridis => "viridis",
+            BuiltinColorMap::Turbo => "turbo",
+            BuiltinColorMap::BlueWhiteRed => "blue_white_red",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ColorMapKind {
+    Builtin(BuiltinColorMap),
+    Mod(Arc<ModLut>),
+}
+
+#[allow(non_upper_case_globals)]
+impl ColorMap {
+    pub const Viridis: ColorMap = ColorMap {
+        kind: ColorMapKind::Builtin(BuiltinColorMap::Viridis),
+    };
+    pub const Turbo: ColorMap = ColorMap {
+        kind: ColorMapKind::Builtin(BuiltinColorMap::Turbo),
+    };
+    pub const BlueWhiteRed: ColorMap = ColorMap {
+        kind: ColorMapKind::Builtin(BuiltinColorMap::BlueWhiteRed),
+    };
+
+    /// Builds a colour ramp from a mod's 256 RGBA rows.
+    ///
+    /// Refuses any row count but 256 naming the ramp and the count: the pack
+    /// validator already enforces 256 at load, and this is the second
+    /// authority so a caller cannot build a short ramp by hand.
+    pub fn from_mod_lut(ext_id: &str, decl_id: &str, rows: &[[u8; 4]]) -> Result<Self, String> {
+        let count = rows.len();
+        let table: [[u8; 4]; 256] = rows.try_into().map_err(|_| {
+            format!(
+                "colour map `{decl_id}` from mod `{ext_id}` has {count} rows: a colour map is \
+                 exactly 256 RGBA rows"
+            )
+        })?;
+        Ok(Self {
+            kind: ColorMapKind::Mod(Arc::new(ModLut {
+                ext_id: ext_id.to_string(),
+                decl_id: decl_id.to_string(),
+                rows: table,
+            })),
+        })
+    }
+
+    /// Human-readable name; a mod ramp names the mod that supplied it.
+    pub fn name(&self) -> String {
+        match &self.kind {
+            ColorMapKind::Builtin(b) => b.name().to_string(),
+            ColorMapKind::Mod(lut) => format!("{} (mod {})", lut.decl_id, lut.ext_id),
+        }
+    }
+
+    /// The project-file spelling of a built-in ramp; `None` for a mod LUT,
+    /// because a project file names only the three built-in maps.
+    pub fn builtin_project_str(&self) -> Option<&'static str> {
+        match &self.kind {
+            ColorMapKind::Builtin(b) => Some(b.project_str()),
+            ColorMapKind::Mod(_) => None,
+        }
+    }
+
+    /// True when the ramp is the built-in map for `builtin`.
+    pub fn is_builtin(&self, builtin: &ColorMap) -> bool {
+        self == builtin
+    }
+
+    /// True when the ramp came from a mod rather than the three built-ins.
+    pub fn is_mod_lut(&self) -> bool {
+        matches!(self.kind, ColorMapKind::Mod(_))
+    }
+
+    /// `(ext_id, decl_id)` for a mod ramp; `None` for a built-in.
+    pub fn mod_source(&self) -> Option<(&str, &str)> {
+        match &self.kind {
+            ColorMapKind::Builtin(_) => None,
+            ColorMapKind::Mod(lut) => Some((&lut.ext_id, &lut.decl_id)),
         }
     }
 }
@@ -460,9 +573,28 @@ fn lerp_stops(t: f32, stops: &[[f32; 3]]) -> [f32; 4] {
     ]
 }
 
-pub fn map_scalar(t_01: f32, cmap: ColorMap) -> [f32; 4] {
+pub fn map_scalar(t_01: f32, cmap: &ColorMap) -> [f32; 4] {
+    match &cmap.kind {
+        ColorMapKind::Builtin(b) => map_builtin(t_01, *b),
+        ColorMapKind::Mod(lut) => {
+            // The same lookup an overlay's own `colormap_lut` uses: the 256
+            // rows are the ramp, so a scalar picks a row directly and the host
+            // never interpolates a table the mod already filled in.
+            let idx = ((t_01.clamp(0.0, 1.0) * 255.0) as usize).min(255);
+            let [r, g, b, a] = lut.rows[idx];
+            [
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0,
+                a as f32 / 255.0,
+            ]
+        }
+    }
+}
+
+fn map_builtin(t_01: f32, cmap: BuiltinColorMap) -> [f32; 4] {
     match cmap {
-        ColorMap::Viridis => lerp_stops(
+        BuiltinColorMap::Viridis => lerp_stops(
             t_01,
             &[
                 [0.267, 0.005, 0.329],
@@ -488,7 +620,7 @@ pub fn map_scalar(t_01: f32, cmap: ColorMap) -> [f32; 4] {
         // error shows. Turbo exists because it is perceptual and CVD-friendly,
         // and a re-spaced approximation loses exactly the properties that
         // justify choosing it over a plain rainbow.
-        ColorMap::Turbo => lerp_stops(
+        BuiltinColorMap::Turbo => lerp_stops(
             t_01,
             &[
                 [0.18995, 0.07176, 0.23217],
@@ -554,10 +686,10 @@ pub fn map_scalar(t_01: f32, cmap: ColorMap) -> [f32; 4] {
                 [0.63082, 0.06868, 0.00401],
                 [0.58336, 0.04931, 0.00486],
                 [0.53295, 0.03169, 0.00705],
-                [0.47960, 0.01583, 0.01055]
+                [0.47960, 0.01583, 0.01055],
             ],
         ),
-        ColorMap::BlueWhiteRed => lerp_stops(
+        BuiltinColorMap::BlueWhiteRed => lerp_stops(
             t_01,
             &[
                 [0.12, 0.28, 0.92],
@@ -761,7 +893,7 @@ fn push_segment(out: &mut Vec<RibbonVertex>, p0: Vec3, p1: Vec3, color: [f32; 4]
 /// suction peak below -1.5 into the same blue. A contour is only readable if a
 /// surface colour is exactly the colour the bar maps that value to, so the
 /// window is the data range and the ramp is the selected `ColorMap`.
-fn scalar_colour(value: f32, min: f32, max: f32, cmap: ColorMap) -> [f32; 4] {
+fn scalar_colour(value: f32, min: f32, max: f32, cmap: &ColorMap) -> [f32; 4] {
     let span = max - min;
     let t = if span.abs() < COLOUR_SPAN_MIN {
         // A field with no range has no position on a ramp: every value equals
@@ -780,7 +912,7 @@ fn scalar_colour(value: f32, min: f32, max: f32, cmap: ColorMap) -> [f32; 4] {
 ///
 /// Grouped because a display function with eight positional arguments invites a
 /// silent swap of span and panel count.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WingDisplay {
     /// Total span of the extruded section, in metres.
     pub span_m: f32,
@@ -1202,7 +1334,7 @@ struct PendingBody {
 /// (x = length), with rings in the local y/z plane. The display frame
 /// is x aft from the wing root leading edge, y up, z span, so the
 /// mapping is `x = centre.x + (x_cad - length/2)`, `y = centre.y +
-/// z_cad`, `z = centre.z - y_cad` — a rotation about the body axis,
+/// z_cad`, `z = centre.z - y_cad` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a rotation about the body axis,
 /// so winding and outward normals survive it.
 fn cad_body_to_display(
     mesh: &blackbird_cad::ValidatedMesh,
@@ -1267,7 +1399,7 @@ fn actuator_disk_mesh(radius_m: f32, centre: Vec3) -> BodyMesh {
 
 /// Neutral material colours for non-lifting bodies. They are geometry,
 /// not a field: no Cp ramp, no fake pressure. Nacelle and engine
-/// housing share a colour on purpose — in the trainer they are the
+/// housing share a colour on purpose ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â in the trainer they are the
 /// same numbers at the same place, and identical colours make the
 /// coincident surfaces read as one tube instead of z-fighting.
 const FUSELAGE_COLOUR: [f32; 4] = [0.60, 0.64, 0.68, 1.0];
@@ -1290,7 +1422,7 @@ const BODY_PBR: [f32; 4] = [0.25, 0.50, 0.0, 0.0];
 ///   mapped to `(0.25*root_chord - x_fwd, z_up, y_span)`.
 /// - Fuselage (no declared position): centreline, wing plane, with
 ///   the wing quarter-chord at 40% of the fuselage length from the
-///   nose — a conventional trainer layout, labelled as a default.
+///   nose ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a conventional trainer layout, labelled as a default.
 /// - Standalone nacelle (no declared position): at the matching
 ///   engine's declared position (matched by the `_left` / `_right`
 ///   name suffix, else the first engine), labelled as a default.
@@ -1710,7 +1842,7 @@ pub struct DisplayPart {
 /// Where a [`DisplayPart`]'s coordinates came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartPlacement {
-    /// `ComponentParams::Engine.position` — the one placement the assembly
+    /// `ComponentParams::Engine.position` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the one placement the assembly
     /// contract states, in the assembly frame.
     Declared,
     /// The component's own local frame, translated to the model's datum. The
@@ -1844,6 +1976,11 @@ fn build_wing_snapshot(
     assembly: Option<&AircraftAssembly>,
     flight_height_m: Option<f64>,
 ) -> (DisplaySnapshot, ScalarRange) {
+    // `WingDisplay` owns its ramp now (a mod LUT is a 256-row table), so the
+    // usability checks run before the destructuring move.
+    let planform_is_usable = wing.planform_is_usable();
+    let angles_are_usable = wing.angles_are_usable();
+    let height_is_usable = wing.height_is_usable();
     let WingDisplay {
         span_m,
         span_panels,
@@ -1858,7 +1995,7 @@ fn build_wing_snapshot(
     // A chord that cannot scale a section is not a planform. Say so through the
     // returned note rather than drawing a wing from a NaN.
     let mut planform_note: Option<String> = None;
-    if !wing.planform_is_usable() {
+    if !planform_is_usable {
         planform_note = Some(format!(
             "Wing planform is not usable (span {span_m} m, root chord {root_chord_m} m, \
              tip chord {tip_chord_m} m); the view shows a rectangular 1 m section."
@@ -1869,7 +2006,7 @@ fn build_wing_snapshot(
     // An angle that is not a number cannot rotate a wing. Zero is the safe
     // value, and the note says the sheet is unswept and flat rather than
     // shearing every vertex by NaN.
-    if !wing.angles_are_usable() {
+    if !angles_are_usable {
         let extra = format!(
             "Wing sweep/dihedral are not usable (sweep {sweep_deg} deg, dihedral \
              {dihedral_deg} deg); the view draws the wing unswept and flat."
@@ -1884,7 +2021,7 @@ fn build_wing_snapshot(
     // A height that is not a number cannot place a wing above anything. Zero is
     // where the section was already drawn, and the note says so.
     let mut ground_height_m = height_m;
-    if !wing.height_is_usable() {
+    if !height_is_usable {
         let extra = format!(
             "Wing height {height_m} m is not a usable height above the ground plane; the view \
              draws the section on the plane (y = 0)."
@@ -1939,7 +2076,7 @@ fn build_wing_snapshot(
     // colormap is reserved for values that exist.
     let shade = |v: f32| {
         if has_cp {
-            scalar_colour(v, cp_min, cp_max, colormap)
+            scalar_colour(v, cp_min, cp_max, &colormap)
         } else {
             NEUTRAL_BODY_COLOUR
         }
@@ -1974,7 +2111,7 @@ fn build_wing_snapshot(
     // The sweep term is `|z|`, not `z`: sweep shears the whole span the same way,
     // so both tips go aft. The signed form moved one tip forward and drew the
     // wing as a chevron with a kink at the centreline - alt text in
-    // `docs/VALIDATION_GATES.md` §11, and `swept_wing_render` was the picture.
+    // `docs/VALIDATION_GATES.md` ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§11, and `swept_wing_render` was the picture.
     let chord_at = |z: f32| -> f32 {
         let t = (z.abs() / half_b).clamp(0.0, 1.0);
         root_chord_m + (tip_chord_m - root_chord_m) * t
@@ -2608,7 +2745,7 @@ aid, not a laid-out airframe.",
     // moves the catcher and the datum grid down to it; at zero the section is on
     // the datum and the small drop keeps them from z-fighting with the lower
     // surface.
-    let ground_plane_y = if wing.height_is_usable() && ground_height_m > 0.0 {
+    let ground_plane_y = if height_is_usable && ground_height_m > 0.0 {
         Some(0.0)
     } else {
         None
@@ -2849,7 +2986,7 @@ fn ray_intersects_aabb(ro: Vec3, rd: Vec3, bmin: Vec3, bmax: Vec3) -> bool {
 /// `x_over_c` is measured from the hit body's bounding box along the
 /// scene's streamwise axis: a wing's box runs from its leading edge at
 /// `x_min` to its trailing edge at `x_max`, so `x_over_c` is the fraction
-/// of chord the hit point sits at — 0 at the leading edge, 1 at the
+/// of chord the hit point sits at ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â 0 at the leading edge, 1 at the
 /// trailing edge. It is the raw fraction: a hit point outside the box
 /// (possible only through float error on a grazing ray) reports a value
 /// outside `[0, 1]` as measured, never a clamped sticker. `class` is the
@@ -2874,7 +3011,7 @@ pub struct ProbeHit {
 /// Probe the drawn surface at a ray: the nearest hit triangle, its
 /// component class, and the chordwise fraction of the hit.
 ///
-/// A miss returns `None` — a ray that touches nothing has no probe
+/// A miss returns `None` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a ray that touches nothing has no probe
 /// answer, and inventing one (snapping to the nearest point, reporting
 /// the ray origin) would put a sticker on a place the cursor never
 /// touched. A hit on a body whose streamwise extent is zero reports
@@ -3000,7 +3137,7 @@ pub fn build_live_snapshot(
                 let y = iy as f32 / denom;
                 let u_f = u_val as f32;
                 let t = (u_f / u_max).clamp(0.0, 1.0);
-                let col = map_scalar(t, cmap);
+                let col = map_scalar(t, &cmap);
                 let h = 0.35 * t;
                 for z in [-0.2_f32, 0.2_f32] {
                     let pos = [h, y - 0.5, z];
@@ -3146,7 +3283,7 @@ pub fn build_live_snapshot(
                     let x = (ix as f32 / (nx - 1) as f32) * aspect;
                     let idx = iy * nx + ix;
                     let spd = speeds[idx];
-                    let col = map_scalar(spd / s_max, cmap);
+                    let col = map_scalar(spd / s_max, &cmap);
                     let pos = [x, y, 0.0];
                     mesh_vertices.push(MeshVertex {
                         pos,
@@ -3269,7 +3406,7 @@ pub fn build_live_snapshot(
             // No floor: `cp_min` is seeded at -1.5 and `cp_max` at 1.0, so the
             // span starts at 2.5 and `.min()`/`.max()` can only widen it. It was
             // `(cp_max - cp_min).max(1e-4)`, a guard that provably cannot act on
-            // any input — the kind of line that makes the next reader believe a
+            // any input ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the kind of line that makes the next reader believe a
             // degenerate case exists here.
             let span_cp = cp_max - cp_min;
             let mut bmin = Vec3::splat(f32::INFINITY);
@@ -3286,7 +3423,7 @@ pub fn build_live_snapshot(
                 mesh_vertices.push(MeshVertex {
                     pos: p.to_array(),
                     normal: [0.0, 1.0, 0.0],
-                    color: map_scalar(t, cmap),
+                    color: map_scalar(t, &cmap),
                     surface: [0.0, 0.0],
                     pbr: [0.0, 0.6, 0.0, 1.0],
                 });
@@ -3421,7 +3558,7 @@ pub fn build_live_snapshot(
                 } else {
                     0.0
                 };
-                let col = map_scalar(t, cmap);
+                let col = map_scalar(t, &cmap);
                 // The beam skin is a square tube. Each face gets its own four
                 // vertices carrying that face's true normal, so the box reads
                 // with crisp edges instead of being shaded through four 45
@@ -3623,7 +3760,7 @@ pub fn build_triangle_mesh_snapshot(
             mesh_vertices.push(MeshVertex {
                 pos: p.to_array(),
                 normal: n,
-                color: map_scalar(norm_t, colormap),
+                color: map_scalar(norm_t, &colormap),
                 surface: [0.0, 0.0],
                 pbr: material,
             });
@@ -3708,8 +3845,8 @@ mod tests {
         v
     }
 
-    /// Item 19 (probe fields): on a known plane — a flat wing plate whose
-    /// streamwise extent is exactly [0, 2] m — a downward ray at x = 0.5 m
+    /// Item 19 (probe fields): on a known plane ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a flat wing plate whose
+    /// streamwise extent is exactly [0, 2] m ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a downward ray at x = 0.5 m
     /// reports class `Wing`, x/c = 0.25, and the hit triangle; a ray that
     /// misses the plate reports `None` rather than a clamped sticker.
     #[test]
@@ -3787,7 +3924,7 @@ mod tests {
             (1.00, [0.47960, 0.01583, 0.01055]),
         ];
         for (t, rgb) in published {
-            let got = map_scalar(t, ColorMap::Turbo);
+            let got = map_scalar(t, &ColorMap::Turbo);
             for (k, (g, r)) in got.iter().zip(rgb.iter()).enumerate() {
                 assert!(
                     (g - r).abs() < 0.02,
@@ -3800,7 +3937,7 @@ mod tests {
 
         // The old table's worst point, kept as an explicit negative so nothing
         // can drift back towards it unnoticed.
-        let old_green = map_scalar(0.5, ColorMap::Turbo);
+        let old_green = map_scalar(0.5, &ColorMap::Turbo);
         assert!(
             (old_green[0] - 0.392).abs() > 0.1,
             "t=0.5 is back at the old five-stop green ({old_green:?})"
@@ -3809,10 +3946,10 @@ mod tests {
         // A colormap is a function of its argument: sampling it densely must not
         // find a step. A stop table that is out of order or missing an entry
         // shows up here as a jump, not as a slightly wrong shade.
-        let mut prev = map_scalar(0.0, ColorMap::Turbo);
+        let mut prev = map_scalar(0.0, &ColorMap::Turbo);
         for i in 1..=1000 {
             let t = i as f32 / 1000.0;
-            let c = map_scalar(t, ColorMap::Turbo);
+            let c = map_scalar(t, &ColorMap::Turbo);
             let jump = c
                 .iter()
                 .zip(prev.iter())
@@ -3899,7 +4036,7 @@ mod tests {
             assert_eq!(snap.pick_cp[idx], want, "station {station} scaled the saved Cp");
             assert_eq!(
                 snap.mesh_vertices[idx].color,
-                scalar_colour(want, range.min_val, range.max_val, ColorMap::BlueWhiteRed)
+                scalar_colour(want, range.min_val, range.max_val, &ColorMap::BlueWhiteRed)
             );
         }
 
@@ -3966,7 +4103,7 @@ mod tests {
 
     /// The von Mises colour scale is the field's own maximum, never a floor.
     ///
-    /// The scale used to be `(max / 1e6).max(1e-3)` — 1 kPa. On a lightly loaded
+    /// The scale used to be `(max / 1e6).max(1e-3)` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â 1 kPa. On a lightly loaded
     /// model (peak a few hundred Pa) that made the peak element map to `0.4` of
     /// the colormap and printed `0.001 MPa` beside the bar, so a loaded beam
     /// looked unloaded and the legend disagreed with the results. A zero peak
@@ -3997,7 +4134,7 @@ mod tests {
             "the scale must be the field maximum, got {}",
             range.max_val
         );
-        let peak = map_scalar(1.0, ColorMap::Viridis);
+        let peak = map_scalar(1.0, &ColorMap::Viridis);
         assert!(!snap.mesh_vertices.is_empty());
         for v in &snap.mesh_vertices {
             assert_eq!(
@@ -4010,7 +4147,7 @@ mod tests {
         // colour is the bottom of the colormap. Nothing is NaN.
         let (snap0, range0) = build_live_snapshot(1, &frame(0.0, 0.0), ColorMap::Viridis, 1.0);
         assert_eq!(range0.max_val, 0.0);
-        let low = map_scalar(0.0, ColorMap::Viridis);
+        let low = map_scalar(0.0, &ColorMap::Viridis);
         assert!(!snap0.mesh_vertices.is_empty());
         for v in &snap0.mesh_vertices {
             assert_eq!(v.color, low, "an unloaded model is uniform, not NaN");
@@ -4142,8 +4279,8 @@ mod tests {
 
     #[test]
     fn live_snapshot_and_colormaps_work() {
-        let c0 = map_scalar(0.0, ColorMap::Viridis);
-        let c1 = map_scalar(1.0, ColorMap::Turbo);
+        let c0 = map_scalar(0.0, &ColorMap::Viridis);
+        let c1 = map_scalar(1.0, &ColorMap::Turbo);
         assert!(c0[3] == 1.0 && c1[3] == 1.0);
 
         let frame = LiveFrame {
@@ -4337,7 +4474,7 @@ mod tests {
         ] {
             assert!(!bad.planform_is_usable(), "{bad:?} claimed to be usable");
             let (snap, _) =
-                build_display_snapshot_with_terrain(3, &foil, &[], 4.0, 0.0, bad, None);
+                build_display_snapshot_with_terrain(3, &foil, &[], 4.0, 0.0, bad.clone(), None);
             assert!(
                 snap.planform_warning().is_some(),
                 "{bad:?} fell back to a slab without saying so"
@@ -4354,7 +4491,7 @@ mod tests {
     /// The display vertex channel used to hold `uv` coordinates that nothing
     /// read. It is the surface class now: 0 for a modelled body, 1 for the
     /// ground. The shader needs it because a body and its ground cannot share a
-    /// texel density — a 6 m wing over a 240 m terrain differ by 40x — and a
+    /// texel density ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a 6 m wing over a 240 m terrain differ by 40x ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and a
     /// single scene-wide frequency makes one of them wrong.
     /// A wing is drawn at the height the case flies it at.
     ///
@@ -4367,8 +4504,8 @@ mod tests {
     fn a_stated_height_lifts_the_drawn_wing_and_its_ground_plane() {
         let foil = Airfoil::naca4("0012", 32).unwrap();
         let flat = WingDisplay::tapered(6.0, 24, 1.0, 0.6, ColorMap::Viridis);
-        let (low, _) = build_display_snapshot(1, &foil, &[], 4.0, 0.0, flat);
-        let (high, _) = build_display_snapshot(2, &foil, &[], 4.0, 0.0, flat.at_height(30.0));
+        let (low, _) = build_display_snapshot(1, &foil, &[], 4.0, 0.0, flat.clone());
+        let (high, _) = build_display_snapshot(2, &foil, &[], 4.0, 0.0, flat.clone().at_height(30.0));
 
         // The section is the same shape, so the difference is exactly the height.
         let lift = high.bbox_max.y - low.bbox_max.y;
@@ -4390,7 +4527,7 @@ mod tests {
         assert!(low_hi.y < 0.0, "the datum catcher should sit just under the wing");
         // A height that is not a number is refused through the note, and the
         // wing falls back to the datum rather than being sheared by NaN.
-        let (bad, _) = build_display_snapshot(3, &foil, &[], 4.0, 0.0, flat.at_height(f32::NAN));
+        let (bad, _) = build_display_snapshot(3, &foil, &[], 4.0, 0.0, flat.clone().at_height(f32::NAN));
         assert!(bad.planform_note.is_some(), "a NaN height must be reported");
         assert!(bad.bbox_max.y.is_finite());
         assert!((bad.bbox_max.y - low.bbox_max.y).abs() < 1.0e-4);
@@ -4727,8 +4864,8 @@ mod tests {
         );
         assert_eq!(range.label, "Cp");
         // The extremes must land on the ends of the selected ramp.
-        let lo = scalar_colour(range.min_val, range.min_val, range.max_val, ColorMap::Turbo);
-        let hi = scalar_colour(range.max_val, range.min_val, range.max_val, ColorMap::Turbo);
+        let lo = scalar_colour(range.min_val, range.min_val, range.max_val, &ColorMap::Turbo);
+        let hi = scalar_colour(range.max_val, range.min_val, range.max_val, &ColorMap::Turbo);
         let first = snap.mesh_vertices[0].color;
         assert_eq!(first, lo);
         assert_ne!(lo, hi);
@@ -5374,7 +5511,7 @@ mod tests {
 
     /// The trainer assembly from `cases/aircraft_trainer/scene.json`:
     /// 10 m wing, 6 m fuselage r 0.8, two 2 m nacelles r 0.6, two
-    /// propeller engines r 0.45 at `[0.5, ±2.5, 0]`.
+    /// propeller engines r 0.45 at `[0.5, ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â±2.5, 0]`.
     fn trainer_assembly() -> AircraftAssembly {
         serde_json::from_str(
             r#"{"name":"trainer","components":[
@@ -5642,7 +5779,7 @@ mod tests {
         assert!(snap.bodies.is_empty());
         assert!(snap.assembly_note().is_none());
         assert!(snap.pick_body.iter().all(|b| b.is_none()));
-        // Wing bounds only: LE at x = 0, span z = ±5.
+        // Wing bounds only: LE at x = 0, span z = ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â±5.
         assert!(snap.bbox_min.x.abs() < 0.01, "bbox x {}", snap.bbox_min.x);
         assert!((snap.bbox_max.z - 5.0).abs() < 0.01);
         // And the assembly view's wing body is that same wing, vertex
@@ -5874,7 +6011,7 @@ mod tests {
     ///
     /// A trainer scene carries a fuselage and two engine housings beside the
     /// wing, and the view drew only the wing - the screenshot in
-    /// `docs/VALIDATION_GATES.md` §11 is a flying plank. These bodies are now
+    /// `docs/VALIDATION_GATES.md` ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§11 is a flying plank. These bodies are now
     /// appended to the surface buffers, and the invariants are:
     ///
     /// - an empty part list is the old builder, buffer for buffer;
@@ -6007,6 +6144,48 @@ mod tests {
             !note.contains("local frame"),
             "a declared position must not be reported as a local frame: {note}"
         );
+    }
+
+    /// P2-3: a mod LUT colours a saved scalar through `scalar_colour`, and the
+    /// built-in ramps keep their exact values.
+    ///
+    /// `scalar_colour` is what `build_display_snapshot_with_terrain` calls for
+    /// a saved Cp field; checking it directly pins the same lookup the surface
+    /// uses without building a mesh.
+    #[test]
+    fn a_mod_lut_colours_a_scalar_and_leaves_builtins_unchanged() {
+        let rows: Vec<[u8; 4]> = (0..256)
+            .map(|i| [(255 - i) as u8, i as u8, 17, 255])
+            .collect();
+        let cm = ColorMap::from_mod_lut("user.paint", "user.paint.ramp", &rows)
+            .expect("256 rows build a palette");
+        assert_eq!(cm.name(), "user.paint.ramp (mod user.paint)");
+        assert_eq!(cm.mod_source(), Some(("user.paint", "user.paint.ramp")));
+        assert!(cm.is_mod_lut());
+        assert_eq!(cm.builtin_project_str(), None);
+        // A value at the midpoint of a range maps to row 127/128, not to a
+        // built-in ramp's colour.
+        let mid = scalar_colour(0.0, -1.0, 1.0, &cm);
+        assert_eq!(mid, map_scalar(0.5, &cm));
+        let [r, g, b, a] = rows[127];
+        assert_eq!(
+            mid,
+            [
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0,
+                a as f32 / 255.0
+            ],
+            "the mod table is the ramp; the host does not interpolate it"
+        );
+        // The ends are the table's ends and a zero span still picks the mid.
+        assert_eq!(scalar_colour(-5.0, -1.0, 1.0, &cm), map_scalar(0.0, &cm));
+        assert_eq!(scalar_colour(5.0, -1.0, 1.0, &cm), map_scalar(1.0, &cm));
+        assert_eq!(scalar_colour(3.0, 3.0, 3.0, &cm), map_scalar(0.5, &cm));
+        // Built-ins are unchanged: the mid of White/Red is white.
+        assert_eq!(scalar_colour(0.0, -1.0, 1.0, &ColorMap::BlueWhiteRed), [1.0, 1.0, 1.0, 1.0]);
+        let err = ColorMap::from_mod_lut("user.paint", "short", &rows[..10]).unwrap_err();
+        assert!(err.contains("10") && err.contains("256"), "{err}");
     }
 
 }
