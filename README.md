@@ -63,3 +63,9 @@ keep working and keep their hash. Examples:
 `cases/wing_vlm_re1e6/scene.json` (VLM) and
 `cases/naca0012_rans_re3e6/scene.json` (RANS). The GPU LBM variant is a
 benchmark, not a validated body-flow solve.
+
+## License & Attribution
+
+Project Blackbird is dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+
+Anyone is free to use, modify, and distribute this software (including for commercial or academic purposes), provided you **retain the copyright and attribution notices** mentioning **Kalpajit Bepary** and **Project Blackbird** as specified in [NOTICE](NOTICE), [LICENSE-MIT](LICENSE-MIT), and [LICENSE-APACHE](LICENSE-APACHE) (Section 4(d)).
