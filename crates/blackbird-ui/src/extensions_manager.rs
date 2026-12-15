@@ -31,8 +31,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use blackbird_ext_abi::{UiOverlayOutput, UiSpec, UiWidget};
+use blackbird_ext_host::live_host::{loaded_live_steppers, LiveStepperChoice, SharedLiveHost};
 use blackbird_ext_host::{
     BootProfile, BootReport, CapabilityKind, ExtensionRegistry, ExtensionState,
 };
@@ -64,6 +66,68 @@ pub struct ModOverlay {
     pub output: UiOverlayOutput,
 }
 
+/// One loaded `asset_pack` capability that answered a 256-row RGBA colour map,
+/// as the mesh-field palette selector offers it.
+///
+/// The selector labels a row `"<name> (mod <ext_id>)"` and builds the palette
+/// with [`crate::mesh_field::ColorMap::from_mod_lut`], so the ramp the view
+/// draws names where it came from. Unloading the mod removes it from this list
+/// on the next refresh; a ramp already selected stays drawn (the `ColorMap`
+/// owns its table), and selecting it again needs the mod loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModColorMap {
+    pub ext_id: String,
+    /// The `asset_pack:<id>` capability address.
+    pub address: String,
+    /// The capability's declaration id (the part after `asset_pack:`).
+    pub name: String,
+    /// Exactly 256 RGBA rows, as the pack answered them.
+    pub rows: Vec<[u8; 4]>,
+}
+
+/// Reads a `ColorMap` LUT from an `asset_pack` answer: 256 rows of four 8-bit
+/// RGBA channels. A non-LUT answer (a material table, reference data) is an
+/// error here and the caller simply skips it — the pack may hold other asset
+/// kinds besides colour maps.
+pub fn parse_color_lut(answer: &[u8]) -> Result<Vec<[u8; 4]>, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(answer).map_err(|e| format!("the answer is not JSON: {e}"))?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "the answer is not an array of RGBA rows".to_string())?;
+    if rows.len() != 256 {
+        return Err(format!(
+            "the colour map has {} rows: a colour map is exactly 256 RGBA rows",
+            rows.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(256);
+    for (i, row) in rows.iter().enumerate() {
+        let arr = row
+            .as_array()
+            .ok_or_else(|| format!("row {i} is not an RGBA array"))?;
+        if arr.len() != 4 {
+            return Err(format!(
+                "row {i} has {} entries: expected four RGBA channels",
+                arr.len()
+            ));
+        }
+        let mut rgba = [0_u8; 4];
+        for (c, v) in arr.iter().enumerate() {
+            let Some(n) = v.as_u64() else {
+                return Err(format!(
+                    "row {i} channel {c} is not a non-negative integer"
+                ));
+            };
+            rgba[c] = u8::try_from(n).map_err(|_| {
+                format!("row {i} channel {c} is {n}: an 8-bit channel is 0..=255")
+            })?;
+        }
+        out.push(rgba);
+    }
+    Ok(out)
+}
+
 /// A build running on a worker thread.
 struct BuildJob {
     dir: PathBuf,
@@ -74,7 +138,12 @@ struct BuildJob {
 pub struct ExtensionsManager {
     /// `None` until the window is first opened: the registry is built
     /// lazily, so a run that never opens the manager never boots mods.
-    registry: Option<ExtensionRegistry>,
+    ///
+    /// Behind `Arc<Mutex<_>>` because a mod `live_stepper` runs on the live
+    /// worker thread: the worker and this manager share the one registry, so
+    /// an `unload` (or a `reload`) on the UI thread is seen by the very next
+    /// step instead of by a stale copy of the slot stack.
+    registry: Option<Arc<Mutex<ExtensionRegistry>>>,
     /// The boot report of the first boot (what loaded, what was refused).
     boot: Option<BootReport>,
     /// The project root the registry discovers under.
@@ -89,6 +158,9 @@ pub struct ExtensionsManager {
     panels: Vec<ModPanel>,
     /// Loaded overlays, refreshed with the panels.
     overlays: Vec<ModOverlay>,
+    /// Loaded mod colour maps (256-row RGBA LUTs), refreshed with the panels
+    /// so the mesh-field palette selector can offer them.
+    color_maps: Vec<ModColorMap>,
     /// Why the last panel/overlay refresh produced nothing, when it failed.
     refresh_error: Option<String>,
     /// Bumped by every `refresh()`.
@@ -103,6 +175,10 @@ pub struct ExtensionsManager {
     status: String,
     /// The tab the window is showing.
     tab: ManagerTab,
+    /// Loaded mod `live_stepper` capabilities, refreshed with the panels and
+    /// overlays so a frame does not lock the registry while the live worker
+    /// is inside a mod call.
+    live_steppers: Vec<LiveStepperChoice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,11 +200,13 @@ impl ExtensionsManager {
             filter: String::new(),
             panels: Vec::new(),
             overlays: Vec::new(),
+            color_maps: Vec::new(),
             refresh_error: None,
             revision: 0,
             build: None,
             status: String::new(),
             tab: ManagerTab::Extensions,
+            live_steppers: Vec::new(),
         }
     }
 
@@ -170,7 +248,7 @@ impl ExtensionsManager {
                 self.log.push(format!("boot failed: {e}"));
             }
         }
-        self.registry = Some(registry);
+        self.registry = Some(Arc::new(Mutex::new(registry)));
         self.refresh();
     }
 
@@ -198,20 +276,63 @@ impl ExtensionsManager {
     /// This is the same question `RunReceipt.gate_note` is built from, so the
     /// badge and the receipt cannot disagree.
     pub fn modded(&self) -> bool {
-        self.registry.as_ref().map(|r| r.has_edits()).unwrap_or(false)
+        self.registry
+            .as_ref()
+            .map(|r| r.lock().map(|r| r.has_edits()).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// Loaded extension count, for the badge's tooltip.
     pub fn loaded_count(&self) -> usize {
         self.registry
             .as_ref()
-            .map(|r| r.loaded_count())
+            .map(|r| r.lock().map(|r| r.loaded_count()).unwrap_or(0))
             .unwrap_or(0)
+    }
+
+    /// A handle the live worker thread can call `live_stepper` capabilities
+    /// through. It shares this manager's registry, so `unload`/`reload` take
+    /// effect on the next step.
+    pub fn live_host(&mut self) -> SharedLiveHost {
+        if self.registry.is_none() {
+            self.ensure_booted();
+        }
+        let registry = self
+            .registry
+            .as_ref()
+            .expect("ensure_booted installs a registry")
+            .clone();
+        SharedLiveHost::new(registry)
+    }
+
+    /// Loaded mod `live_stepper` capabilities the live-mode picker offers.
+    /// Refreshed on boot and after every lifecycle call.
+    pub fn live_steppers(&self) -> &[LiveStepperChoice] {
+        &self.live_steppers
+    }
+
+    /// True once the manager has booted (or failed to boot) its registry.
+    pub fn is_booted(&self) -> bool {
+        self.registry.is_some()
+    }
+
+    /// The address a loaded extension answers `builtin_id`'s slot at, or
+    /// `None` when the first-party stepper is the one that runs. Does not
+    /// boot: before the manager is booted, no mod answers anything.
+    pub fn edited_live_stepper(&self, builtin_id: &str) -> Option<String> {
+        let registry = self.registry.as_ref()?.lock().ok()?;
+        blackbird_ext_host::live_host::edited_live_stepper(&registry, builtin_id)
     }
 
     /// The 3D overlays the viewport should composite, if any.
     pub fn overlays(&self) -> &[ModOverlay] {
         &self.overlays
+    }
+
+    /// Loaded mod colour maps (256-row RGBA LUTs) the palette selector offers.
+    /// Refreshed on boot and after every lifecycle call.
+    pub fn color_maps(&self) -> &[ModColorMap] {
+        &self.color_maps
     }
 
     /// Whether the manager holds anything worth drawing in the viewport.
@@ -250,13 +371,15 @@ impl ExtensionsManager {
         Some(hash)
     }
 
-    fn registry_mut(&mut self) -> &mut ExtensionRegistry {
+    fn registry_mut(&mut self) -> MutexGuard<'_, ExtensionRegistry> {
         if self.registry.is_none() {
             self.ensure_booted();
         }
         self.registry
-            .as_mut()
+            .as_ref()
             .expect("ensure_booted installs a registry")
+            .lock()
+            .expect("the extension registry lock is held for one call at a time")
     }
 
     /// Re-reads the loaded `ui_panel` and `viewport_overlay` capabilities.
@@ -265,16 +388,21 @@ impl ExtensionsManager {
     /// as an error and skipped — never rendered as an empty panel, because an
     /// empty panel looks like a mod that has nothing to say.
     pub fn refresh(&mut self) {
-        let Some(registry) = self.registry.as_mut() else {
+        let Some(registry) = self.registry.as_ref() else {
             return;
         };
+        let mut registry = registry
+            .lock()
+            .expect("the extension registry lock is held for one call at a time");
         self.revision = self.revision.wrapping_add(1);
         let addresses: Vec<(CapabilityKind, String, String)> = registry
             .slots()
             .filter(|slot| {
                 matches!(
                     slot.kind,
-                    CapabilityKind::UiPanel | CapabilityKind::ViewportOverlay
+                    CapabilityKind::UiPanel
+                        | CapabilityKind::ViewportOverlay
+                        | CapabilityKind::AssetPack
                 ) && slot.active().is_some()
             })
             .map(|slot| {
@@ -289,6 +417,7 @@ impl ExtensionsManager {
             .collect();
         let mut panels = Vec::new();
         let mut overlays = Vec::new();
+        let mut color_maps = Vec::new();
         let mut errors = Vec::new();
         for (kind, address, ext_id) in addresses {
             let answer = match registry.invoke(
@@ -342,11 +471,32 @@ impl ExtensionsManager {
                     }),
                     Err(e) => errors.push(format!("{address}: {e}")),
                 },
+                CapabilityKind::AssetPack => {
+                    // An `asset_pack` can be a colour map, a material table or
+                    // reference data. Only a 256-row RGBA LUT is a palette
+                    // candidate; any other valid asset answer is skipped
+                    // quietly rather than reported as a refresh failure.
+                    if let Ok(rows) = parse_color_lut(&answer) {
+                        let name = address
+                            .strip_prefix("asset_pack:")
+                            .unwrap_or(&address)
+                            .to_string();
+                        color_maps.push(ModColorMap {
+                            ext_id,
+                            address,
+                            name,
+                            rows,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
+        self.live_steppers = loaded_live_steppers(&registry);
+        drop(registry);
         self.panels = panels;
         self.overlays = overlays;
+        self.color_maps = color_maps;
         self.refresh_error = if errors.is_empty() {
             None
         } else {
@@ -356,19 +506,19 @@ impl ExtensionsManager {
 
     /// Runs one lifecycle call, logs its outcome, then refreshes the panels.
     fn lifecycle(&mut self, verb: &str, id: &str) {
+        if !matches!(verb, "load" | "unload" | "reload" | "enable" | "disable") {
+            self.log
+                .push(format!("internal: unknown lifecycle verb `{verb}`"));
+            return;
+        }
         let result = {
-            let registry = self.registry_mut();
+            let mut registry = self.registry_mut();
             match verb {
                 "load" => registry.load(id),
                 "unload" => registry.unload(id),
                 "reload" => registry.reload(id),
                 "enable" => registry.enable(id),
-                "disable" => registry.disable(id),
-                other => {
-                    self.log
-                        .push(format!("internal: unknown lifecycle verb `{other}`"));
-                    return;
-                }
+                _ => registry.disable(id),
             }
         };
         match result {
@@ -440,15 +590,14 @@ impl ExtensionsManager {
                 // Reload by id when discovery knows the directory: a rebuild
                 // that rewrote pins must be re-read from disk, and `reload`
                 // is exactly that.
-                let id = self
-                    .registry
-                    .as_ref()
-                    .and_then(|r| {
-                        r.list(&[])
-                            .into_iter()
-                            .find(|s| Path::new(&s.dir) == dir)
-                            .map(|s| s.id)
-                    });
+                let id = self.registry.as_ref().and_then(|r| {
+                    let registry = r.lock().ok()?;
+                    registry
+                        .list(&[])
+                        .into_iter()
+                        .find(|s| Path::new(&s.dir) == dir)
+                        .map(|s| s.id)
+                });
                 match id {
                     Some(id) => self.lifecycle("reload", &id),
                     None => {
@@ -517,7 +666,7 @@ impl ExtensionsManager {
         // `discover()`, and a `&mut self` call inside an `egui` closure that
         // also reads `self` is the same conflict one layer down.
         let Some((profile, loaded, has_edits, roots, slots, rows)) = (|| {
-            let registry = self.registry.as_ref()?;
+            let registry = self.registry.as_ref()?.lock().ok()?;
             Some((
                 registry.profile().as_str().to_string(),
                 registry.loaded_count(),
@@ -697,7 +846,12 @@ impl ExtensionsManager {
         if let Some(sel) = self.selected.clone() {
             ui.separator();
             ui.label(sel.as_str());
-            match self.registry.as_ref().map(|r| r.inspect(&sel)) {
+            let inspected = self.registry.as_ref().map(|r| {
+                r.lock()
+                    .expect("the extension registry lock is held for one call at a time")
+                    .inspect(&sel)
+            });
+            match inspected {
                 Some(Ok(detail)) => {
                     ui.label(format!(
                         "manifest sha256 {}  ({} pin(s))",
@@ -1220,7 +1374,7 @@ pub fn compose_overlays(
                         *b as f32 / 255.0,
                         *a as f32 / 255.0,
                     ],
-                    None => crate::mesh_field::map_scalar(t, colormap),
+                    None => crate::mesh_field::map_scalar(t, &colormap),
                 }
             } else {
                 tint
@@ -1675,6 +1829,151 @@ mod tests {
                 "egui painted an ID clash on tab {tab:?}: {clashes:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2-3 gate: a loaded mod `asset_pack` with a 256-row LUT is offered by the
+    /// manager and colours the mesh field through the same `map_scalar` the
+    /// built-in ramps use; unloading removes it and the built-in ramp is
+    /// unchanged.
+    ///
+    /// The check runs the real boot path (`ensure_booted` -> `refresh` ->
+    /// `registry.invoke` on the `asset_pack` slot), builds the palette with
+    /// `ColorMap::from_mod_lut` exactly as the ComboBox does, and maps
+    /// scalars through `mesh_field::map_scalar`. It also pins the refusal of a
+    /// short LUT and that the project spelling of a mod ramp is absent.
+    #[test]
+    fn a_mod_color_lut_is_offered_selectable_and_removed_on_unload() {
+        use crate::mesh_field::{map_scalar, ColorMap};
+
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        let dir = base.join(format!("bb-ui-colormap-lut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ext_dir = dir.join("extensions").join("user.lut_probe");
+        std::fs::create_dir_all(&ext_dir).expect("create extension dir");
+        std::fs::write(
+            ext_dir.join("extension.json"),
+            r#"{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "user.lut_probe",
+  "name": "LUT probe",
+  "version": "0.1.0",
+  "backend": "declarative",
+  "entry": "pack.json",
+  "capabilities": [
+    {"kind":"asset_pack","id":"user.lut_probe.rainbow","mode":"add"}
+  ],
+  "license": "MIT OR Apache-2.0"
+}"#,
+        )
+        .expect("write manifest");
+        // Row i is `[i, 255 - i, 7, 255]`: every row is distinct so a wrong
+        // lookup index cannot pass.
+        let rows: Vec<[u8; 4]> = (0..256)
+            .map(|i| [i as u8, (255 - i) as u8, 7, 255])
+            .collect();
+        let pack = serde_json::json!({
+            "color_maps": {"user.lut_probe.rainbow": rows.clone()}
+        });
+        std::fs::write(
+            ext_dir.join("pack.json"),
+            serde_json::to_string(&pack).expect("serialize pack"),
+        )
+        .expect("write pack");
+
+        let mut manager = ExtensionsManager::new(&dir);
+        manager.ensure_booted();
+        assert_eq!(manager.loaded_count(), 1, "standard boot loads the fixture");
+        assert!(manager.refresh_error.is_none(), "{:?}", manager.refresh_error);
+        let maps = manager.color_maps();
+        assert_eq!(maps.len(), 1, "the loaded pack's LUT is offered");
+        assert_eq!(maps[0].ext_id, "user.lut_probe");
+        assert_eq!(maps[0].address, "asset_pack:user.lut_probe.rainbow");
+        assert_eq!(maps[0].name, "user.lut_probe.rainbow");
+        assert_eq!(maps[0].rows.len(), 256);
+
+        let cm = ColorMap::from_mod_lut(&maps[0].ext_id, &maps[0].name, &maps[0].rows)
+            .expect("the manager's 256-row LUT builds a palette");
+        assert!(cm.is_mod_lut());
+        assert_eq!(
+            cm.mod_source(),
+            Some(("user.lut_probe", "user.lut_probe.rainbow"))
+        );
+        assert_eq!(cm.name(), "user.lut_probe.rainbow (mod user.lut_probe)");
+        assert_eq!(
+            cm.builtin_project_str(),
+            None,
+            "a project file names only the three built-in ramps"
+        );
+        // A scalar picks the mod's own row (the same rule an overlay LUT uses),
+        // at both ends and in the middle.
+        for i in [0_usize, 1, 64, 128, 254, 255] {
+            let t = (i as f32 + 0.5) / 255.0;
+            let got = map_scalar(t, &cm);
+            let [r, g, b, a] = rows[i];
+            assert_eq!(
+                got,
+                [
+                    r as f32 / 255.0,
+                    g as f32 / 255.0,
+                    b as f32 / 255.0,
+                    a as f32 / 255.0,
+                ],
+                "row {i} at t = {t}"
+            );
+        }
+        // Clamped outside [0, 1] to the first and last row, never panicking.
+        assert_eq!(map_scalar(-1.0, &cm), map_scalar(0.0, &cm));
+        assert_eq!(map_scalar(2.0, &cm), map_scalar(1.0, &cm));
+
+        // A short LUT is refused naming both counts; `parse_color_lut` refuses
+        // it before the selector ever builds a `ColorMap`.
+        let short = &rows[..255];
+        let err = ColorMap::from_mod_lut("user.lut_probe", "short", short).unwrap_err();
+        assert!(
+            err.contains("255") && err.contains("256"),
+            "the refusal names the count and the requirement: {err}"
+        );
+        let err = parse_color_lut(serde_json::to_string(short).unwrap().as_bytes()).unwrap_err();
+        assert!(err.contains("255") && err.contains("256"), "{err}");
+
+        // The built-in ramp is untouched by any of this.
+        let viridis_half = map_scalar(0.5, &ColorMap::Viridis);
+        assert_eq!(
+            ColorMap::Viridis.name(),
+            "Viridis",
+            "built-in names stay as they were"
+        );
+        assert_eq!(
+            ColorMap::Viridis.builtin_project_str(),
+            Some("viridis")
+        );
+
+        // Unload removes the palette from the selector; the built-in view is
+        // unchanged and a fresh boot/load offers the LUT again.
+        manager.unload("user.lut_probe");
+        assert_eq!(manager.loaded_count(), 0);
+        assert!(manager.color_maps().is_empty(), "unload removes the mod LUT");
+        assert!(!manager.modded());
+        assert_eq!(map_scalar(0.5, &ColorMap::Viridis), viridis_half);
+        manager.load("user.lut_probe");
+        assert_eq!(manager.color_maps().len(), 1, "load re-offers the LUT");
+        // The previously built palette owns its table, so a view still
+        // coloured by it does not change under the user when the mod unloads.
+        manager.unload("user.lut_probe");
+        let t = 100.5_f32 / 255.0;
+        assert_eq!(
+            map_scalar(t, &cm),
+            [
+                100.0 / 255.0,
+                155.0 / 255.0,
+                7.0 / 255.0,
+                255.0 / 255.0
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
