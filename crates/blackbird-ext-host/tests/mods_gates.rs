@@ -20,12 +20,13 @@
 //! pinned by `blackbird-core`'s scene-hash tests.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use blackbird_core::{CancelToken, CaseScene};
 use blackbird_ext_host::{
     build_extension, run_extension_gates, run_scene_with_extensions, scaffold_extension,
-    BackendKind, BootProfile, BuildOptions, CapabilityKind, CapabilityMode, ExtensionRegistry,
-    ExtensionState, ScaffoldRequest,
+    BackendKind, BootProfile, BuildOptions, CapabilityKind, CapabilityMode, ExtensionBackend,
+    ExtensionRegistry, ExtensionState, InvokeContext, ScaffoldRequest,
 };
 use blackbird_solvers::run_scene;
 use serde_json::json;
@@ -622,14 +623,607 @@ fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
     // Unload dropped the mapped library, so the artefact can be deleted (on
     // Windows a still-mapped dll refuses this) and no shadow copy is left.
     std::fs::remove_file(&second_artefact).expect("the dll is no longer locked after unload");
+    let dll_ext = format!(".{}", std::env::consts::DLL_EXTENSION);
     let leftovers: Vec<String> = walk_files(&root.join(".blackbird"))
         .into_iter()
-        .filter(|p| p.ends_with(".dll"))
+        .filter(|p| p.ends_with(&dll_ext))
         .collect();
     assert!(
         leftovers.is_empty(),
         "shadow copy left behind: {leftovers:?}"
     );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// P1-2 (`Mods.md` §7.2): a **user-built** `.wasm` mod, produced by the host's
+/// own scaffold and builder, loads, answers, survives a rebuild with reload,
+/// carries a 100,000-element `f64` field through the host's bulk imports, and
+/// unloads.
+///
+/// Ignored by default because it runs cargo for `--target wasm32-wasip1`
+/// (needs `rustup target add wasm32-wasip1`). Run it with:
+/// `BLACKBIRD_CARGO_WRAPPER=F:\bb-tools\cargo-ext.cmd cargo test -p blackbird-ext-host --test mods_gates -- --ignored`.
+#[test]
+#[ignore = "builds a wasm module with cargo; run with --ignored"]
+fn a_user_built_wasm_mod_loads_answers_reloads_and_unloads() {
+    let root = test_root("wasm_lifecycle");
+    let abi = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace crates dir")
+        .join("blackbird-ext-abi");
+    let dir = root.join("extensions").join("user.wasm_hot");
+    let scaffold = scaffold_extension(&ScaffoldRequest {
+        id: "user.wasm_hot".to_string(),
+        name: None,
+        backend: BackendKind::Wasm,
+        kind: CapabilityKind::parse("solver").expect("solver kind"),
+        mode: CapabilityMode::Add,
+        target: None,
+        out_dir: dir.clone(),
+        description: Some("wasm lifecycle gate".to_string()),
+        abi_path: Some(abi.display().to_string().replace('\\', "/")),
+    })
+    .expect("scaffold");
+    assert!(scaffold.manifest.ends_with("extension.json"));
+    let source_path = dir.join("src").join("lib.rs");
+    let scaffold_source = std::fs::read_to_string(&source_path).expect("read lib.rs");
+    assert!(
+        scaffold_source.contains("export_wasm_extension!(handle)"),
+        "the WASM scaffold must export the module ABI: {scaffold_source}"
+    );
+
+    let opts = BuildOptions {
+        cargo: std::env::var_os("BLACKBIRD_CARGO_WRAPPER").map(PathBuf::from),
+        target_dir: Some(root.join("target")),
+        ..BuildOptions::default()
+    };
+    let first = build_extension(&dir, &opts).expect("first wasm build");
+    assert!(first.artefact_bytes > 0, "empty wasm artefact");
+    assert!(
+        first.artefact.as_deref().unwrap_or("").ends_with("mod.wasm"),
+        "{:?}",
+        first.artefact
+    );
+    let first_sha = first.artefact_sha256.clone().expect("digest");
+
+    let mut registry = discovered(&root);
+    registry.load("user.wasm_hot").expect("load the built wasm module");
+    assert_eq!(registry.loaded_count(), 1);
+    let before = registry
+        .invoke("user.wasm_hot.main", b"{}", &CancelToken::never())
+        .expect("call the wasm module");
+    let before: serde_json::Value = serde_json::from_slice(&before).expect("json answer");
+    assert_eq!(before["note"], "Replace this with your result.");
+
+    // Replace the module's body and rebuild while the old module is loaded.
+    // The rebuilt module answers the same capability with a new note *and*
+    // moves 100,000 `f64` through `host.fill_f64` and `host.sum_f64`, so the
+    // compiled module proves the bulk path too.
+    let rebuilt_source = r#"//! user.wasm_hot — rebuilt by the P1-2 gate.
+use blackbird_ext_abi::export_wasm_extension;
+use blackbird_ext_abi::serde_json;
+
+#[link(wasm_import_module = "host")]
+extern "C" {
+    fn fill_f64(ptr: *mut f64, len: i32, first: f64) -> i32;
+    fn sum_f64(ptr: *const f64, len: i32) -> f64;
+}
+
+fn handle(capability: &str, _args: &[u8]) -> Result<Vec<u8>, String> {
+    match capability {
+        "user.wasm_hot.main" => {
+            let mut field = vec![0.0_f64; 100_000];
+            // SAFETY: `host` provides these two imports in both wasm engines;
+            // the pointer and length name an aligned slice in this memory.
+            let written = unsafe { fill_f64(field.as_mut_ptr(), field.len() as i32, 0.0) };
+            let sum = unsafe { sum_f64(field.as_ptr(), field.len() as i32) };
+            let answer = serde_json::json!({
+                "capability": capability,
+                "note": "reloaded from new bytes",
+                "written": written,
+                "sum": sum,
+                "first": field[0],
+                "last": field[field.len() - 1],
+            });
+            serde_json::to_vec(&answer).map_err(|e| e.to_string())
+        }
+        other => Err(format!("`{other}` is not one of my capabilities")),
+    }
+}
+
+export_wasm_extension!(handle);
+"#;
+    std::fs::write(&source_path, rebuilt_source).expect("edit lib.rs");
+    let second = build_extension(&dir, &opts).expect("rebuild wasm while loaded");
+    let second_sha = second.artefact_sha256.clone().expect("digest");
+    assert_ne!(
+        first_sha, second_sha,
+        "the rebuild must produce different wasm bytes"
+    );
+    let manifest_text = std::fs::read_to_string(dir.join("extension.json")).expect("manifest");
+    assert!(manifest_text.contains(&second_sha), "{manifest_text}");
+
+    registry.reload("user.wasm_hot").expect("reload while loaded");
+    assert_eq!(registry.loaded_count(), 1);
+    let after = registry
+        .invoke("user.wasm_hot.main", b"{}", &CancelToken::never())
+        .expect("call the reloaded wasm module");
+    let after: serde_json::Value = serde_json::from_slice(&after).expect("json answer");
+    assert_eq!(after["note"], "reloaded from new bytes");
+    assert_eq!(after["written"], 100_000, "fill_f64 wrote a short field");
+    assert_eq!(
+        after["sum"].as_f64(),
+        Some(4_999_950_000.0),
+        "the 100k f64 sum did not arrive exactly: {after}"
+    );
+    assert_eq!(after["first"].as_f64(), Some(0.0));
+    assert_eq!(after["last"].as_f64(), Some(99_999.0));
+    let err = registry
+        .invoke("user.wasm_hot.nope", b"{}", &CancelToken::never())
+        .expect_err("an undeclared capability must be refused");
+    assert!(
+        err.to_string().contains("no capability provides this id"),
+        "{err}"
+    );
+
+    registry.unload("user.wasm_hot").expect("unload");
+    assert_eq!(registry.loaded_count(), 0);
+    assert_eq!(
+        registry.entry("user.wasm_hot").map(|e| e.state),
+        Some(ExtensionState::Discovered)
+    );
+    let artefact = second.artefact.clone().expect("a wasm build names its module");
+    std::fs::remove_file(&artefact).expect("the module is not held open after unload");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ---------------------------------------------------------------------------
+// P1-4: the process backend's lifecycle (Mods.md §3.3, §7.2)
+// ---------------------------------------------------------------------------
+//
+// `ProcessBackend::start` runs the manifest `entry` directly, so the fixture is
+// a Python child behind a one-line launcher (`.cmd` on Windows, `#!/bin/sh` on
+// Unix). It records its own PID in `pid.txt` so a gate can assert the host
+// really killed it. Python 3 is on the Dell host and on both CI runner images.
+
+/// The interpreter the process gates run their fixture child with. Failing
+/// loudly beats a gate that passes because it never started a child.
+fn python_command() -> String {
+    for candidate in ["python3", "python"] {
+        if std::process::Command::new(candidate)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return candidate.to_string();
+        }
+    }
+    panic!("the process-backend gates need Python 3 on PATH (`python3` or `python`)");
+}
+
+/// A `blackbird-ext-proc/1` child whose behaviour is chosen by the capability
+/// name it is asked for. Plain `readline` looping so stdin EOF (the host
+/// closing the pipe after a kill) ends the process promptly.
+const PROC_CHILD_PY: &str = r#"
+import json, os, sys
+
+with open("pid.txt", "w") as f:
+    f.write(str(os.getpid()))
+
+def answer(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id", 0)
+    capability = req.get("capability", "")
+    args = req.get("args", {}) or {}
+    name = capability.rsplit(".", 1)[-1]
+    if name == "echo":
+        answer({"id": rid, "ok": True, "result": {"cl": 0.44, "args": args}})
+    elif name == "hang":
+        # Never answer: block until the host closes stdin (it killed us).
+        while sys.stdin.readline():
+            pass
+        break
+    elif name == "garbage":
+        sys.stdout.write("this is not a JSON response\n")
+        sys.stdout.flush()
+    elif name == "wrong_id":
+        answer({"id": rid + 1, "ok": True, "result": {}})
+    elif name == "fail":
+        answer({"id": rid, "ok": False, "error": "the model refused the input"})
+    elif name == "once":
+        answer({"id": rid, "ok": True, "result": {"n": 1}})
+        break
+    elif name == "oversize":
+        try:
+            sys.stdout.write("x" * int(args["bytes"]) + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            os._exit(0)
+    else:
+        answer({"id": rid, "ok": False, "error": "unknown capability " + capability})
+"#;
+
+/// Writes the runnable process extension `user.proc` into `root`.
+fn write_process_extension(root: &Path) -> PathBuf {
+    let dir = root.join("extensions").join("user.proc");
+    write(&dir.join("proc_child.py"), PROC_CHILD_PY);
+    let python = python_command();
+    let entry = if cfg!(windows) { "mod.cmd" } else { "mod.sh" };
+    if cfg!(windows) {
+        write(
+            &dir.join("mod.cmd"),
+            &format!("@echo off\r\n{python} \"%~dp0proc_child.py\"\r\n"),
+        );
+    } else {
+        write(
+            &dir.join("mod.sh"),
+            &format!("#!/bin/sh\nexec {python} \"$(dirname \"$0\")/proc_child.py\"\n"),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join("mod.sh"), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod the launcher");
+        }
+    }
+    let capabilities = ["echo", "hang", "garbage", "wrong_id", "fail", "once", "oversize"]
+        .iter()
+        .map(|name| {
+            format!(
+                r#"{{"kind":"mcp_tool","id":"user.proc.{name}","mode":"add",
+                     "description":"process gate fixture"}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n    ");
+    write(
+        &dir.join("extension.json"),
+        &manifest_json("user.proc", "process", entry, &capabilities),
+    );
+    dir
+}
+
+/// Reads the PID the child wrote to `pid.txt` in its own working directory.
+fn read_child_pid(dir: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(dir.join("pid.txt")) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child never wrote its pid to {}",
+            dir.join("pid.txt").display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .expect("tasklist runs");
+    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Waits for a process to be gone. After a kill the host closes stdin, the
+/// child's `readline` sees EOF and exits, so a few hundred ms is generous.
+fn wait_until_gone(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_is_alive(pid) {
+        assert!(Instant::now() < deadline, "{what}: pid {pid} is still running");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Starts `ProcessBackend` directly (not through the registry) with a chosen
+/// call timeout, so the timeout path is exercised in milliseconds.
+fn start_process_backend(
+    dir: &Path,
+    timeout: Duration,
+) -> blackbird_ext_host::process::ProcessBackend {
+    let text = std::fs::read_to_string(dir.join("extension.json")).expect("read manifest");
+    let manifest: blackbird_ext_abi::ExtensionManifest =
+        serde_json::from_str(&text).expect("parse manifest");
+    let entry = dir.join(if cfg!(windows) { "mod.cmd" } else { "mod.sh" });
+    blackbird_ext_host::process::ProcessBackend::start(&manifest, &entry, dir)
+        .expect("start the child")
+        .with_call_timeout(timeout)
+}
+
+fn invoke_capability(
+    backend: &mut blackbird_ext_host::process::ProcessBackend,
+    capability: &str,
+    token: &CancelToken,
+) -> String {
+    let mut ctx = InvokeContext {
+        extension_id: "user.proc",
+        capability,
+        cancel: token,
+        vram_limit_bytes: 0,
+        logs: Vec::new(),
+    };
+    backend
+        .invoke(capability, b"{}", &mut ctx)
+        .expect_err("the call must be refused")
+        .to_string()
+}
+
+/// Gate (P1-4): a process extension answers through the registry; `ok:false`
+/// is a refusal carrying the child's error; a non-JSON line is refused naming
+/// the line and the extension; a wrong response id is refused naming both ids.
+#[test]
+fn a_process_mod_answers_and_bad_lines_are_refused_naming_them() {
+    let root = test_root("process-answer");
+    write_process_extension(&root);
+    let mut registry = discovered(&root);
+    registry.load("user.proc").expect("load the process extension");
+    let token = CancelToken::never();
+
+    let out = registry
+        .invoke("user.proc.echo", br#"{"alpha_deg":4.0}"#, &token)
+        .expect("the child answers the echo call");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["cl"], 0.44);
+    assert_eq!(out["args"]["alpha_deg"], 4.0);
+
+    let err = registry
+        .invoke("user.proc.fail", b"{}", &token)
+        .expect_err("ok:false is a refusal");
+    assert!(err.to_string().contains("the model refused the input"), "{err}");
+
+    let err = registry
+        .invoke("user.proc.garbage", b"{}", &token)
+        .expect_err("garbage is refused");
+    let text = err.to_string();
+    assert!(text.contains("not a `blackbird-ext-proc/1` response"), "{text}");
+    assert!(
+        text.contains("this is not a JSON response"),
+        "must quote the line: {text}"
+    );
+    assert!(text.contains("user.proc"), "must name the extension: {text}");
+
+    let err = registry
+        .invoke("user.proc.wrong_id", b"{}", &token)
+        .expect_err("a wrong response id is refused");
+    let text = err.to_string();
+    assert!(text.contains("answered request"), "{text}");
+    assert!(text.contains("to request"), "{text}");
+
+    registry.unload("user.proc").expect("unload");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate (P1-4): a child that exits after answering is refused on the next
+/// call, naming the closed stdout (or the failed write), and every later call
+/// is refused at once without touching a dead pipe.
+#[test]
+fn a_dead_child_is_refused_and_stays_refused() {
+    let root = test_root("process-dead");
+    write_process_extension(&root);
+    let mut registry = discovered(&root);
+    registry.load("user.proc").expect("load");
+    let token = CancelToken::never();
+
+    let first = registry
+        .invoke("user.proc.once", b"{}", &token)
+        .expect("the child answers once");
+    assert!(first.starts_with(b"{"), "{}", String::from_utf8_lossy(&first));
+
+    let err = registry
+        .invoke("user.proc.once", b"{}", &token)
+        .expect_err("the child exited after one answer");
+    let text = err.to_string();
+    assert!(
+        text.contains("closed its stdout") || text.contains("writing the request failed"),
+        "{text}"
+    );
+
+    let before = Instant::now();
+    let err = registry
+        .invoke("user.proc.echo", b"{}", &token)
+        .expect_err("still refused");
+    let text = err.to_string();
+    assert!(text.contains("the child is gone"), "{text}");
+    assert!(
+        before.elapsed() < Duration::from_secs(2),
+        "a dead child must refuse at once"
+    );
+    registry.unload("user.proc").expect("unload");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate (P1-4): a call past its timeout kills the child, refuses naming the
+/// timeout and the kill, and the child process really is gone; a later call is
+/// refused as gone.
+#[test]
+fn a_call_past_its_timeout_kills_the_child_and_refuses() {
+    let root = test_root("process-timeout");
+    let dir = write_process_extension(&root);
+    let mut backend = start_process_backend(&dir, Duration::from_millis(250));
+
+    let started = Instant::now();
+    let text = invoke_capability(&mut backend, "user.proc.hang", &CancelToken::never());
+    let elapsed = started.elapsed();
+    assert!(text.contains("no answer within"), "{text}");
+    assert!(text.contains("killed"), "{text}");
+    assert!(elapsed < Duration::from_secs(10), "a 250 ms timeout took {elapsed:?}");
+
+    let pid = read_child_pid(&dir);
+    wait_until_gone(pid, "after a timeout");
+
+    let text = invoke_capability(&mut backend, "user.proc.hang", &CancelToken::never());
+    assert!(text.contains("the child is gone"), "{text}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate (P1-4): a cancelled call does not wait for the 120 s timeout; it kills
+/// the child within a poll interval, refuses naming the cancellation and the
+/// kill, and the child process really is gone.
+#[test]
+fn a_cancelled_call_kills_the_child() {
+    let root = test_root("process-cancel");
+    let dir = write_process_extension(&root);
+    let mut backend = start_process_backend(
+        &dir,
+        blackbird_ext_host::process::PROCESS_CALL_TIMEOUT,
+    );
+    let token = CancelToken::new();
+    let canceller = token.clone();
+    let watch_dir = dir.clone();
+    // Cancel once the child is up and the request has been written.
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if watch_dir.join("pid.txt").exists() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        canceller.cancel();
+    });
+
+    let started = Instant::now();
+    let text = invoke_capability(&mut backend, "user.proc.hang", &token);
+    let elapsed = started.elapsed();
+    handle.join().expect("canceller thread");
+    assert!(text.contains("cancelled while waiting"), "{text}");
+    assert!(text.contains("killed"), "{text}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancelling took {elapsed:?}; the call timeout is 120 s"
+    );
+
+    let pid = read_child_pid(&dir);
+    wait_until_gone(pid, "after a cancelled call");
+    let text = invoke_capability(&mut backend, "user.proc.hang", &CancelToken::never());
+    assert!(text.contains("the child is gone"), "{text}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate (P1-4): `unload` kills the child process, and a backend dropped
+/// without `unload` (`Drop`) kills it too.
+#[test]
+fn unloading_a_process_extension_kills_its_child() {
+    let root = test_root("process-unload");
+    let dir = write_process_extension(&root);
+    let mut registry = discovered(&root);
+    registry.load("user.proc").expect("load");
+    let token = CancelToken::never();
+    registry
+        .invoke("user.proc.echo", b"{}", &token)
+        .expect("answers");
+    let pid = read_child_pid(&dir);
+    assert!(process_is_alive(pid), "the child must be running while loaded");
+    registry.unload("user.proc").expect("unload");
+    assert_eq!(registry.loaded_count(), 0);
+    wait_until_gone(pid, "after unload");
+    std::fs::remove_dir_all(&root).ok();
+
+    // The `Drop` path: a backend held directly, dropped without `unload`.
+    let root = test_root("process-drop");
+    let dir = write_process_extension(&root);
+    let mut backend = start_process_backend(
+        &dir,
+        blackbird_ext_host::process::PROCESS_CALL_TIMEOUT,
+    );
+    let never = CancelToken::never();
+    let mut ctx = InvokeContext {
+        extension_id: "user.proc",
+        capability: "user.proc.echo",
+        cancel: &never,
+        vram_limit_bytes: 0,
+        logs: Vec::new(),
+    };
+    backend
+        .invoke("user.proc.echo", b"{}", &mut ctx)
+        .expect("answers");
+    let pid = read_child_pid(&dir);
+    assert!(process_is_alive(pid), "the child must be running before the drop");
+    drop(backend);
+    wait_until_gone(pid, "after dropping the backend");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate (P1-4, line budget): a request past `PROCESS_MAX_LINE_BYTES` is refused
+/// before it is written, naming the budget, and the child still answers
+/// afterwards (positive control); a response past the budget is refused naming
+/// the budget and leaves the child marked gone.
+#[test]
+fn a_line_past_the_budget_is_refused_in_both_directions() {
+    let root = test_root("process-budget");
+    write_process_extension(&root);
+    let mut registry = discovered(&root);
+    registry.load("user.proc").expect("load");
+    let token = CancelToken::never();
+    let limit = blackbird_ext_host::process::PROCESS_MAX_LINE_BYTES;
+
+    let mut big_args = Vec::with_capacity(limit + 32);
+    big_args.extend_from_slice(b"{\"blob\":\"");
+    big_args.extend(std::iter::repeat_n(b'x', limit));
+    big_args.extend_from_slice(b"\"}");
+    let err = registry
+        .invoke("user.proc.echo", &big_args, &token)
+        .expect_err("an oversize request is refused");
+    let text = err.to_string();
+    assert!(text.contains("the request is"), "{text}");
+    assert!(text.contains("line budget"), "{text}");
+    assert!(text.contains("PROCESS_MAX_LINE_BYTES"), "{text}");
+    assert!(text.contains(&limit.to_string()), "{text}");
+
+    // Positive control: the refused request never reached the child.
+    let out = registry
+        .invoke("user.proc.echo", b"{}", &token)
+        .expect("the child still answers after a refused request");
+    assert!(String::from_utf8_lossy(&out).contains("0.44"));
+
+    let err = registry
+        .invoke(
+            "user.proc.oversize",
+            format!("{{\"bytes\":{}}}", limit + 1024).as_bytes(),
+            &token,
+        )
+        .expect_err("an oversize response is refused");
+    let text = err.to_string();
+    assert!(text.contains("line budget"), "{text}");
+    assert!(text.contains("PROCESS_MAX_LINE_BYTES"), "{text}");
+    assert!(text.contains(&limit.to_string()), "{text}");
+
+    // The reader stopped at the budget, so the protocol is out of sync and
+    // the child is refused from here on rather than resynchronised by guess.
+    let err = registry
+        .invoke("user.proc.echo", b"{}", &token)
+        .expect_err("the child is gone after an oversize response");
+    assert!(err.to_string().contains("the child is gone"), "{err}");
+
+    registry.unload("user.proc").expect("unload");
     std::fs::remove_dir_all(&root).ok();
 }
 
