@@ -213,7 +213,10 @@ impl ExtensionBackend for RuneBackend {
     }
 
     fn memory_bytes(&self) -> u64 {
-        self.source.len() as u64 + 16 * 1024 * 1024
+        // What this backend holds between calls: the module source (the
+        // sandbox compiles and runs it per call). The 16 MiB `memory_limit_bytes`
+        // is a per-call allowance, not resident memory, so it is not added here.
+        self.source.len() as u64
     }
 }
 
@@ -358,12 +361,29 @@ mod tests {
             .invoke("user.rn.echo", b"{}", &mut ctx)
             .expect_err("a runaway module must be refused");
         let text = err.to_string();
+        let config = ScriptConfig::default();
+        // The refusal names the concrete limit it hit: either the instruction
+        // budget or the wall clock, with the configured number. A generic
+        // "sandbox refused" that hid which limit fired would leave a module
+        // author guessing whether to shorten the loop or raise a budget.
+        let instruction = format!("instruction_budget: {}", config.instruction_budget);
+        let timeout = format!("{} ms", config.wall_clock_timeout_ms);
         assert!(
-            text.contains("budget") || text.contains("timeout") || text.contains("sandbox"),
-            "{text}"
+            (text.contains("script budget exceeded") && text.contains(&instruction))
+                || (text.contains("script wall-clock timeout exceeded") && text.contains(&timeout)),
+            "expected the budget or timeout with its configured number, got: {text}"
         );
-        // The host still answers a second call: the sandbox isolated the
-        // runaway rather than taking the process with it.
+        // The host still answers: the sandbox isolated the runaway rather
+        // than taking the process with it.
+        let healthy = dir.join("healthy.rn");
+        std::fs::write(&healthy, "pub fn main() {\n    #{\"ok\": true}\n}\n").unwrap();
+        let mut healthy = RuneBackend::load(&manifest(), &healthy).unwrap();
+        let out = healthy
+            .invoke("user.rn.echo", b"{}", &mut ctx)
+            .expect("the host keeps answering after a runaway");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["ok"], true);
+        // The runaway module is still refused on a second call.
         let err = backend.invoke("user.rn.echo", b"{}", &mut ctx);
         assert!(err.is_err(), "still looping, still refused");
         std::fs::remove_dir_all(&dir).ok();
