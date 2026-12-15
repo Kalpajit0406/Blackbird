@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new physics module, CAD feature, solver gate, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Propose a new capability for **Project Blackbird**. Note that core crates must remain `MIT OR Apache-2.0` without linking GPL/LGPL/AGPL or non-commercial code.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Domain / Crate
+      options:
+        - Aero / CFD (panel_2d, VLM, LBM, RANS)
+        - Structures / FEA
+        - Multiphysics (FSI, CHT, Acoustics, EMAG, Circuit)
+        - CAD / Geometry / Meshing
+        - Optimization / Cluster / HPC
+        - Scripting / Extensions (Rune, Wasm, Native)
+        - CLI / MCP / Daemon
+        - 3D Viewport / UI
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What engineering or workflow gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Validation Criteria
+      description: Outline the API/physics approach, published reference/oracle for validation, and proposed exit gates.
+    validations:
+      required: true
