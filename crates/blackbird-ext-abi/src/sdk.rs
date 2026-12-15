@@ -35,9 +35,10 @@
 //!   mod's code.
 //!
 //! A WASM extension does **not** use this macro: it exports `memory`,
-//! `bb_alloc` and `bb_invoke`, which the interpreter calls directly. The two
-//! shapes exist because a dynamic library hands out function pointers and a
-//! WASM module does not.
+//! `bb_alloc` and `bb_invoke`, which the interpreter calls directly, and
+//! [`export_wasm_extension!`] writes that shape around the same `handle`. The
+//! two shapes exist because a dynamic library hands out function pointers and
+//! a WASM module does not.
 
 /// Exports `handle` as this ABI's vtable.
 ///
@@ -128,6 +129,122 @@ macro_rules! export_extension {
     };
 }
 
+/// Exports `handle` as a WASM module (built for `wasm32-wasip1`).
+///
+/// The host calls `bb_alloc` to place the capability id, the JSON arguments
+/// and an eight-byte answer header in the module's linear memory, then calls
+/// `bb_invoke(cap_ptr, cap_len, args_ptr, args_len, out_ptr)`. The module
+/// writes a little-endian `(u32 offset, u32 length)` header and returns
+/// [`crate::c_abi::status::OK`] or [`crate::c_abi::status::FAILED`] (the
+/// failure bytes are the refusal text).
+///
+/// The allocator lives in a thread-local arena that is cleared on the first
+/// `bb_alloc` after an answer, so repeated calls do not grow memory without
+/// bound while the host's three allocations of one call stay disjoint.
+///
+/// ```ignore
+/// use blackbird_ext_abi::export_wasm_extension;
+///
+/// fn handle(capability: &str, args: &[u8]) -> Result<Vec<u8>, String> {
+///     match capability {
+///         "user.hello.echo" => Ok(args.to_vec()),
+///         other => Err(format!("`{other}` is not one of my capabilities")),
+///     }
+/// }
+///
+/// export_wasm_extension!(handle);
+/// ```
+#[macro_export]
+macro_rules! export_wasm_extension {
+    ($handle:path) => {
+        ::std::thread_local! {
+            static __BB_ALLOCS: ::core::cell::RefCell<
+                ::std::vec::Vec<::std::boxed::Box<[u8]>>,
+            > = ::core::cell::RefCell::new(::std::vec::Vec::new());
+            static __BB_CLEAR_NEXT: ::core::cell::Cell<bool> =
+                ::core::cell::Cell::new(false);
+            static __BB_ANSWER: ::core::cell::RefCell<::std::vec::Vec<u8>> =
+                ::core::cell::RefCell::new(::std::vec::Vec::new());
+        }
+
+        #[no_mangle]
+        pub extern "C" fn bb_alloc(n: i32) -> i32 {
+            if n <= 0 {
+                return 0;
+            }
+            __BB_ALLOCS.with(|allocs| {
+                let mut allocs = allocs.borrow_mut();
+                if __BB_CLEAR_NEXT.with(|clear| clear.replace(false)) {
+                    allocs.clear();
+                }
+                let mut buffer = ::std::vec![0u8; n as usize].into_boxed_slice();
+                let ptr = buffer.as_mut_ptr() as i32;
+                allocs.push(buffer);
+                ptr
+            })
+        }
+
+        #[no_mangle]
+        pub extern "C" fn bb_invoke(
+            cap_ptr: i32,
+            cap_len: i32,
+            args_ptr: i32,
+            args_len: i32,
+            out_ptr: i32,
+        ) -> i32 {
+            fn run(
+                cap_ptr: i32,
+                cap_len: i32,
+                args_ptr: i32,
+                args_len: i32,
+                out_ptr: i32,
+            ) -> i32 {
+                // SAFETY: the host allocated every range with `bb_alloc`
+                // inside this module's memory and passes an 8-byte header.
+                unsafe {
+                    let capability: &[u8] = if cap_ptr == 0 || cap_len <= 0 {
+                        &[]
+                    } else {
+                        ::core::slice::from_raw_parts(
+                            cap_ptr as usize as *const u8,
+                            cap_len as usize,
+                        )
+                    };
+                    let args: &[u8] = if args_ptr == 0 || args_len <= 0 {
+                        &[]
+                    } else {
+                        ::core::slice::from_raw_parts(
+                            args_ptr as usize as *const u8,
+                            args_len as usize,
+                        )
+                    };
+                    let name = ::std::string::String::from_utf8_lossy(capability).into_owned();
+                    let (code, payload) = match $handle(&name, args) {
+                        Ok(bytes) => ($crate::c_abi::status::OK, bytes),
+                        Err(reason) => (
+                            $crate::c_abi::status::FAILED,
+                            reason.into_bytes(),
+                        ),
+                    };
+                    __BB_ANSWER.with(|answer| {
+                        *answer.borrow_mut() = payload;
+                        let answer = answer.borrow();
+                        let ptr = answer.as_ptr() as usize as u32;
+                        let len = answer.len() as u32;
+                        let header =
+                            ::core::slice::from_raw_parts_mut(out_ptr as usize as *mut u8, 8);
+                        header[0..4].copy_from_slice(&ptr.to_le_bytes());
+                        header[4..8].copy_from_slice(&len.to_le_bytes());
+                    });
+                    __BB_CLEAR_NEXT.with(|clear| clear.set(true));
+                    code
+                }
+            }
+            $crate::c_abi::guard(|| run(cap_ptr, cap_len, args_ptr, args_len, out_ptr))
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     /// A module body compiled into this crate's tests: the macro has to
@@ -208,4 +325,5 @@ mod tests {
             crate::c_abi::status::BAD_ARGUMENT
         );
     }
+
 }
