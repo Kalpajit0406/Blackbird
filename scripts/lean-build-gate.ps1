@@ -64,6 +64,11 @@ Invoke-Cargo -Label "build full binary" -CargoArgs @(
 )
 $full = Join-Path $root "target\release\blackbird.exe"
 if (-not (Test-Path $full)) { throw "full binary not at $full" }
+# Kept so the gate can put the shipped binary back: building the lean one
+# overwrites `target/release/blackbird.exe`, and leaving the workspace with a
+# microkernel where the CLI used to be would be a trap for the next command.
+$fullCopy = Join-Path $OutDir "blackbird-full.exe"
+Copy-Item $full $fullCopy -Force
 
 $fullList = Get-Json (& $full ext list 2>&1 | Out-String)
 $fullSlots = @($fullList.capabilities)
@@ -119,12 +124,8 @@ $manifest = @'
   "license": "MIT OR Apache-2.0"
 }
 '@
-Set-Content -Path (Join-Path $extRoot "extension.json") -Value $manifest -Encoding utf8
-Set-Content -Path (Join-Path $extRoot "mod.rn") -Value "pub fn main() { #{`"cl`": 0.42, `"cd`": 0.02, `"cm`": -0.01, `"attached_flow`": true, `"note`": `"recorded answer, not a solve`"} }" -Encoding utf8
-
-Push-Location $scratch
-try {
-    $scene = @'
+$rune = 'pub fn main() { #{ "cl": 0.42, "cd": 0.02, "cm": -0.01, "attached_flow": true, "note": "recorded answer, not a solve" } }'
+$scene = @'
 {
   "schema_version": "0.1.0",
   "case_name": "lean_gate",
@@ -132,10 +133,22 @@ try {
   "solver": { "kind": "extension", "extension": "user.lean.demo" }
 }
 '@
-    Set-Content -Path (Join-Path $scratch "scene.json") -Value $scene -Encoding utf8
 
+# Written without a BOM: `Set-Content -Encoding utf8` on Windows PowerShell
+# emits one, and `serde_json` refuses a manifest that starts with U+FEFF, so
+# the fixture would be rejected at discovery for a reason unrelated to the gate.
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $extRoot "extension.json"), $manifest, $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $extRoot "mod.rn"), $rune, $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $scratch "scene.json"), $scene, $utf8NoBom)
+
+Push-Location $scratch
+try {
+    $listText = (& $leanCopy ext list 2>&1 | Out-String)
     $load = Get-Json (& $leanCopy ext load user.lean.demo 2>&1 | Out-String)
-    if ($null -eq $load) { throw "ext load printed nothing" }
+    if ($null -eq $load) {
+        throw "ext load printed nothing; ext list said: $listText"
+    }
     $run = Get-Json (& $leanCopy --profile core ext run scene.json --load user.lean.demo --keep 2>&1 | Out-String)
     if ($run.lifecycle.loaded_after_load -ne 1) {
         throw "expected 1 loaded extension while solving, got $($run.lifecycle.loaded_after_load)"
@@ -151,6 +164,8 @@ try {
 }
 finally {
     Pop-Location
+    # Put the shipped binary back, whatever happened.
+    Copy-Item $fullCopy $lean -Force
 }
 
 Write-Host ""
