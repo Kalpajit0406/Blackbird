@@ -5,6 +5,8 @@ use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::solver_closure::{HookError, StationIncidencePoint, VlmHooks, require_span};
+
 #[derive(Debug, Error)]
 pub enum VlmError {
     #[error("invalid VLM configuration: {field} = {value} {reason}")]
@@ -23,6 +25,10 @@ pub enum VlmError {
     InvalidGeometry,
     #[error("VLM aerodynamic influence matrix is singular")]
     SingularMatrix,
+    /// A sub-solver hook refused, or answered with something the lattice cannot
+    /// use. The solve stops; it never falls back to the unmodded incidence.
+    #[error("{0}")]
+    Hook(#[from] HookError),
 }
 
 /// Highest Mach the inviscid solver accepts (Prandtl-Glauert, small perturbation).
@@ -315,6 +321,11 @@ pub struct VlmResult {
     /// measurement it did not take.
     #[serde(default)]
     pub roll_moment_coeff: Option<f64>,
+    /// What a sub-solver hook changed, when one ran.
+    ///
+    /// Absent on an unmodded solve, so an unmodded result keeps its exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_note: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -471,12 +482,46 @@ pub fn solve_vlm_wing_with_stations(
     station_incidence_rad: Option<&[f64]>,
 ) -> Result<VlmResult, VlmError> {
     let edges = sample_stations(cfg, stations)?;
-    solve_vlm_wing_impl_with(cfg, None, station_incidence_rad, Some(&edges))
+    solve_vlm_wing_impl_with(
+        cfg,
+        None,
+        station_incidence_rad,
+        Some(&edges),
+        VlmHooks::none(),
+    )
 }
 
 /// Solves 3D wing aerodynamics with optional mirror-image ground effect and viscous clamp.
 pub fn solve_vlm_wing(cfg: &VlmWingConfig) -> Result<VlmResult, VlmError> {
     solve_vlm_wing_impl(cfg, None, None)
+}
+
+/// [`solve_vlm_wing`] with typed sub-solver hooks attached.
+///
+/// The only hook a lattice solve calls is [`StationIncidenceHook`], which adds a
+/// per-station incidence to whatever the case already asked for. No hook is the
+/// same solve to the last bit (pinned by
+/// `no_hooks_is_the_old_lattice_bit_for_bit`).
+pub fn solve_vlm_wing_with_hooks(
+    cfg: &VlmWingConfig,
+    hooks: &VlmHooks<'_>,
+) -> Result<VlmResult, VlmError> {
+    solve_vlm_wing_impl_with(cfg, None, None, None, *hooks)
+}
+
+/// [`solve_vlm_wing_with_stations`] with typed sub-solver hooks attached.
+///
+/// This is the entry a scene with a planform, a terrain term or a station hook
+/// takes: the planform sets the lattice geometry, `station_incidence_rad` carries
+/// what the scene composed, and the hook adds its own term on top.
+pub fn solve_vlm_wing_with_stations_and_hooks(
+    cfg: &VlmWingConfig,
+    stations: &[VlmStation],
+    station_incidence_rad: Option<&[f64]>,
+    hooks: &VlmHooks<'_>,
+) -> Result<VlmResult, VlmError> {
+    let edges = sample_stations(cfg, stations)?;
+    solve_vlm_wing_impl_with(cfg, None, station_incidence_rad, Some(&edges), *hooks)
 }
 
 /// Solve a wing under a per-station incidence increment, in radians.
@@ -490,6 +535,33 @@ pub fn solve_vlm_wing_with_station_incidence(
     cfg: &VlmWingConfig,
     incidence_rad: &[f64],
 ) -> Result<VlmResult, VlmError> {
+    validate_station_incidence(cfg, incidence_rad)?;
+    solve_vlm_wing_impl(cfg, None, Some(incidence_rad))
+}
+
+/// [`solve_vlm_wing_with_station_incidence`] with typed sub-solver hooks attached.
+///
+/// The scene's composed increment (terrain upwash plus a wind gust) and a
+/// [`StationIncidenceHook`]'s increment are different terms and both apply: the
+/// hook *adds* to the angle the lattice is solved at. A hook that returns all
+/// zeros is the byte-identical unmodded solve.
+pub fn solve_vlm_wing_with_station_incidence_and_hooks(
+    cfg: &VlmWingConfig,
+    incidence_rad: &[f64],
+    hooks: &VlmHooks<'_>,
+) -> Result<VlmResult, VlmError> {
+    validate_station_incidence(cfg, incidence_rad)?;
+    solve_vlm_wing_impl_with(cfg, None, Some(incidence_rad), None, *hooks)
+}
+
+/// One authority for what a station-incidence slice may be.
+///
+/// Shared by the hook-free and hooked entry points so a caller cannot reach a
+/// lattice with a slice the other entry point would have refused.
+fn validate_station_incidence(
+    cfg: &VlmWingConfig,
+    incidence_rad: &[f64],
+) -> Result<(), VlmError> {
     if incidence_rad.len() != cfg.n_span {
         return Err(VlmError::BadConfig {
             field: "station_incidence_rad",
@@ -504,7 +576,7 @@ pub fn solve_vlm_wing_with_station_incidence(
             reason: "every station incidence must be a finite angle in radians",
         });
     }
-    solve_vlm_wing_impl(cfg, None, Some(incidence_rad))
+    Ok(())
 }
 
 /// Solve a wing flying through a spanwise gust gradient.
@@ -614,7 +686,7 @@ fn solve_vlm_wing_impl(
     gust: Option<&VlmGust>,
     station_incidence_rad: Option<&[f64]>,
 ) -> Result<VlmResult, VlmError> {
-    solve_vlm_wing_impl_with(cfg, gust, station_incidence_rad, None)
+    solve_vlm_wing_impl_with(cfg, gust, station_incidence_rad, None, VlmHooks::none())
 }
 
 fn solve_vlm_wing_impl_with(
@@ -622,6 +694,7 @@ fn solve_vlm_wing_impl_with(
     gust: Option<&VlmGust>,
     station_incidence_rad: Option<&[f64]>,
     edges: Option<&[StationEdge]>,
+    hooks: VlmHooks<'_>,
 ) -> Result<VlmResult, VlmError> {
     cfg.validate()?;
     if let Some(g) = gust {
@@ -635,6 +708,11 @@ fn solve_vlm_wing_impl_with(
     let mut panels = Vec::with_capacity(cfg.n_span * cfg.n_chord);
     let half_b = 0.5 * cfg.span_m;
     let dy = cfg.span_m / (cfg.n_span as f64);
+    // The station centres the lattice will integrate, in `span_idx` order. A
+    // station hook is given exactly these, so a mod's per-station term lands on
+    // the station the solver solves rather than on an interpolation of it.
+    let mut station_y = vec![0.0_f64; cfg.n_span];
+    let mut station_chord = vec![0.0_f64; cfg.n_span];
 
     for j in 0..cfg.n_span {
         let y1 = -half_b + (j as f64) * dy;
@@ -661,6 +739,8 @@ fn solve_vlm_wing_impl_with(
             ),
         };
         let cm = 0.5 * (c1 + c2);
+        station_y[j] = ym;
+        station_chord[j] = cm;
         let x_le_m = 0.5 * (x_le_1 + x_le_2);
         let z_le_m = 0.5 * (z_le_1 + z_le_2);
         let dx1 = c1 / (cfg.n_chord as f64);
@@ -703,6 +783,51 @@ fn solve_vlm_wing_impl_with(
     }
 
     let alpha = cfg.alpha_deg.to_radians();
+    // What the case composed, per station, before any hook. A slice of the wrong
+    // length is refused here rather than indexed: this path used to trust the
+    // caller, and a short slice panicked inside the right-hand side loop.
+    let base_increment: Vec<f64> = match station_incidence_rad {
+        Some(inc) => {
+            if inc.len() != cfg.n_span {
+                return Err(VlmError::BadConfig {
+                    field: "station_incidence_rad",
+                    value: inc.len() as f64,
+                    reason: "must carry one incidence per span station (cfg.n_span entries)",
+                });
+            }
+            if inc.iter().any(|v| !v.is_finite()) {
+                return Err(VlmError::BadConfig {
+                    field: "station_incidence_rad",
+                    value: f64::NAN,
+                    reason: "every station incidence must be a finite angle in radians",
+                });
+            }
+            inc.to_vec()
+        }
+        None => vec![0.0; cfg.n_span],
+    };
+    // The hook's own term, validated at the seam: the wrong number of stations or
+    // a non-finite angle stops the solve instead of shearing one station.
+    let hook_increment: Option<Vec<f64>> = match hooks.station_incidence {
+        Some(hk) => {
+            let raw = hk.increment_rad(&StationIncidencePoint {
+                alpha_deg: cfg.alpha_deg,
+                mach: cfg.mach,
+                span_m: cfg.span_m,
+                n_span: cfg.n_span,
+                station_y_m: &station_y,
+                station_chord_m: &station_chord,
+                base_increment_rad: &base_increment,
+            })?;
+            require_span(hk.name(), "increment_rad", &raw, cfg.n_span)?;
+            Some(raw)
+        }
+        None => None,
+    };
+    let hook_note = hooks
+        .station_incidence
+        .map(|hk| format!("{}: station incidence increment applied", hk.name()));
+
     // The right-hand side is the local normal wash at each panel, so a spanwise
     // gust gradient enters here as a per-station incidence instead of a single
     // number for the whole wing. With no gust every station gets `-sin(alpha)`,
@@ -715,11 +840,16 @@ fn solve_vlm_wing_impl_with(
                 Some(e) => 0.5 * (e[p.span_idx].ainc_rad + e[p.span_idx + 1].ainc_rad),
                 None => 0.0,
             };
-            let local = match (gust, station_incidence_rad) {
+            let mut local = match (gust, station_incidence_rad) {
                 (Some(g), _) => alpha + g.increment_rad(p.colloc[1]),
-                (None, Some(inc)) => alpha + inc[p.span_idx],
+                (None, Some(_)) => alpha + base_increment[p.span_idx],
                 (None, None) => alpha,
             } + section;
+            // Only added when a hook answered, so the unmodded right-hand side is
+            // the expression it always was.
+            if let Some(inc) = &hook_increment {
+                local += inc[p.span_idx];
+            }
             r[i] = -local.sin();
         }
         r
@@ -796,6 +926,7 @@ fn solve_vlm_wing_impl_with(
         ground_effect_active: cfg.ground_height_m.is_some(),
         roll_moment_coeff: (gust.is_some() || station_incidence_rad.is_some())
             .then_some(2.0 * total_roll / (s_ref * cfg.span_m * beta)),
+        hook_note,
     })
 }
 
@@ -1572,5 +1703,308 @@ mod tests {
             Err(VlmError::BadConfig { field, .. }) => assert_eq!(field, "step_deg"),
             other => panic!("a zero step must be refused by name, got {other:?}"),
         }
+    }
+}
+
+/// Sub-solver hooks: the seam `blackbird-ext-host` reaches through a
+/// `solver_closure` capability.
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use crate::solver_closure::StationIncidenceHook;
+
+    const HOOK: &str = "test.vlm";
+
+    fn cfg() -> VlmWingConfig {
+        VlmWingConfig::default()
+    }
+
+    fn json(r: &VlmResult) -> String {
+        serde_json::to_string(r).expect("a VLM result serializes")
+    }
+
+    /// A constant increment over the whole span.
+    struct Constant(f64);
+
+    impl StationIncidenceHook for Constant {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn increment_rad(&self, p: &StationIncidencePoint<'_>) -> Result<Vec<f64>, HookError> {
+            assert_eq!(p.station_y_m.len(), p.n_span);
+            assert_eq!(p.station_chord_m.len(), p.n_span);
+            assert_eq!(p.base_increment_rad.len(), p.n_span);
+            Ok(vec![self.0; p.n_span])
+        }
+    }
+
+    /// A spanwise linear term, so the answer is not a uniform-incidence answer.
+    struct Linear;
+
+    impl StationIncidenceHook for Linear {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn increment_rad(&self, p: &StationIncidencePoint<'_>) -> Result<Vec<f64>, HookError> {
+            Ok(p.station_y_m
+                .iter()
+                .map(|y| 0.01 * y / (0.5 * p.span_m))
+                .collect())
+        }
+    }
+
+    struct WrongLength;
+
+    impl StationIncidenceHook for WrongLength {
+        fn name(&self) -> &str {
+            "test.wrong-length"
+        }
+        fn increment_rad(&self, _p: &StationIncidencePoint<'_>) -> Result<Vec<f64>, HookError> {
+            Ok(vec![0.0; 2])
+        }
+    }
+
+    struct NanStation;
+
+    impl StationIncidenceHook for NanStation {
+        fn name(&self) -> &str {
+            "test.nan"
+        }
+        fn increment_rad(&self, p: &StationIncidencePoint<'_>) -> Result<Vec<f64>, HookError> {
+            let mut v = vec![0.0; p.n_span];
+            v[p.n_span / 2] = f64::NAN;
+            Ok(v)
+        }
+    }
+
+    struct Refuses;
+
+    impl StationIncidenceHook for Refuses {
+        fn name(&self) -> &str {
+            "test.refuses"
+        }
+        fn increment_rad(&self, _p: &StationIncidencePoint<'_>) -> Result<Vec<f64>, HookError> {
+            Err(HookError::refused("test.refuses", "no shear model for this Mach"))
+        }
+    }
+
+    /// Records what the solver composed before the hook ran.
+    struct RecordsBase(std::cell::Cell<f64>);
+
+    impl StationIncidenceHook for RecordsBase {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn increment_rad(&self, p: &StationIncidencePoint<'_>) -> Result<Vec<f64>, HookError> {
+            self.0.set(p.base_increment_rad.iter().sum());
+            Ok(vec![0.0; p.n_span])
+        }
+    }
+
+    #[test]
+    fn no_hooks_is_the_old_lattice_bit_for_bit() {
+        let c = cfg();
+        let old = solve_vlm_wing(&c).unwrap();
+        let new = solve_vlm_wing_with_hooks(&c, &VlmHooks::none()).unwrap();
+        assert_eq!(json(&old), json(&new));
+
+        let stations = stations_from_planform(6.0, 1.0, 0.6, 20.0, 3.0);
+        let old = solve_vlm_wing_with_stations(&c, &stations, None).unwrap();
+        let new =
+            solve_vlm_wing_with_stations_and_hooks(&c, &stations, None, &VlmHooks::none())
+                .unwrap();
+        assert_eq!(json(&old), json(&new));
+    }
+
+    /// A hook that answers all zeros must be the unmodded answer exactly: it is
+    /// a `+ 0.0` on the right-hand side, not a re-derivation.
+    #[test]
+    fn a_zero_increment_hook_is_still_the_unmodded_answer() {
+        let c = cfg();
+        let base = solve_vlm_wing(&c).unwrap();
+        let mut hooked = solve_vlm_wing_with_hooks(
+            &c,
+            &VlmHooks {
+                station_incidence: Some(&Constant(0.0)),
+            },
+        )
+        .unwrap();
+        assert!(
+            hooked.hook_note.is_some(),
+            "a hook that ran must say so even when it changed nothing"
+        );
+        hooked.hook_note = None;
+        assert_eq!(
+            json(&base),
+            json(&hooked),
+            "a zero increment is a `+ 0.0` on the right-hand side, not a new solve"
+        );
+    }
+
+    #[test]
+    fn a_station_increment_lowers_the_lift_and_notes_itself() {
+        let c = cfg();
+        let base = solve_vlm_wing(&c).unwrap();
+        assert!(base.hook_note.is_none());
+        let two_deg = 2.0_f64.to_radians();
+        let hooked = solve_vlm_wing_with_hooks(
+            &c,
+            &VlmHooks {
+                station_incidence: Some(&Constant(-two_deg)),
+            },
+        )
+        .unwrap();
+        assert!(
+            hooked.cl < base.cl,
+            "two degrees of downwash must lower the lift: {} vs {}",
+            hooked.cl,
+            base.cl
+        );
+        assert_eq!(
+            hooked.hook_note.as_deref(),
+            Some("test.vlm: station incidence increment applied")
+        );
+        // A uniform increment is exactly a different alpha, so the lift slope
+        // says how much it should have changed.
+        let lower = {
+            let mut c2 = c;
+            c2.alpha_deg -= 2.0;
+            solve_vlm_wing(&c2).unwrap().cl
+        };
+        assert!(
+            (hooked.cl - lower).abs() < 1e-12,
+            "a uniform station increment is an alpha shift: {} vs {}",
+            hooked.cl,
+            lower
+        );
+    }
+
+    /// A spanwise term is not an alpha shift: it changes the circulation shape,
+    /// which is what a station list is for.
+    #[test]
+    fn a_spanwise_increment_changes_the_circulation_shape() {
+        let c = cfg();
+        let base = solve_vlm_wing(&c).unwrap();
+        let hooked = solve_vlm_wing_with_hooks(
+            &c,
+            &VlmHooks {
+                station_incidence: Some(&Linear),
+            },
+        )
+        .unwrap();
+        assert!(
+            (hooked.cl - base.cl).abs() > 1e-9,
+            "a spanwise term must move the lift"
+        );
+        let cl_span: Vec<f64> = hooked.spanwise_cl.iter().map(|v| v.abs()).collect();
+        let base_span: Vec<f64> = base.spanwise_cl.iter().map(|v| v.abs()).collect();
+        assert!(
+            cl_span[0] != base_span[0],
+            "the tip stations must differ from the unmodded solve"
+        );
+    }
+
+    #[test]
+    fn the_hook_sees_what_the_solver_composed() {
+        let c = cfg();
+        let incidence = vec![0.01; c.n_span];
+        let rec = RecordsBase(std::cell::Cell::new(0.0));
+        let out = solve_vlm_wing_with_hooks(&c, &VlmHooks {
+            station_incidence: Some(&rec),
+        })
+        .unwrap();
+        // No scene term was passed to this entry, so the base the hook saw is
+        // zero; the *station-term* path is checked below through the stations
+        // entry point.
+        assert_eq!(rec.0.get(), 0.0);
+        assert_eq!(out.cl, solve_vlm_wing(&c).unwrap().cl);
+
+        let rec2 = RecordsBase(std::cell::Cell::new(0.0));
+        let stations = stations_from_planform(c.span_m, c.root_chord_m, c.tip_chord_m, 0.0, 0.0);
+        solve_vlm_wing_with_stations_and_hooks(
+            &c,
+            &stations,
+            Some(&incidence),
+            &VlmHooks {
+                station_incidence: Some(&rec2),
+            },
+        )
+        .unwrap();
+        let expected: f64 = incidence.iter().sum();
+        assert!(
+            (rec2.0.get() - expected).abs() < 1e-15,
+            "the hook must see the scene's own {expected} rad, saw {}",
+            rec2.0.get()
+        );
+    }
+
+    #[test]
+    fn a_hook_of_the_wrong_length_is_refused_not_indexed() {
+        let c = cfg();
+        let err = solve_vlm_wing_with_hooks(
+            &c,
+            &VlmHooks {
+                station_incidence: Some(&WrongLength),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            VlmError::Hook(HookError::WrongLength {
+                got: 2,
+                want: 24,
+                ..
+            })
+        ));
+        assert!(err.to_string().contains("increment_rad"), "{err}");
+    }
+
+    #[test]
+    fn a_nan_station_is_refused_naming_the_field() {
+        let c = cfg();
+        let err = solve_vlm_wing_with_hooks(
+            &c,
+            &VlmHooks {
+                station_incidence: Some(&NanStation),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("test.nan"), "{err}");
+        assert!(matches!(
+            err,
+            VlmError::Hook(HookError::BadValue { .. })
+        ));
+    }
+
+    #[test]
+    fn a_hook_refusal_stops_the_lattice_naming_the_hook() {
+        let c = cfg();
+        let err = solve_vlm_wing_with_hooks(
+            &c,
+            &VlmHooks {
+                station_incidence: Some(&Refuses),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("test.refuses"), "{err}");
+        assert!(matches!(err, VlmError::Hook(HookError::Refused { .. })));
+    }
+
+    /// The station-incidence slice used to be indexed without a length check on
+    /// the planform path, so a short slice panicked inside the right-hand side.
+    #[test]
+    fn a_short_station_incidence_slice_is_refused_by_name() {
+        let c = cfg();
+        let stations = stations_from_planform(6.0, 1.0, 0.6, 0.0, 0.0);
+        let short = vec![0.0; 3];
+        let err = solve_vlm_wing_with_stations(&c, &stations, Some(&short)).unwrap_err();
+        assert!(matches!(
+            err,
+            VlmError::BadConfig {
+                field: "station_incidence_rad",
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("station_incidence_rad"), "{err}");
     }
 }
