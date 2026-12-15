@@ -22,6 +22,7 @@ pub mod recover;
 pub mod solve;
 pub mod thermal;
 pub mod verify;
+pub mod volmesh;
 
 pub use material::{
     Appearance, MATERIAL_SHIFT_MAX_ABS_K, MaterialError, MaterialRecord, TemperatureShift,
@@ -40,3 +41,4 @@ pub use recover::{
     run_struct_scene,
 };
 pub use verify::{StructGateResult, StructVerificationReport, run_structures_verification};
+pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};
