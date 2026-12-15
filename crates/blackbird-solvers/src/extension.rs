@@ -53,6 +53,18 @@ pub trait SceneExtensionHost {
         args_json: &[u8],
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, String>;
+
+    /// The address a loaded extension answers one sub-solver hook slot at.
+    ///
+    /// `slot` is the first-party address (`solver_closure:builtin.wall_law`).
+    /// `Ok(None)` means nothing edits that hook and the built-in answer stands,
+    /// which is the byte-identical path. A default of `None` keeps a host that
+    /// predates the hook seam compiling and honest: it says it supplies no hooks
+    /// rather than pretending the slots are empty by accident.
+    fn hook_address(&self, slot: &str) -> Result<Option<String>, String> {
+        let _ = slot;
+        Ok(None)
+    }
 }
 
 /// The address a first-party solver answers at, for an extension to override.
