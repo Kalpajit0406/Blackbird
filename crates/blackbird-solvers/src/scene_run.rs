@@ -25,6 +25,7 @@ use crate::aircraft::{
     assembly_freestream_m_s, assembly_mean_chord_m, assembly_wing_angles,
     propeller_engine_names,
 };
+use crate::cht::{ChtConfig, solve_conjugate_heat_transfer};
 use crate::extension::{parse_solver_answer, SceneExtensionHost};
 use crate::hook_wire::{HookId, HostHooks, HookAddresses, resolve_hook_addresses};
 use crate::neuralfoil::NeuralFoilSurrogate;
@@ -146,6 +147,8 @@ pub enum SceneRunError {
     ExtensionOutput { address: String, reason: String },
     #[error("rigid scene failed validation: {0}")]
     Rigid(String),
+    #[error("cht solve failed: {0}")]
+    Cht(String),
     #[error("result serialization failed: {0}")]
     Serialize(String),
     #[error(
@@ -668,6 +671,40 @@ fn gate_note_for(scene: &CaseScene, results: &Value) -> blackbird_core::GateNote
         SolverChoice::Vlm { .. } => {
             gates_run.push("VLM lift and induced drag; attached-flow band reported".to_string());
             gates_skipped.push("3D wing lift/drag vs wind tunnel: not measured".to_string());
+        }
+        SolverChoice::Cht { .. } => {
+            gates_run.push(
+                "CHT solid conduction + convective interface solve completed".to_string(),
+            );
+            reference =
+                "analytic series thermal resistance (wall conduction + convection)".to_string();
+            let numeric = results
+                .get("cht")
+                .and_then(|r| r.get("t_interface_k"))
+                .and_then(|v| v.as_f64());
+            let analytic = results
+                .get("cht")
+                .and_then(|r| r.get("analytic_t_interface_k"))
+                .and_then(|v| v.as_f64());
+            match (numeric, analytic) {
+                (Some(t), Some(a)) if t.is_finite() && a.is_finite() && a != 0.0 => {
+                    let rel = (t - a).abs() / a.abs();
+                    if rel < 1e-6 {
+                        gates_run.push(format!(
+                            "CHT interface temperature vs analytic series resistance within 1e-6 relative ({rel:.2e})"
+                        ));
+                    } else {
+                        gates_skipped.push(format!(
+                            "CHT interface temperature vs analytic series resistance: NOT met ({rel:.2e} relative)"
+                        ));
+                    }
+                }
+                _ => gates_skipped.push(
+                    "CHT interface temperature vs analytic series resistance: no \
+                     numeric/analytic pair in the result"
+                        .to_string(),
+                ),
+            }
         }
         other => {
             gates_run.push(format!("{} solve completed", other.name()));
@@ -1677,6 +1714,38 @@ where
             };
             out
         }
+        SolverChoice::Cht { cht } => {
+            // The built-in CHT solver (`crate::cht`): solid conduction across
+            // the wall coupled to convection at the wetted interface. A
+            // non-physical input is refused by name there, not clamped here.
+            let cfg = ChtConfig {
+                wall_thickness_m: cht.wall_thickness_m,
+                k_solid_w_mk: cht.k_solid_w_mk,
+                h_conv_w_m2k: cht.h_conv_w_m2k,
+                t_base_k: cht.t_base_k,
+                t_fluid_inf_k: cht.t_fluid_inf_k,
+                n_solid_cells: cht.n_solid_cells,
+            };
+            let res = solve_conjugate_heat_transfer(&cfg)
+                .map_err(|e| SceneRunError::Cht(e.to_string()))?;
+            // CHT produces temperatures and a heat flux, not lift/drag/moment:
+            // the headline aero coefficients stay zero with attached_flow
+            // false — zero here means "not produced", never a measured
+            // coefficient (the rigid/LBM rule).
+            let headline = HeadlineCoefficients {
+                cl: 0.0,
+                cd: 0.0,
+                cm: 0.0,
+                attached_flow: false,
+            };
+            let mut r = base(&scene.solver);
+            r["cht"] = serde_json::to_value(&res)
+                .map_err(|e| SceneRunError::Serialize(e.to_string()))?;
+            r["cht_headline_note"] = json!(
+                "conjugate heat transfer makes no aero coefficients: headline cl/cd/cm are 0.0 because this solver produces no lift, drag or moment, not because the wall is adiabatic, and attached_flow is false for that reason. The measured result is cht.t_interface_k / cht.heat_flux_w_m2 (with the analytic series-resistance values beside them)."
+            );
+            (r, headline, 0.0)
+        }
         SolverChoice::LbmPoiseuilleCpu { lbm } => {
             if lbm.nx == 0 || lbm.ny == 0 || lbm.nz == 0 || lbm.ny < 3 {
                 return Err(SceneRunError::LbmInvalidGrid {
@@ -2528,6 +2597,43 @@ mod tests {
         assert_eq!(
             out.residual,
             out.results["rans"]["final_residual"].as_f64().unwrap()
+        );
+    }
+
+    #[test]
+    fn dispatch_cht_reports_interface_temperature_and_flux() {
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"cht","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"solver":{"kind":"cht","cht":{"wall_thickness_m":0.02,"k_solid_w_mk":160.0,"h_conv_w_m2k":250.0,"t_base_k":400.0,"t_fluid_inf_k":288.15,"n_solid_cells":20}}}"#,
+        )
+        .unwrap();
+        let out = run_scene(&scene, &root()).unwrap();
+        assert_eq!(out.receipt.solver, "cht");
+        let cht = &out.results["cht"];
+        let t_iface = cht["t_interface_k"].as_f64().unwrap();
+        let analytic = cht["analytic_t_interface_k"].as_f64().unwrap();
+        assert!(
+            (t_iface - analytic).abs() / analytic.abs() < 1e-6,
+            "t_interface {t_iface} vs analytic {analytic}"
+        );
+        assert!(cht["heat_flux_w_m2"].as_f64().unwrap() > 0.0);
+        assert_eq!(cht["solid_temps_k"].as_array().unwrap().len(), 20);
+        // No aero coefficients are produced: zero headline + false flag.
+        assert_eq!(out.receipt.headline_coefficients.cl, 0.0);
+        assert!(!out.receipt.headline_coefficients.attached_flow);
+        assert!(out.results["cht_headline_note"]
+            .as_str()
+            .unwrap()
+            .contains("no aero coefficients"));
+
+        // A non-physical CHT input is refused at preflight, by name.
+        let bad = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"cht_bad","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"solver":{"kind":"cht","cht":{"wall_thickness_m":0.0}}}"#,
+        )
+        .unwrap();
+        let err = run_scene(&bad, &root()).unwrap_err();
+        assert!(
+            matches!(&err, SceneRunError::Preflight { code, .. } if code == "bad_cht_input"),
+            "{err}"
         );
     }
 
