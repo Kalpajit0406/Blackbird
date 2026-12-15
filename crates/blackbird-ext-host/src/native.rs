@@ -371,6 +371,14 @@ impl ExtensionBackend for NativeBackend {
         }
         self.table = BbExtVTableV1::new();
     }
+
+    fn shadow_files(&self) -> Vec<PathBuf> {
+        if self.shadow_path.is_file() {
+            vec![self.shadow_path.clone()]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 impl Drop for NativeBackend {
