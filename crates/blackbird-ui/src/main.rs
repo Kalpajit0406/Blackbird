@@ -1432,7 +1432,39 @@ struct BlackbirdApp {
     /// The overlay set the current `snapshot` was composed from, so a frame
     /// does not re-compose what it already shows.
     overlay_drawn: Option<u64>,
+    /// Extensions probe state (`--extensions-probe <file>`), if any.
+    extensions_probe: Option<ExtensionProbe>,
 }
+
+/// State of the extensions harness (`--extensions-probe <file>`).
+///
+/// The harness drives the real manager (boot, load, reload, unload) and the
+/// real frame loop's overlay recomposition, asserts the overlay changes the
+/// picture, that a reload swaps the composed geometry, and that unload
+/// restores the base snapshot bit-identically. It logs each step beside the
+/// probe file and writes screenshots (`ui_ext_base.png`, `ui_ext_loaded.png`,
+/// `ui_ext_unloaded.png`, `ui_ext_reloaded.png`). See `extensions_probe_ui`.
+struct ExtensionProbe {
+    /// Where the step lines are appended; `<file>.with_extension("done")`
+    /// receives the final verdict.
+    log: PathBuf,
+    /// Fixture project root (`extensions/` lives under it).
+    project_root: PathBuf,
+    step: u32,
+    base_fingerprint: u64,
+    base_version: u64,
+    base_vertex_count: usize,
+    loaded_fingerprint: u64,
+    loaded_vertex_count: usize,
+    /// Set once the verdict has been written, so the frames between the
+    /// `Close` command and the window actually closing do not append the
+    /// `done` line again.
+    finished: bool,
+    failures: Vec<String>,
+}
+
+/// The id of the declarative mod the extensions probe writes and loads.
+const PROBE_EXT_ID: &str = "user.ui_probe";
 
 /// What the binary was asked to start with.
 ///
@@ -1446,6 +1478,8 @@ struct StartArgs {
     run_path: Option<PathBuf>,
     scene_path: Option<PathBuf>,
     mode_probe: Option<PathBuf>,
+    /// Extensions probe log path (`--extensions-probe <file>`).
+    extensions_probe: Option<PathBuf>,
     open_materials: bool,
     select_material: Option<String>,
     /// `(azimuth_deg, elevation_deg)` for the starting camera.
@@ -1486,12 +1520,35 @@ impl BlackbirdApp {
             run_path,
             scene_path,
             mode_probe,
+            extensions_probe,
             open_materials,
             select_material,
             camera_deg,
             rigid_live_flag,
             screenshot_size,
         } = start;
+        let extensions_probe = extensions_probe.map(|log| {
+            // Start a clean log: appending to a previous run's lines would
+            // make the verdict ambiguous to a reader.
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(log.with_extension("done"));
+            ExtensionProbe {
+                project_root: extensions_probe_project(&log),
+                log,
+                step: 0,
+                base_fingerprint: 0,
+                base_version: 0,
+                base_vertex_count: 0,
+                loaded_fingerprint: 0,
+                loaded_vertex_count: 0,
+                finished: false,
+                failures: Vec::new(),
+            }
+        });
+        let extensions_root = extensions_probe
+            .as_ref()
+            .map(|p| p.project_root.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         if mode_probe.is_some() {
             cc.egui_ctx.add_plugin(ProbePlugin {
                 state: Arc::new(std::sync::Mutex::new(ProbePluginState::default())),
@@ -1620,11 +1677,10 @@ impl BlackbirdApp {
             rigid_running: false,
             rigid_source: String::new(),
             extensions_dialog: false,
-            extensions: blackbird_ui::extensions_manager::ExtensionsManager::new(
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            ),
+            extensions: blackbird_ui::extensions_manager::ExtensionsManager::new(extensions_root),
             base_snapshot,
             overlay_drawn: None,
+            extensions_probe,
         };
         if let Some(warning) = prefs_warning {
             app.logs.push(warning);
@@ -2756,6 +2812,357 @@ impl BlackbirdApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    /// Recomputes the viewport composite from the base snapshot when the
+    /// overlay set changed. Returns true when the picture changed.
+    ///
+    /// With no overlays the snapshot becomes the base snapshot again (the
+    /// same `Arc`), so unloading the last overlay restores the scene exactly
+    /// instead of leaving a copy with extra vertices.
+    fn sync_overlay_snapshot(&mut self) -> bool {
+        let want_overlay = self.extensions.overlay_key();
+        if want_overlay == self.overlay_drawn {
+            return false;
+        }
+        self.overlay_drawn = want_overlay;
+        self.snapshot_version += 1;
+        self.snapshot = match want_overlay {
+            Some(_) => Arc::new(blackbird_ui::extensions_manager::compose_overlays(
+                &self.base_snapshot,
+                self.extensions.overlays(),
+                self.colormap,
+                self.snapshot_version,
+            )),
+            None => Arc::clone(&self.base_snapshot),
+        };
+        true
+    }
+
+    /// The extensions harness (`--extensions-probe <file>`). It drives the
+    /// real frame loop and the real manager, one step per window of frames:
+    ///
+    /// 0. write the declarative fixture mod beside the probe file, capture the
+    ///    base snapshot fingerprint, screenshot `ui_ext_base.png`;
+    /// 1. boot the standard manager (which discovers and loads the fixture),
+    ///    check the overlay changed the snapshot and marked `MODDED`,
+    ///    screenshot `ui_ext_loaded.png`;
+    /// 2. unload, check the snapshot is the base `Arc` again and
+    ///    bit-identical, not modded and with no overlay, screenshot
+    ///    `ui_ext_unloaded.png`;
+    /// 3. load again, rewrite the fixture pack with the triangle moved (same
+    ///    vertex count) and `reload`, check the composed fingerprint changed,
+    ///    screenshot `ui_ext_reloaded.png`;
+    /// 4. unload, check the base snapshot is restored bit-identically once
+    ///    more;
+    /// 5. write the verdict to `<file>.done` and close.
+    ///
+    /// Any failed check is named in `<file>.done` and exits non-zero.
+    fn extensions_probe_ui(&mut self, ctx: egui::Context) {
+        let Some(probe) = self.extensions_probe.as_ref() else { return };
+        let step = probe.step;
+        let frame = self.frames_rendered;
+        let log = probe.log.clone();
+        let root = probe.project_root.clone();
+        let base_fp = probe.base_fingerprint;
+        let base_ver = probe.base_version;
+        let base_count = probe.base_vertex_count;
+        let loaded_fp = probe.loaded_fingerprint;
+        let loaded_count = probe.loaded_vertex_count;
+        ctx.request_repaint();
+        match step {
+            0 if frame >= 20 => {
+                let base = Arc::clone(&self.base_snapshot);
+                let fp = snapshot_fingerprint(&base);
+                if let Some(p) = self.extensions_probe.as_mut() {
+                    p.base_fingerprint = fp;
+                    p.base_version = base.version;
+                    p.base_vertex_count = base.mesh_vertices.len();
+                }
+                self.ext_probe_check(
+                    "before load: snapshot is the base Arc",
+                    Arc::ptr_eq(&self.snapshot, &self.base_snapshot),
+                );
+                self.ext_probe_check("before load: not modded", !self.extensions.modded());
+                self.ext_probe_check(
+                    "before load: no overlay",
+                    self.extensions.overlays().is_empty()
+                        && self.extensions.overlay_key().is_none(),
+                );
+                if let Err(e) =
+                    write_extensions_probe_mod(&root, base.bbox_min, base.bbox_max, 0.0)
+                {
+                    self.ext_probe_fail(&format!("fixture: {e}"));
+                }
+                self.ext_probe_log("base", "");
+                let shot = extensions_probe_shot(&log, "base");
+                self.probe_shot(ctx.clone(), &shot);
+                self.extensions_probe_set_step(1);
+            }
+            1 if frame >= 28 => {
+                self.extensions.ensure_booted();
+                self.extensions_dialog = true;
+                self.sync_overlay_snapshot();
+                let modded = self.extensions.modded();
+                let overlays = self.extensions.overlays().len();
+                let loaded = self.extensions.loaded_count();
+                let changed = !Arc::ptr_eq(&self.snapshot, &self.base_snapshot);
+                let ver = self.snapshot.version;
+                let count = self.snapshot.mesh_vertices.len();
+                let fp = snapshot_fingerprint(&self.snapshot);
+                if let Some(p) = self.extensions_probe.as_mut() {
+                    p.loaded_fingerprint = fp;
+                    p.loaded_vertex_count = count;
+                }
+                self.ext_probe_check("after load: MODDED badge is true", modded);
+                self.ext_probe_check("after load: one overlay is loaded", overlays == 1);
+                self.ext_probe_check("after load: the fixture mod is loaded", loaded == 1);
+                self.ext_probe_check("after load: snapshot is not the base Arc", changed);
+                self.ext_probe_check("after load: snapshot version changed", ver > base_ver);
+                self.ext_probe_check(
+                    "after load: overlay vertices joined the snapshot",
+                    count > base_count,
+                );
+                self.ext_probe_check(
+                    "after load: overlay key matches what was drawn",
+                    self.extensions.overlay_key().is_some()
+                        && self.overlay_drawn == self.extensions.overlay_key(),
+                );
+                self.ext_probe_log(
+                    "loaded",
+                    &format!(
+                        "changed={changed} vertex_count={count} base_vertex_count={base_count}"
+                    ),
+                );
+                let shot = extensions_probe_shot(&log, "loaded");
+                self.probe_shot(ctx.clone(), &shot);
+                self.extensions_probe_set_step(2);
+            }
+            2 if frame >= 36 => {
+                self.extensions.unload(PROBE_EXT_ID);
+                self.sync_overlay_snapshot();
+                let fp = snapshot_fingerprint(&self.snapshot);
+                let same_arc = Arc::ptr_eq(&self.snapshot, &self.base_snapshot);
+                let restored = same_arc
+                    && fp == base_fp
+                    && self.snapshot.version == base_ver
+                    && self.snapshot.mesh_vertices.len() == base_count;
+                self.ext_probe_check(
+                    "after unload: base snapshot restored bit-identically",
+                    restored,
+                );
+                self.ext_probe_check(
+                    "after unload: MODDED badge is false",
+                    !self.extensions.modded(),
+                );
+                self.ext_probe_check(
+                    "after unload: no overlays remain",
+                    self.extensions.overlays().is_empty()
+                        && self.extensions.overlay_key().is_none(),
+                );
+                self.ext_probe_check(
+                    "after unload: no extension is loaded",
+                    self.extensions.loaded_count() == 0,
+                );
+                self.ext_probe_check(
+                    "after unload: overlay_drawn is none",
+                    self.overlay_drawn.is_none(),
+                );
+                self.ext_probe_log(
+                    "unloaded",
+                    &format!(
+                        "restored={restored} fingerprint={fp:016x} base_fingerprint={base_fp:016x}"
+                    ),
+                );
+                let shot = extensions_probe_shot(&log, "unloaded");
+                self.probe_shot(ctx.clone(), &shot);
+                self.extensions_probe_set_step(3);
+            }
+            3 if frame >= 44 => {
+                self.extensions.load(PROBE_EXT_ID);
+                self.sync_overlay_snapshot();
+                let fp1 = snapshot_fingerprint(&self.snapshot);
+                let count1 = self.snapshot.mesh_vertices.len();
+                self.ext_probe_check(
+                    "after load again: modded and one overlay",
+                    self.extensions.modded() && self.extensions.overlays().len() == 1,
+                );
+                self.ext_probe_check(
+                    "after load again: the same composite comes back",
+                    !Arc::ptr_eq(&self.snapshot, &self.base_snapshot)
+                        && self.extensions.loaded_count() == 1
+                        && fp1 == loaded_fp
+                        && count1 == loaded_count,
+                );
+                let base = Arc::clone(&self.base_snapshot);
+                if let Err(e) =
+                    write_extensions_probe_mod(&root, base.bbox_min, base.bbox_max, 0.35)
+                {
+                    self.ext_probe_fail(&format!("fixture update: {e}"));
+                }
+                self.extensions.reload(PROBE_EXT_ID);
+                self.sync_overlay_snapshot();
+                let fp2 = snapshot_fingerprint(&self.snapshot);
+                let count2 = self.snapshot.mesh_vertices.len();
+                let moved = fp2 != fp1;
+                self.ext_probe_check(
+                    "after reload: the mod is still loaded and modded",
+                    self.extensions.loaded_count() == 1
+                        && self.extensions.modded()
+                        && self.extensions.overlays().len() == 1,
+                );
+                self.ext_probe_check(
+                    "after reload: still not the base Arc",
+                    !Arc::ptr_eq(&self.snapshot, &self.base_snapshot),
+                );
+                self.ext_probe_check(
+                    "after reload: same vertex count (geometry moved, not added)",
+                    count2 == loaded_count,
+                );
+                self.ext_probe_check("after reload: composed geometry changed", moved);
+                self.ext_probe_log(
+                    "reloaded",
+                    &format!(
+                        "moved={moved} vertex_count={count2} fp_before={fp1:016x} fp_after={fp2:016x}"
+                    ),
+                );
+                let shot = extensions_probe_shot(&log, "reloaded");
+                self.probe_shot(ctx.clone(), &shot);
+                self.extensions_probe_set_step(4);
+            }
+            4 if frame >= 52 => {
+                self.extensions.unload(PROBE_EXT_ID);
+                self.sync_overlay_snapshot();
+                let fp = snapshot_fingerprint(&self.snapshot);
+                let restored = Arc::ptr_eq(&self.snapshot, &self.base_snapshot)
+                    && fp == base_fp
+                    && self.snapshot.version == base_ver
+                    && self.snapshot.mesh_vertices.len() == base_count;
+                self.ext_probe_check(
+                    "after final unload: base snapshot restored bit-identically",
+                    restored,
+                );
+                self.ext_probe_check(
+                    "after final unload: MODDED badge is false",
+                    !self.extensions.modded(),
+                );
+                self.ext_probe_check(
+                    "after final unload: loaded count is zero",
+                    self.extensions.loaded_count() == 0
+                        && self.extensions.overlays().is_empty()
+                        && self.overlay_drawn.is_none(),
+                );
+                self.ext_probe_log(
+                    "unloaded_after_reload",
+                    &format!(
+                        "restored={restored} fingerprint={fp:016x} base_fingerprint={base_fp:016x}"
+                    ),
+                );
+                self.extensions_probe_set_step(5);
+            }
+            5 if frame >= 60 => {
+                self.finish_extensions_probe(ctx.clone());
+            }
+            _ => {
+                if frame > 900 {
+                    self.ext_probe_fail("timed out waiting for the probe steps");
+                    self.ext_probe_log("timeout", "");
+                    self.finish_extensions_probe(ctx.clone());
+                }
+            }
+        }
+    }
+
+    fn extensions_probe_set_step(&mut self, step: u32) {
+        if let Some(p) = self.extensions_probe.as_mut() {
+            p.step = step;
+        }
+    }
+
+    fn ext_probe_fail(&mut self, why: &str) {
+        if let Some(p) = self.extensions_probe.as_mut() {
+            p.failures.push(why.to_string());
+        }
+    }
+
+    fn ext_probe_check(&mut self, what: &str, ok: bool) {
+        if !ok {
+            self.ext_probe_fail(&format!("FAILED: {what}"));
+        }
+    }
+
+    fn ext_probe_log(&mut self, step: &str, extra: &str) {
+        let Some(p) = self.extensions_probe.as_ref() else { return };
+        let log = p.log.clone();
+        let line = format!(
+            "ext-{step} frame={} ver={} base_ver={} overlays={} loaded={} modded={} overlay_key={} restored={} fp={:016x} base_fp={:016x} {}\n",
+            self.frames_rendered,
+            self.snapshot.version,
+            p.base_version,
+            self.extensions.overlays().len(),
+            self.extensions.loaded_count(),
+            self.extensions.modded(),
+            self.extensions.overlay_key().is_some() || self.overlay_drawn.is_some(),
+            Arc::ptr_eq(&self.snapshot, &self.base_snapshot),
+            snapshot_fingerprint(&self.snapshot),
+            p.base_fingerprint,
+            extra,
+        );
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    fn finish_extensions_probe(&mut self, ctx: egui::Context) {
+        let Some(p) = self.extensions_probe.as_mut() else { return };
+        if p.finished {
+            return;
+        }
+        p.finished = true;
+        let log = p.log.clone();
+        let failures = p.failures.clone();
+        let base_fp = p.base_fingerprint;
+        let ok = failures.is_empty();
+        let line = format!(
+            "ext_probe done ok={ok} ver={} restored={} modded={} loaded={} overlays={} fp={:016x} base_fp={base_fp:016x} failures={}\n",
+            self.snapshot.version,
+            Arc::ptr_eq(&self.snapshot, &self.base_snapshot),
+            self.extensions.modded(),
+            self.extensions.loaded_count(),
+            self.extensions.overlays().len(),
+            snapshot_fingerprint(&self.snapshot),
+            if failures.is_empty() {
+                "none".to_string()
+            } else {
+                failures.join(" | ")
+            },
+        );
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(log.with_extension("done"), &line);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+        if !ok {
+            // A failed harness must not exit 0: a gate that silently passes is
+            // worse than one that is missing.
+            std::process::exit(1);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// Stops the live solver. Safe to call when no solver runs.
     fn stop_live_mode(&mut self) {
         self.live_running = false;
@@ -3411,19 +3818,7 @@ impl eframe::App for BlackbirdApp {
         // Recompose the viewport when the overlay set changed. A manager with
         // no overlays restores the base snapshot exactly, so unloading a mod
         // that drew something leaves the scene as it was.
-        let want_overlay = self.extensions.overlay_key();
-        if want_overlay != self.overlay_drawn {
-            self.overlay_drawn = want_overlay;
-            self.snapshot_version += 1;
-            self.snapshot = match want_overlay {
-                Some(_) => Arc::new(blackbird_ui::extensions_manager::compose_overlays(
-                    &self.base_snapshot,
-                    self.extensions.overlays(),
-                    self.colormap,
-                    self.snapshot_version,
-                )),
-                None => Arc::clone(&self.base_snapshot),
-            };
+        if self.sync_overlay_snapshot() {
             ctx.request_repaint();
         }
 
@@ -4187,6 +4582,7 @@ impl eframe::App for BlackbirdApp {
         self.frames_rendered += 1;
 
         self.probe_ui(ctx.clone());
+        self.extensions_probe_ui(ctx.clone());
 
         if let Some(out_path) = self.screenshot_out.clone() {
             if !self.screenshot_requested && self.frames_rendered >= 4 {
@@ -4328,6 +4724,7 @@ fn main() -> eframe::Result<()> {
     let mut run_path = None;
     let mut scene_path = None;
     let mut mode_probe: Option<PathBuf> = None;
+    let mut extensions_probe: Option<PathBuf> = None;
     let mut open_materials = false;
     let mut select_material: Option<String> = None;
     let mut camera_deg: Option<(f32, f32)> = None;
@@ -4383,6 +4780,13 @@ fn main() -> eframe::Result<()> {
             mode_probe = Some(PathBuf::from(p));
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--extensions-probe") {
+        let Some(p) = args.get(pos + 1) else {
+            eprintln!("blackbird-ui: --extensions-probe needs a log file path");
+            std::process::exit(2);
+        };
+        extensions_probe = Some(PathBuf::from(p));
+    }
     let rigid_live_flag = args.iter().any(|a| a == "--rigid-live");
 
     // Item 20: an explicit capture size, so a screenshot gate can state
@@ -4409,6 +4813,22 @@ fn main() -> eframe::Result<()> {
             "blackbird-ui: --screenshot-out closes the window at frame 4, and --mode-probe \
              does not start until frame 20, so the probe would never run. Give one or the \
              other; the probe writes its own pictures beside the probe file."
+        );
+        std::process::exit(2);
+    }
+    if extensions_probe.is_some() && screenshot_out.is_some() {
+        eprintln!(
+            "blackbird-ui: --screenshot-out closes the window at frame 4, and \
+             --extensions-probe does not start until frame 20, so the probe would never run. \
+             Give one or the other; the probe writes ui_ext_base/loaded/unloaded/reloaded.png \
+             beside its log."
+        );
+        std::process::exit(2);
+    }
+    if extensions_probe.is_some() && mode_probe.is_some() {
+        eprintln!(
+            "blackbird-ui: --mode-probe and --extensions-probe both drive the frame loop and \
+             close the window, so they cannot run together. Run them as two separate launches."
         );
         std::process::exit(2);
     }
@@ -4439,6 +4859,7 @@ fn main() -> eframe::Result<()> {
                     run_path: run_path.clone(),
                     scene_path: scene_path.clone(),
                     mode_probe: mode_probe.clone(),
+                    extensions_probe: extensions_probe.clone(),
                     open_materials,
                     select_material: select_material.clone(),
                     camera_deg,
@@ -4457,6 +4878,177 @@ fn main() -> eframe::Result<()> {
 /// a pattern that takes 40 s to advance one wavelength, and it keeps a GPU that
 /// is otherwise idle from being asked for a frame every 4 ms.
 const WEATHER_FRAME_MS: u64 = 60;
+
+/// Where the extensions probe writes its fixture project, beside its log.
+///
+/// Keyed by the log file's stem so two probe files in one directory do not
+/// share (and overwrite) each other's fixture.
+fn extensions_probe_project(log: &Path) -> PathBuf {
+    let stem: String = log
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("probe")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    log.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(format!("extensions_probe_project_{stem}"))
+}
+
+/// Screenshot path for one extensions-probe step, beside the probe log.
+fn extensions_probe_shot(log: &Path, step: &str) -> PathBuf {
+    log.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+        .join(format!("ui_ext_{step}.png"))
+}
+
+/// Writes the probe's declarative mod into `root/extensions/user.ui_probe/`.
+///
+/// The overlay triangle is sized from the scene's own bounding box so the
+/// screenshot shows it on the model whatever the first-flight geometry is,
+/// and the pack also carries one `override` on `solver:builtin.vlm` so the
+/// `MODDED` badge has the same kind of active edit a real mod would.
+fn write_extensions_probe_mod(
+    root: &Path,
+    bbox_min: glam::Vec3,
+    bbox_max: glam::Vec3,
+    shift: f32,
+) -> Result<(), String> {
+    let dir = root.join("extensions").join(PROBE_EXT_ID);
+    // Recreate the directory: a stale `extension.disabled` marker from an
+    // earlier run would make discovery refuse to load it.
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let manifest = serde_json::json!({
+        "schema_version": "0.1.0",
+        "abi_version": 1,
+        "id": PROBE_EXT_ID,
+        "name": "UI probe (declarative)",
+        "version": "0.1.0",
+        "description": "Mods.md P0-2 UI probe fixture",
+        "backend": "declarative",
+        "entry": "pack.json",
+        "capabilities": [
+            {"kind": "viewport_overlay", "id": "user.ui_probe.overlay", "mode": "add",
+             "description": "probe triangle drawn over the model"},
+            {"kind": "ui_panel", "id": "user.ui_probe.panel", "mode": "add",
+             "description": "probe panel"},
+            {"kind": "solver", "id": "user.ui_probe.solver", "mode": "override",
+             "target": "solver:builtin.vlm", "priority": 100,
+             "description": "recorded answer, not a solve: gives the MODDED badge an edit"}
+        ],
+        "license": "MIT OR Apache-2.0"
+    });
+    let center = (bbox_min + bbox_max) * 0.5;
+    let size = (bbox_max - bbox_min).max_element().max(0.5);
+    let lift = shift * size;
+    let positions = [
+        [
+            center.x + 0.45 * size,
+            center.y + 0.15 * size + lift,
+            center.z - 0.20 * size,
+        ],
+        [
+            center.x - 0.45 * size,
+            center.y + 0.15 * size + lift,
+            center.z + 0.35 * size,
+        ],
+        [
+            center.x,
+            center.y + 0.60 * size + lift,
+            center.z - 0.35 * size,
+        ],
+    ];
+    let pack = serde_json::json!({
+        "description": "P0-2 UI probe: a declarative overlay, a panel and a recorded override",
+        "ui": {
+            "user.ui_probe.panel": {
+                "title": "UI probe (declarative)",
+                "widgets": [{"kind": "label", "text": "overlay + MODDED badge, from a declarative pack"}]
+            }
+        },
+        "overlays": {
+            "user.ui_probe.overlay": {
+                "positions": positions,
+                "triangles": [[0, 1, 2]],
+                "tint": [240, 90, 50, 255],
+                "report": "P0-2 probe overlay (declarative pack)"
+            }
+        },
+        "capabilities": {
+            "user.ui_probe.solver": {"note": "recorded answer from the UI probe: not a solved case"}
+        }
+    });
+    for (name, body) in [
+        (
+            "extension.json",
+            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+        ),
+        (
+            "pack.json",
+            serde_json::to_string_pretty(&pack).map_err(|e| e.to_string())?,
+        ),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// A stable fingerprint over the geometry an overlay composite can change.
+///
+/// FNV-1a over the raw `MeshVertex` bytes (`MeshVertex` is `#[repr(C)]` and
+/// `Pod`), the mesh and slice indices, the buffer lengths and the bounding
+/// box. Combined with `Arc::ptr_eq`, an equal fingerprint proves unload
+/// handed back the base snapshot itself and not a copy that happens to match.
+///
+/// Deliberately **not** over `version`: every recomposition bumps the version
+/// on purpose, so including it would make "the same composite returned after
+/// load again" fail, and would make the reload check pass on a version bump
+/// alone. Callers compare `version` explicitly where it matters.
+fn snapshot_fingerprint(snap: &DisplaySnapshot) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for vertex in &snap.mesh_vertices {
+        mix(bytemuck::bytes_of(vertex));
+    }
+    mix(bytemuck::cast_slice::<u32, u8>(&snap.mesh_indices));
+    mix(bytemuck::cast_slice::<u32, u8>(&snap.slice_indices));
+    for len in [
+        snap.wire_vertices.len(),
+        snap.grid_vertices.len(),
+        snap.stream_vertices.len(),
+        snap.slice_vertices.len(),
+        snap.pick_positions.len(),
+    ] {
+        mix(&(len as u64).to_le_bytes());
+    }
+    for x in [
+        snap.bbox_min.x,
+        snap.bbox_min.y,
+        snap.bbox_min.z,
+        snap.bbox_max.x,
+        snap.bbox_max.y,
+        snap.bbox_max.z,
+    ] {
+        mix(&x.to_bits().to_le_bytes());
+    }
+    hash
+}
 
 /// Marker for tests that draw the window: the first frame has no
 /// GPU surface yet, so the app runs in a later frame. See the
@@ -4550,6 +5142,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         extensions: blackbird_ui::extensions_manager::ExtensionsManager::new("."),
         base_snapshot: Arc::clone(&snap_base),
         overlay_drawn: None,
+        extensions_probe: None,
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
@@ -5531,5 +6124,88 @@ mod screenshot_size_tests {
         assert!(labels.contains(&"yield"), "legend must name yield: {labels:?}");
         assert!(labels.contains(&"ultimate"), "legend must name ultimate: {labels:?}");
         assert!(labels.iter().all(|l| !l.is_empty()), "no empty legend label");
+    }
+}
+
+#[cfg(test)]
+mod extensions_probe_tests {
+    use super::*;
+    use blackbird_ui::extensions_manager::{compose_overlays, ExtensionsManager};
+    use blackbird_ui::mesh_field::ColorMap;
+
+    /// The fixture the `--extensions-probe` writes boots under the standard
+    /// profile, marks the registry `MODDED`, draws one triangle over the
+    /// first-flight scene, never enters picking, and a reload with moved
+    /// geometry (same vertex count) changes the composite while the base
+    /// snapshot stays bit-identical.
+    #[test]
+    fn the_probe_fixture_marks_modded_draws_an_overlay_and_leaves_picking_alone() {
+        let base_dir = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        let root = base_dir.join(format!("bb-ui-ext-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (base, _scene, _range) = first_flight_snapshot(ColorMap::Viridis);
+        let base_fp = snapshot_fingerprint(&base);
+        let base_pick = base.pick_positions.len();
+        let base_mesh = base.mesh_vertices.len();
+
+        write_extensions_probe_mod(&root, base.bbox_min, base.bbox_max, 0.0)
+            .expect("write fixture");
+        let mut manager = ExtensionsManager::new(&root);
+        manager.ensure_booted();
+        assert_eq!(manager.loaded_count(), 1, "standard boot loads the fixture");
+        assert!(manager.modded(), "the fixture's override marks the registry modded");
+        assert_eq!(manager.overlays().len(), 1);
+
+        let composed = compose_overlays(&base, manager.overlays(), ColorMap::Viridis, base.version + 1);
+        let composed_fp = snapshot_fingerprint(&composed);
+        assert_eq!(composed.version, base.version + 1, "the caller's version is installed");
+        assert_ne!(composed_fp, base_fp, "the overlay changes the composite");
+        assert_eq!(composed.mesh_vertices.len(), base_mesh + 3, "one overlay triangle");
+        assert_eq!(
+            composed.pick_positions.len(),
+            base_pick,
+            "picking never enters overlays"
+        );
+        assert_eq!(
+            snapshot_fingerprint(&base),
+            base_fp,
+            "composing must not mutate the base snapshot"
+        );
+
+        manager.unload(PROBE_EXT_ID);
+        assert!(!manager.modded());
+        assert!(manager.overlays().is_empty());
+        assert_eq!(
+            snapshot_fingerprint(&base),
+            base_fp,
+            "the base snapshot is still bit-identical after unload"
+        );
+
+        // Rewriting the pack with moved geometry (same vertex count) and
+        // reloading must change the composed picture.
+        write_extensions_probe_mod(&root, base.bbox_min, base.bbox_max, 0.35)
+            .expect("rewrite fixture");
+        manager.reload(PROBE_EXT_ID);
+        assert_eq!(manager.overlays().len(), 1);
+        assert!(manager.modded());
+        let moved = compose_overlays(&base, manager.overlays(), ColorMap::Viridis, base.version + 2);
+        assert_eq!(moved.mesh_vertices.len(), base_mesh + 3);
+        assert_ne!(
+            snapshot_fingerprint(&moved),
+            composed_fp,
+            "a reload with moved geometry must change the composite"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_probe_project_is_named_from_the_log_stem() {
+        let p = extensions_probe_project(Path::new("target/tmp/probe a.b.json"));
+        assert_eq!(
+            p.file_name().unwrap().to_string_lossy(),
+            "extensions_probe_project_probe_a_b"
+        );
     }
 }
