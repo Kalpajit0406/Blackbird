@@ -3920,6 +3920,98 @@ The fixture child is Python behind a one-line `.cmd` (Windows) / `#!/bin/sh`
 (Unix) launcher under `CARGO_TARGET_TMPDIR`, writing its PID to `pid.txt`
 beside it; the gates panic with a named message if Python 3 is missing.
 
+### Mod `live_stepper` wiring (P2-1): `DynamicLiveStepper`, host adapter, UI unload fallback
+
+A mod `live_stepper` capability is now a selectable live mode. The bridge is
+`blackbird_live::dynamic::DynamicLiveStepper` over the narrow
+`LiveStepperHost::invoke(address, request_json)` trait, so `blackbird-live`
+never depends on the host crate; `blackbird-ext-host/src/live_host.rs` supplies
+`SharedLiveHost` (an `Arc<Mutex<ExtensionRegistry>>` shared with the worker
+thread), `edited_live_stepper` (only an `override`/`wrap` counts) and
+`loaded_live_steppers`. The wire protocol is state-carrying JSON —
+`describe` (`name`, optional `fidelity_label`, `dt_s`, optional `state`),
+`step` (`state`, `monitors`, `field`), `apply_parameter_update` (`state`,
+optional `events`) — so Rune (a fresh `run_script` per call), WASM, native and
+process backends behave identically; `Mods.md` §3.4 records the shapes and the
+`deny_unknown_fields` / `null` rules. `blackbird-script` gains
+`json::parse`/`json::stringify` (data conversion only; 7 modules) so a Rune
+mod can read `BB_EXT_ARGS` and answer the protocol.
+
+| gate | measured | result |
+|---|---|---|
+| deterministic trajectory through `LiveHandle` equals direct calls | `a_mod_live_stepper_steps_deterministically_under_the_live_handle` (`mods_gates`): a Rune mod reports `dt_s = 0.01`; `FixedDtAccumulator` on a 0.025 s frame schedules 2 steps with alpha 0.5; the direct call sequence and the `LiveHandle` run produce the same trajectory `[0.02, 0.04, 0.06, 0.10]`; `ParameterUpdate::AoA(2.0)` reaches the mod and is logged as an `aoa` BC event (`old 0.0 → new 2.0`); the frame carries the mod's `ScalarTrace` field and `fidelity_label` | pass |
+| a non-finite answer is refused by address and path | `a_mod_live_stepper_with_a_null_metric_is_refused_through_the_live_handle`: the fixture answers `null` in `monitors.primary_metric` (the JSON image of a NaN/Infinity); the direct call refuses naming `live_stepper:user.live.bad.main`, `monitors.primary_metric` and `non-finite`; through `LiveHandle::spawn` the worker reports the same refusal via `last_error` and emits no frame | pass |
+| unload restores the builtin slot | `unloading_a_mod_live_stepper_override_restores_the_builtin_slot`: an override of `live_stepper:builtin.poiseuille` makes `edited_live_stepper` answer `Some` while loaded and `None` after `unload`, and empties `loaded_live_steppers`; the registry then has no layer for the builtin slot | pass |
+| UI picker selects a mod and unload falls back to the builtin | `blackbird-ui` bin `live_mod_tests::a_mod_live_stepper_is_selected_and_unload_returns_to_the_builtin`: `ensure_booted` lists the fixture; selecting it and calling `spawn_live_selection` starts the worker with the mod's `dt_s = 0.01`, `live_active_mod = Some("live_stepper:user.ui.live.main")`, `live_active_mode = None`; step 1's monitor is the mod's `0.02`; `unload` makes `reconcile_live_selection(true)` return `Some(true)`, clears the stale selection, logs the fallback, and `spawn_live_selection` spawns the builtin Poiseuille (`live_dt_s = 0.001`, `live_active_mode = Some(Poiseuille)`, `live_active_mod = None`); a second reconcile returns `None` | pass |
+| an override runs through the builtin mode while loaded and reverts on unload | `blackbird-ui` bin `live_mod_tests::a_mod_override_of_a_builtin_live_slot_runs_then_unload_restores_the_builtin`: selecting Poiseuille with the override loaded starts the mod (`live_active_mod = Some("live_stepper:builtin.poiseuille")`, `dt_s = 0.01`, step 1 monitor arrives); after `unload`, reconcile requests the respawn with the documented log line and the same builtin mode spawns the first-party stepper (`dt_s = 0.001`, `live_active_mod = None`) | pass |
+
+The UI frame also reads `LiveHandle::last_error()` once per distinct message
+(`live_error_shown`) and appends `Live mode: <error>` to the log, so a refused
+mod step is visible without repeating every repaint. `blackbird-script`'s
+`json_module_round_trips_the_live_stepper_protocol_request` passes in
+`scripting_suite`.
+
+### `gpu_kernel` dispatch under `VramBudget` (P2-2): naga check, budget refusal, wgpu run
+
+A declarative `gpu_kernel` capability is no longer only validated and
+answered: `blackbird-gpu/src/kernel.rs` dispatches it through `wgpu` after a
+governor check. `dispatch_kernel(request, governor)` validates the WGSL with
+`naga` (parse, validate, named entry point present), computes the buffer set
+for `n` `f32` elements — input, output and host-readback storage buffers of
+`n * 4` bytes plus the 16-byte uniform `params`, `12n + 16` bytes total —
+checks it against the **tighter** of the extension's allowance
+(`InvokeContext::vram_limit_bytes`, default 256 MiB) and the governor's
+remaining hard limit (the sealed 5,000 MB ceiling via `VramBudget::default()`),
+and refuses with a named shortfall before requesting an adapter or creating
+a buffer. A `wgpu` validation error during pipeline creation is captured in a
+validation error scope and returned as `GpuError::DeviceRequest`. The binding
+contract for a dispatched kernel is group 0: `@binding(0)` `var<storage, read>
+src: array<f32>`, `@binding(1)` `var<storage, read_write> dst: array<f32>`,
+`@binding(2)` `var<uniform> params: vec4<f32>`. The record answer (`{}` args,
+no `dispatch` key) is unchanged and still carries the resolved source; args
+`{"dispatch": {"input": [...], "params"?: [<=4], "workgroups"?: [x, y, z]}}`
+run the kernel and answer `{"dispatched": true, "capability", "entry_point",
+"workgroups", "bytes_allocated", "adapter", "output": [...]}`. `Mods.md` §3.4
+and §7.3 P2-2 record the contract.
+
+| gate | measured | result |
+|---|---|---|
+| a known kernel changes a buffer as predicted | `kernel::tests::a_known_kernel_changes_a_buffer_as_predicted` (`blackbird-gpu --lib`): WGSL `dst[i] = src[i] * params.x + params.y`, input `[1, 2, 3, 4, 5]`, params `[2, 1]`, grid `[2, 1, 1]` on the Dell host's wgpu adapter returns `[3, 5, 7, 9, 11]`, `bytes_allocated = 12 * 5 + 16 = 76`, non-empty adapter name | pass |
+| a declarative mod kernel dispatches and the record answer is unchanged | `a_declarative_mod_kernel_is_dispatched_through_wgpu_as_predicted` (`mods_gates`): pack `gpu_kernel:user.gate.kernel.k`; `{}` answers `entry_point: "main"` and the resolved `wgsl`; `{"dispatch": …}` answers `dispatched: true`, `capability: "user.gate.kernel.k"`, output `[3, 5, 7, 9, 11]`, `bytes_allocated: 76`; `dispatch.input[1]` null names `dispatch.input[1]` and `null`, unknown `dispatch.bogus` names `dispatch.bogus`, non-object `dispatch` names the object requirement | pass |
+| an over-budget kernel refuses by name with the shortfall before allocation | `an_over_budget_kernel_is_refused_by_name_with_the_shortfall` (`blackbird-gpu --lib`): 26,214,400 elements = 314,572,816 bytes vs the 256 MiB default (268,435,456) → `KernelBudgetExceeded`, bound `Extension`, requested 314,572,816 / limit 268,435,456 / shortfall 46,137,360, message names `gpu_kernel:user.gate.big`, `per-extension limit`, `shortfall`, `governor` 5,000 MB; a 136-byte dispatch with a 64-byte allowance refuses through `dispatch_kernel` before the adapter lookup (passes with no GPU) | pass |
+| the governor ceiling binds when the extension allowance is higher | `the_governor_ceiling_binds_when_the_extension_allowance_is_higher`: a governor with 5,000 MB already tracked leaves 0 bytes; a 64-byte request under an 8 GiB extension allowance refuses with bound `Governor`, limit 0, shortfall 64, message names `governor limit`; a fresh governor admits 64 and refuses 65 past its remaining 64 | pass |
+| a mod manifest's own `vram_budget_mb` binds the dispatch | `an_over_budget_mod_kernel_is_refused_by_name_before_allocation` (`mods_gates`): manifest `vram_budget_mb: 1`, 100,000 input floats = 1,200,016 bytes → refusal names `gpu_kernel:user.gate.kernel_big.k`, `per-extension limit`, `shortfall`, `1.14 MB` requested, `1.00 MB` limit, `0.14 MB` shortfall, `nothing was allocated`; needs no GPU | pass |
+| malformed inputs refuse before any allocation | `bad_inputs_are_refused_before_any_allocation`: `input[1]` NaN names `input[1]` and `finite`; unparseable WGSL names `WGSL does not parse`; a missing entry point names `no entry point named \`nope\`` and lists `main`; `the_buffer_byte_count_is_three_f32_buffers_plus_the_uniform` pins `12n + 16` and `None` on overflow | pass |
+
+### Mod colour-map LUTs in the mesh-field palette (P2-3)
+
+| gate | measured | result |
+|---|---|---|
+| a loaded mod LUT is offered, selectable and removed on unload | `a_mod_color_lut_is_offered_selectable_and_removed_on_unload` (`blackbird-ui --lib`): declarative fixture `user.lut_probe` answers `asset_pack:user.lut_probe.rainbow` with 256 rows, row `i` = `[i, 255-i, 7, 255]`. Standard boot loads it; `ExtensionsManager::color_maps()` has one `ModColorMap { ext_id: "user.lut_probe", address: "asset_pack:user.lut_probe.rainbow", name: "user.lut_probe.rainbow", rows: 256 }`; `ColorMap::from_mod_lut` builds a palette named `user.lut_probe.rainbow (mod user.lut_probe)` with `mod_source() == Some(("user.lut_probe", "user.lut_probe.rainbow"))`, `is_mod_lut() == true` and `builtin_project_str() == None`; `map_scalar((i+0.5)/255, &cm)` returns row `i` for `i = 0, 1, 64, 128, 254, 255`; `t < 0` clamps to row 0 and `t > 1` to row 255; a 255-row LUT is refused by `ColorMap::from_mod_lut` and `parse_color_lut` naming `255` and `256`; `unload` empties `color_maps()`, `load` re-offers it, the palette already built keeps its own table after unload, and `ColorMap::Viridis` keeps its name, project spelling and midpoint colour | pass |
+| `scalar_colour` maps a scalar through a mod LUT and built-ins are unchanged | `a_mod_lut_colours_a_scalar_and_leaves_builtins_unchanged` (`mesh_field` tests): row `i` = `[255-i, i, 17, 255]`; the midpoint of `[-1, 1]` picks row 127 exactly (`[128/255, 127/255, 17/255, 1]`, no host interpolation); values outside the range clamp to rows 0 and 255; a zero-span range takes the mid row; `BlueWhiteRed` at the midpoint is still `[1, 1, 1, 1]`; a 10-row LUT is refused naming `10` and `256` | pass |
+| the palette selector names the mod source | `main.rs` ComboBox offers `self.extensions.color_maps()` beside the three built-ins, labels each `<decl_id> (mod <ext_id>)`, selects via `ColorMap::from_mod_lut`, logs `colormap `<name>` from mod `<ext>` selected`, and passes the selected ramp to `colour_bar`; `colormap_to_project_str` returns `None` for a mod ramp and the saved project state writes `viridis` while one is selected | compiled; covered by the two gates above and the UI build |
+
+### Overlay reload/unload restoration and picking isolation (P2-4)
+
+| gate | measured | result |
+|---|---|---|
+| the frame-loop probe reloads an active overlay and unloads back to the base | `blackbird-ui --extensions-probe <log>` on the debug binary, re-run 2026-12-16 after P2-3/P2-4: exit 0, `.done` `ext_probe done ok=true ver=1 restored=true modded=false loaded=0 overlays=0 fp=24f2a4e86bfbb621 base_fp=24f2a4e86bfbb621 failures=none`. Steps: base `ver=1 fp=24f2a4e86bfbb621`; loaded `ver=2 overlays=1 loaded=1 modded=true fp=dd030881a5bfc4be`, 3786 vs 3783 vertices; unloaded same base `Arc`, `ver=1 fp=24f2a4e86bfbb621`; reloaded after rewriting the pack with `shift=0.35` keeps 3786 vertices and moves the geometry (`fp=5ece3dac74b2848e`, `fp_before=dd030881a5bfc4be`); final unload restores `ver=1 fp=24f2a4e86bfbb621` | pass |
+| headless compose: reload swaps geometry, empty overlays restore the base bit-identically, picking misses overlays | `the_probe_fixture_marks_modded_draws_an_overlay_and_leaves_picking_alone` (`blackbird-ui --bin blackbird-ui`): compose adds 3 vertices, leaves `pick_positions`/`pick_tris`/`pick_cp` lengths unchanged; a `probe_mesh` ray through the overlay's centroid along its normal misses on the base (positive control, wing below), the composed snapshot and the reloaded composite; an empty overlay set composed at the base's version equals the base in fingerprint (`24f2a4e86bfbb621`), version, vertex count, pick length and bbox; reload with moved geometry changes the composite fingerprint; unloading after reload leaves the base bit-identical | pass |
+
+### P3 hardening: golden scene hashes and the manifest/pack fuzz list
+
+| gate | measured | result |
+|---|---|---|
+| every shipped scene keeps its canonical hash | `every_shipped_scene_keeps_its_canonical_hash` (`blackbird-cli --test scene_hashes`): walks every `cases/**/scene.json` (15 files), parses `CaseScene` first and falls back to `StructScene` (`cases/structures_cantilever/scene.json` is a `StructScene`), and compares `canonical_hash()` with `cases/scene_hashes.json`; set `RECORD_SCENE_HASHES=1` to rewrite the golden. The gate lives in `blackbird-cli` because that crate sees both scene schemas | pass (2 passed) |
+| the golden is over parsed values, not file bytes | `the_golden_hash_is_over_parsed_values_not_file_bytes`: re-indenting / re-ordering keys of a `CaseScene` and a `StructScene` keeps the hash; changing one value changes it | pass |
+| extension and capability ids are ASCII, namespaced and path-safe | `fuzzed_extension_and_capability_ids_are_refused_by_name` (`mods_gates.rs`): `user.bad id` (whitespace), `user/bad.id` and `user\\bad.id` (path separator), `user.bäd` (non-ASCII), `user..bad` (empty namespace segment), `user.bad$` (punctuation) refused at discovery for both the manifest `id` and a capability `id`, each with the reason named and no entry created; positive control `user.fuzz.ok` loads. Code: `id_chars_error` in `blackbird-ext-abi::manifest` | pass |
+| duplicate capability ids are refused with the address and both owners | `duplicate_capability_ids_are_refused_naming_the_address_and_owner`: same manifest declaring `user.fuzz.dup.main` twice refuses naming `solver:user.fuzz.dup.main` and "already provided", loaded count 0; two mods both adding `user.fuzz.shared.cap` refuses naming the address and both extension ids, the first stays loaded | pass |
+| `entry`, `files[].path` and kernel `file` refuse traversal and absolute forms | `manifest_and_kernel_paths_refuse_traversal_and_absolute_forms`: `../escape.json`, `..\\escape.json`, `/abs.json`, `C:/abs.json`, `C:\\abs.json`, `sub//pack.json` each refused naming the field and the reason (`escapes the extension directory`, `absolute path`, `drive-qualified`, `empty path segment`); positive control with `entry: sub/pack.json` and a kernel `file: ok.wgsl` beside it loads. Code: `validate_relative_path` in `blackbird-ext-abi::manifest`, applied by `ExtensionManifest::validate`, `verify_file_pins`, `KernelRecord::resolve_source` | pass |
+| unknown fields, oversized manifests and `wrap` on sealed targets are refused | `unknown_fields_oversized_manifests_and_sealed_wraps_are_refused`: unknown manifest field names `bogus_field`; unknown pack field names `bogus_pack_field` and loads nothing; a manifest with a 1 MiB description is refused before parsing naming the manifest limit and byte count (`MAX_MANIFEST_BYTES = 1048576`, `read_manifest_bytes`); `wrap` on `preflight:builtin.core`, `preflight:bad_reynolds` and `preflight:governor` refused at discovery naming sealed/wrap/target | pass |
+| every spelling of `delete` is refused by name | `every_spelling_of_delete_mode_is_refused_by_name`: `Delete`, `DELETE`, `DeLeTe` each answer `UnsupportedMode`-style refusal naming the spelling, "not supported" and "never delete" | pass |
+| a wrap chain past `MAX_WRAP_DEPTH` refuses naming the limit | `a_wrap_chain_past_the_depth_limit_is_refused_by_name`: 10 mods wrapping `solver:builtin.vlm` → refusal names `wrap chain is deeper than 8` and "configuration error"; positive control with 2 wraps does not trip the depth guard (answers "nothing callable below it") | pass |
+| `null` in every answer slot is refused by field name | `a_pack_with_null_in_each_answer_slot_is_refused_by_field_name`: `cl`, `cd`, `cm`, `residual`, `attached_flow` each set to `null` through the run path is refused naming the field, the extension and `non-finite`, and the host stays loaded; positive control answers `cl = 0.1`. Code: `parse_solver_answer` now checks `attached_flow` as well | pass |
+
 ### Hot reload and discovery
 
 | gate | measured | result |
@@ -3940,7 +4032,7 @@ beside it; the gates panic with a named message if Python 3 is missing.
 | MCP: `run.submit` reaches the host | `a_submitted_scene_runs_through_the_extension_host`: a declarative override answers cl **0.777**, the receipt carries `extensions_applied[0].id`, the results carry the namespaced `extension_solver`, and `gate_note.gates_skipped` carries `MODDED` | pass |
 | MCP: a bad mod cannot stop the server | `a_broken_mod_is_reported_and_never_stops_the_server_booting`: a manifest that does not parse is listed in `rejected_manifests`, and a sealed-target override is absent from `extensions`, while `McpServer::new` succeeds and `ext.list` answers | pass |
 | `ext call` validates before booting | a malformed `--args` refuses before the profile boots, so a typo cannot compile WASM modules or start a child process first; `--args` and `--args-file` together is a clap conflict (exit 2) | pass |
-| UI extension probe (`blackbird-ui --extensions-probe <log>`) | debug binary exit 0, `.done` `ext_probe done ok=true ver=1 restored=true modded=false loaded=0 overlays=0 fp=24f2a4e86bfbb621 base_fp=24f2a4e86bfbb621 failures=none`. Steps: base `ver=1`; loaded `ver=2 overlays=1 loaded=1 modded=true fp=dd030881a5bfc4be`, vertex count 3786 vs 3783; unloaded same base `Arc`, `ver=1`, `fp=24f2a4e86bfbb621`; reloaded after rewriting the pack with `shift=0.35` keeps 3,786 vertices but moves the geometry (`fp=5ece3dac74b2848e`, changed from `dd030881a5bfc4be`); unloaded again restores `ver=1 fp=24f2a4e86bfbb621`. Four 1000x650 screenshots written and viewed: base clean; loaded shows the orange `MODDED` badge with "1 extension(s) loaded; an override or wrap is active" and the 3D overlay triangle; reloaded shows the Extensions Manager window with `reload user.ui_probe: ok`, `unload user.ui_probe: ok` and the moved triangle; unloaded clean again | pass |
+| UI extension probe (`blackbird-ui --extensions-probe <log>`) | re-run 2026-12-16 after P2-3/P2-4, exit 0, same fingerprints. Original run: debug binary exit 0, `.done` `ext_probe done ok=true ver=1 restored=true modded=false loaded=0 overlays=0 fp=24f2a4e86bfbb621 base_fp=24f2a4e86bfbb621 failures=none`. Steps: base `ver=1`; loaded `ver=2 overlays=1 loaded=1 modded=true fp=dd030881a5bfc4be`, vertex count 3786 vs 3783; unloaded same base `Arc`, `ver=1`, `fp=24f2a4e86bfbb621`; reloaded after rewriting the pack with `shift=0.35` keeps 3,786 vertices but moves the geometry (`fp=5ece3dac74b2848e`, changed from `dd030881a5bfc4be`); unloaded again restores `ver=1 fp=24f2a4e86bfbb621`. Four 1000x650 screenshots written and viewed: base clean; loaded shows the orange `MODDED` badge with "1 extension(s) loaded; an override or wrap is active" and the 3D overlay triangle; reloaded shows the Extensions Manager window with `reload user.ui_probe: ok`, `unload user.ui_probe: ok` and the moved triangle; unloaded clean again | pass |
 | Extensions Manager paints no egui ID clash | `the_extensions_manager_window_paints_no_id_clash` (headless egui frames on all three tabs, fails on `use of ScrollArea ID`; proven fail-first by removing the salts: `First use of ScrollArea ID 8714` / `Second use of ScrollArea ID 8714`) | pass |
 
 ### Suite counts measured this cycle
@@ -3948,14 +4040,19 @@ beside it; the gates panic with a named message if Python 3 is missing.
 | suite | result |
 |---|---|
 | `blackbird-ext-abi --lib` | 25 passed |
-| `blackbird-ext-host --lib` | 47 passed, 1 ignored (the cost measurement, run with `--ignored` to record the 1.67 ms / 9.33 µs numbers); the same 47 pass under `--features wasmtime-jit` (46 at P1-4; 44 at P1-3; 42 before the P1-3 re-entry gates landed; the newest is the P1-2 WASM scaffold gate) |
-| `blackbird-ext-host --test mods_gates` | 22 passed, 2 ignored (the native `.dll` gate and the P1-2 user-built `.wasm` gate; both were run by hand on the Dell host and passed). The 6 added at P1-4 are the process-backend lifecycle gates |
+| `blackbird-ext-host --lib` | 49 passed, 1 ignored (the cost measurement, run with `--ignored` to record the 1.67 ms / 9.33 µs numbers); 47 at P1-4/P1-3 (46 at P1-4; 44 at P1-3; 42 before the P1-3 re-entry gates landed); the 2 added at P2-1 are the `live_host` gates |
+| `blackbird-ext-host --test mods_gates` | 34 passed, 2 ignored (the native `.dll` gate and the P1-2 user-built `.wasm` gate; both were run by hand on the Dell host and passed). The 6 added at P1-4 are the process-backend lifecycle gates; the 3 added at P2-1 are the `live_stepper` protocol gates; the 2 added at P2-2 are the `gpu_kernel` dispatch and budget gates; the 7 added at P3 are the manifest/pack fuzz gates |
+| `blackbird-cli --test scene_hashes` | 2 passed (`every_shipped_scene_keeps_its_canonical_hash` over 15 `cases/**/scene.json`, `the_golden_hash_is_over_parsed_values_not_file_bytes`) |
+| `blackbird-gpu --lib` | 67 passed (62 before P2-2 + 5 `kernel` tests; 3 ignored elsewhere in the crate unchanged) |
+| `blackbird-live --lib` | 38 passed (3 `dynamic` live-stepper bridge tests added at P2-1; 35 before) |
+| `blackbird-script --test scripting_suite` | 20 passed (incl. `json_module_round_trips_the_live_stepper_protocol_request`) |
+| `blackbird-ui --bin blackbird-ui` | 29 passed (27 before P2-1 + 2 `live_mod_tests` gates); the P2-4 gate `the_probe_fixture_marks_modded_draws_an_overlay_and_leaves_picking_alone` was strengthened (ray-cast picking miss through the overlay, empty-overlay bit-identical restore, reload/unload), no new bin test |
 | `cargo test --workspace --locked --no-fail-fast` | ran end to end on the Dell host: every test and doc-test target passes (per-crate counts in this table; `blackbird-ui` bin 27 passed, `blackbird-structures` 126, `blackbird-gpu` 62 + 3 ignored, `blackbird-live` 35, `blackbird-script` 19, `blackbird-opt` 4) **except one** pre-existing failure: `blackbird-rigid --lib` `colliders::tests::ccd_off_mixed_scene_matches_pre_cycle7_golden` (1 of 148; deterministic 2.2e-11 drift in the sliding crate's x, `0.07859029063032344` vs golden `0.07859029065185576`, in a test that calls `f64::exp()` per step and compares bit-exactly; no file in `blackbird-rigid` or its dependency graph and no existing locked package version changed in this work) |
 | `blackbird-solvers --lib` (hook threading) | 214 passed, 3 ignored; 29 of them are the `hook_tests` group |
 | `blackbird-circuit --lib` (`device_hook`) | 44 passed, 9 hook tests |
 | `blackbird-daemon --lib` (`SceneExecutor` seam, store refusal) | 16 passed |
 | `blackbird-mcp --lib` | 35 passed |
-| `blackbird-ui --lib` | 159 passed (157 + the probe-lifecycle rewrite and the ID-clash gate) |
+| `blackbird-ui --lib` | 161 passed (159 + 2 P2-3 gates: `a_mod_color_lut_is_offered_selectable_and_removed_on_unload`, `a_mod_lut_colours_a_scalar_and_leaves_builtins_unchanged`; 157 + the probe-lifecycle rewrite and the ID-clash gate before that) |
 | `blackbird-cli --test cli_integration` | 41 passed |
 | workspace clippy `-D warnings` | exit 0 |
 | release `blackbird verify` | exit 0, `all_green` / `phase_0_all_green` / `tier_all_green` / `live_all_green` |
