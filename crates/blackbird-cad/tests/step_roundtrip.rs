@@ -493,3 +493,64 @@ fn reads_cylinder_with_cylindrical_surface() {
     assert_eq!(mesh.report.triangle_count, 92);
     assert_eq!(mesh.report.vertex_count, 48);
 }
+
+#[test]
+fn multi_solid_step_roundtrip_concatenates_all_solids() {
+    // Two copies of the 1 mm unit box, the second translated 10 m
+    // in x: one .step file, two MANIFOLD_SOLID_BREPs, and the
+    // reader must concatenate both solids into one valid mesh.
+    let path = fixture("unit_box.step");
+    let first = load_and_validate_mesh(&path, CadUnits::Meters).expect("load fixture");
+    let single_volume = first.report.volume_m3;
+    let single_span_x = first.report.bbox_max_m[0] - first.report.bbox_min_m[0];
+    let mut second = first.clone();
+    for v in &mut second.vertices_m {
+        v[0] += 10.0;
+    }
+    second.report.bbox_min_m[0] += 10.0;
+    second.report.bbox_max_m[0] += 10.0;
+    second.report.center_of_mass_m[0] += 10.0;
+
+    let dir = TempDir::new("multi");
+    let out_path = dir.path.join("two_boxes.step");
+    blackbird_cad::write_step_ap214_parts(
+        &out_path,
+        &[
+            ("box_one".to_string(), &first),
+            ("box_two".to_string(), &second),
+        ],
+    )
+    .expect("write two-solid STEP");
+
+    let text = std::fs::read_to_string(&out_path).expect("read written STEP");
+    assert_eq!(
+        text.matches("MANIFOLD_SOLID_BREP(").count(),
+        2,
+        "one MANIFOLD_SOLID_BREP per part"
+    );
+    assert_eq!(
+        text.matches("ADVANCED_BREP_SHAPE_REPRESENTATION(").count(),
+        1,
+        "a single shape representation lists both solids"
+    );
+    assert_eq!(text.matches("CLOSED_SHELL(").count(), 2);
+
+    let reloaded = load_and_validate_mesh(&out_path, CadUnits::Meters)
+        .expect("two-solid STEP must load back");
+    assert!(
+        reloaded.report.valid_for_solver,
+        "reloaded two-solid STEP must be valid, errors: {:?}",
+        reloaded.report.errors
+    );
+    let expected_volume = 2.0 * single_volume;
+    let rel = (reloaded.report.volume_m3 - expected_volume).abs() / expected_volume.abs();
+    assert!(
+        rel <= 1e-6,
+        "volume must be 2x single ({}), got {} (rel {rel})",
+        expected_volume,
+        reloaded.report.volume_m3
+    );
+    let span_x = reloaded.report.bbox_max_m[0] - reloaded.report.bbox_min_m[0];
+    assert_close(span_x, single_span_x + 10.0, 1e-6, "bbox x-span over both boxes");
+    assert_eq!(reloaded.report.triangle_count, 24);
+}
