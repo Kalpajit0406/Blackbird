@@ -184,12 +184,18 @@ pub fn parse_solver_answer(
     // which serde then refuses as "invalid type: null" without saying which
     // field. Naming it here is the difference between a mod author finding
     // their mistake and re-reading this file.
-    for field in ["cl", "cd", "cm", "residual"] {
+    for field in ["cl", "cd", "cm", "residual", "attached_flow"] {
         if value.get(field) == Some(&serde_json::Value::Null) {
+            let slot = if field == "attached_flow" {
+                "a boolean slot"
+            } else {
+                "a coefficient slot"
+            };
             return Err(out(format!(
                 "it answered `null` for `{field}`: JSON cannot represent a non-finite number, so \
-                 `null` in a coefficient slot is what a NaN or an infinity becomes when it is \
-                 written out. Guard the division that produced it"
+                 `null` in {slot} is what a NaN or an infinity becomes when it is written out. \
+                 Guard the division that produced it (for `attached_flow`, write `true`/`false` \
+                 or omit the field)"
             )));
         }
     }
