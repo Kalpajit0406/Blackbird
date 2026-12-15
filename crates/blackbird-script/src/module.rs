@@ -312,5 +312,36 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
         })
         .build()?;
 
-    Ok(vec![scene_mod, run_mod, sweep_mod, data_mod, log_mod, math_mod])
+    // 7. json::*
+    //
+    // Data conversion only: text in, Rune values out and back. This is the one
+    // way a script (and a Rune-extension capability, which receives its
+    // arguments as the JSON string `BB_EXT_ARGS`) can read a structured
+    // request without the host rewriting the module body. It reaches no file,
+    // no process and no network; `std::fs`/`std::net` stay uninstalled.
+    let mut json_mod = Module::with_crate("json")?;
+    json_mod
+        .function("parse", |text: &str| -> VmResult<rune::Value> {
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(value) => json_to_rune(&value),
+                Err(e) => VmResult::panic(format!("json::parse: {e}")),
+            }
+        })
+        .build()?;
+    json_mod
+        .function("stringify", |value: rune::Value| -> VmResult<String> {
+            let json = match rune_to_json(&value) {
+                VmResult::Ok(v) => v,
+                VmResult::Err(e) => return VmResult::Err(e),
+            };
+            match serde_json::to_string(&json) {
+                Ok(text) => VmResult::Ok(text),
+                Err(e) => VmResult::panic(format!("json::stringify: {e}")),
+            }
+        })
+        .build()?;
+
+    Ok(vec![
+        scene_mod, run_mod, sweep_mod, data_mod, log_mod, math_mod, json_mod,
+    ])
 }
