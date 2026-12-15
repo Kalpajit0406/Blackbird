@@ -359,6 +359,16 @@ impl Circuit {
     /// 0 farad is an open); a negative one is not physical in this device set and
     /// is named with its index so the netlist can be fixed.
     pub fn validate_elements(&self) -> Result<(), CircuitError> {
+        // `n_nodes` is a public field, so a struct literal can build a circuit
+        // with zero nodes; `size()` then underflows `n_nodes - 1` and panics
+        // (or requests an absurd allocation in release). Node 0 is ground, so
+        // the minimum is one node.
+        if self.n_nodes == 0 {
+            return Err(CircuitError::Invalid(
+                "circuit declares 0 nodes; node 0 is ground, so n_nodes must be at least 1"
+                    .to_string(),
+            ));
+        }
         let finite = |i: usize, field: &str, value: f64| -> Result<(), CircuitError> {
             if value.is_finite() {
                 Ok(())
@@ -543,7 +553,7 @@ impl Circuit {
     }
 
     fn size(&self) -> usize {
-        self.n_nodes - 1 + self.branch_elements().len()
+        self.n_nodes.saturating_sub(1) + self.branch_elements().len()
     }
 
     fn idx(&self, node: NodeId) -> Option<usize> {
@@ -3073,6 +3083,20 @@ mod tests {
         });
         let err = bad.validate_elements().unwrap_err().to_string();
         assert!(err.contains("not an Inductor"), "error was: {err}");
+    }
+
+    /// `Circuit`'s fields are public, so `Circuit { elements: vec![], n_nodes: 0 }`
+    /// is constructible; `n_nodes - 1` then underflows. `validate_elements`
+    /// refuses it by name and `dc_operating_point` propagates that refusal.
+    #[test]
+    fn a_zero_node_circuit_is_refused_not_underflowed() {
+        let bad = Circuit { elements: Vec::new(), n_nodes: 0 };
+        let err = bad.validate_elements().unwrap_err().to_string();
+        assert!(err.contains("0 nodes") && err.contains("ground"), "error was: {err}");
+        let err = bad.dc_operating_point().unwrap_err().to_string();
+        assert!(err.contains("0 nodes"), "dc_operating_point: {err}");
+        assert!(bad.transient_step(&mut TransientState::new(), 1e-3, Integration::BackwardEuler).is_err());
+        assert!(bad.ac_sweep(&[100.0]).is_err());
     }
 
     /// A negative sweep frequency used to be swept as `|f|` with no warning.
