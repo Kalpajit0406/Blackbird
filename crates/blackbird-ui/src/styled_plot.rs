@@ -380,9 +380,9 @@ pub fn log10_decade_formatter(
     }
     let decades = mark.value.round();
     if (mark.value - decades).abs() < 1e-9 {
-        if decades >= 0.0 && decades <= 15.0 {
+        if (0.0..=15.0).contains(&decades) {
             format!("{:.0}", v)
-        } else if decades < 0.0 && decades >= -6.0 {
+        } else if (-6.0..0.0).contains(&decades) {
             format!("{v:.0e}")
         } else {
             format!("{v:.3e}")
