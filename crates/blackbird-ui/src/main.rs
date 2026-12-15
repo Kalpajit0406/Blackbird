@@ -23,7 +23,9 @@ use blackbird_live::poiseuille::PoiseuilleLiveStepper;
 use blackbird_live::structures::NewmarkCantileverStepper;
 use blackbird_live::uvlm::UvlmWingStepper;
 use blackbird_live::verify::run_live_verification;
-use blackbird_live::{LiveCommand, LiveFrame, LiveHandle, MonitorSample, ParameterUpdate};
+use blackbird_live::{
+    LiveCommand, LiveFrame, LiveHandle, LiveStepper, MonitorSample, ParameterUpdate,
+};
 use blackbird_solvers::{
     run_airfoil_gates, run_canonical_verification, run_demo_suite, run_rigid_verification,
     run_scene_verification,
@@ -132,13 +134,10 @@ fn pick_readout(hit: &PickHit) -> String {
     }
 }
 
-/// Project colormap string for a UI `ColorMap`.
-fn colormap_to_project_str(colormap: ColorMap) -> &'static str {
-    match colormap {
-        ColorMap::Viridis => "viridis",
-        ColorMap::Turbo => "turbo",
-        ColorMap::BlueWhiteRed => "blue_white_red",
-    }
+/// Project colormap string for a UI `ColorMap`; `None` for a mod LUT, because
+/// a project file names only the three built-in ramps.
+fn colormap_to_project_str(colormap: &ColorMap) -> Option<&'static str> {
+    colormap.builtin_project_str()
 }
 
 /// UI `ColorMap` for a project colormap string; `None` keeps the current one.
@@ -176,11 +175,11 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
 /// Stored XFoil reference `(ref_cl, ref_cd, source_label)` for an open
 /// panel run, if one exists.
 ///
-/// Returns `None` â€” and the receipt lines say "no stored reference" â€”
+/// Returns `None` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and the receipt lines say "no stored reference" ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â
 /// unless ALL of these hold: the run's solver is `panel_2d`; the matched
 /// scene has a NACA 4-digit airfoil with code `0012` or `2412`; a stored
 /// reference table is found; and the table has a point at the run's alpha
-/// (exact within 0.01 deg â€” `xfoil_point_at_alpha`; no nearest-point
+/// (exact within 0.01 deg ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â `xfoil_point_at_alpha`; no nearest-point
 /// fallback, so a missing alpha says "no stored reference at this alpha").
 /// Table search order: `<current_dir>/cases/naca{code}_re1e6/xfoil_ref.json`,
 /// then `<matched scene base dir>/cases/naca{code}_re1e6/xfoil_ref.json`.
@@ -189,7 +188,7 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
 ///
 /// Note: the spec names this helper with `Option<&CaseScene>`, but the
 /// second search path needs the matched scene's `base_dir`, which only
-/// `MatchedScene` carries â€” hence `Option<&MatchedScene>`.
+/// `MatchedScene` carries ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â hence `Option<&MatchedScene>`.
 fn xfoil_reference_for_run(
     run: &SavedRun,
     matched: Option<&MatchedScene>,
@@ -218,7 +217,7 @@ fn xfoil_reference_for_run(
     for path in candidates {
         if let Ok(table) = load_xfoil_ref(&path) {
             // A table was found: no fallback to the other path, and no
-            // nearest-point fallback â€” a missing alpha is "no reference".
+            // nearest-point fallback ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a missing alpha is "no reference".
             return xfoil_point_at_alpha(&table, alpha).map(|pt| {
                 (
                     pt.cl,
@@ -238,7 +237,7 @@ fn xfoil_reference_for_run(
 /// paints the ramp the surface is actually coloured with, between the run's own
 /// minimum and maximum, and labels ticks (including zero when the range
 /// straddles it, because a diverging ramp's neutral value is Cp = 0).
-fn colour_bar(ui: &mut egui::Ui, cmap: ColorMap, range: &ScalarRange) {
+fn colour_bar(ui: &mut egui::Ui, cmap: &ColorMap, range: &ScalarRange) {
     const BAR_H: f32 = 132.0;
     const BAR_W: f32 = 16.0;
     const TEXT_W: f32 = 74.0;
@@ -377,7 +376,7 @@ fn display_wing(
     colormap: ColorMap,
 ) -> (blackbird_ui::mesh_field::WingDisplay, Option<String>) {
     /// Panels for a span: one per `DISPLAY_SPAN_SEGMENT_M`, within the mesher's
-    /// range. A solver panel count is the wrong number here â€” the trainer's
+    /// range. A solver panel count is the wrong number here ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the trainer's
     /// 9 VLM panels across 10 m rendered as nine 1.1 m strips.
     fn panels_for(span_m: f32) -> usize {
         let n = (span_m / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round();
@@ -405,7 +404,7 @@ fn display_wing(
                     panels_for(*span_m as f32),
                     *root_chord_m as f32,
                     *tip_chord_m as f32,
-                    colormap,
+                    colormap.clone(),
                 )
                 // Sweep and dihedral are part of the planform the assembly
                 // names. Drawing them keeps the view from showing an
@@ -461,7 +460,7 @@ fn display_wing(
             panels_for(w.span_m as f32),
             w.root_chord_m as f32,
             w.tip_chord_m as f32,
-            colormap,
+            colormap.clone(),
         )
         .with_angles(w.sweep_deg as f32, w.dihedral_deg as f32)
         .at_height(height_m);
@@ -469,7 +468,7 @@ fn display_wing(
             return (display, None);
         }
         return (
-            blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap)
+            blackbird_ui::mesh_field::WingDisplay::new(2.0, panels_for(2.0), colormap.clone())
                 .at_height(height_m),
             Some(format!(
                 "Wing planform is not usable (span {} m, root chord {} m, tip chord {} m); \
@@ -490,7 +489,7 @@ fn display_wing(
 ///
 /// A trainer scene carries a wing, a fuselage, two nacelles and two engines.
 /// Drawing only the wing showed a flying plank, and the screenshot that exposed
-/// it is `docs/VALIDATION_GATES.md` Â§11. The parts come from
+/// it is `docs/VALIDATION_GATES.md` ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§11. The parts come from
 /// `blackbird_cad::build_fuselage` / `build_nacelle` - the same functions
 /// `aircraft build` runs, on the same numbers, so each body is validated before it
 /// is drawn and the view cannot show geometry the CAD side refused.
@@ -833,7 +832,7 @@ mod display_wing_tests {
 /// A scene that states `wind` moves its clouds at that wind's speed. The two used
 /// to be unrelated: `scene_run` solved the turbulence the scene declared, and the
 /// shadow overhead drifted at whatever `lighting.cloud_advection_m_s` happened to
-/// be â€” default 10 m/s, or nothing at all â€” so the view showed weather the solve
+/// be ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â default 10 m/s, or nothing at all ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so the view showed weather the solve
 /// was not using. The stated `lighting.cloud_advection_m_s` still wins, because a
 /// render override is a decision the case made on purpose; with no override the
 /// mean wind at the flight height is used, which is the number
@@ -990,6 +989,24 @@ enum LiveSimMode {
     NewmarkCantilever,
 }
 
+/// A loaded mod `live_stepper` capability selected in the live-mode picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveModMode {
+    /// The capability address passed to `SharedLiveHost::stepper`.
+    address: String,
+    /// The picker label, remembering which extension answers it.
+    label: String,
+}
+
+/// What the live-mode picker asks for: a first-party mode (which runs a
+/// mod instead while a loaded mod overrides that slot) or a specific mod
+/// `live_stepper` capability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LiveSelection {
+    Builtin(LiveSimMode),
+    Mod { address: String },
+}
+
 /// Rects of the widgets the probe clicks, from the last real frame.
 /// The probe injects events at these points. It never guesses
 /// screen coordinates.
@@ -1045,6 +1062,18 @@ impl LiveSimMode {
             LiveSimMode::CylinderLbm => "Cylinder Re=100 (GPU LBM)",
             LiveSimMode::UvlmWing => "3D Wing Wake (UVLM)",
             LiveSimMode::NewmarkCantilever => "Cantilever Beam (Newmark)",
+        }
+    }
+
+    /// The first-party `live_stepper` slot this mode represents. A mod that
+    /// overrides this slot is what the mode runs; unloading it restores the
+    /// crate's own stepper.
+    fn slot_id(self) -> &'static str {
+        match self {
+            LiveSimMode::Poiseuille => "builtin.poiseuille",
+            LiveSimMode::CylinderLbm => "builtin.cylinder",
+            LiveSimMode::UvlmWing => "builtin.uvlm_wing",
+            LiveSimMode::NewmarkCantilever => "builtin.newmark_cantilever",
         }
     }
 }
@@ -1182,7 +1211,7 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
                     Some(true) => (TestStatus::Passed, format!("banner: {banner}")),
                     Some(false) => (
                         TestStatus::Failed,
-                        format!("banner: {banner} â€” a tier check failed"),
+                        format!("banner: {banner} ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a tier check failed"),
                     ),
                     None => (
                         TestStatus::Failed,
@@ -1207,12 +1236,12 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
                     if passed {
                         format!("MLUPS {:.1}", b.mlups)
                     } else {
-                        format!("MLUPS {:.1} â€” the bench reported no throughput", b.mlups)
+                        format!("MLUPS {:.1} ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the bench reported no throughput", b.mlups)
                     },
                 )
             }
             Err(blackbird_gpu::GpuError::NoAdapter) => {
-                (TestStatus::Skipped, "skipped â€” no adapter".to_string())
+                (TestStatus::Skipped, "skipped ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â no adapter".to_string())
             }
             Err(e) => (TestStatus::Failed, format!("GPU bench failed: {e}")),
         },
@@ -1279,7 +1308,7 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
     }
 }
 
-/// Fresh-app test-group selection: all groups except Live (slow â€”
+/// Fresh-app test-group selection: all groups except Live (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â
 /// minutes in release). Shared by the app default and by project
 /// load when a project stores an empty `test_groups` list.
 const DEFAULT_TEST_SELECTED: [bool; 10] =
@@ -1365,6 +1394,21 @@ struct BlackbirdApp {
     /// the frame handler detect a real mode change.
     live_mode: LiveSimMode,
     live_active_mode: Option<LiveSimMode>,
+    /// The mod `live_stepper` selected in the picker, if any. `None` selects
+    /// the builtin `live_mode`. Kept separate so unloading the mod falls back
+    /// to the builtin the user last had instead of leaving no selection.
+    live_mod: Option<LiveModMode>,
+    /// The mod capability address the running worker calls, when a dynamic
+    /// stepper is what runs (an additive mod, or a mod overriding the
+    /// selected builtin slot). `None` means the first-party stepper runs.
+    live_active_mod: Option<String>,
+    /// The running stepper's time step, for the real-time readout. Builtins
+    /// set it at spawn; a dynamic stepper reports its `describe` `dt_s`.
+    live_dt_s: f64,
+    /// The last worker error already written to the log, so one refusal is
+    /// reported once instead of every frame. A non-finite mod answer ends the
+    /// worker through this channel; the log names the path.
+    live_error_shown: Option<String>,
     live_handle: Option<LiveHandle>,
     live_running: bool,
     live_speed: f64,
@@ -1486,7 +1530,7 @@ struct StartArgs {
     ///
     /// Every shipped view looks *down* at the model: the default elevation is
     /// 24 deg and the half-FOV is 22.5 deg, so the horizon never enters a
-    /// screenshot. That meant no picture could verify the sky at all â€” the
+    /// screenshot. That meant no picture could verify the sky at all ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the
     /// cloud deck, the below-horizon gradient and the sun's aureole were
     /// unreachable from `--screenshot-out`. An angle is a stated number, so it
     /// is parsed and refused by name rather than nudged.
@@ -1579,7 +1623,7 @@ impl BlackbirdApp {
             .join("project.blackbird.json")
             .display()
             .to_string();
-        let (snap, demo_scene, demo_range) = first_flight_snapshot(colormap);
+        let (snap, demo_scene, demo_range) = first_flight_snapshot(colormap.clone());
         // The unmodded picture, kept apart from `snapshot`: a mod overlay is
         // composed on top of this every time the set changes, so an unload
         // restores exactly the scene and never stacks one overlay on another.
@@ -1641,6 +1685,10 @@ impl BlackbirdApp {
             selections_dialog: false,
             live_mode,
             live_active_mode: None,
+            live_mod: None,
+            live_active_mod: None,
+            live_dt_s: 0.001,
+            live_error_shown: None,
             live_handle: None,
             live_running: false,
             live_speed: 1.0,
@@ -1665,7 +1713,7 @@ impl BlackbirdApp {
             workbench_dialog: false,
             workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
             tests_tab: TestsTab::What,
-            // All groups selected except Live (slow â€” minutes in release).
+            // All groups selected except Live (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â minutes in release).
             test_selected: DEFAULT_TEST_SELECTED,
             stop_on_first_failure: false,
             tests_running: false,
@@ -1765,7 +1813,7 @@ impl BlackbirdApp {
         }
         self.snapshot_version += 1;
         let alpha = scene.operating_point.angle_of_attack_deg;
-        let (wing, planform_note) = display_wing(&scene, self.colormap);
+        let (wing, planform_note) = display_wing(&scene, self.colormap.clone());
         let (terrain, terrain_note) = scene_terrain(&scene);
         let (parts, parts_note) = display_parts(&scene);
         let (snap, range) = build_display_snapshot_with_assembly(
@@ -1923,7 +1971,12 @@ impl BlackbirdApp {
             camera_azimuth_deg: self.camera.azimuth_rad.to_degrees() as f64,
             camera_elevation_deg: self.camera.elevation_rad.to_degrees() as f64,
             camera_distance: self.camera.distance as f64,
-            colormap: colormap_to_project_str(self.colormap).to_string(),
+            // A project file names only a built-in ramp. While a mod LUT is
+            // selected the saved default stays `viridis`; the mod LUT itself
+            // is a live selection offered while its mod is loaded.
+            colormap: colormap_to_project_str(&self.colormap)
+                .unwrap_or("viridis")
+                .to_string(),
             clip_enabled: self.clip_enabled,
             clip_plane: self.clip_z as f64,
             live_mode: live_mode_to_project_str(self.live_mode).to_string(),
@@ -1966,7 +2019,7 @@ impl BlackbirdApp {
                 if let Ok(foil) = resolve_airfoil(&scene, path.parent().unwrap_or(Path::new("."))) {
                     self.snapshot_version += 1;
                     let alpha = scene.operating_point.angle_of_attack_deg;
-                    let (wing, planform_note) = display_wing(&scene, self.colormap);
+                    let (wing, planform_note) = display_wing(&scene, self.colormap.clone());
                     let (terrain, terrain_note) = scene_terrain(&scene);
                     let (parts, parts_note) = display_parts(&scene);
                     let (snap, range) = build_display_snapshot_with_assembly(
@@ -2037,7 +2090,7 @@ impl BlackbirdApp {
         project.ui_state = self.current_ui_state();
         // The test selection is stored as group names; an empty vec
         // means the fresh-app default (all groups except Live). Only
-        // a selection equal to the default is stored as empty â€” any
+        // a selection equal to the default is stored as empty ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â any
         // other selection is stored explicitly, so "all groups
         // selected" (Live on) survives a save/load round-trip instead
         // of silently dropping Live on load.
@@ -2150,7 +2203,7 @@ impl BlackbirdApp {
                                 clicked = Some(rec.name.clone());
                             }
                             ui.label(&rec.category);
-                            ui.label(format!("{:.0} kg/mÂ³", rec.rho_kg_m3));
+                            ui.label(format!("{:.0} kg/mÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â³", rec.rho_kg_m3));
                             ui.label(material_stiffness_line(rec));
                             ui.label(material_strength_line(rec));
                         });
@@ -2175,7 +2228,7 @@ impl BlackbirdApp {
                     ui.heading(&rec.name);
                     ui.label(format!("Category: {}", rec.category));
                     ui.label(format!("Source: {}", rec.source));
-                    ui.label(format!("Density: {:.0} kg/mÂ³", rec.rho_kg_m3));
+                    ui.label(format!("Density: {:.0} kg/mÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â³", rec.rho_kg_m3));
                     ui.label(material_stiffness_line(rec));
                     ui.label(material_strength_line(rec));
                     // The chart goes directly under the two numbers it plots, and
@@ -2256,7 +2309,7 @@ impl BlackbirdApp {
 
     /// Named Selections window (F12): one row per named selection of
     /// the currently loaded scene (the matched scene for an open run,
-    /// else the first-flight demo scene) â€” name, target kind + target
+    /// else the first-flight demo scene) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â name, target kind + target
     /// name, resolved status, and any material assignment. Read-only:
     /// editing is via the CLI (`blackbird selection add/remove`).
     fn show_named_selections_window(&mut self, ui: &mut egui::Ui) {
@@ -2309,7 +2362,7 @@ impl BlackbirdApp {
         });
     }
 
-    /// Tests window (F3): three tabs â€” What to test (one checkbox per
+    /// Tests window (F3): three tabs ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â What to test (one checkbox per
     /// verify group), How to test (detected tier, run options, the
     /// equivalent CLI command), When to test (Run now only; scheduling
     /// is a later slice). The run happens on a worker thread via mpsc,
@@ -2339,7 +2392,7 @@ impl BlackbirdApp {
                     for (idx, group) in VerifyGroup::all().iter().enumerate() {
                         let mut note = String::new();
                         if *group == VerifyGroup::Live {
-                            note = " (slow â€” minutes in release)".to_string();
+                            note = " (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â minutes in release)".to_string();
                         } else if *group == VerifyGroup::GpuLbmBench {
                             note = " (skipped on machines without a GPU adapter)".to_string();
                         }
@@ -2395,7 +2448,7 @@ impl BlackbirdApp {
                         TestStatus::Skipped => "SKIPPED",
                     };
                     ui.label(format!(
-                        "  [{}] {} â€” {} ({:.0} ms)",
+                        "  [{}] {} ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â {} ({:.0} ms)",
                         mark,
                         result.group.name(),
                         result.summary,
@@ -2433,7 +2486,7 @@ impl BlackbirdApp {
                             run.cp_surface.iter().map(|p| (p.x, p.cp)).collect();
                         let alpha = run.alpha_deg.unwrap_or(0.0);
                         let cl = run.receipt.headline_coefficients.cl;
-                        let (wing, planform_note) = display_wing(&scene, self.colormap);
+                        let (wing, planform_note) = display_wing(&scene, self.colormap.clone());
                         let (terrain, terrain_note) = scene_terrain(&scene);
                         let (parts, parts_note) = display_parts(&scene);
                         let (snap, range) = build_display_snapshot_with_assembly(
@@ -2504,7 +2557,7 @@ impl BlackbirdApp {
             // geometry of an earlier run. The panel says in plain
             // words that this geometry is not part of this run.
             self.snapshot_version += 1;
-            let (mut snap, _, range) = first_flight_snapshot(self.colormap);
+            let (mut snap, _, range) = first_flight_snapshot(self.colormap.clone());
             if let Some(s) = Arc::get_mut(&mut snap) {
                 s.version = self.snapshot_version;
             }
@@ -2569,7 +2622,7 @@ impl BlackbirdApp {
 
     /// Project root for a verify test run, resolved before the worker
     /// thread spawns so the groups run from the open project's root
-    /// and find its `cases/` â€” not from the process CWD, which is
+    /// and find its `cases/` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â not from the process CWD, which is
     /// wherever the UI happened to be launched from. Chain, in order:
     /// the directory containing the loaded project file (when
     /// `project_path_text` names an existing file), the preferred
@@ -2829,7 +2882,7 @@ impl BlackbirdApp {
             Some(_) => Arc::new(blackbird_ui::extensions_manager::compose_overlays(
                 &self.base_snapshot,
                 self.extensions.overlays(),
-                self.colormap,
+                self.colormap.clone(),
                 self.snapshot_version,
             )),
             None => Arc::clone(&self.base_snapshot),
@@ -3168,9 +3221,163 @@ impl BlackbirdApp {
         self.live_running = false;
         self.live_latest_frame = None;
         self.live_active_mode = None;
+        self.live_active_mod = None;
+        self.live_error_shown = None;
         if let Some(old) = self.live_handle.take() {
             let _ = old.send(LiveCommand::Shutdown);
         }
+    }
+
+    /// The selection the picker asks for right now.
+    fn live_selection(&self) -> LiveSelection {
+        match &self.live_mod {
+            Some(m) => LiveSelection::Mod {
+                address: m.address.clone(),
+            },
+            None => LiveSelection::Builtin(self.live_mode),
+        }
+    }
+
+    /// The selection the running worker was spawned for, if any. A builtin
+    /// selection stays `Builtin` even while an overriding mod answers it.
+    fn active_live_selection(&self) -> Option<LiveSelection> {
+        match (self.live_active_mode, &self.live_active_mod) {
+            (Some(mode), _) => Some(LiveSelection::Builtin(mode)),
+            (None, Some(address)) => Some(LiveSelection::Mod {
+                address: address.clone(),
+            }),
+            (None, None) => None,
+        }
+    }
+
+    /// Spawns whatever the picker currently selects. A builtin mode routes
+    /// through a loaded overriding mod inside `spawn_live_mode`.
+    fn spawn_live_selection(&mut self, start_running: bool) {
+        match self.live_mod.clone() {
+            Some(choice) => self.spawn_live_mod(choice, start_running),
+            None => self.spawn_live_mode(self.live_mode, start_running),
+        }
+    }
+
+    /// Reconciles the picker with the loaded mods. Returns the running flag
+    /// to respawn with when the worker must be replaced: the user picked a
+    /// different mode, or the mod stepper that was running was unloaded.
+    ///
+    /// The UI frame handler calls this each frame after the combo box; the
+    /// test calls it directly so the unload fallback is proved without a
+    /// window.
+    fn reconcile_live_selection(&mut self, handle_present: bool) -> Option<bool> {
+        let booted = self.extensions.is_booted();
+        // A selected mod that is no longer loaded falls back to the builtin
+        // mode before the picker compares selections.
+        let mut stale_selection = false;
+        if booted {
+            if let Some(m) = &self.live_mod {
+                if !self
+                    .extensions
+                    .live_steppers()
+                    .iter()
+                    .any(|c| c.address == m.address)
+                {
+                    let stale = self.live_mod.take().expect("checked above");
+                    stale_selection = true;
+                    self.logs.push(format!(
+                        "Live mod {} is no longer loaded; using {}.",
+                        stale.label,
+                        self.live_mode.label()
+                    ));
+                }
+            }
+        }
+        let active_mod_gone = booted
+            && self
+                .live_active_mod
+                .as_ref()
+                .map(|a| {
+                    !self
+                        .extensions
+                        .live_steppers()
+                        .iter()
+                        .any(|c| c.address == *a)
+                })
+                .unwrap_or(false);
+        if active_mod_gone && !stale_selection {
+            self.logs.push(format!(
+                "Mod override of {} unloaded; restoring the builtin stepper.",
+                self.live_mode.label()
+            ));
+        }
+        if !handle_present {
+            return None;
+        }
+        let selection_changed = self.active_live_selection().as_ref() != Some(&self.live_selection());
+        if selection_changed || active_mod_gone {
+            // A mode change restarts running (the old behaviour); an unload
+            // fallback keeps whether the session was running or paused.
+            let start_running = if active_mod_gone {
+                self.live_running
+            } else {
+                true
+            };
+            return Some(start_running);
+        }
+        None
+    }
+
+    /// Starts a dynamic stepper (a mod `live_stepper`) on the shared registry.
+    /// The caller has already stopped any old worker and set `live_running`.
+    fn start_dynamic_live(
+        &mut self,
+        address: String,
+        builtin_mode: Option<LiveSimMode>,
+        start_running: bool,
+    ) {
+        // Selecting a mod through the picker has booted the manager; an
+        // override is only ever known after boot, so this never boots a
+        // manager that was not already interested in mods.
+        let host = self.extensions.live_host();
+        self.live_active_mod = None;
+        match host.stepper(&address) {
+            Ok(stepper) => {
+                self.live_dt_s = stepper.dt_s();
+                self.live_active_mod = Some(address);
+                self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
+            }
+            Err(e) => {
+                let label = self
+                    .live_mod
+                    .as_ref()
+                    .map(|m| m.label.clone())
+                    .or_else(|| builtin_mode.map(|m| m.label().to_string()))
+                    .unwrap_or_else(|| address.clone());
+                self.logs
+                    .push(format!("Failed to start live mod {label}: {e}"));
+                self.live_running = false;
+            }
+        }
+        if let Some(h) = &self.live_handle {
+            let _ = h.send(LiveCommand::SetSpeed(self.live_speed));
+        }
+    }
+
+    /// Spawns one selected mod `live_stepper` capability.
+    fn spawn_live_mod(&mut self, choice: LiveModMode, start_running: bool) {
+        if self.run.is_some() {
+            self.logs.push(
+                "Live mode not started. A saved run is open in the 3D view."
+                    .to_string(),
+            );
+            return;
+        }
+        self.stop_live_mode();
+        self.live_mod = Some(choice.clone());
+        self.live_active_mode = None;
+        self.live_active_mod = None;
+        self.live_monitors.clear();
+        self.live_latest_frame = None;
+        self.live_frame_needs_camera = true;
+        self.live_running = start_running;
+        self.start_dynamic_live(choice.address, None, start_running);
     }
 
 
@@ -3246,7 +3453,7 @@ impl BlackbirdApp {
             &mesh.triangles,
             Some(&mesh.scalars),
             &mesh.label,
-            self.colormap,
+            self.colormap.clone(),
         );
         if frame_camera {
             // Frame the bounded bodies, not the display mesh: the
@@ -3355,7 +3562,7 @@ impl BlackbirdApp {
                     ui.separator();
                     for joint in &summary.joints {
                         ui.label(format!(
-                            "joint {} ({}) broken={} force {:.1} N torque {:.1} NÂ·m",
+                            "joint {} ({}) broken={} force {:.1} N torque {:.1} NÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·m",
                             joint.name, joint.kind, joint.broken, joint.force_n,
                             joint.torque_nm
                         ));
@@ -3458,17 +3665,29 @@ impl BlackbirdApp {
         }
         self.stop_live_mode();
         self.live_mode = mode;
+        self.live_mod = None;
         self.live_active_mode = Some(mode);
+        self.live_active_mod = None;
         self.live_monitors.clear();
         self.live_latest_frame = None;
         self.live_frame_needs_camera = true;
         self.live_running = start_running;
+        // A loaded mod that overrides this builtin slot is what the slot
+        // answers: the builtin mode runs the mod, and unloading the mod
+        // brings the first-party stepper back (the frame handler respawns
+        // when `live_active_mod` stops resolving).
+        if let Some(address) = self.extensions.edited_live_stepper(mode.slot_id()) {
+            self.start_dynamic_live(address, Some(mode), start_running);
+            return;
+        }
         match mode {
             LiveSimMode::Poiseuille => {
+                self.live_dt_s = 0.001;
                 let stepper = PoiseuilleLiveStepper::new(8, 21, 4, 1.0, self.live_body_fx, 0.001);
                 self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
             }
             LiveSimMode::CylinderLbm => {
+                self.live_dt_s = 0.01;
                 match CylinderLiveStepper::new(256, 128, 1, 100.0, self.live_inlet_u, 40, 0.01) {
                     Ok(stepper) => {
                         self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
@@ -3480,6 +3699,7 @@ impl BlackbirdApp {
                 }
             }
             LiveSimMode::UvlmWing => {
+                self.live_dt_s = 0.02;
                 match UvlmWingStepper::new(6.0, 1.0, 10, 4, self.live_aoa_deg, 20.0, 0.02) {
                     Ok(stepper) => {
                         self.live_handle = Some(LiveHandle::spawn(stepper, start_running));
@@ -3491,6 +3711,7 @@ impl BlackbirdApp {
                 }
             }
             LiveSimMode::NewmarkCantilever => {
+                self.live_dt_s = 0.001;
                 match NewmarkCantileverStepper::new(
                     1.0,
                     0.05,
@@ -3778,7 +3999,7 @@ impl eframe::App for BlackbirdApp {
                 &tris,
                 scalars.as_deref(),
                 &label,
-                self.colormap,
+                self.colormap.clone(),
             );
             {
             let (lo, hi) = snap.framing_bounds();
@@ -3809,7 +4030,7 @@ impl eframe::App for BlackbirdApp {
             self.show_rigid_window(ui);
         }
 
-        // Extensions Manager (Mods.md §3.5): lifecycle, override stacks,
+        // Extensions Manager (Mods.md ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.5): lifecycle, override stacks,
         // declarative `UiSpec` panels and the 3D overlay host. The window holds
         // no simulation logic; it drives `blackbird-ext-host`'s public API.
         if self.extensions_dialog {
@@ -3824,6 +4045,7 @@ impl eframe::App for BlackbirdApp {
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
         if let Some(h) = &self.live_handle {
+            let worker_error = h.last_error();
             let new_mons = h.poll_monitors();
             if !new_mons.is_empty() {
                 self.live_monitors.extend(new_mons);
@@ -3841,7 +4063,7 @@ impl eframe::App for BlackbirdApp {
                 let (snap, range) = build_live_snapshot(
                     self.snapshot_version,
                     &f,
-                    self.colormap,
+                    self.colormap.clone(),
                     self.displacement_exaggeration,
                 );
                 if self.live_frame_needs_camera {
@@ -3854,6 +4076,12 @@ impl eframe::App for BlackbirdApp {
                 self.adopt_snapshot(Arc::new(snap));
                 self.scalar_range = range;
                 self.live_latest_frame = Some(f);
+            }
+            if let Some(err) = worker_error {
+                if self.live_error_shown.as_deref() != Some(err.as_str()) {
+                    self.logs.push(format!("Live mode: {err}"));
+                    self.live_error_shown = Some(err);
+                }
             }
             if self.live_running {
                 ctx.request_repaint();
@@ -3948,7 +4176,7 @@ impl eframe::App for BlackbirdApp {
         egui::Panel::left("controls_panel").default_size(285.0).show(ui, |ui| {
             ui.heading("Blackbird Live & Case");
             ui.colored_label(egui::Color32::LIGHT_BLUE, &self.tier_banner_text);
-            // `MODDED` (Mods.md §3.4): an active `override` or `wrap` means the
+            // `MODDED` (Mods.md ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.4): an active `override` or `wrap` means the
             // numbers on screen did not come from the code the core gates
             // measured. The badge reads the same registry call the receipt's
             // `gate_note` is built from, so HUD and receipt cannot disagree.
@@ -3987,22 +4215,54 @@ impl eframe::App for BlackbirdApp {
             }
             ui.separator();
             ui.label("Live Simulation Mode (restarts from t=0 on change):");
+            let selected_label = match &self.live_mod {
+                Some(m) => m.label.clone(),
+                None => self.live_mode.label().to_string(),
+            };
             egui::ComboBox::from_id_salt("live_mode_combo")
-                .selected_text(self.live_mode.label())
+                .selected_text(selected_label)
                 .show_ui(ui, |ui| {
+                    // The extension host boots lazily: opening the picker is
+                    // the user asking which mods are available, so the standard
+                    // profile is discovered here. A plain saved-run view never
+                    // boots the host, so it never loads a mod.
+                    if self.extensions_probe.is_none() {
+                        self.extensions.ensure_booted();
+                    }
+                    let mod_choices = self.extensions.live_steppers().to_vec();
                     for mode in [
                         LiveSimMode::UvlmWing,
                         LiveSimMode::CylinderLbm,
                         LiveSimMode::NewmarkCantilever,
                         LiveSimMode::Poiseuille,
                     ] {
-                        ui.selectable_value(&mut self.live_mode, mode, mode.label());
+                        let selected = self.live_mod.is_none() && self.live_mode == mode;
+                        if ui.selectable_label(selected, mode.label()).clicked() {
+                            self.live_mode = mode;
+                            self.live_mod = None;
+                        }
+                    }
+                    for choice in mod_choices {
+                        let selected = self
+                            .live_mod
+                            .as_ref()
+                            .map(|m| m.address == choice.address)
+                            .unwrap_or(false);
+                        let label = format!(
+                            "Mod: {} ({})",
+                            choice.ext_id,
+                            choice.address.rsplit(':').next().unwrap_or(&choice.address)
+                        );
+                        if ui.selectable_label(selected, &label).clicked() {
+                            self.live_mod = Some(LiveModMode {
+                                address: choice.address.clone(),
+                                label,
+                            });
+                        }
                     }
                 });
-            if self.live_mode != self.live_active_mode.unwrap_or(self.live_mode)
-                && self.live_handle.is_some()
-            {
-                self.spawn_live_mode(self.live_mode, true);
+            if let Some(start_running) = self.reconcile_live_selection(self.live_handle.is_some()) {
+                self.spawn_live_selection(start_running);
                 ctx.request_repaint();
             }
             // Live controls act only with no saved run open. With a
@@ -4016,7 +4276,7 @@ impl eframe::App for BlackbirdApp {
                         self.probe_rects.start_live = Some(resp.rect);
                     }
                     if resp.clicked() {
-                        self.spawn_live_mode(self.live_mode, true);
+                        self.spawn_live_selection(true);
                         ctx.request_repaint();
                     }
                 }
@@ -4032,7 +4292,7 @@ impl eframe::App for BlackbirdApp {
                         ctx.request_repaint();
                     }
                     if ui.button("Reset (t=0)").clicked() {
-                        self.spawn_live_mode(self.live_mode, self.live_running);
+                        self.spawn_live_selection(self.live_running);
                         ctx.request_repaint();
                     }
                 }
@@ -4043,48 +4303,63 @@ impl eframe::App for BlackbirdApp {
                     self.live_speed = spd;
                     let _ = h.send(LiveCommand::SetSpeed(spd));
                 }
-                match self.live_mode {
-                    LiveSimMode::Poiseuille => {
-                        let mut fx = self.live_body_fx;
-                        if ui.add(egui::Slider::new(&mut fx, 1e-6..=5e-5).logarithmic(true).text("body_fx")).changed() {
-                            self.live_body_fx = fx;
-                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::BodyForceX(fx)));
-                        }
+                if self.live_mod.is_some() {
+                    // An additive mod stepper declares no parameter schema;
+                    // the forwarded AoA is the one generic live parameter a
+                    // mod can act on in `apply_parameter_update`. A mod that
+                    // overrides a builtin slot uses that builtin mode's own
+                    // sliders below (its update reaches the mod).
+                    let mut aoa = self.live_aoa_deg;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut aoa, -6.0..=14.0)
+                                .text("mod AoA (deg, forwarded)"),
+                        )
+                        .changed()
+                    {
+                        self.live_aoa_deg = aoa;
+                        let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
                     }
-                    LiveSimMode::CylinderLbm => {
-                        let mut u = self.live_inlet_u;
-                        if ui.add(egui::Slider::new(&mut u, 0.02..=0.09).text("inlet_u (lbm)")).changed() {
-                            self.live_inlet_u = u;
-                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::InletSpeed(u)));
+                } else {
+                    match self.live_mode {
+                        LiveSimMode::Poiseuille => {
+                            let mut fx = self.live_body_fx;
+                            if ui.add(egui::Slider::new(&mut fx, 1e-6..=5e-5).logarithmic(true).text("body_fx")).changed() {
+                                self.live_body_fx = fx;
+                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::BodyForceX(fx)));
+                            }
                         }
-                    }
-                    LiveSimMode::UvlmWing => {
-                        let mut aoa = self.live_aoa_deg;
-                        if ui.add(egui::Slider::new(&mut aoa, -6.0..=14.0).text("AoA (deg)")).changed() {
-                            self.live_aoa_deg = aoa;
-                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
+                        LiveSimMode::CylinderLbm => {
+                            let mut u = self.live_inlet_u;
+                            if ui.add(egui::Slider::new(&mut u, 0.02..=0.09).text("inlet_u (lbm)")).changed() {
+                                self.live_inlet_u = u;
+                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::InletSpeed(u)));
+                            }
                         }
-                        let mut gust = self.live_gust_amp;
-                        if ui.add(egui::Slider::new(&mut gust, 0.0..=3.0).text("Gust (m/s)")).changed() {
-                            self.live_gust_amp = gust;
-                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::GustAmplitude(gust)));
+                        LiveSimMode::UvlmWing => {
+                            let mut aoa = self.live_aoa_deg;
+                            if ui.add(egui::Slider::new(&mut aoa, -6.0..=14.0).text("AoA (deg)")).changed() {
+                                self.live_aoa_deg = aoa;
+                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
+                            }
+                            let mut gust = self.live_gust_amp;
+                            if ui.add(egui::Slider::new(&mut gust, 0.0..=3.0).text("Gust (m/s)")).changed() {
+                                self.live_gust_amp = gust;
+                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::GustAmplitude(gust)));
+                            }
                         }
-                    }
-                    LiveSimMode::NewmarkCantilever => {
-                        let mut p = self.live_tip_load_n;
-                        if ui.add(egui::Slider::new(&mut p, -3000.0..=3000.0).text("Tip Load (N)")).changed() {
-                            self.live_tip_load_n = p;
-                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::TipLoad(p)));
+                        LiveSimMode::NewmarkCantilever => {
+                            let mut p = self.live_tip_load_n;
+                            if ui.add(egui::Slider::new(&mut p, -3000.0..=3000.0).text("Tip Load (N)")).changed() {
+                                self.live_tip_load_n = p;
+                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::TipLoad(p)));
+                            }
                         }
                     }
                 }
                 if let Some(f) = &self.live_latest_frame {
                     ui.colored_label(egui::Color32::LIGHT_GREEN, &f.fidelity_label);
-                    let dt_ms = match self.live_mode {
-                        LiveSimMode::Poiseuille | LiveSimMode::NewmarkCantilever => 1.0,
-                        LiveSimMode::CylinderLbm => 10.0,
-                        LiveSimMode::UvlmWing => 20.0,
-                    };
+                    let dt_ms = self.live_dt_s * 1000.0;
                     let rt_ratio = dt_ms / f.wall_time_ms.max(1e-4); // floor: a zero wall time means the sample was not timed; the readout says so
                     let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-motion" };
                     ui.label(format!(
@@ -4110,7 +4385,7 @@ impl eframe::App for BlackbirdApp {
                         "primary metric",
                         &blackbird_ui::styled_plot::StyledPlotConfig { height: 105.0, ..Default::default() },
                     );
-                    ui.label("Live trace (primary metric vs sim time). No reference â€” live values are not gated.");
+                    ui.label("Live trace (primary metric vs sim time). No reference ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â live values are not gated.");
                 }
             }
             ui.separator();
@@ -4223,7 +4498,7 @@ impl eframe::App for BlackbirdApp {
             // Both budgets report themselves. The wireframe note used to be the
             // only one, and it is gated on the wireframe toggle, so a surface cut
             // by the display budget said nothing at all when the wireframe was
-            // off â€” and its own total was the already-cut surface count.
+            // off ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and its own total was the already-cut surface count.
             if let Some(note) = self.snapshot.surface_note() {
                 ui.label(
                     egui::RichText::new(note)
@@ -4280,14 +4555,35 @@ impl eframe::App for BlackbirdApp {
                 );
                 ui.checkbox(&mut self.lighting.pbr_enabled, "Material shading (PBR)");
             });
+            // Copied out so the selector can mutate `self.colormap` while
+            // the manager's registry stays untouched.
+            let mod_maps = self.extensions.color_maps().to_vec();
             egui::ComboBox::from_id_salt("colormap_combo")
                 .selected_text(self.colormap.name())
                 .show_ui(ui, |ui| {
                     for cm in [ColorMap::Viridis, ColorMap::Turbo, ColorMap::BlueWhiteRed] {
-                        ui.selectable_value(&mut self.colormap, cm, cm.name());
+                        let cm_name = cm.name();
+                        ui.selectable_value(&mut self.colormap, cm, cm_name);
+                    }
+                    for m in &mod_maps {
+                        let selected = self.colormap.mod_source()
+                            == Some((m.ext_id.as_str(), m.name.as_str()));
+                        let label = format!("{} (mod {})", m.name, m.ext_id);
+                        if ui.selectable_label(selected, label).clicked() {
+                            match ColorMap::from_mod_lut(&m.ext_id, &m.name, &m.rows) {
+                                Ok(cm) => {
+                                    self.logs.push(format!(
+                                        "colormap `{}` from mod `{}` selected",
+                                        m.name, m.ext_id
+                                    ));
+                                    self.colormap = cm;
+                                }
+                                Err(e) => self.logs.push(format!("colormap refused: {e}")),
+                            }
+                        }
                     }
                 });
-            colour_bar(ui, self.colormap, &self.scalar_range);
+            colour_bar(ui, &self.colormap, &self.scalar_range);
             ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
             if ui.button("Frame Model (F)").clicked() {
                 {
@@ -4353,12 +4649,12 @@ impl eframe::App for BlackbirdApp {
                             // checked against XFoil in Results.
                             cols[0].label(if split {
                                 format!(
-                                    "Cp from saved run ({} points, upper and lower surface). No stored Cp reference curve exists â€” Cl/Cd are checked against XFoil in Results.",
+                                    "Cp from saved run ({} points, upper and lower surface). No stored Cp reference curve exists ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Cl/Cd are checked against XFoil in Results.",
                                     run.cp_surface.len()
                                 )
                             } else {
                                 format!(
-                                    "Cp from saved run ({} points; the two halves are indistinguishable, so one line is drawn). No stored Cp reference curve exists â€” Cl/Cd are checked against XFoil in Results.",
+                                    "Cp from saved run ({} points; the two halves are indistinguishable, so one line is drawn). No stored Cp reference curve exists ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Cl/Cd are checked against XFoil in Results.",
                                     run.cp_surface.len()
                                 )
                             });
@@ -4690,7 +4986,7 @@ fn crc32(data: &[u8]) -> u32 {
 ///
 /// Both dimensions must be positive integers; anything else is refused
 /// by name with an exit code 2, because a capture at a guessed size is
-/// not the capture the caller asked for. A square size is allowed â€” the
+/// not the capture the caller asked for. A square size is allowed ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the
 /// non-uniformity of a gate's size is the gate's choice, not this
 /// parser's to police.
 fn parse_screenshot_size(text: &str) -> (u32, u32) {
@@ -4793,7 +5089,7 @@ fn main() -> eframe::Result<()> {
     // `320x200` and get a 320x200 picture. A size that cannot be read as
     // two positive integers cannot be a capture size, and silently
     // starting at the default window would produce a picture nobody
-    // asked for â€” refuse by name, like the camera angles above.
+    // asked for ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â refuse by name, like the camera angles above.
     let mut screenshot_size: Option<(u32, u32)> = None;
     if let Some(pos) = args.iter().position(|a| a == "--screenshot-size") {
         let Some(text) = args.get(pos + 1) else {
@@ -4805,7 +5101,7 @@ fn main() -> eframe::Result<()> {
 
     // The two verification paths cannot both run. `--screenshot-out` closes the
     // app at frame 4; the probe does not start until frame 20, so it never
-    // wrote a line and the run still exited 0 â€” a harness that silently does
+    // wrote a line and the run still exited 0 ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a harness that silently does
     // nothing is worse than one that is missing. It writes its own pictures
     // (`ui_live.png`, `ui_after-live.png`) and a `probe.done` marker.
     if mode_probe.is_some() && screenshot_out.is_some() {
@@ -4849,7 +5145,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Project Blackbird â€” 3D Aerodynamics Viewport",
+        "Project Blackbird ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â 3D Aerodynamics Viewport",
         options,
         Box::new(move |cc| {
             Ok(Box::new(BlackbirdApp::new(
@@ -5101,6 +5397,10 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         selections_dialog: false,
         live_mode: LiveSimMode::UvlmWing,
         live_active_mode: None,
+        live_mod: None,
+        live_active_mod: None,
+        live_dt_s: 0.001,
+        live_error_shown: None,
         live_handle: None,
         live_running: false,
         live_speed: 1.0,
@@ -5127,7 +5427,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         workbench_dialog: false,
         workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
         tests_tab: TestsTab::What,
-        // All groups selected except Live (slow â€” minutes in release).
+        // All groups selected except Live (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â minutes in release).
         test_selected: [true, true, true, true, false, true, true, true, true, true],
         stop_on_first_failure: false,
         tests_running: false,
@@ -5270,8 +5570,8 @@ fn xfoil_reference_lookup_returns_none_without_match() {
 }
 
 /// F3 nit (b): a project load with an empty stored `test_groups` list
-/// applies exactly the fresh-app default â€” all groups except Live
-/// (index 4, slow in release) â€” so loading a project can never
+/// applies exactly the fresh-app default ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â all groups except Live
+/// (index 4, slow in release) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so loading a project can never
 /// silently re-enable Live. Both paths share `DEFAULT_TEST_SELECTED`.
 #[test]
 fn empty_test_groups_apply_fresh_app_default_live_off() {
@@ -5301,7 +5601,7 @@ fn empty_test_groups_apply_fresh_app_default_live_off() {
 
 /// F3 nit (b) save side: only a selection equal to the fresh-app
 /// default is stored as an empty `test_groups`; any other selection
-/// â€” in particular all ten groups with Live on â€” is stored
+/// ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â in particular all ten groups with Live on ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â is stored
 /// explicitly, so a save/load round-trip preserves it.
 #[test]
 fn test_groups_save_load_round_trip_preserves_selection() {
@@ -5587,7 +5887,7 @@ mod aircraft_geometry_tests {
     ///
     /// The trainer scene carries a fuselage and two engine housings beside the
     /// wing, and the view drew the wing alone - a flying plank, captured as
-    /// `docs/VALIDATION_GATES.md` Â§11. The bodies now come from the CAD
+    /// `docs/VALIDATION_GATES.md` ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§11. The bodies now come from the CAD
     /// builders. What this gate holds:
     ///
     /// - the wing is not duplicated as a body (it is `display_wing`'s job);
@@ -5903,7 +6203,7 @@ mod aircraft_geometry_tests {
     fn the_display_resolution_follows_the_span_not_the_solver_panel_count() {
         // The trainer solves nine VLM panels across 10 m. Those panels are a
         // solver count, and drawing them as the display's span segments gave
-        // nine 1.11 m strips â€” the faceted wing. The display now targets a
+        // nine 1.11 m strips ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the faceted wing. The display now targets a
         // segment length instead, so two wings with very different panel
         // counts come out equally smooth and the same size comes out the same.
         let make = |stations: usize, span_m: f64| {
@@ -5981,8 +6281,8 @@ mod aircraft_geometry_tests {
     #[test]
     fn project_save_load_round_trip_through_the_app() {
         // F1 at the UI layer: core `Project` has its own tests, but
-        // `open_project_file` / `save_project_file` â€” the methods the
-        // Project menu actually calls â€” had none. The round trip must
+        // `open_project_file` / `save_project_file` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the methods the
+        // Project menu actually calls ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â had none. The round trip must
         // preserve the scene and the view state, and a missing file
         // must log an actionable error instead of crashing or
         // silently keeping the demo scene.
@@ -6109,7 +6409,7 @@ mod screenshot_size_tests {
     /// stress-strain chart's key is drawn above the axes, so the rows
     /// exist as data before any pixel is taken. This pins that the
     /// chart the materials panel shows on the capture path produces
-    /// non-empty legend labels including the yield and ultimate rows —
+    /// non-empty legend labels including the yield and ultimate rows ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â
     /// the two rows a reader needs to interpret the picture.
     #[test]
     fn capture_chart_carries_legend_text() {
@@ -6168,6 +6468,39 @@ mod extensions_probe_tests {
             base_pick,
             "picking never enters overlays"
         );
+        assert_eq!(composed.pick_tris.len(), base.pick_tris.len());
+        assert_eq!(composed.pick_cp.len(), base.pick_cp.len());
+        // A ray through the overlay's own centroid on the side away from the
+        // wing: the base snapshot misses (positive control), and so does the
+        // composite, even though the triangle sits on the ray. Picking reads
+        // `pick_tris`, which never gains an overlay vertex.
+        let ray_through_overlay = |snap: &DisplaySnapshot, p: &[[f32; 3]]| {
+            let (a, b, c) = (
+                glam::Vec3::from_array(p[0]),
+                glam::Vec3::from_array(p[1]),
+                glam::Vec3::from_array(p[2]),
+            );
+            let centroid = (a + b + c) / 3.0;
+            let mut n = (b - a).cross(c - a).normalize_or(glam::Vec3::Y);
+            if n.y < 0.0 {
+                n = -n;
+            }
+            // Start just under the triangle and go up through its centroid;
+            // the wing lies below, so a hit could only be the overlay.
+            blackbird_ui::mesh_field::probe_mesh(
+                snap,
+                centroid - n * 0.01,
+                n,
+            )
+        };
+        assert!(
+            ray_through_overlay(&base, &manager.overlays()[0].output.positions).is_none(),
+            "positive control: the base wing is not on the ray"
+        );
+        assert!(
+            ray_through_overlay(&composed, &manager.overlays()[0].output.positions).is_none(),
+            "an overlay must never answer a pick"
+        );
         assert_eq!(
             snapshot_fingerprint(&base),
             base_fp,
@@ -6177,6 +6510,17 @@ mod extensions_probe_tests {
         manager.unload(PROBE_EXT_ID);
         assert!(!manager.modded());
         assert!(manager.overlays().is_empty());
+        assert!(manager.overlay_key().is_none());
+        // The app's `sync_overlay_snapshot` returns the base `Arc` when no
+        // overlay is loaded; at the compose level an empty overlay set at the
+        // base's own version is also bit-identical to the base.
+        let restored = compose_overlays(&base, manager.overlays(), ColorMap::Viridis, base.version);
+        assert_eq!(snapshot_fingerprint(&restored), base_fp);
+        assert_eq!(restored.version, base.version);
+        assert_eq!(restored.mesh_vertices.len(), base_mesh);
+        assert_eq!(restored.pick_positions.len(), base_pick);
+        assert_eq!(restored.bbox_min, base.bbox_min);
+        assert_eq!(restored.bbox_max, base.bbox_max);
         assert_eq!(
             snapshot_fingerprint(&base),
             base_fp,
@@ -6192,10 +6536,27 @@ mod extensions_probe_tests {
         assert!(manager.modded());
         let moved = compose_overlays(&base, manager.overlays(), ColorMap::Viridis, base.version + 2);
         assert_eq!(moved.mesh_vertices.len(), base_mesh + 3);
+        assert_eq!(moved.pick_positions.len(), base_pick);
         assert_ne!(
             snapshot_fingerprint(&moved),
             composed_fp,
             "a reload with moved geometry must change the composite"
+        );
+        assert!(
+            ray_through_overlay(&moved, &manager.overlays()[0].output.positions).is_none(),
+            "the reloaded overlay still answers no pick"
+        );
+        // Unloading after the reload restores the base bit-identically.
+        manager.unload(PROBE_EXT_ID);
+        assert!(!manager.modded());
+        assert!(manager.overlays().is_empty());
+        let restored_after_reload =
+            compose_overlays(&base, manager.overlays(), ColorMap::Viridis, base.version);
+        assert_eq!(snapshot_fingerprint(&restored_after_reload), base_fp);
+        assert_eq!(
+            snapshot_fingerprint(&base),
+            base_fp,
+            "the base snapshot is unchanged by load, reload and unload"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6207,5 +6568,269 @@ mod extensions_probe_tests {
             p.file_name().unwrap().to_string_lossy(),
             "extensions_probe_project_probe_a_b"
         );
+    }
+}
+#[cfg(test)]
+mod live_mod_tests {
+    use super::*;
+    use blackbird_ui::extensions_manager::ExtensionsManager;
+
+    /// A Rune module that speaks the `live_stepper` protocol (Mods.md ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.4):
+    /// `describe` reports `dt_s` 0.01 and an initial state, `step` advances
+    /// `x` by `dt_s * (2 + aoa)`, and `apply_parameter_update` stores a new
+    /// `aoa` and reports the boundary-condition event.
+    const RUNE_LIVE_STEPPER: &str = r##"
+pub fn main() {
+    let req = json::parse(BB_EXT_ARGS);
+    let op = req.get("op").unwrap();
+    if op == "describe" {
+        #{
+            "name": "ui_line",
+            "dt_s": 0.01,
+            "state": #{ "x": 0.0, "aoa": 0.0 }
+        }
+    } else if op == "step" {
+        let state = req.get("state").unwrap();
+        let x = state.get("x").unwrap();
+        let aoa = state.get("aoa").unwrap();
+        let dt = req.get("dt_s").unwrap();
+        let nx = x + dt * (2.0 + aoa);
+        #{
+            "state": #{ "x": nx, "aoa": aoa },
+            "monitors": #{
+                "residual_or_error": dt,
+                "primary_metric": nx,
+                "secondary_metric": aoa,
+                "mass_or_energy": 1.0
+            },
+            "field": #{ "ScalarTrace": #{ "label": "ui_line", "primary": nx, "secondary": aoa } }
+        }
+    } else {
+        let state = req.get("state").unwrap();
+        let x = state.get("x").unwrap();
+        let old_aoa = state.get("aoa").unwrap();
+        let update = req.get("update").unwrap();
+        let new_aoa = match update.get("AoA") {
+            Some(v) => v,
+            None => old_aoa
+        };
+        #{
+            "state": #{ "x": x, "aoa": new_aoa },
+            "events": [#{
+                "sim_time_s": req.get("sim_time_s").unwrap(),
+                "parameter": "aoa",
+                "old_value": old_aoa,
+                "new_value": new_aoa
+            }]
+        }
+    }
+}
+"##;
+
+    fn live_test_root(name: &str) -> PathBuf {
+        let base_dir = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        let root = base_dir.join(format!("bb-ui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    /// Writes a Rune `live_stepper` fixture, additive or overriding the
+    /// `builtin.poiseuille` slot.
+    fn write_rune_live_mod(
+        root: &Path,
+        id: &str,
+        target: Option<&str>,
+    ) -> Result<(), String> {
+        let dir = root.join("extensions").join(id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let cap = match target {
+            Some(t) => serde_json::json!({
+                "kind": "live_stepper",
+                "id": format!("{id}.main"),
+                "mode": "override",
+                "target": t,
+                "priority": 0,
+                "description": "UI live-mode test fixture"
+            }),
+            None => serde_json::json!({
+                "kind": "live_stepper",
+                "id": format!("{id}.main"),
+                "mode": "add",
+                "description": "UI live-mode test fixture"
+            }),
+        };
+        let manifest = serde_json::json!({
+            "schema_version": "0.1.0",
+            "abi_version": 1,
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "description": "Mods.md P2-1 UI live-mode fixture",
+            "backend": "rune",
+            "entry": "mod.rn",
+            "capabilities": [cap],
+            "license": "MIT OR Apache-2.0"
+        });
+        std::fs::write(
+            dir.join("extension.json"),
+            serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("mod.rn"), RUNE_LIVE_STEPPER).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn wait_for_live_step(app: &mut BlackbirdApp, want: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (mons, err) = {
+                let h = app.live_handle.as_ref().expect("live handle");
+                (h.poll_monitors(), h.last_error())
+            };
+            app.live_monitors.extend(mons);
+            if app.live_monitors.iter().any(|m| m.step_index >= want) {
+                return;
+            }
+            if let Some(err) = err {
+                panic!("live mod stepper failed before step {want}: {err}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the live mod stepper to reach step {want}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Gate P2-1 at the UI layer: a loaded mod `live_stepper` is offered in
+    /// `live_steppers`, selected as `live_mod` and started on the live
+    /// handle with the mod's own `dt_s`; unloading the mod reconciles the
+    /// selection back to the builtin mode and the builtin stepper spawns.
+    #[test]
+    fn a_mod_live_stepper_is_selected_and_unload_returns_to_the_builtin() {
+        let root = live_test_root("live-mod");
+        write_rune_live_mod(&root, "user.ui.live", None).expect("write rune fixture");
+        let mut app = test_app(None, None);
+        app.live_mode = LiveSimMode::Poiseuille;
+        app.extensions = ExtensionsManager::new(&root);
+        app.extensions.ensure_booted();
+
+        let choices = app.extensions.live_steppers().to_vec();
+        assert_eq!(choices.len(), 1, "{choices:?}");
+        let choice = &choices[0];
+        assert_eq!(choice.ext_id, "user.ui.live");
+        assert_eq!(choice.address, "live_stepper:user.ui.live.main");
+        let label = format!(
+            "Mod: {} ({})",
+            choice.ext_id,
+            choice.address.rsplit(':').next().unwrap_or(&choice.address)
+        );
+        app.live_mod = Some(LiveModMode {
+            address: choice.address.clone(),
+            label,
+        });
+
+        app.spawn_live_selection(true);
+        assert!(app.live_handle.is_some(), "the mod worker must start");
+        assert!(app.live_running);
+        assert_eq!(app.live_active_mod.as_deref(), Some("live_stepper:user.ui.live.main"));
+        assert_eq!(app.live_active_mode, None);
+        assert!(
+            (app.live_dt_s - 0.01).abs() < 1e-12,
+            "the mod's describe dt_s must pace the accumulator: {}",
+            app.live_dt_s
+        );
+        wait_for_live_step(&mut app, 1);
+        let first = app
+            .live_monitors
+            .iter()
+            .find(|m| m.step_index == 1)
+            .expect("step 1 monitor");
+        assert!(
+            (first.primary_metric - 0.02).abs() < 1e-9,
+            "the mod's own arithmetic: expected 0.02, got {}",
+            first.primary_metric
+        );
+
+        app.extensions.unload("user.ui.live");
+        assert!(app.extensions.live_steppers().is_empty());
+        let respawn = app
+            .reconcile_live_selection(true)
+            .expect("unloading the running mod must request a respawn");
+        assert!(respawn, "the running session must keep running on the builtin");
+        assert!(app.live_mod.is_none(), "the stale mod selection is cleared");
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.contains("no longer loaded") && l.contains("Poiseuille")));
+        app.spawn_live_selection(respawn);
+        assert!(app.live_handle.is_some(), "the builtin stepper must start");
+        assert_eq!(app.live_active_mod, None, "no mod answers the builtin now");
+        assert_eq!(app.live_active_mode, Some(LiveSimMode::Poiseuille));
+        assert!(
+            (app.live_dt_s - 0.001).abs() < 1e-12,
+            "the builtin's own dt_s: {}",
+            app.live_dt_s
+        );
+        assert!(app.live_running);
+        // Reconciling an aligned selection asks for no respawn.
+        assert_eq!(app.reconcile_live_selection(true), None);
+        app.stop_live_mode();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A mod overriding `live_stepper:builtin.poiseuille` is what the
+    /// builtin Poiseuille mode runs while loaded; unloading it makes the same
+    /// mode run the first-party stepper again.
+    #[test]
+    fn a_mod_override_of_a_builtin_live_slot_runs_then_unload_restores_the_builtin() {
+        let root = live_test_root("live-override");
+        write_rune_live_mod(
+            &root,
+            "user.ui.override",
+            Some("live_stepper:builtin.poiseuille"),
+        )
+        .expect("write rune fixture");
+        let mut app = test_app(None, None);
+        app.live_mode = LiveSimMode::Poiseuille;
+        app.extensions = ExtensionsManager::new(&root);
+        app.extensions.ensure_booted();
+        assert_eq!(
+            app.extensions.edited_live_stepper("builtin.poiseuille").as_deref(),
+            Some("live_stepper:builtin.poiseuille")
+        );
+
+        app.spawn_live_selection(true);
+        assert_eq!(app.live_active_mode, Some(LiveSimMode::Poiseuille));
+        assert_eq!(
+            app.live_active_mod.as_deref(),
+            Some("live_stepper:builtin.poiseuille"),
+            "the builtin mode runs the overriding mod while it is loaded"
+        );
+        assert!((app.live_dt_s - 0.01).abs() < 1e-12);
+        wait_for_live_step(&mut app, 1);
+
+        app.extensions.unload("user.ui.override");
+        assert_eq!(
+            app.extensions.edited_live_stepper("builtin.poiseuille"),
+            None
+        );
+        let respawn = app
+            .reconcile_live_selection(true)
+            .expect("unloading the override must request a respawn");
+        assert!(respawn);
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.contains("Mod override of Poiseuille Channel (CPU LBM) unloaded")));
+        app.spawn_live_selection(respawn);
+        assert_eq!(app.live_active_mode, Some(LiveSimMode::Poiseuille));
+        assert_eq!(app.live_active_mod, None, "the builtin stepper runs again");
+        assert!((app.live_dt_s - 0.001).abs() < 1e-12);
+        assert!(app.live_handle.is_some());
+        app.stop_live_mode();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
