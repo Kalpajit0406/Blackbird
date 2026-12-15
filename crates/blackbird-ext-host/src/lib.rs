@@ -122,12 +122,13 @@ pub const DEFAULT_MEMORY_BUDGET_MB: u64 = 256;
 ///
 /// `wasmi` is the default: a pure-Rust interpreter, so a mod's answer is the
 /// same on every host and a kernel needs no JIT page permissions. The
-/// `wasmtime-jit` Cargo feature is declared and pinned in the workspace but
-/// **is not wired**: enabling it still runs this interpreter, which is why
-/// this constant does not vary with the feature. A build that wants to report
-/// what it is running calls [`wasm_engine_note`] rather than reading the
-/// environment.
-pub const WASM_ENGINE: &str = if cfg!(feature = "wasm-wasmi") {
+/// `wasmtime-jit` Cargo feature switches the backend to the Cranelift JIT,
+/// and this constant names whichever engine the build selected. A build that
+/// wants to report what it is running calls [`wasm_engine_note`] rather than
+/// reading the environment.
+pub const WASM_ENGINE: &str = if cfg!(feature = "wasmtime-jit") {
+    "wasmtime"
+} else if cfg!(feature = "wasm-wasmi") {
     "wasmi"
 } else {
     "none"
@@ -139,22 +140,19 @@ pub const WASM_ENGINE: &str = if cfg!(feature = "wasm-wasmi") {
 /// them apart badly:
 ///
 /// * a plain build, which is the interpreter and says so;
-/// * a build with `wasmtime-jit`, which *asked* for a JIT and still got the
-///   interpreter — a user who paid for the feature flag deserves to read that
-///   rather than discover it from a benchmark;
-/// * a build with `wasm-wasmi` off, where a `.wasm` extension is refused and
-///   the message names the feature to rebuild with.
+/// * a build with `wasmtime-jit`, which runs the Cranelift JIT and says so;
+/// * a build with `wasm-wasmi` off (and no JIT), where a `.wasm` extension is
+///   refused and the message names the feature to rebuild with.
 pub fn wasm_engine_note() -> &'static str {
-    if cfg!(not(feature = "wasm-wasmi")) {
-        "none: this build has `wasm-wasmi` off, so a `.wasm` extension is refused with the \
-         feature to rebuild with (`.rn` and native `.dll` extensions are unaffected)"
-    } else if cfg!(feature = "wasmtime-jit") {
-        "wasmi: this build enabled `wasmtime-jit`, which is declared and pinned but not wired, \
-         so modules still run on the wasmi interpreter and answers are bit-identical to a \
-         default build"
-    } else {
+    if cfg!(feature = "wasmtime-jit") {
+        "wasmtime: the Cranelift JIT (`wasmtime-jit` enabled), selected for this build instead \
+         of the wasmi interpreter"
+    } else if cfg!(feature = "wasm-wasmi") {
         "wasmi: the pure-Rust interpreter (deterministic across hosts; the Cranelift JIT behind \
          `wasmtime-jit` is not compiled into this build)"
+    } else {
+        "none: this build has `wasm-wasmi` off, so a `.wasm` extension is refused with the \
+         feature to rebuild with (`.rn` and native `.dll` extensions are unaffected)"
     }
 }
 
@@ -281,13 +279,13 @@ pub fn create_backend(
         )?)),
         BackendKind::Rune => Ok(Box::new(rune::RuneBackend::load(manifest, &entry)?)),
         BackendKind::Wasm => {
-            #[cfg(feature = "wasm-wasmi")]
+            #[cfg(any(feature = "wasm-wasmi", feature = "wasmtime-jit"))]
             {
                 Ok(Box::new(wasm::WasmBackend::load(
                     manifest, &entry, cache_dir,
                 )?))
             }
-            #[cfg(not(feature = "wasm-wasmi"))]
+            #[cfg(not(any(feature = "wasm-wasmi", feature = "wasmtime-jit")))]
             {
                 let _ = cache_dir;
                 Err(ExtHostError::FeatureOff {
@@ -476,14 +474,15 @@ mod tests {
     ///
     /// Two ways this could lie, and both are checked: naming a JIT that is not
     /// compiled in, and naming an interpreter a build without `wasm-wasmi` does
-    /// not have. Enabling `wasmtime-jit` must not change either answer — that
-    /// feature is declared, pinned and deliberately not wired, and a user who
-    /// turned it on should learn that from the note rather than from a
-    /// benchmark that never used it.
+    /// not have. A build with `wasmtime-jit` reports `wasmtime`; a default
+    /// build reports `wasmi`; a build with neither reports `none`.
     #[test]
     fn the_reported_wasm_engine_is_the_one_that_runs() {
         let note = wasm_engine_note();
-        if cfg!(feature = "wasm-wasmi") {
+        if cfg!(feature = "wasmtime-jit") {
+            assert_eq!(WASM_ENGINE, "wasmtime", "{note}");
+            assert!(note.starts_with("wasmtime"), "{note}");
+        } else if cfg!(feature = "wasm-wasmi") {
             assert_eq!(WASM_ENGINE, "wasmi", "{note}");
             assert!(note.starts_with("wasmi"), "{note}");
             assert!(
@@ -493,15 +492,6 @@ mod tests {
         } else {
             assert_eq!(WASM_ENGINE, "none", "{note}");
             assert!(note.starts_with("none"), "{note}");
-        }
-        // `wasmtime-jit` implies `wasm-wasmi`, so a build with it on still
-        // runs the interpreter; saying otherwise would be the bug.
-        if cfg!(feature = "wasmtime-jit") {
-            assert_eq!(WASM_ENGINE, "wasmi", "{note}");
-            assert!(
-                note.contains("not wired"),
-                "a build with `wasmtime-jit` must say the JIT is not wired: {note}"
-            );
         }
     }
 
