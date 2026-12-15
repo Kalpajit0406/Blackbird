@@ -91,6 +91,12 @@ pub struct ExtensionsManager {
     overlays: Vec<ModOverlay>,
     /// Why the last panel/overlay refresh produced nothing, when it failed.
     refresh_error: Option<String>,
+    /// Bumped by every `refresh()`.
+    ///
+    /// `overlay_key` includes it because a reload can answer the same array
+    /// lengths with different coordinates: a key built from lengths alone
+    /// would leave the old geometry on screen after a reload.
+    revision: u64,
     /// A build is running; the frame loop must not block on it.
     build: Option<BuildJob>,
     /// One-line status under the buttons.
@@ -119,6 +125,7 @@ impl ExtensionsManager {
             panels: Vec::new(),
             overlays: Vec::new(),
             refresh_error: None,
+            revision: 0,
             build: None,
             status: String::new(),
             tab: ManagerTab::Extensions,
@@ -167,6 +174,25 @@ impl ExtensionsManager {
         self.refresh();
     }
 
+    /// Loads `id`, logging the outcome and refreshing panels and overlays.
+    ///
+    /// The same call the row's Load button makes, exposed so the
+    /// `--extensions-probe` harness drives the real manager instead of a
+    /// parallel path that could drift from what a click does.
+    pub fn load(&mut self, id: &str) {
+        self.lifecycle("load", id);
+    }
+
+    /// Unloads `id`, logging the outcome and refreshing panels and overlays.
+    pub fn unload(&mut self, id: &str) {
+        self.lifecycle("unload", id);
+    }
+
+    /// Reloads `id`, logging the outcome and refreshing panels and overlays.
+    pub fn reload(&mut self, id: &str) {
+        self.lifecycle("reload", id);
+    }
+
     /// True when an active layer is an `override` or a `wrap`.
     ///
     /// This is the same question `RunReceipt.gate_note` is built from, so the
@@ -208,6 +234,10 @@ impl ExtensionsManager {
             hash ^= v;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         };
+        // Every refresh re-reads the answers. Two refreshes with identical
+        // lengths can still hold different coordinates (a reloaded mod that
+        // moved its triangle), so the revision is part of the key.
+        mix(self.revision);
         for overlay in &self.overlays {
             for byte in overlay.address.as_bytes() {
                 mix(*byte as u64);
@@ -238,6 +268,7 @@ impl ExtensionsManager {
         let Some(registry) = self.registry.as_mut() else {
             return;
         };
+        self.revision = self.revision.wrapping_add(1);
         let addresses: Vec<(CapabilityKind, String, String)> = registry
             .slots()
             .filter(|slot| {
@@ -544,6 +575,10 @@ impl ExtensionsManager {
         let mut build_dir: Option<PathBuf> = None;
 
         egui::ScrollArea::vertical()
+            .id_salt("ext_manager_rows")
+            // Explicit salt: `show_extensions` puts the log scroll area on the
+            // same parent `Ui`, and two default scroll areas share one
+            // `scope_id.with("scroll_area")` id (egui reports a clash).
             .max_height(340.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -638,6 +673,7 @@ impl ExtensionsManager {
                     format!("Core capability slots ({})", slots.len()),
                     |ui| {
                         egui::ScrollArea::vertical()
+                            .id_salt("ext_manager_slots")
                             .max_height(180.0)
                             .show(ui, |ui| {
                                 for (kind, address, layers, edited) in &slots {
@@ -729,6 +765,7 @@ impl ExtensionsManager {
             ui.label(&self.status);
         }
         egui::ScrollArea::vertical()
+            .id_salt("ext_manager_log")
             .max_height(90.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -1414,5 +1451,230 @@ mod tests {
         assert!(!manager.modded());
         assert_eq!(manager.loaded_count(), 0);
         assert!(!manager.has_overlays());
+    }
+
+    /// Loading one declarative mod brings its overlay, panel and override into
+    /// the manager; unloading removes all three again.
+    ///
+    /// This is the headless half of the `--extensions-probe` gate: the probe
+    /// checks the viewport composite and writes the screenshot, and this pins
+    /// the manager state the badge and the overlay key are read from.
+    #[test]
+    fn a_declarative_overlay_marks_modded_and_unload_removes_it() {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        let dir = base.join(format!("bb-ui-manager-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ext_dir = dir.join("extensions").join("user.manager_probe");
+        std::fs::create_dir_all(&ext_dir).expect("create extension dir");
+        std::fs::write(
+            ext_dir.join("extension.json"),
+            r#"{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "user.manager_probe",
+  "name": "Manager probe",
+  "version": "0.1.0",
+  "backend": "declarative",
+  "entry": "pack.json",
+  "capabilities": [
+    {"kind":"viewport_overlay","id":"user.manager_probe.overlay","mode":"add"},
+    {"kind":"ui_panel","id":"user.manager_probe.panel","mode":"add"},
+    {"kind":"solver","id":"user.manager_probe.solver","mode":"override",
+     "target":"solver:builtin.vlm","priority":100}
+  ],
+  "license": "MIT OR Apache-2.0"
+}"#,
+        )
+        .expect("write manifest");
+        let write_pack = |dy: f32| {
+            let pack = serde_json::json!({
+                "ui": {"user.manager_probe.panel": {"title": "Manager probe",
+                    "widgets": [{"kind": "label", "text": "probe"}]}},
+                "overlays": {"user.manager_probe.overlay": {
+                    "positions": [[0.0, dy, 0.0], [1.0, dy, 0.0], [0.0, 1.0 + dy, 0.0]],
+                    "triangles": [[0, 1, 2]],
+                    "tint": [240, 90, 50, 255]}},
+                "capabilities": {"user.manager_probe.solver": {"note": "recorded, not solved"}}
+            });
+            std::fs::write(
+                ext_dir.join("pack.json"),
+                serde_json::to_string(&pack).expect("serialize pack"),
+            )
+            .expect("write pack");
+        };
+        write_pack(0.0);
+
+        let mut manager = ExtensionsManager::new(&dir);
+        manager.ensure_booted();
+        // The standard profile discovers and loads the fixture at boot.
+        assert_eq!(manager.loaded_count(), 1, "standard boot loads the fixture");
+        assert!(manager.modded(), "the loaded override marks the registry modded");
+        assert!(manager.refresh_error.is_none(), "{:?}", manager.refresh_error);
+        assert_eq!(manager.overlays().len(), 1);
+        assert!(manager.has_overlays());
+        assert_eq!(manager.panels.len(), 1);
+        let boot_key = manager.overlay_key().expect("an overlay has a key");
+        let boot_pos = manager.overlays()[0].output.positions.clone();
+        assert_eq!(boot_pos[0], [0.0, 0.0, 0.0]);
+
+        manager.unload("user.manager_probe");
+        assert_eq!(manager.loaded_count(), 0);
+        assert!(!manager.modded(), "unload removes the override");
+        assert!(manager.overlays().is_empty());
+        assert!(!manager.has_overlays());
+        assert!(manager.overlay_key().is_none());
+
+        manager.load("user.manager_probe");
+        assert_eq!(manager.loaded_count(), 1);
+        assert!(manager.modded(), "load re-applies the override");
+        assert_eq!(manager.overlays().len(), 1);
+        assert!(manager.refresh_error.is_none(), "{:?}", manager.refresh_error);
+        let loaded_key = manager.overlay_key().expect("reloaded overlay has a key");
+        assert_ne!(loaded_key, boot_key, "a refresh changes the overlay key");
+
+        // A reload whose answer keeps the same array lengths but moves the
+        // triangle must still change the key: the viewport recomposes from it.
+        write_pack(0.5);
+        manager.reload("user.manager_probe");
+        assert_eq!(manager.loaded_count(), 1);
+        assert!(manager.modded());
+        assert!(manager.refresh_error.is_none(), "{:?}", manager.refresh_error);
+        assert_eq!(manager.overlays().len(), 1);
+        let moved = manager.overlays()[0].output.positions.clone();
+        assert_ne!(moved, boot_pos, "the reloaded pack answers moved geometry");
+        assert_eq!(moved.len(), boot_pos.len(), "same vertex count on purpose");
+        assert_ne!(
+            manager.overlay_key(),
+            Some(loaded_key),
+            "same lengths, different coordinates: the key must change"
+        );
+
+        manager.unload("user.manager_probe");
+        assert_eq!(manager.loaded_count(), 0);
+        assert!(!manager.modded());
+        assert!(manager.overlays().is_empty());
+        assert!(manager.overlay_key().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Collects every glyph string egui painted in a frame, recursively.
+    fn painted_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Opening the Extensions Manager must not paint an egui ID clash.
+    ///
+    /// The `--extensions-probe` screenshots showed `First use / Second use of
+    /// ScrollArea ID` painted over the window: two `ScrollArea::vertical()`s in
+    /// the same parent `Ui` shared the default `scroll_area` salt. This renders
+    /// the real window on every tab and fails if egui paints a clash message,
+    /// with the window title as the positive control that the window drew.
+    #[test]
+    fn the_extensions_manager_window_paints_no_id_clash() {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        let dir = base.join(format!("bb-ui-manager-clash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ext_dir = dir.join("extensions").join("user.clash_probe");
+        std::fs::create_dir_all(&ext_dir).expect("create extension dir");
+        std::fs::write(
+            ext_dir.join("extension.json"),
+            r#"{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "user.clash_probe",
+  "name": "Clash probe",
+  "version": "0.1.0",
+  "backend": "declarative",
+  "entry": "pack.json",
+  "capabilities": [
+    {"kind":"viewport_overlay","id":"user.clash_probe.overlay","mode":"add"},
+    {"kind":"ui_panel","id":"user.clash_probe.panel","mode":"add"},
+    {"kind":"solver","id":"user.clash_probe.solver","mode":"override",
+     "target":"solver:builtin.vlm","priority":100}
+  ],
+  "license": "MIT OR Apache-2.0"
+}"#,
+        )
+        .expect("write manifest");
+        let pack = serde_json::json!({
+            "ui": {"user.clash_probe.panel": {"title": "Clash probe panel",
+                "widgets": [{"kind": "label", "text": "probe"}]}},
+            "overlays": {"user.clash_probe.overlay": {
+                "positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                "triangles": [[0, 1, 2]],
+                "tint": [240, 90, 50, 255]}},
+            "capabilities": {"user.clash_probe.solver": {"note": "recorded, not solved"}}
+        });
+        std::fs::write(
+            ext_dir.join("pack.json"),
+            serde_json::to_string(&pack).expect("serialize pack"),
+        )
+        .expect("write pack");
+
+        let mut manager = ExtensionsManager::new(&dir);
+        manager.ensure_booted();
+        assert!(manager.modded(), "the fixture's override is active at boot");
+        let mut open = true;
+        let ctx = egui::Context::default();
+        let run_frame = |manager: &mut ExtensionsManager, open: &mut bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 760.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                manager.show(&ctx, open);
+            });
+            let texts = painted_text(&out.shapes);
+            // No renderer here: acknowledge the atlas deltas so `FullOutput`
+            // does not panic on drop.
+            out.textures_delta.clear();
+            texts
+        };
+        for tab in [
+            ManagerTab::Extensions,
+            ManagerTab::Panels,
+            ManagerTab::Overlay,
+        ] {
+            manager.tab = tab;
+            // Two frames: the first lays the window out, the second paints it.
+            let _ = run_frame(&mut manager, &mut open);
+            let texts = run_frame(&mut manager, &mut open);
+            assert!(
+                texts.iter().any(|t| t.contains("Extensions")),
+                "the window is painted on tab {tab:?}"
+            );
+            let clashes: Vec<&String> = texts
+                .iter()
+                .filter(|t| t.contains("use of ScrollArea ID") || t.contains("Double use of"))
+                .collect();
+            assert!(
+                clashes.is_empty(),
+                "egui painted an ID clash on tab {tab:?}: {clashes:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
