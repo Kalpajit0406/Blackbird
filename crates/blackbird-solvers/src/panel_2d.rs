@@ -31,6 +31,11 @@ use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::solver_closure::{
+    HookError, IblTransitionHook, IblTransitionPoint, Panel2dHooks, PostStallEdit, PostStallPoint,
+    TransitionDecision,
+};
+
 #[derive(Debug, Error)]
 pub enum Panel2dError {
     #[error("airfoil has too few points ({0}) for 2D panel solve")]
@@ -64,6 +69,11 @@ pub enum Panel2dError {
          the compressible VLM path or a shock-capturing solver for higher Mach"
     )]
     MachOutOfRange(f64),
+    /// A sub-solver hook refused, or answered with something the solver cannot
+    /// use. The solve stops; it never falls back to the built-in answer, which
+    /// would report a modded run as an unmodded one.
+    #[error("{0}")]
+    Hook(#[from] HookError),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -130,13 +140,44 @@ pub struct Panel2dResult {
     pub stall_angle_deg: f64,
     pub viscous_iterations: usize,
     pub cp_surface: Vec<[f64; 2]>,
+    /// What a sub-solver hook changed, when one ran.
+    ///
+    /// Absent on an unmodded solve, so a modded result is the only one that
+    /// carries this key and an unmodded result keeps its exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_note: Option<String>,
 }
 
 /// Solves 2D attached-flow aerodynamics for `airfoil` at `alpha_deg`.
+///
+/// No sub-solver hooks: this is the unmodded solve, and
+/// [`solve_airfoil_2d_with_hooks`] with [`Panel2dHooks::none`] is the same call
+/// to the last bit (pinned by `no_hooks_is_the_old_solve_bit_for_bit`).
 pub fn solve_airfoil_2d(
     airfoil: &Airfoil,
     alpha_deg: f64,
     cfg: &Panel2dConfig,
+) -> Result<Panel2dResult, Panel2dError> {
+    solve_airfoil_2d_with_hooks(airfoil, alpha_deg, cfg, &Panel2dHooks::none())
+}
+
+/// [`solve_airfoil_2d`] with typed sub-solver hooks attached.
+///
+/// The hooks edit two decisions and nothing else: where the laminar march
+/// transitions ([`IblTransitionHook`]) and what the post-stall Kirchhoff answer
+/// is ([`PostStallHook`]). The panel method, the influence matrix, the Kutta
+/// condition and the viscous-inviscid loop are the same code with or without a
+/// hook, which is the point: a transition-correlation experiment does not
+/// re-implement a panel solver.
+///
+/// A hook that returns `Err` stops the solve with [`Panel2dError::Hook`]; a hook
+/// that returns a non-finite number is refused at the seam with the field
+/// named. Neither falls back to the built-in value.
+pub fn solve_airfoil_2d_with_hooks(
+    airfoil: &Airfoil,
+    alpha_deg: f64,
+    cfg: &Panel2dConfig,
+    hooks: &Panel2dHooks<'_>,
 ) -> Result<Panel2dResult, Panel2dError> {
     if !alpha_deg.is_finite() || !cfg.reynolds.is_finite() || cfg.reynolds <= 0.0 {
         return Err(Panel2dError::NonFiniteInput);
@@ -247,9 +288,12 @@ pub fn solve_airfoil_2d(
             &s_arc,
             &u_edge,
             cfg.reynolds,
-            cfg.n_crit,
-            cfg.trip_x_upper,
-            cfg.trip_x_lower,
+            TransitionInputs {
+                n_crit: cfg.n_crit,
+                trip_x_upper: cfg.trip_x_upper,
+                trip_x_lower: cfg.trip_x_lower,
+                hook: hooks.ibl_transition,
+            },
         )?;
 
         let ds_te_up = ibl.delta_star[0].clamp(0.0, TE_DECAMBER_DS_MAX);
@@ -343,14 +387,14 @@ pub fn solve_airfoil_2d(
         cl *= kirchhoff_scale;
     }
 
-    let cd = last_ibl.cd_total
+    let mut cd = last_ibl.cd_total
         + cd_wave
         + if kirchhoff_f < 1.0 {
             0.03 * (1.0 - kirchhoff_f)
         } else {
             0.0
         };
-    let attached_flow = !last_ibl.separated && alpha_deg.abs() <= 12.5;
+    let mut attached_flow = !last_ibl.separated && alpha_deg.abs() <= 12.5;
     let stall_warning = if !attached_flow {
         Some(
             "Separation or high-alpha regime detected: Kirchhoff post-stall model active; \
@@ -360,6 +404,37 @@ pub fn solve_airfoil_2d(
     } else {
         None
     };
+
+    // The Kirchhoff fit is one correlation over an angle band. A mod that
+    // carries a different stall model edits the answer here, after everything
+    // the built-in model decided, instead of re-implementing a panel method.
+    let mut hook_note = None;
+    if let Some(hk) = hooks.post_stall {
+        let edit = hk.adjust(&PostStallPoint {
+            alpha_deg,
+            reynolds: cfg.reynolds,
+            mach: cfg.mach,
+            cl_inviscid: cl_inviscid * kt_factor,
+            cl,
+            cd,
+            cm_quarter_chord: cm_qc,
+            kirchhoff_f,
+            separation_x,
+            ibl_separated: last_ibl.separated,
+            attached_flow,
+            stall_angle_deg: alpha_ss,
+            cp_surface: &cp_surface,
+        })?;
+        apply_post_stall_edit(
+            hk.name(),
+            &edit,
+            &mut cl,
+            &mut cd,
+            &mut cm_qc,
+            &mut attached_flow,
+            &mut hook_note,
+        )?;
+    }
 
     Ok(Panel2dResult {
         alpha_deg,
@@ -379,7 +454,50 @@ pub fn solve_airfoil_2d(
         stall_angle_deg: alpha_ss,
         viscous_iterations: iters_done,
         cp_surface,
+        hook_note,
     })
+}
+
+/// Applies a [`PostStallHook`]'s edit, checking every number at the seam.
+///
+/// `cd` is refused below zero as well as non-finite: a body in air does not push
+/// itself forward, and a mod that says so has a sign error, not a discovery.
+fn apply_post_stall_edit(
+    hook: &str,
+    edit: &PostStallEdit,
+    cl: &mut f64,
+    cd: &mut f64,
+    cm_quarter_chord: &mut f64,
+    attached_flow: &mut bool,
+    note: &mut Option<String>,
+) -> Result<(), HookError> {
+    if let Some(v) = edit.cl {
+        *cl = crate::solver_closure::require_finite(hook, "cl", v)?;
+    }
+    if let Some(v) = edit.cd {
+        *cd = crate::solver_closure::require_at_least(
+            hook,
+            "cd",
+            v,
+            0.0,
+            "drag cannot be negative: a section in air does not push itself forward",
+        )?;
+    }
+    if let Some(v) = edit.cm_quarter_chord {
+        *cm_quarter_chord = crate::solver_closure::require_finite(hook, "cm_quarter_chord", v)?;
+    }
+    if let Some(v) = edit.attached_flow {
+        *attached_flow = v;
+    }
+    if let Some(text) = &edit.note {
+        let existing = note.take().unwrap_or_default();
+        *note = Some(if existing.is_empty() {
+            format!("{hook}: {text}")
+        } else {
+            format!("{existing}; {hook}: {text}")
+        });
+    }
+    Ok(())
 }
 
 /// Solves `Cp_KT(Cp_min_inc, M_cr) == Cp_sonic(M_cr)` via bisection for critical Mach.
@@ -665,14 +783,26 @@ struct BlSummary {
     separated: bool,
 }
 
+/// What the boundary layer needs in order to decide transition.
+///
+/// The four knobs travel together: `n_crit` and the trip positions are the
+/// `e^N` criterion's inputs, and the hook is a mod's chance to answer the
+/// criterion instead. Passing them as one value keeps them from being
+/// transposed at a call site, and says which fields belong to the same
+/// decision rather than to the Marching itself.
+struct TransitionInputs<'a> {
+    n_crit: f64,
+    trip_x_upper: Option<f64>,
+    trip_x_lower: Option<f64>,
+    hook: Option<&'a dyn IblTransitionHook>,
+}
+
 fn solve_boundary_layers(
     pts: &[[f64; 2]],
     s_arc: &[f64],
     gamma: &[f64],
     reynolds: f64,
-    n_crit: f64,
-    trip_x_upper: Option<f64>,
-    trip_x_lower: Option<f64>,
+    transition: TransitionInputs<'_>,
 ) -> Result<BlSummary, Panel2dError> {
     let n = pts.len();
     // Locate stagnation point near LE where gamma changes sign
@@ -694,34 +824,42 @@ fn solve_boundary_layers(
     // `None` means the stagnation point landed on an end point, so there is no
     // surface left to march. Name the side and its point count here, where both
     // are known.
-    let up = march_one_side(SideMarchInput {
-        pts,
-        s_arc,
-        gamma,
-        indices: &upper_idx,
-        reynolds,
-        n_crit,
-        trip_x: trip_x_upper,
-        delta_star_out: &mut delta_star,
-    })
-        .ok_or(Panel2dError::BoundaryLayerTooCoarse {
+    let up = march_one_side(
+        SideMarchInput {
+            pts,
+            s_arc,
+            gamma,
+            indices: &upper_idx,
+            reynolds,
+            n_crit: transition.n_crit,
+            trip_x: transition.trip_x_upper,
+            delta_star_out: &mut delta_star,
             side: "upper",
-            points: upper_idx.len(),
-        })?;
-    let lo = march_one_side(SideMarchInput {
-        pts,
-        s_arc,
-        gamma,
-        indices: &lower_idx,
-        reynolds,
-        n_crit,
-        trip_x: trip_x_lower,
-        delta_star_out: &mut delta_star,
-    })
-        .ok_or(Panel2dError::BoundaryLayerTooCoarse {
+            hook: transition.hook,
+        },
+    )?
+    .ok_or(Panel2dError::BoundaryLayerTooCoarse {
+        side: "upper",
+        points: upper_idx.len(),
+    })?;
+    let lo = march_one_side(
+        SideMarchInput {
+            pts,
+            s_arc,
+            gamma,
+            indices: &lower_idx,
+            reynolds,
+            n_crit: transition.n_crit,
+            trip_x: transition.trip_x_lower,
+            delta_star_out: &mut delta_star,
             side: "lower",
-            points: lower_idx.len(),
-        })?;
+            hook: transition.hook,
+        },
+    )?
+    .ok_or(Panel2dError::BoundaryLayerTooCoarse {
+        side: "lower",
+        points: lower_idx.len(),
+    })?;
 
     // Squire-Young wake drag formula at TE
     let cd_up = 2.0
@@ -754,8 +892,9 @@ struct SideBlResult {
 
 /// Everything one surface march needs: the panel solution it reads
 /// (`pts`/`s_arc`/`gamma` over `indices`), the flow condition
-/// (`reynolds`/`n_crit`/`trip_x`), and the displacement-thickness sink it
-/// writes into (`delta_star_out`, indexed by panel point).
+/// (`reynolds`/`n_crit`/`trip_x`), the displacement-thickness sink it
+/// writes into (`delta_star_out`, indexed by panel point), the side's name for
+/// hook reporting, and the transition hook (if any).
 struct SideMarchInput<'a> {
     pts: &'a [[f64; 2]],
     s_arc: &'a [f64],
@@ -765,9 +904,16 @@ struct SideMarchInput<'a> {
     n_crit: f64,
     trip_x: Option<f64>,
     delta_star_out: &'a mut [f64],
+    /// `"upper"` or `"lower"`; the boundary-layer refusal and the transition
+    /// hook both report it.
+    side: &'static str,
+    hook: Option<&'a dyn IblTransitionHook>,
 }
 
-fn march_one_side(input: SideMarchInput<'_>) -> Option<SideBlResult> {
+/// `Ok(None)` means the side has too few points to march (a degenerate inviscid
+/// solution); `Err` is a hook that refused or returned something unusable. The
+/// two are kept apart so a mod failure is never reported as a coarse airfoil.
+fn march_one_side(input: SideMarchInput<'_>) -> Result<Option<SideBlResult>, HookError> {
     let SideMarchInput {
         pts,
         s_arc,
@@ -777,6 +923,8 @@ fn march_one_side(input: SideMarchInput<'_>) -> Option<SideBlResult> {
         n_crit,
         trip_x,
         delta_star_out,
+        side,
+        hook,
     } = input;
     let nu = 1.0 / reynolds;
     let m = indices.len();
@@ -785,7 +933,7 @@ fn march_one_side(input: SideMarchInput<'_>) -> Option<SideBlResult> {
         // `H = 1.4`) that produced a plausible drag for a side the method never
         // integrated. There is no answer here, so report `None` and let the
         // caller name the side.
-        return None;
+        return Ok(None);
     }
 
     let mut s_local = vec![0.0_f64; m];
@@ -861,7 +1009,35 @@ fn march_one_side(input: SideMarchInput<'_>) -> Option<SideBlResult> {
             // same place in the march, so a trip at the natural onset leaves the
             // downstream integration bit-identical.
             let tripped = trip_x.is_some_and(|xt| pts[indices[k]][0] >= xt);
-            if !turbulent && (tripped || n_amp >= n_crit || sustained_sep) {
+            let builtin_would_transition = tripped || n_amp >= n_crit || sustained_sep;
+            // A transition hook sees what the built-in criterion answered at this
+            // station and may keep it, force transition, or hold the march
+            // laminar. This block only runs while the march is still laminar, so
+            // a hook is never asked about a transition that already happened.
+            let decision = match hook {
+                Some(hk) => hk.decide(&IblTransitionPoint {
+                    side,
+                    x_over_c: pts[indices[k]][0],
+                    s_local_m: s_local[k],
+                    ue_m_s: ue[k],
+                    theta_m: theta,
+                    h,
+                    re_theta,
+                    n_amp,
+                    lambda,
+                    n_crit,
+                    tripped_by_x: tripped,
+                    sustained_separation: sustained_sep,
+                    builtin_would_transition,
+                })?,
+                None => TransitionDecision::Builtin,
+            };
+            let transition_now = match decision {
+                TransitionDecision::Builtin => builtin_would_transition,
+                TransitionDecision::Turbulent => true,
+                TransitionDecision::Laminar => false,
+            };
+            if !turbulent && transition_now {
                 turbulent = true;
                 x_tr = pts[indices[k]][0];
                 h = 1.45;
@@ -886,13 +1062,13 @@ fn march_one_side(input: SideMarchInput<'_>) -> Option<SideBlResult> {
         delta_star_out[indices[k]] = h * theta;
     }
 
-    Some(SideBlResult {
+    Ok(Some(SideBlResult {
         theta_te: theta,
         h_te: h.clamp(H_TE_BAND.0, H_TE_BAND.1),
         ue_te: ue[m - 1],
         x_tr,
         separated,
-    })
+    }))
 }
 
 /// Precomputed Falkner-Skan e^N stability table `(H, log10(Re_crit), dN/dRe_theta)`.
@@ -943,7 +1119,10 @@ mod tests {
             n_crit: 9.0,
             trip_x: None,
             delta_star_out: &mut ds,
-        });
+            side: "upper",
+            hook: None,
+        })
+        .expect("no hook is attached, so the march cannot fail");
         assert!(
             m.is_none(),
             "a two-point side has no boundary layer to march"
@@ -1194,5 +1373,330 @@ mod tests {
             trip_best.0,
             free_best.0
         );
+    }
+}
+
+/// Sub-solver hooks: the seam `blackbird-ext-host` reaches through a
+/// `solver_closure` capability.
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use crate::solver_closure::PostStallHook;
+
+    const HOOK: &str = "test.panel";
+
+    fn foil() -> Airfoil {
+        Airfoil::naca4("0012", 65).unwrap()
+    }
+
+    /// Forces every laminar station to stay laminar: no transition, ever.
+    struct NeverTransitions;
+
+    impl IblTransitionHook for NeverTransitions {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn decide(
+            &self,
+            _point: &IblTransitionPoint<'_>,
+        ) -> Result<TransitionDecision, HookError> {
+            Ok(TransitionDecision::Laminar)
+        }
+    }
+
+    /// Transitions at the first station the march reaches.
+    struct AlwaysTransitions;
+
+    impl IblTransitionHook for AlwaysTransitions {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn decide(
+            &self,
+            _point: &IblTransitionPoint<'_>,
+        ) -> Result<TransitionDecision, HookError> {
+            Ok(TransitionDecision::Turbulent)
+        }
+    }
+
+    struct Refuses;
+
+    impl IblTransitionHook for Refuses {
+        fn name(&self) -> &str {
+            "test.refuses"
+        }
+        fn decide(
+            &self,
+            _point: &IblTransitionPoint<'_>,
+        ) -> Result<TransitionDecision, HookError> {
+            Err(HookError::refused("test.refuses", "this correlation is not implemented"))
+        }
+    }
+
+    /// Doubles the section drag and says so.
+    struct DoubleDrag;
+
+    impl PostStallHook for DoubleDrag {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn adjust(&self, p: &PostStallPoint<'_>) -> Result<PostStallEdit, HookError> {
+            Ok(PostStallEdit {
+                cd: Some(2.0 * p.cd),
+                note: Some("drag doubled by test.panel".to_string()),
+                ..PostStallEdit::default()
+            })
+        }
+    }
+
+    /// Returns a negative drag: a sign error, refused rather than carried.
+    struct NegativeDrag;
+
+    impl PostStallHook for NegativeDrag {
+        fn name(&self) -> &str {
+            "test.negative"
+        }
+        fn adjust(&self, _p: &PostStallPoint<'_>) -> Result<PostStallEdit, HookError> {
+            Ok(PostStallEdit {
+                cd: Some(-1.0),
+                ..PostStallEdit::default()
+            })
+        }
+    }
+
+    /// Returns a NaN lift: the one thing a hook may never do.
+    struct NanLift;
+
+    impl PostStallHook for NanLift {
+        fn name(&self) -> &str {
+            "test.nan"
+        }
+        fn adjust(&self, _p: &PostStallPoint<'_>) -> Result<PostStallEdit, HookError> {
+            Ok(PostStallEdit {
+                cl: Some(f64::NAN),
+                ..PostStallEdit::default()
+            })
+        }
+    }
+
+    /// A hook that sees a built-in transition and reports its own view of it.
+    #[derive(Default)]
+    struct Recording {
+        seen: std::cell::Cell<usize>,
+        saw_builtin: std::cell::Cell<usize>,
+    }
+
+    impl IblTransitionHook for Recording {
+        fn name(&self) -> &str {
+            HOOK
+        }
+        fn decide(
+            &self,
+            point: &IblTransitionPoint<'_>,
+        ) -> Result<TransitionDecision, HookError> {
+            self.seen.set(self.seen.get() + 1);
+            if point.builtin_would_transition {
+                self.saw_builtin.set(self.saw_builtin.get() + 1);
+            }
+            Ok(TransitionDecision::Builtin)
+        }
+    }
+
+    fn json(r: &Panel2dResult) -> String {
+        serde_json::to_string(r).expect("a panel result serializes")
+    }
+
+    /// The whole point of an additive seam: with no hook the numbers and the
+    /// receipt bytes are the ones the code produced before hooks existed.
+    #[test]
+    fn no_hooks_is_the_old_solve_bit_for_bit() {
+        let cfg = Panel2dConfig::default();
+        for alpha in [-4.0, 0.0, 4.0, 9.0] {
+            let old = solve_airfoil_2d(&foil(), alpha, &cfg).unwrap();
+            let new = solve_airfoil_2d_with_hooks(&foil(), alpha, &cfg, &Panel2dHooks::none())
+                .unwrap();
+            assert_eq!(
+                json(&old),
+                json(&new),
+                "alpha {alpha}: the hook-free entry point must be the same solve"
+            );
+        }
+    }
+
+    /// A hook that never transitions has to change the answer, and in the
+    /// direction the physics says: less turbulent skin friction, no transition
+    /// station.
+    #[test]
+    fn holding_the_march_laminar_lowers_the_drag() {
+        let cfg = Panel2dConfig::default();
+        let base = solve_airfoil_2d(&foil(), 4.0, &cfg).unwrap();
+        assert!(
+            base.x_tr_upper < 1.0,
+            "the baseline must transition somewhere (x_tr {:.3})",
+            base.x_tr_upper
+        );
+        let held = solve_airfoil_2d_with_hooks(
+            &foil(),
+            4.0,
+            &cfg,
+            &Panel2dHooks {
+                ibl_transition: Some(&NeverTransitions),
+                post_stall: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(held.x_tr_upper, 1.0, "no transition means no transition station");
+        assert!(
+            held.cd < base.cd,
+            "a fully laminar march must have less friction: {} vs {}",
+            held.cd,
+            base.cd
+        );
+    }
+
+    /// Forcing transition at the leading edge raises the drag for the same
+    /// reason, and the transition station lands at the first station marched.
+    #[test]
+    fn a_forced_transition_raises_the_drag() {
+        let cfg = Panel2dConfig::default();
+        let base = solve_airfoil_2d(&foil(), 4.0, &cfg).unwrap();
+        let tripped = solve_airfoil_2d_with_hooks(
+            &foil(),
+            4.0,
+            &cfg,
+            &Panel2dHooks {
+                ibl_transition: Some(&AlwaysTransitions),
+                post_stall: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            tripped.x_tr_upper < base.x_tr_upper,
+            "forced transition at {:.3} must precede the natural {:.3}",
+            tripped.x_tr_upper,
+            base.x_tr_upper
+        );
+        assert!(
+            tripped.cd > base.cd,
+            "a leading-edge trip must cost drag: {} vs {}",
+            tripped.cd,
+            base.cd
+        );
+    }
+
+    /// A hook is told what the built-in criterion answered, so a wrap can adjust
+    /// it instead of re-deriving it. `Builtin` must then reproduce the baseline.
+    #[test]
+    fn a_wrapping_hook_sees_the_builtin_decision_and_changes_nothing() {
+        let cfg = Panel2dConfig::default();
+        let base = solve_airfoil_2d(&foil(), 4.0, &cfg).unwrap();
+        let rec = Recording::default();
+        let wrapped = solve_airfoil_2d_with_hooks(
+            &foil(),
+            4.0,
+            &cfg,
+            &Panel2dHooks {
+                ibl_transition: Some(&rec),
+                post_stall: None,
+            },
+        )
+        .unwrap();
+        assert!(rec.seen.get() > 0, "the hook must be asked about every station");
+        assert!(
+            rec.saw_builtin.get() > 0,
+            "the built-in criterion transitions on this section, so the hook must see it"
+        );
+        assert_eq!(json(&base), json(&wrapped));
+    }
+
+    /// The post-stall edit reaches the result and says it did.
+    #[test]
+    fn a_post_stall_edit_changes_the_numbers_and_notes_itself() {
+        let cfg = Panel2dConfig::default();
+        let base = solve_airfoil_2d(&foil(), 4.0, &cfg).unwrap();
+        assert!(base.hook_note.is_none(), "an unmodded solve carries no hook note");
+        let edited = solve_airfoil_2d_with_hooks(
+            &foil(),
+            4.0,
+            &cfg,
+            &Panel2dHooks {
+                ibl_transition: None,
+                post_stall: Some(&DoubleDrag),
+            },
+        )
+        .unwrap();
+        assert!(
+            (edited.cd - 2.0 * base.cd).abs() <= 1e-12,
+            "the edit is applied to the built-in cd: {} vs {}",
+            edited.cd,
+            2.0 * base.cd
+        );
+        assert_eq!(edited.cl, base.cl, "the edit touched only cd");
+        assert_eq!(
+            edited.hook_note.as_deref(),
+            Some("test.panel: drag doubled by test.panel")
+        );
+    }
+
+    /// A mod failure is never reported as a physics answer.
+    #[test]
+    fn a_hook_refusal_stops_the_solve_naming_the_hook() {
+        let cfg = Panel2dConfig::default();
+        let err = solve_airfoil_2d_with_hooks(
+            &foil(),
+            4.0,
+            &cfg,
+            &Panel2dHooks {
+                ibl_transition: Some(&Refuses),
+                post_stall: None,
+            },
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("test.refuses"), "{text}");
+        assert!(matches!(err, Panel2dError::Hook(HookError::Refused { .. })));
+    }
+
+    #[test]
+    fn a_hook_that_returns_a_negative_drag_is_refused() {
+        let cfg = Panel2dConfig::default();
+        let err = solve_airfoil_2d_with_hooks(
+            &foil(),
+            4.0,
+            &cfg,
+            &Panel2dHooks {
+                ibl_transition: None,
+                post_stall: Some(&NegativeDrag),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("drag cannot be negative"),
+            "{err}"
+        );
+        assert!(matches!(
+            err,
+            Panel2dError::Hook(HookError::BadValue { field: "cd", .. })
+        ));
+    }
+
+    #[test]
+    fn a_hook_that_returns_a_nan_is_refused_naming_the_field() {
+        let cfg = Panel2dConfig::default();
+        let err = solve_airfoil_2d_with_hooks(
+            &foil(),
+            4.0,
+            &cfg,
+            &Panel2dHooks {
+                ibl_transition: None,
+                post_stall: Some(&NanLift),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cl"), "{err}");
+        assert!(matches!(
+            err,
+            Panel2dError::Hook(HookError::BadValue { field: "cl", .. })
+        ));
     }
 }
