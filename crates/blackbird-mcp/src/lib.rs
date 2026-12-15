@@ -2,7 +2,7 @@
 //! - `run.submit`, `run.status`, `run.results`, `run.cancel` (via `PersistentJobQueue`)
 //! - `script.run`, `script.check` (via `blackbird-script`, path-scoped)
 //! - `aircraft.build`, `aircraft.list` (via `blackbird-cad`, path-scoped)
- //! - `vehicle.build`, `vehicle.report`, `cad.validate` (via `blackbird-cad`, path-scoped)
+ //! - `vehicle.build`, `vehicle.report`, `cad.validate`, `cad.step.export`, `cad.step.import` (via `blackbird-cad`, path-scoped)
 //! - `vlm.avl` (via `blackbird-solvers`, path-scoped): parse an AVL
 //!   `.avl` geometry file and solve its first lifting surface with the VLM
 
@@ -981,9 +981,19 @@ fn known_arg_keys(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
             _ => &["kind", "source", "path", "seed"],
         },
         "aircraft.build" => &["assembly_path", "out_dir"],
-        "vehicle.build" => &["kind", "params", "out_dir", "drawing", "step"],
-        "vehicle.report" => &["kind", "params"],
+        "vehicle.build" => &[
+            "kind",
+            "params",
+            "out_dir",
+            "drawing",
+            "step",
+            "density_kg_m3",
+            "densities",
+        ],
+        "vehicle.report" => &["kind", "params", "density_kg_m3", "densities"],
         "cad.validate" => &["path", "units"],
+        "cad.step.export" => &["path", "out", "units", "name"],
+        "cad.step.import" => &["path"],
         "aircraft.list" => &["assembly_path"],
         "selection.list" => &["scene"],
         "vlm.avl" => &["avl_path", "alpha_deg", "mach"],
@@ -1292,7 +1302,7 @@ pub fn mcp_aircraft_list(project_root: &Path, assembly_rel: &str) -> Result<Valu
 pub struct VehicleOutputs {
     /// A three-view `drawing.svg` beside the model.
     pub drawing: bool,
-    /// An external-FreeCAD `model.step` export.
+    /// A native `model.step` export (one solid per part).
     pub step: bool,
 }
 
@@ -1301,8 +1311,8 @@ pub struct VehicleOutputs {
 /// Writes the same GLB + per-part STLs + mass_report.json as the CLI
 /// (density/appearance from `density`/`appearance` callables, or none:
 /// parts without a density are named missing, never guessed), plus an
-/// optional three-view drawing SVG and/or an external-FreeCAD STEP
-/// export when requested. Returns the report JSON with file paths.
+/// optional three-view drawing SVG and/or a native STEP export when
+/// requested. Returns the report JSON with file paths.
 pub fn mcp_vehicle_build(
     project_root: &Path,
     kind: &str,
@@ -1341,21 +1351,22 @@ pub fn mcp_vehicle_build(
 }
 
 fn mcp_step_export(out_dir: &Path, parts: &[blackbird_cad::VehiclePart]) -> Result<String, String> {
-    let part_stls: Vec<(String, String)> = parts.iter().map(|p| (p.name.clone(), out_dir.join(format!("{}.stl", p.name)).display().to_string())).collect();
+    // Native STEP: one file, one MANIFOLD_SOLID_BREP per part,
+    // written by blackbird-cad itself (no external FreeCAD).
+    let step_parts: Vec<(String, &blackbird_cad::ValidatedMesh)> =
+        parts.iter().map(|p| (p.name.clone(), &p.mesh)).collect();
     let out_step = out_dir.join("model.step");
-    blackbird_cad::export_step_external(&part_stls, &out_step).map_err(|e| e.to_string())?;
-    // Round-trip check: tessellate the STEP back through the external
-    // importer and compare total volume with the STL sum (1% gate is
-    // asserted by the caller/test when FreeCAD is present).
-    let back_stl = out_dir.join("model_from_step.stl");
-    let mesh = blackbird_cad::import_step_external(&out_step, &back_stl, blackbird_cad::CadUnits::Meters, blackbird_cad::StepConverter::FreeCadCmd)
+    blackbird_cad::write_step_ap214_parts(&out_step, &step_parts).map_err(|e| e.to_string())?;
+    // Round-trip gate (1%): reload the STEP with the native reader
+    // and compare its volume with the summed part volumes.
+    let mesh = blackbird_cad::load_and_validate_mesh(&out_step, blackbird_cad::CadUnits::Meters)
         .map_err(|e| e.to_string())?;
-    let stl_vol: f64 = parts.iter().map(|p| p.mesh.report.volume_m3).sum();
+    let parts_vol: f64 = parts.iter().map(|p| p.mesh.report.volume_m3).sum();
     let step_vol = mesh.report.volume_m3;
-    if stl_vol > 0.0 {
-        let rel = (step_vol - stl_vol).abs() / stl_vol;
+    if parts_vol > 0.0 {
+        let rel = (step_vol - parts_vol).abs() / parts_vol;
         if rel > 0.01 {
-            return Err(format!("STEP round-trip volume {step_vol:.6} m3 differs from STL total {stl_vol:.6} m3 by {:.2}% (>1%)", rel * 100.0));
+            return Err(format!("STEP round-trip volume {step_vol:.6} m3 differs from summed part volume {parts_vol:.6} m3 by {:.2}% (>1%)", rel * 100.0));
         }
     }
     Ok("model.step".to_string())
@@ -1417,12 +1428,203 @@ pub fn mcp_vehicle_report(
     Ok(payload)
 }
 
-/// Validate one project-relative mesh file (STL/PLY/OBJ/3MF) with
-/// explicit units. Returns the `load_and_validate_mesh` report JSON.
+/// Density arguments for `vehicle.build` / `vehicle.report`:
+/// `density_kg_m3` applies to every part, `densities` maps a part
+/// name (or a material label) to a density and wins over the
+/// global value for that part. Both are optional; absent args keep
+/// the historical behaviour (every part named missing-density,
+/// never a guessed density). A present-but-invalid entry is an
+/// error naming the argument (and the `densities` key).
+struct DensitySpec {
+    global: Option<f64>,
+    by_key: HashMap<String, f64>,
+}
+
+/// The density lookup handed to blackbird-cad (material label ->
+/// density kg/m3); see [`vehicle_density_closure`].
+type DensityClosure = Box<dyn Fn(&str) -> Option<f64>>;
+
+fn density_spec_from_args(args: &Value) -> Result<DensitySpec, String> {
+    let global = match args.get("density_kg_m3") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(x) if x.is_finite() && x > 0.0 => Some(x),
+            _ => {
+                return Err(format!(
+                    "'density_kg_m3' must be a finite number > 0 (kg/m3), got {v}"
+                ))
+            }
+        },
+    };
+    let mut by_key: HashMap<String, f64> = HashMap::new();
+    match args.get("densities") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (key, v) in map {
+                match v.as_f64() {
+                    Some(x) if x.is_finite() && x > 0.0 => {
+                        by_key.insert(key.clone(), x);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "'densities' entry '{key}' must be a finite number > 0 (kg/m3), got {v}"
+                        ))
+                    }
+                }
+            }
+        }
+        Some(v) => {
+            return Err(format!(
+                "'densities' must be an object mapping part name to density kg/m3, got {}",
+                value_kind(v)
+            ))
+        }
+    }
+    Ok(DensitySpec { global, by_key })
+}
+
+/// Builds the density closure the vehicle handlers pass down.
+///
+/// blackbird-cad keys its density lookup by *material* label
+/// (`density(&part.material)`), and several parts share a material,
+/// so a material-keyed lookup alone cannot give two same-material
+/// parts different densities. `vehicle_report` asks for the
+/// density exactly once per part, in build order, so when
+/// per-part `densities` are supplied this closure first builds the
+/// parts once to learn each part's (name, material) order, then
+/// answers each query with the density resolved for the next part
+/// in that order: `densities[part name]` wins, then
+/// `densities[material]`, then `density_kg_m3`. Keys naming no
+/// part or material of this vehicle are refused by name rather
+/// than silently ignored. With no `densities` entries no preview
+/// build happens and the closure is the plain global lookup.
+fn vehicle_density_closure(
+    args: &Value,
+    kind: &str,
+    params: &Value,
+) -> Result<DensityClosure, String> {
+    let spec = density_spec_from_args(args)?;
+    if spec.by_key.is_empty() {
+        let global = spec.global;
+        return Ok(Box::new(move |_| global));
+    }
+    let (preview, _, _) = build_vehicle_parts(kind, params.clone())?;
+    let part_names: Vec<&str> = preview.iter().map(|p| p.name.as_str()).collect();
+    let materials: Vec<&str> = preview.iter().map(|p| p.material.as_str()).collect();
+    for key in spec.by_key.keys() {
+        if !part_names.contains(&key.as_str()) && !materials.contains(&key.as_str()) {
+            return Err(format!(
+                "'densities' entry '{key}' names no part or material of this {kind} vehicle (parts: {}; materials: {})",
+                part_names.join(", "),
+                {
+                    let mut mats: Vec<&str> = materials.to_vec();
+                    mats.sort();
+                    mats.dedup();
+                    mats.join(", ")
+                }
+            ));
+        }
+    }
+    let queue: std::collections::VecDeque<(String, Option<f64>)> = preview
+        .iter()
+        .map(|p| {
+            let rho = spec
+                .by_key
+                .get(&p.name)
+                .or_else(|| spec.by_key.get(&p.material))
+                .copied()
+                .or(spec.global);
+            (p.material.clone(), rho)
+        })
+        .collect();
+    let queue = Arc::new(Mutex::new(queue));
+    let by_key = spec.by_key.clone();
+    let global = spec.global;
+    Ok(Box::new(move |material: &str| -> Option<f64> {
+        if let Ok(mut q) = queue.lock() {
+            if let Some((expected, rho)) = q.front() {
+                if expected == material {
+                    let rho = *rho;
+                    q.pop_front();
+                    return rho;
+                }
+            }
+        }
+        by_key.get(material).copied().or(global)
+    }))
+}
+
+/// Validate one project-relative mesh file (STL/PLY/OBJ/3MF/STEP)
+/// with explicit units. STEP files declare their own `LENGTH_UNIT`,
+/// which the reader applies, so for STEP the caller passes `m`
+/// and the declared units are authoritative (never re-applied);
+/// see `cad.step.import`. Returns the `load_and_validate_mesh`
+/// report JSON.
 pub fn mcp_cad_validate(project_root: &Path, rel: &str, units: &str) -> Result<Value, String> {
     let full = resolve_project_script_path(project_root, rel)?;
     let units = blackbird_cad::CadUnits::from_flag(units).map_err(|e| e.to_string())?;
     let mesh = blackbird_cad::load_and_validate_mesh(&full, units).map_err(|e| e.to_string())?;
+    serde_json::to_value(&mesh.report).map_err(|e| e.to_string())
+}
+
+/// Export one project-relative mesh file to a project-relative
+/// native STEP AP214 file. The input is loaded with explicit
+/// `units` (for STEP input the file's declared units rule, pass
+/// `m`); `name` becomes the STEP product name and defaults to the
+/// input file stem. Returns `{step, volume_m3, triangles, vertices}`
+/// for the mesh that was written.
+pub fn mcp_cad_step_export(
+    project_root: &Path,
+    rel_stl: &str,
+    rel_step_out: &str,
+    units: &str,
+    name: Option<&str>,
+) -> Result<Value, String> {
+    let in_full = resolve_project_script_path(project_root, rel_stl)?;
+    let out_full = resolve_project_script_path(project_root, rel_step_out)?;
+    if let Some(parent) = out_full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating STEP output directory '{}': {e}", parent.display()))?;
+    }
+    let units = blackbird_cad::CadUnits::from_flag(units).map_err(|e| e.to_string())?;
+    let mesh = blackbird_cad::load_and_validate_mesh(&in_full, units).map_err(|e| e.to_string())?;
+    let product = name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| {
+            Path::new(rel_stl)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("blackbird-cad product")
+        });
+    blackbird_cad::write_step_ap214(&out_full, &mesh, product).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "step": rel_step_out,
+        "volume_m3": mesh.report.volume_m3,
+        "triangles": mesh.report.triangle_count,
+        "vertices": mesh.report.vertex_count,
+    }))
+}
+
+/// Import one project-relative native STEP file (`.step` / `.stp`
+/// only). STEP files declare their own length unit, which the
+/// native reader converts to metres, so validation always runs
+/// with `CadUnits::Meters`. Returns the validation report JSON.
+pub fn mcp_cad_step_import(project_root: &Path, rel: &str) -> Result<Value, String> {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext != "step" && ext != "stp" {
+        return Err(format!(
+            "cad.step.import requires a .step/.stp file (STEP units are declared in the file), got '{rel}'"
+        ));
+    }
+    let full = resolve_project_script_path(project_root, rel)?;
+    let mesh =
+        blackbird_cad::load_and_validate_mesh(&full, blackbird_cad::CadUnits::Meters)
+            .map_err(|e| e.to_string())?;
     serde_json::to_value(&mesh.report).map_err(|e| e.to_string())
 }
 
@@ -2063,9 +2265,11 @@ impl McpServer {
                     { "name": "script.run", "description": "Submit a Rune script as an async task (returns task_id immediately; poll it with run.status / run.results; outcomes persist in .blackbird/script_tasks.json across server restarts, and a task running at shutdown is recovered as interrupted, never left running)" },
                     { "name": "aircraft.build", "description": "Build every component of a project-relative aircraft assembly JSON into validated STL meshes (returns the build report; no mass — materials resolution is CLI-only)" },
                     { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" },
-                    { "name": "vehicle.build", "description": "Build a full vehicle (drone/airplane/blueprint-airplane from strict params JSON) into a project-relative out_dir: GLB + per-part STLs + mass_report.json, optional three-view drawing.svg and external-FreeCAD STEP export (step_error named when FreeCAD is absent)" },
-                    { "name": "vehicle.report", "description": "Metrics-only report for a vehicle built in memory from params JSON (no files written): overall length/span/height, wing area, mean chord, aspect ratio, per-part volume/mass, centre of mass, not_modelled; uncomputable metrics named in metrics_missing" },
-                    { "name": "cad.validate", "description": "Validate a project-relative mesh file (STL/PLY/OBJ/3MF) with explicit units; returns the validation report (watertight, volume, bbox, valid_for_solver)" },
+                    { "name": "vehicle.build", "description": "Build a full vehicle (drone/airplane/blueprint-airplane from strict params JSON) into a project-relative out_dir: GLB + per-part STLs + mass_report.json, optional three-view drawing.svg and native STEP export model.step (step_error named when the export or its 1% round-trip volume gate fails); optional density_kg_m3 / densities {part: kg/m3} for mass (absent = parts named missing_density, never guessed)" },
+                    { "name": "vehicle.report", "description": "Metrics-only report for a vehicle built in memory from params JSON (no files written): overall length/span/height, wing area, mean chord, aspect ratio, per-part volume/mass, centre of mass, not_modelled; uncomputable metrics named in metrics_missing; optional density_kg_m3 / densities {part: kg/m3} fill per-part mass (absent = missing_density named, never guessed)" },
+                    { "name": "cad.validate", "description": "Validate a project-relative mesh file (STL/PLY/OBJ/3MF/STEP) with explicit units (STEP carries its own declared units — pass m); returns the validation report (watertight, volume, bbox, valid_for_solver)" },
+                    { "name": "cad.step.export", "description": "Export a project-relative mesh file to a project-relative native STEP AP214 file (path, out, units?, name?); returns {step, volume_m3, triangles, vertices} of the exported mesh" },
+                    { "name": "cad.step.import", "description": "Import a project-relative native STEP file (.step/.stp; units declared in the file) and return its validation report (watertight, volume, bbox, valid_for_solver)" },
                     { "name": "selection.list", "description": "List the named selections of a project-relative scene JSON with resolved flags and material assignments (same JSON as `blackbird selection list`; read-only, no materials resolution)" },
                     { "name": "vlm.avl", "description": "Parse a project-relative AVL .avl geometry file and solve its first lifting surface with the VLM (returns the same JSON as `blackbird vlm --avl`)" },
                     { "name": "cfd.rans_unstructured", "description": "Run unstructured Gmsh .msh v2 FVM RANS (project-relative msh_path or built-in channel)" },
@@ -2783,8 +2987,13 @@ impl McpServer {
                 let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 let want_drawing = args.get("drawing").and_then(|v| v.as_bool()).unwrap_or(false);
                 let want_step = args.get("step").and_then(|v| v.as_bool()).unwrap_or(false);
-                // No materials database on the MCP path: report parts by
-                // name as missing density rather than guessing one.
+                // Density comes only from the caller's optional
+                // density_kg_m3 / densities args (absent = parts named
+                // missing-density, never a guessed material database).
+                // The second closure is *appearance* (material ->
+                // GLB colour/roughness), unrelated to density, and
+                // stays None: no appearance args are offered here.
+                let density = vehicle_density_closure(&args, &kind, &params)?;
                 let rep = mcp_vehicle_build(
                     &self.project_root,
                     &kind,
@@ -2794,7 +3003,7 @@ impl McpServer {
                         drawing: want_drawing,
                         step: want_step,
                     },
-                    &|_| None,
+                    &*density,
                     &|_| None,
                 )?;
                 text_content(&rep)
@@ -2802,13 +3011,33 @@ impl McpServer {
             "vehicle.report" => {
                 let kind = req_str(&args, "kind")?.to_string();
                 let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-                let rep = mcp_vehicle_report(&kind, params, &|_| None)?;
+                let density = vehicle_density_closure(&args, &kind, &params)?;
+                let rep = mcp_vehicle_report(&kind, params, &*density)?;
                 text_content(&rep)
             }
             "cad.validate" => {
                 let path = req_str(&args, "path")?;
                 let units = args.get("units").and_then(|v| v.as_str()).unwrap_or("m");
                 let rep = mcp_cad_validate(&self.project_root, path, units)?;
+                text_content(&rep)
+            }
+            "cad.step.export" => {
+                let path = req_str(&args, "path")?.to_string();
+                let out = req_str(&args, "out")?.to_string();
+                let units = str_arg(&args, "units")?.unwrap_or("m").to_string();
+                let name = str_arg(&args, "name")?.map(|s| s.to_string());
+                let rep = mcp_cad_step_export(
+                    &self.project_root,
+                    &path,
+                    &out,
+                    &units,
+                    name.as_deref(),
+                )?;
+                text_content(&rep)
+            }
+            "cad.step.import" => {
+                let path = req_str(&args, "path")?;
+                let rep = mcp_cad_step_import(&self.project_root, path)?;
                 text_content(&rep)
             }
             "aircraft.list" => {
@@ -6126,6 +6355,238 @@ mod tests {
         assert!(e2.contains("wing_span_m"), "{e2}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all("target_bb_mcp_gate");
+    }
+
+    /// Density closure: with a density every part carries mass and
+    /// nothing is missing; with none the missing-density naming is
+    /// preserved exactly (no guessed density, total stays zero).
+    #[test]
+    fn vehicle_report_density_closure_fills_mass_and_none_names_missing() {
+        let with = mcp_vehicle_report("drone", json!({}), &|_| Some(2700.0))
+            .expect("drone report with density must build");
+        let mass = with["total_mass_kg"].as_f64().expect("total_mass_kg");
+        let expected: f64 = with["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["volume_m3"].as_f64().unwrap() * 2700.0)
+            .sum();
+        eprintln!(
+            "drone density report: total_mass_kg={mass:.9} expected={expected:.9} parts={}",
+            with["parts"].as_array().unwrap().len()
+        );
+        assert!(mass.is_finite() && mass > 0.0, "mass {mass}");
+        assert!(
+            (mass - expected).abs() <= 1e-9 * expected.max(1.0),
+            "mass {mass} vs summed part volumes x2700 {expected}"
+        );
+        assert!(
+            with["missing_density"].as_array().unwrap().is_empty(),
+            "no part may be missing density: {}",
+            with["missing_density"]
+        );
+        assert!(with["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["mass_kg"].as_f64().is_some_and(|m| m > 0.0)
+                && p["density_kg_m3"].as_f64() == Some(2700.0)));
+
+        let without = mcp_vehicle_report("drone", json!({}), &|_| None)
+            .expect("drone report without density must build");
+        assert_eq!(without["total_mass_kg"].as_f64(), Some(0.0));
+        let missing = without["missing_density"].as_array().unwrap();
+        assert!(!missing.is_empty(), "missing density must be named");
+        assert!(
+            missing.iter().any(|m| m.as_str().unwrap_or("").starts_with("body")),
+            "body must be named missing: {missing:?}"
+        );
+        assert!(without["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["mass_kg"].is_null() && p["density_kg_m3"].is_null()));
+    }
+
+    /// Handler density args: `densities` (per part) wins over the
+    /// global `density_kg_m3`; invalid entries refuse by name.
+    #[test]
+    fn vehicle_report_handler_density_args_per_part_wins() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-density-args-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let call = |id: u32, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"vehicle.report","arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+        let payload = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        for (args, needles) in [
+            (json!({"kind": "drone", "params": {}, "density_kg_m3": -1.0}), vec!["density_kg_m3"]),
+            (json!({"kind": "drone", "params": {}, "densities": {"body": 0.0}}), vec!["densities", "body"]),
+            (json!({"kind": "drone", "params": {}, "densities": {"body": "heavy"}}), vec!["densities", "body"]),
+            (json!({"kind": "drone", "params": {}, "densities": {"nosuchpart": 100.0}}), vec!["densities", "nosuchpart"]),
+        ] {
+            let resp = call(1, args);
+            let err = resp["error"]["message"].as_str().unwrap_or("");
+            for needle in needles {
+                assert!(err.contains(needle), "error must name {needle}: {resp}");
+            }
+        }
+
+        let resp = call(
+            2,
+            json!({"kind": "drone", "params": {}, "density_kg_m3": 1000.0, "densities": {"body": 2700.0}}),
+        );
+        assert!(resp.get("error").is_none(), "valid density args refused: {resp}");
+        let out = payload(&resp);
+        let parts = out["parts"].as_array().unwrap();
+        let row = |name: &str| parts.iter().find(|p| p["name"] == name).expect(name);
+        let body = row("body");
+        let arm1 = row("arm_1");
+        eprintln!(
+            "handler density: body vol={} density={} mass={}; arm_1 density={} mass={}; total={}",
+            body["volume_m3"], body["density_kg_m3"], body["mass_kg"],
+            arm1["density_kg_m3"], arm1["mass_kg"], out["total_mass_kg"]
+        );
+        assert_eq!(body["density_kg_m3"].as_f64(), Some(2700.0), "per-part wins: {body}");
+        let body_expected = body["volume_m3"].as_f64().unwrap() * 2700.0;
+        assert!((body["mass_kg"].as_f64().unwrap() - body_expected).abs() <= 1e-12 * body_expected);
+        assert_eq!(arm1["density_kg_m3"].as_f64(), Some(1000.0), "global applies: {arm1}");
+        assert!(out["total_mass_kg"].as_f64().unwrap() > 0.0);
+        assert!(out["missing_density"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Native STEP vehicle build: `step:true` writes model.step via
+    /// the native writer (no step_error), and the file reloads with
+    /// the native reader at the summed part volume (1% gate).
+    #[test]
+    fn vehicle_build_native_step_roundtrip_in_tempdir() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-vehicle-step-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rep = mcp_vehicle_build(
+            &dir,
+            "drone",
+            json!({}),
+            "out",
+            VehicleOutputs { drawing: false, step: true },
+            &|_| None,
+            &|_| None,
+        )
+        .expect("drone vehicle build with step must succeed");
+        assert_eq!(rep["step"], "model.step", "rep: {rep}");
+        assert!(rep.get("step_error").is_none(), "no step_error: {rep}");
+        let step_path = dir.join("out").join("model.step");
+        assert!(step_path.is_file(), "model.step missing at {}", step_path.display());
+
+        let summed: f64 = rep["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["volume_m3"].as_f64().unwrap())
+            .sum();
+        let mesh = blackbird_cad::load_and_validate_mesh(
+            &step_path,
+            blackbird_cad::CadUnits::Meters,
+        )
+        .expect("model.step must reload with the native reader");
+        assert!(
+            mesh.report.valid_for_solver,
+            "model.step must be valid, errors: {:?}",
+            mesh.report.errors
+        );
+        let rel = (mesh.report.volume_m3 - summed).abs() / summed.abs().max(1e-30);
+        eprintln!(
+            "vehicle STEP roundtrip: step_volume={:.9} summed_parts={summed:.9} rel={rel:.3e} triangles={} vertices={}",
+            mesh.report.volume_m3, mesh.report.triangle_count, mesh.report.vertex_count
+        );
+        assert!(summed > 0.0 && rel <= 0.01, "rel volume diff {rel}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// cad.step.export -> cad.step.import round-trip on a 1 m cube
+    /// STL written into a temp project root; import refuses a
+    /// non-STEP extension by name.
+    #[test]
+    fn cad_step_export_import_roundtrip_in_tempdir() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-cad-step-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Closed 1 m cube (outward winding), ASCII STL.
+        let v = [
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        ];
+        let tris: [[usize; 3]; 12] = [
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+            [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+        ];
+        let mut stl = String::from("solid cube\n");
+        for tri in tris {
+            stl.push_str(" facet normal 0 0 0\n  outer loop\n");
+            for i in tri {
+                stl.push_str(&format!("   vertex {} {} {}\n", v[i][0], v[i][1], v[i][2]));
+            }
+            stl.push_str("  endloop\n endfacet\n");
+        }
+        stl.push_str("endsolid cube\n");
+        std::fs::write(dir.join("cube.stl"), stl).unwrap();
+
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let call = |id: u32, tool: &str, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+        let payload = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let resp = call(
+            1,
+            "cad.step.export",
+            json!({"path": "cube.stl", "out": "cube.step", "units": "m", "name": "cube"}),
+        );
+        assert!(resp.get("error").is_none(), "cad.step.export failed: {resp}");
+        let exported = payload(&resp);
+        eprintln!("cad.step.export: {exported}");
+        assert_eq!(exported["step"], "cube.step");
+        assert!((exported["volume_m3"].as_f64().unwrap() - 1.0).abs() <= 1e-9);
+        assert_eq!(exported["triangles"], 12);
+        assert!(exported["vertices"].as_u64().unwrap() > 0);
+
+        let resp = call(2, "cad.step.import", json!({"path": "cube.step"}));
+        assert!(resp.get("error").is_none(), "cad.step.import failed: {resp}");
+        let imported = payload(&resp);
+        eprintln!(
+            "cad.step.import: volume={} triangles={} valid={}",
+            imported["volume_m3"], imported["triangle_count"], imported["valid_for_solver"]
+        );
+        assert_eq!(imported["valid_for_solver"], true);
+        assert!((imported["volume_m3"].as_f64().unwrap() - 1.0).abs() <= 1e-9);
+        assert_eq!(imported["triangle_count"], 12);
+        assert_eq!(imported["bbox_max_m"], json!([1.0, 1.0, 1.0]));
+
+        let err = mcp_cad_step_import(&dir, "cube.stl").unwrap_err();
+        assert!(err.contains(".step"), "non-STEP import must say so: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
