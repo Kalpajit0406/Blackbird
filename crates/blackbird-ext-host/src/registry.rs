@@ -256,8 +256,21 @@ pub trait ExtensionBackend: Send {
     }
 
     /// GPU bytes this backend has been granted, for the VRAM column.
+    ///
+    /// Only a persistent GPU allocation counts. None of the current backends
+    /// keeps one: a declarative pack's kernel is dispatched through
+    /// `blackbird-gpu::kernel` per call and reports `bytes_allocated` in that
+    /// call's answer, which is released when the dispatch returns.
     fn vram_bytes(&self) -> u64 {
         0
+    }
+
+    /// Shadow-copy files this backend holds (the native loader maps a
+    /// per-generation copy of the `.dll`). The registry records these on the
+    /// entry so `ext inspect` names them and `unload` removes them even if a
+    /// backend's own `Drop` missed one.
+    fn shadow_files(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
 
     /// Releases everything. Called before a library unloads or a child is
@@ -554,6 +567,7 @@ impl ExtensionRegistry {
             "builtin.lbm_cpu",
             "builtin.lbm_gpu",
             "builtin.rigid",
+            "builtin.structures",
             "builtin.cht",
             "builtin.acoustics",
         ] {
@@ -916,12 +930,7 @@ impl ExtensionRegistry {
     fn refresh_manifest(&mut self, id: &str) -> Result<(), ExtHostError> {
         let dir = match self.entries.get(id) {
             Some(entry) => entry.dir.clone(),
-            None => {
-                return Err(ExtHostError::UnknownExtension {
-                    id: id.to_string(),
-                    remedy: "`blackbird ext list` shows what discovery found".to_string(),
-                })
-            }
+            None => return Err(self.unknown_extension(id)),
         };
         let manifest_path = dir.join("extension.json");
         let raw = crate::read_manifest_bytes(&manifest_path)?;
@@ -958,14 +967,10 @@ impl ExtensionRegistry {
 
     /// Runs the whole install for one extension: validate, plan, apply.
     pub fn load(&mut self, id: &str) -> Result<(), ExtHostError> {
-        let loaded = self
-            .entries
-            .get(id)
-            .map(|entry| entry.is_loaded())
-            .ok_or_else(|| ExtHostError::UnknownExtension {
-                id: id.to_string(),
-                remedy: "`blackbird ext list` shows what discovery found".to_string(),
-            })?;
+        let loaded = match self.entries.get(id) {
+            Some(entry) => entry.is_loaded(),
+            None => return Err(self.unknown_extension(id)),
+        };
         if loaded {
             return Ok(());
         }
@@ -991,6 +996,7 @@ impl ExtensionRegistry {
         // installed extension is worse than one that never loaded.
         let plan = self.plan_install(&manifest)?;
         let backend = crate::create_backend(&manifest, &self.entries[id].dir, &self.cache_dir)?;
+        let shadow_files = backend.shadow_files();
 
         self.generation += 1;
         let generation = self.generation;
@@ -1021,6 +1027,7 @@ impl ExtensionRegistry {
 
         let entry = self.entries.get_mut(&ext_id).expect("checked above");
         entry.backend = Some(backend);
+        entry.shadow_files = shadow_files;
         entry.state = ExtensionState::Loaded;
         entry.last_error = None;
         tracing::info!(id = %ext_id, generation, "extension loaded");
@@ -1032,13 +1039,10 @@ impl ExtensionRegistry {
     /// The base implementation becomes active again immediately: this is
     /// how an override restores the exact numbers it replaced.
     pub fn unload(&mut self, id: &str) -> Result<(), ExtHostError> {
-        let entry = self
-            .entries
-            .get_mut(id)
-            .ok_or_else(|| ExtHostError::UnknownExtension {
-                id: id.to_string(),
-                remedy: "`blackbird ext list` shows what discovery found".to_string(),
-            })?;
+        if !self.entries.contains_key(id) {
+            return Err(self.unknown_extension(id));
+        }
+        let entry = self.entries.get_mut(id).expect("checked above");
         if entry.state != ExtensionState::Loaded {
             return Err(ExtHostError::BadState {
                 id: id.to_string(),
@@ -1071,15 +1075,19 @@ impl ExtensionRegistry {
 
     /// `unload` then `load`, as one step, for hot reload.
     ///
-    /// The manifest is re-read and validated **before** the unload. `reload`
-    /// exists for a rebuilt artefact, and a rebuild is exactly when the
-    /// manifest is most likely to be broken; unloading first would cost the
-    /// caller the mod that is currently working, which is the same fault as a
-    /// partly installed extension. `refresh_manifest` writes the entry only on
-    /// success, so a refused manifest leaves the loaded extension installed and
-    /// still answering.
+    /// The manifest is re-read, validated and its `files[]` pins checked
+    /// **before** the unload. `reload` exists for a rebuilt artefact, and a
+    /// rebuild is exactly when the manifest or a pinned module is most likely
+    /// to be broken; unloading first would cost the caller the mod that is
+    /// currently working, which is the same fault as a partly installed
+    /// extension. A pinned `.rn` edited by hand is refused here naming both
+    /// digests and leaves the loaded module answering.
     pub fn reload(&mut self, id: &str) -> Result<(), ExtHostError> {
         self.refresh_manifest(id)?;
+        let entry = self.entries.get(id).expect("refresh_manifest checked the id");
+        let manifest = entry.manifest.clone();
+        manifest.validate()?;
+        verify_file_pins(&manifest, &entry.dir)?;
         if self.entries.get(id).map(|e| e.is_loaded()).unwrap_or(false) {
             self.unload(id)?;
         }
@@ -1087,13 +1095,10 @@ impl ExtensionRegistry {
     }
 
     pub fn enable(&mut self, id: &str) -> Result<(), ExtHostError> {
-        let entry = self
-            .entries
-            .get_mut(id)
-            .ok_or_else(|| ExtHostError::UnknownExtension {
-                id: id.to_string(),
-                remedy: "`blackbird ext list` shows what discovery found".to_string(),
-            })?;
+        if !self.entries.contains_key(id) {
+            return Err(self.unknown_extension(id));
+        }
+        let entry = self.entries.get_mut(id).expect("checked above");
         // Remove the marker rather than only flipping the flag: the next
         // process rediscovers from disk and must see the same state.
         let marker = entry.dir.join(DISABLED_MARKER);
@@ -1110,13 +1115,10 @@ impl ExtensionRegistry {
         if self.entries.get(id).map(|e| e.is_loaded()).unwrap_or(false) {
             self.unload(id)?;
         }
-        let entry = self
-            .entries
-            .get_mut(id)
-            .ok_or_else(|| ExtHostError::UnknownExtension {
-                id: id.to_string(),
-                remedy: "`blackbird ext list` shows what discovery found".to_string(),
-            })?;
+        if !self.entries.contains_key(id) {
+            return Err(self.unknown_extension(id));
+        }
+        let entry = self.entries.get_mut(id).expect("checked above");
         let marker = entry.dir.join(DISABLED_MARKER);
         // The marker names why, so a directory listing explains itself and a
         // reader does not mistake it for a corrupt extension.
@@ -1309,6 +1311,80 @@ impl ExtensionRegistry {
         &self.rejected
     }
 
+    /// The discovery refusal for a manifest named `id`, if there is one.
+    ///
+    /// A manifest that fails to parse or to validate never becomes an entry,
+    /// so `load`/`inspect`/`enable` on its id used to answer "not known to
+    /// this host" while the reason sat in `rejected()`. The directory holding
+    /// the manifest is named after the id by convention, and a validation
+    /// refusal names the id in backticks; either matches.
+    pub fn rejection_for(&self, id: &str) -> Option<(&Path, &str)> {
+        if id.is_empty() {
+            return None;
+        }
+        let quoted = format!("`{id}`");
+        self.rejected
+            .iter()
+            .map(|(path, reason)| (path.as_path(), reason.as_str()))
+            .find(|(path, reason)| {
+                path.parent()
+                    .and_then(|dir| dir.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some(id)
+                    || reason.contains(&quoted)
+            })
+    }
+
+    /// `UnknownExtension` for `id`, naming a discovery refusal when `id`
+    /// names a manifest the loader refused.
+    fn unknown_extension(&self, id: &str) -> ExtHostError {
+        let remedy = match self.rejection_for(id) {
+            Some((path, reason)) => format!(
+                "its manifest at {} was refused at discovery: {reason}. Fix the manifest; \
+                 `blackbird ext list` shows the refusal and the ones that were found",
+                path.display()
+            ),
+            None => "`blackbird ext list` shows what discovery found".to_string(),
+        };
+        ExtHostError::UnknownExtension {
+            id: id.to_string(),
+            remedy,
+        }
+    }
+
+    /// The discovered extension that declares a capability, when it is not
+    /// loaded.
+    ///
+    /// Used by `invoke` so a call to `solver:user.probe.main` before
+    /// `ext load user.probe` answers "not loaded, run `ext load`" instead of
+    /// "no such capability" — the capability exists, the process just has not
+    /// installed it. With `bare_id`, a declaration whose own id is that suffix
+    /// is matched too (the shorthand `ext call user.probe.main`).
+    pub fn unloaded_provider(
+        &self,
+        address: Option<&str>,
+        bare_id: Option<&str>,
+    ) -> Option<(String, &'static str)> {
+        self.entries.values().find_map(|entry| {
+            if entry.is_loaded() {
+                return None;
+            }
+            let declares = entry.manifest.capabilities.iter().any(|decl| {
+                let matches = match (address, bare_id) {
+                    (Some(address), _) => {
+                        blackbird_ext_abi::capability_address(decl.kind, &decl.id) == address
+                    }
+                    (None, Some(bare)) => {
+                        decl.id == bare || decl.id.rsplit('.').next() == Some(bare)
+                    }
+                    (None, None) => false,
+                };
+                matches
+            });
+            declares.then(|| (entry.manifest.id.clone(), entry.state.as_str()))
+        })
+    }
+
     /// Calls a capability by address (`solver:user.x`) or by its bare id
     /// (`user.x`, resolved against the kinds in `prefer`).
     pub fn invoke(
@@ -1334,12 +1410,20 @@ impl ExtensionRegistry {
             match matches.len() {
                 1 => matches[0].clone(),
                 0 => {
-                    return Err(ExtHostError::Invoke {
-                        address: address_or_id.to_string(),
-                        reason: "no capability provides this id; `blackbird ext inspect <id>` \
+                    let reason = match self.unloaded_provider(None, Some(address_or_id)) {
+                        Some((ext_id, state)) => format!(
+                            "no loaded capability provides this id: extension `{ext_id}` \
+                             declares it but is {state}; run `blackbird ext load {ext_id}` first \
+                             (or drop `--profile core`)"
+                        ),
+                        None => "no capability provides this id; `blackbird ext inspect <id>` \
                                  lists what an extension provides"
                             .to_string(),
-                    })
+                    };
+                    return Err(ExtHostError::Invoke {
+                        address: address_or_id.to_string(),
+                        reason,
+                    });
                 }
                 _ => {
                     return Err(ExtHostError::Invoke {
@@ -1374,14 +1458,25 @@ impl ExtensionRegistry {
                 ),
             });
         }
-        let layers = self
-            .slots
-            .get(address)
-            .map(|s| s.layers.clone())
-            .ok_or_else(|| ExtHostError::Invoke {
-                address: address.to_string(),
-                reason: "no such capability".to_string(),
-            })?;
+        let layers = match self.slots.get(address).map(|s| s.layers.clone()) {
+            Some(layers) => layers,
+            None => {
+                let reason = match self.unloaded_provider(Some(address), None) {
+                    Some((ext_id, state)) => format!(
+                        "no such capability is loaded: extension `{ext_id}` declares it but is \
+                         {state}; run `blackbird ext load {ext_id}` first (or drop \
+                         `--profile core`)"
+                    ),
+                    None => "no such capability: no discovered extension declares this address \
+                             either; `blackbird ext list` shows what is installed"
+                        .to_string(),
+                };
+                return Err(ExtHostError::Invoke {
+                    address: address.to_string(),
+                    reason,
+                });
+            }
+        };
         let index = match cursor {
             Some(i) => i,
             None => {
@@ -1543,13 +1638,10 @@ impl ExtensionRegistry {
 
     /// `ext inspect`.
     pub fn inspect(&self, id: &str) -> Result<ExtensionDetail, ExtHostError> {
-        let entry = self
-            .entries
-            .get(id)
-            .ok_or_else(|| ExtHostError::UnknownExtension {
-                id: id.to_string(),
-                remedy: "`blackbird ext list` shows what discovery found".to_string(),
-            })?;
+        let entry = match self.entries.get(id) {
+            Some(entry) => entry,
+            None => return Err(self.unknown_extension(id)),
+        };
         let slots: Vec<CapabilitySlot> = self
             .slots
             .values()
