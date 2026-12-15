@@ -61,6 +61,7 @@ Turn Project Blackbird into a **fixed-core, universally extensible simulator** w
 | **Sealed Core Invariants** | Core safety checks (`bad_reynolds`, `bad_alpha`, `bad_mach`, `VramBudget` 5,000 MB cap, NaN/Inf refusal, `RunReceipt` SHA-256, `blackbird verify` core gates) carry `sealed = true`. | Any extension attempting `mode: "override"` on a `sealed:*` target is rejected at load time (`ExtError::SealedTarget`). |
 | **Additive (`Mode::Add`)** | Adds new IDs under `<kind>:<namespace.id>` (e.g., `solver:user.plasma_vlm`, `mcp_tool:ext.my_mod.sweep`). | Duplicate `(kind, id)` with `Mode::Add` fails loudly (`ExtError::DuplicateCapability`) naming both extensions. |
 | **Edit (`Mode::Override` / `Mode::Wrap`)** | Pushes an entry onto the capability's **Resolution Stack**: `Override` replaces the active target while keeping the prior implementation underneath; `Wrap` runs `before` -> `inner` -> `after`. | Ordered deterministically by `(priority DESC, id ASC)`. Equal priority on the same target is rejected (`ExtError::AmbiguousOverride`). Unloading pops the entry and restores the underlying implementation immediately. |
+| **Composition is `Wrap`, never synchronous re-entry** | `Wrap` is the one composition mechanism: the host calls the inner implementation itself and hands the mod `{"args", "inner"}`. A mod does not call back into the registry while it is running. `BbHostVTableV1.invoke_capability` and the WASM `host.invoke` import answer `UNKNOWN_CAPABILITY` (`-2`) and write a log line naming the requested id and `wrap` — a refusal **by contract**, not a stub. | A re-entry is refused with `UNKNOWN_CAPABILITY` and a named reason; nothing is silently ignored. Gates: `a_reentry_through_the_host_table_is_refused_by_contract` (native table) and `a_reentry_through_host_invoke_is_refused_by_contract` (WASM, both engines). |
 | **Honest Provenance** | Every solve/build records active extensions in `RunReceipt.extensions_applied`. Any `Override`/`Wrap` automatically flags `gate_note` and UI HUD with `"MODDED"`. | Unmodded runs have `extensions_applied: []` (`skip_serializing_if = "Vec::is_empty"`), preserving **byte-identical** hashes and receipts. |
 
 ### 2.3 Universal Capability Matrix
@@ -92,9 +93,9 @@ Zero heavy dependencies (`serde`, `serde_json`, `thiserror` only) so both Core a
   - `ExtensionManifest`, `CapabilityDecl`, `BackendKind` (`Builtin | Declarative | Rune | Wasm | Native | Process`), `CapabilityMode` (`Add | Override | Wrap`), `CapabilityKind`, `AppliedExtension`.
 - **`src/bulk.rs` & `src/c_abi.rs`**:
   - `#[repr(C)]` contiguous array slices (`BbSliceF64`, `BbSliceMutF64`, `BbSliceU32`, `BbBytes`, `BbOwnedBytes`) so compute-heavy `.dll` and `.wasm` mods exchange meshes and CFD/FEA field arrays without JSON serialization overhead.
-  - `BbHostVTableV1`: `log`, `cancel_poll`, `progress_emit`, `vram_budget_check`, `invoke_capability`.
+  - `BbHostVTableV1`: `log`, `cancel_poll`, `progress_emit`, `vram_budget_check`, `invoke_capability`. The last is the ABI's re-entry slot and answers `UNKNOWN_CAPABILITY` **by contract** (§2.2): composition is `wrap`, and the slot stays in the v1 table so a module always finds a callable function and a refusal it can report, never a missing pointer.
   - `BbExtVTableV1`: `abi_version`, `init`, `invoke_json`, `invoke_bulk_f64`, `free_bytes`, `shutdown`.
-  - `export_extension!` macro (behind `sdk` feature) wrapping every `extern "C"` entrypoint in `std::panic::catch_unwind`.
+  - `export_extension!` macro wrapping every native `extern "C"` entrypoint in `std::panic::catch_unwind`; `export_wasm_extension!` writes the `bb_alloc` / `bb_invoke` module ABI around the same `handle` for `wasm32-wasip1` modules (a thread-local arena cleared on the first allocation after each answer).
 - **`src/ui_spec.rs`**:
   - `UiSpec` (`title`, `widgets: Vec<UiWidget>`, `actions: Vec<UiAction>`), `UiWidget` (`Label`, `MonospaceReport`, `SliderF64`, `IntDrag`, `Checkbox`, `Select`, `Button`, `PlotXY`, `Table`), `UiOverlayOutput` (`positions`, `triangles`, `scalars`, `ribbons`, `colormap_lut`, `report`).
 
@@ -121,10 +122,10 @@ Zero heavy dependencies (`serde`, `serde_json`, `thiserror` only) so both Core a
   - `ExtensionState` (`Discovered` vs `Loaded` vs `Disabled`) with per-extension RAM/VRAM accounting and clean `unload(id)` popping overrides, dropping runtimes (`FreeLibrary` / WASM `Store` drop / child process termination), and deleting shadow DLL copies.
 - **`src/backends/`**:
   - `declarative.rs`: JSON asset packs, `UiSpec`, `ColorMap` LUTs, `.wgsl` kernels validated at load time with `naga`.
-  - `rune.rs`: Sandboxed `blackbird-script` VM with `ext_host` bindings (`log`, `bulk_map`, `invoke_inner`), `< 50 ms` hot-reload.
-  - `wasm.rs`: Default `wasmi` (`StoreLimits` capped to `memory_budget_mb`) + optional `wasmtime` (`wasmtime-jit` feature), `bb_wasm_alloc` / `bb_wasm_invoke` / `bb_wasm_invoke_bulk` over linear memory.
+  - `rune.rs`: Sandboxed `blackbird-script` VM, `< 50 ms` hot-reload. The module is a plain `pub fn main()`; the host injects `const BB_EXT_CAPABILITY` and `const BB_EXT_ARGS` ahead of the source, so the module reads its own address and its caller's JSON arguments and its return value is the answer. There are no extra host bindings (`log`/`bulk_map`/`invoke_inner` are not wired: a Rune mod is logic over JSON, and bulk arrays are the native/WASM/process path). Same sandbox budgets as `script check` (10M instructions, 16 MiB, 5 s, wall clock enforced in a worker thread).
+  - `wasm.rs`: Default `wasmi` (`StoreLimits` capped to `memory_budget_mb`) + optional `wasmtime` (`wasmtime-jit` feature, wired in `wasm_jit.rs`; the default engine is `wasm_wasmi.rs`, selected by `#[cfg]` in the `wasm.rs` facade), same host imports and `bb_alloc` / `bb_invoke` / bulk ABI over linear memory; shared tests in `wasm_tests.rs`. Both engines provide four minimal `wasi_snapshot_preview1` shims (`environ_get`, `environ_sizes_get`, `fd_write` into the call log, `proc_exit` logged) so a Rust `std` crate built for `wasm32-wasip1` instantiates; no host environment or filesystem is exposed, and any other WASI import is still refused at load.
   - `native.rs`: `libloading` loader copying `<mod>.dll` to `.blackbird/cache/shadow/<mod_id>_<sha12>_<gen>.dll` on Windows so Cargo recompiles never hit file-lock errors; checks `EXT_ABI_VERSION` and binds `BbHostVTableV1`.
-  - `process.rs`: Persistent or per-call stdio JSON-RPC worker (`blackbird-ext-proc/1`) with binary bulk files in `.blackbird/cache/ipc/` for arrays `> 64 KB`, polling `CancelToken` and killing subprocesses on cancel/unload.
+  - `process.rs`: Persistent stdio JSON-RPC worker (`blackbird-ext-proc/1`), one JSON object per line. **No binary bulk channel**: a request or response line is capped at `PROCESS_MAX_LINE_BYTES` (16 MiB, roughly 0.8 million `f64` as text); a longer request is refused before it is written and a longer response is refused naming the budget (a model with more data takes a file path in its arguments and reads the file itself). The call waits in `CANCEL_POLL_INTERVAL` (20 ms) slices and polls `CancelToken`: a cancelled call, or a child silent past `PROCESS_CALL_TIMEOUT` (120 s; `ProcessBackend::with_call_timeout` for tests), kills the child and refuses; a dead child is refused at once (`the child is gone`); `unload` and `Drop` kill the child.
 - **`src/scaffold.rs` & `src/builder.rs`**:
   - `scaffold_extension(root, id, kind, backend)` generates `extension.json`, starter code (`src/lib.rs` + `Cargo.toml` for `.dll`/`.wasm`, `mod.rn` for Rune, `kernel.wgsl` / `worker.py`), and `tests/smoke.json`.
   - `build_extension(ext_dir)` compiles `.dll` mods on Windows through `scripts/cargo-msvc.ps1` (clearing MinGW `CC`/`CXX` env vars to prevent `LNK1143`) and `.wasm` mods with `cargo build --release --target wasm32-wasip1`, updating `sha256` pins.
@@ -191,39 +192,170 @@ Labels follow `AGENTS.md` §2: `design-only` / `draft` / `built` /
 | Area | State | Evidence |
 |---|---|---|
 | `blackbird-ext-abi` (manifest, capability table, C vtables, bulk views, `UiSpec`, `sdk`, `MODDED_MARKER`) | run-proven | 25 lib tests; a BOM manifest is refused by name |
-| Discovery, 52 first-party slots, `(priority DESC, id ASC)` resolution, ambiguity refusal | run-proven | `mods_gates` 16 passed; sealed override refused at discovery |
+| Discovery, 52 first-party slots, `(priority DESC, id ASC)` resolution, ambiguity refusal | run-proven | `mods_gates` 22 passed, 2 ignored; sealed override refused at discovery |
 | Sealed core invariants (`is_sealed_target`, incl. the `verify_gate:builtin.*` prefix) | run-proven | `a_sealed_target_cannot_be_overridden`, `overriding_a_built_in_verify_gate_is_refused_at_discovery` |
 | Byte-identical baseline (no `extensions_applied` on an unmodded run) | run-proven | `an_unmodded_host_reproduces_the_direct_run_byte_for_byte` |
 | Hot reload (`refresh_manifest` on `load`; `reload` validates before unloading; native shadow copy) | run-proven | `a_hot_reload_rereads_the_manifest_and_a_refused_one_leaves_the_mod_running` |
-| Declarative, Rune and Process backends | run-proven | override/unload, priority, ambiguity and pin gates |
-| Native `.dll` backend | **built** | `a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock` is `#[ignore]`d (shells out to cargo) and has not been re-run since the `Drop` cleanup |
-| WASM backend (`wasmi`) | run-proven (interpreter) | six §5 gates green in the default build **and** under `--features wasmtime-jit` |
-| `wasmtime-jit` | `draft` — declared and pinned, **deliberately not wired** | `WASM_ENGINE` / `wasm_engine_note()` report `wasmi` either way |
+| Declarative and Rune backends | run-proven | override/unload, priority, ambiguity and pin gates |
+| Process backend lifecycle | run-proven | `a_process_mod_answers_and_bad_lines_are_refused_naming_them` (echo, `ok:false` error text, garbage quoted with the extension, wrong response id), `a_dead_child_is_refused_and_stays_refused` (EOF refusal, then `the child is gone` in < 2 s), `a_call_past_its_timeout_kills_the_child_and_refuses` (250 ms injected timeout; the real PID is gone), `a_cancelled_call_kills_the_child` (cancelled inside one 20 ms poll slice against the 120 s timeout; PID gone), `unloading_a_process_extension_kills_its_child` (`unload` and a bare `Drop`), `a_line_past_the_budget_is_refused_in_both_directions` (request refused before the child sees it, child still answers; oversize response refused and the child marked gone); JSON-lines only, 16 MiB line cap (P1-4) |
+| Native `.dll` backend | run-proven | `a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock` (`--ignored`, Dell host through the cargo wrapper): load, invoke, rebuild while loaded, reload, unload, shadow/scratch dir gone; the non-ignored `dropping_a_backend_removes_its_shadow_copy_and_scratch_dir` covers the `Drop` cleanup without cargo |
+| WASM backend (`wasmi`) | run-proven (interpreter) | seven WAT gates green in the default build (the six §5 gates plus the P1-3 re-entry contract gate); measured (2,000 invokes of the cost module): load 1.67 ms, 18.67 ms total, **9.33 µs/invoke**; debug unit-test executable 46,486,528 bytes |
+| `wasmtime-jit` | run-proven (JIT, opt-in) | `wasm.rs` picks `wasm_jit.rs` under the feature and `WASM_ENGINE` reports `wasmtime`; the seven WAT gates pass under `--features wasmtime-jit` and `--features wasmtime-jit,wasm-wasmi`; `the_reported_wasm_engine_is_the_one_that_runs` asserts reported == running. Measured on the same cost module: load 14.83 ms, 11.08 ms for 2,000 invokes (**5.54 µs/invoke**), debug test executable 67,726,848 bytes. Default build stays pure `wasmi` |
+| Composition contract: `wrap` only, re-entry refused by contract | run-proven | `a_reentry_through_the_host_table_is_refused_by_contract` (native `BbHostVTableV1.invoke_capability` → `UNKNOWN_CAPABILITY`, log names the id and `wrap`) and `a_reentry_through_host_invoke_is_refused_by_contract` (WASM `host.invoke`, both engines: same code, same log); §2.2 and §3.1 amended to match the code; `blackbird-ext-host --lib` 47 passed / 1 ignored in default and in `--features wasmtime-jit` (46 at P1-4; 44 when P1-3 landed). The WASM gate also found and fixed a wasmtime instantiation-fuel defect (see the audit paragraph below) |
+| User-built `.wasm` module (`wasm32-wasip1`, P1-2) | run-proven (both engines, `#[ignore]`d gate) | `a_user_built_wasm_mod_loads_answers_reloads_and_unloads` (`--ignored`, Dell host through the cargo wrapper): the host's own `scaffold_extension` -> `build_extension` -> `load` -> `call` -> rebuild with reload -> `unload` for a real compiled module, default `wasmi` 8.35 s and `--features wasmtime-jit` 11.29 s. The rebuilt module moves 100,000 `f64` through `host.fill_f64` / `host.sum_f64`: `written = 100000`, `sum = 4999950000.0`, `first = 0`, `last = 99999`; the manifest pin moved to the new SHA-256, unload returned to `Discovered`, and the module file was removable. Target `wasm32-wasip1` added; `blackbird-ext-host --lib` 47 passed / 1 ignored (both engines); `export_wasm_extension!` in `ext-abi` SDK. Found two defects: the scaffolded WASM source used the native `export_extension!` (no `bb_invoke` export, so it could never load) and a Rust `std` wasip1 module imported four `wasi_snapshot_preview1` functions the host linker did not provide (both fixed; see the audit paragraph and `docs/VALIDATION_GATES.md`) |
 | Sub-solver hooks (`solver_closure`, `hook_wire`; six hooks in four bundles; `Result` and `require_finite` everywhere) | run-proven | 29 hook tests in `blackbird-solvers`; 9 in `blackbird-circuit`; `blackbird-solvers --lib` 214 passed |
 | `run_scene` one-path dispatch incl. `SolverChoice::Extension` | run-proven | scene bridge tests + `verify` scene group |
 | CLI `ext` surface (`scaffold`, `build`, `load`, `unload`, `reload`, `list`, `inspect`, `call`, `validate`, `disable`/`enable`, `run`, profiles) | run-proven | 41 CLI integration tests |
 | Lean `core-only` packaging (52 → 0 slots, load/solve/unload) | run-proven | `scripts/lean-build-gate.ps1` |
 | MCP (`ext.list`, `ext.test`, `ext.*`, `run.submit` reaching the host) | run-proven | 35 lib tests, incl. the cl 0.777 override through `run.submit` |
-| UI Extensions Manager, `UiSpec` host, viewport overlays, `MODDED` badge | **built** | `cargo test -p blackbird-ui --lib` 157 passed; the window's visual feel is unverified |
+| UI Extensions Manager, `UiSpec` host, viewport overlays, `MODDED` badge | run-proven (headless host probe + screenshots viewed) | `blackbird-ui --extensions-probe <log>` on the debug binary: exit 0, `.done` `ok=true`; base `ver=1 fp=24f2a4e86bfbb621`; loaded `ver=2 overlays=1 loaded=1 modded=true fp=dd030881a5bfc4be vertex_count=3786 base=3783`; unloaded back to the **same `Arc`**, `ver=1 fp=24f2a4e86bfbb621`; reload after rewriting the pack with `shift=0.35` keeps 3,786 vertices but moves the geometry (`fp=5ece3dac74b2848e`), and unload again restores the base. Four screenshots (`ui_ext_{base,loaded,unloaded,reloaded}.png`, 1000x650): base clean; loaded shows the orange `MODDED` badge and the overlay triangle in the 3D view; reloaded shows the Extensions Manager window with `reload user.ui_probe: ok` / `unload user.ui_probe: ok` and the moved overlay; no egui ID-clash warnings. `blackbird-ui --lib` 159 passed incl. `the_extensions_manager_window_paints_no_id_clash` |
 | `verify --ext` | run-proven | release binary: pass, string verdict fails, no-gate fails, combined names both, no `extensions` key without `--ext` |
 | Workspace gates | run-proven | clippy `-D warnings` exit 0; release `blackbird verify` exit 0, `all_green` |
 
 Still open, stated rather than implied:
 
-- A user-built `.wasm` module is unproven: producing one needs
-  `rustup target add wasm32-wasip1`, and only the MSVC target is installed on
-  this host. The runtime is gated with WAT fixtures, so the gap is the build
-  step.
-- The native `.dll` lifecycle gate must be run by hand
-  (`cargo test -p blackbird-ext-host --test mods_gates -- --ignored`) before
-  that row can read `run-proven`.
-- `--locked`: re-checked after the lock file gained the new feature flags —
-  `cargo check --locked` on the extension crates and the CLI is exit 0. A full
-  `cargo test --workspace --locked` remains CI's job to run end to end.
+- The user-built `.wasm` gate is `#[ignore]`d because it shells out to cargo
+  on `wasm32-wasip1` (installed on this host, but CI does not run the ignored
+  gates); the WASI preview1 shims cover only the four imports a `std` module
+  emits (`environ_get`, `environ_sizes_get`, `fd_write`, `proc_exit`), so a
+  module that imports any other WASI call is refused at load.
+- `--locked`: `cargo test --workspace --locked --no-fail-fast` ran end to end
+  on the Dell host (P0-3). Every crate and doc-test target passes except one
+  pre-existing `blackbird-rigid` golden test,
+  `colliders::tests::ccd_off_mixed_scene_matches_pre_cycle7_golden` (1 of 148
+  in that crate): it compares a simulated pose bit-exactly against a stored
+  literal and measured a deterministic **2.2e-11** drift in the crate's x
+  (`0.07859029063032344` measured vs `0.07859029065185576` golden). No file in
+  `blackbird-rigid` or its dependency graph is changed by the extension work
+  and no existing locked package version changed, so this is not caused by
+  the extension system; the test calls `f64::exp()` once per step, so a
+  libm/CRT difference (the golden may have been recorded on another platform)
+  is the likely cause. Left unfixed here rather than re-pinning a physics
+  golden outside this work.
+- Linux CI has still not run this tree on this host; the extension crates'
+  `cfg` review is recorded under P0-3 (Ubuntu leg of
+  `.github/workflows/ci.yml`).
+- The `--extensions-probe` PNGs are looked at by a person, not compared by a
+  pixel oracle: the probe asserts the state transitions and writes the four
+  frames, and the ID-clash gate is a headless egui paint check. What a human
+  saw is recorded above.
 
-Audited after the gates above, with five live defects found and fixed: a
+Audited after the gates above, with ten live defects found and fixed: a
 `file`-based WGSL kernel could never load, a refusal from it named no
 extension, an unparseable job store leaked a bare serde message, a non-UTF-8
-text file rendered an empty extension id, and a UTF-16 manifest without a BOM
-reached serde on bytes that are legal UTF-8. Each has a gate; the measured
-detail is in `docs/VALIDATION_GATES.md` under "Defects found by this audit".
+text file rendered an empty extension id, a UTF-16 manifest without a BOM
+reached serde on bytes that are legal UTF-8, `overlay_key()` hashed only
+overlay array lengths (so a reload that moved geometry with the same vertex
+count never recomposed the viewport), two `ScrollArea::vertical()`s in the
+Extensions Manager shared egui's default scroll-area id (red clash warnings
+painted over the window, found by looking at the probe screenshot), and the
+`wasmtime-jit` store ran instantiation with zero fuel, so any module with an
+active data segment or a `start` function failed to load with "all fuel
+consumed by WebAssembly" (found by the P1-3 re-entry gate). The P1-2 real
+module gate then found two more: the scaffolded WASM crate called the native
+`export_extension!`, which exports `bb_ext_vtable_v1` but neither `bb_alloc`
+nor `bb_invoke`, so a scaffolded `.wasm` mod could never load; and a Rust
+`std` crate for `wasm32-wasip1` imports `wasi_snapshot_preview1::environ_get`
+(and `environ_sizes_get`, `fd_write`, `proc_exit`), which neither engine's
+linker provided, so instantiation failed with "cannot find definition for
+import". Each has a gate; the measured detail is in
+`docs/VALIDATION_GATES.md` under "Defects found by this audit".
+
+§7 is the plan that closes the list above: priority-ordered items, each with
+the gate that proves it and a size. Start there.
+
+---
+
+## 7. Remaining Work Plan (2026-12-15)
+
+Everything in §6 marked `run-proven` stays proven; this section is only what
+is *not* yet proven or *not* yet wired. Each item names the measured gap, the
+gate that closes it, and a size (`S` = hours, `M` = a day, `L` = multi-day).
+No item is "done" until its gate is printed by a test or a command and the
+number is written into §6 and `docs/VALIDATION_GATES.md`.
+
+### 7.1 Priority 0 — proof debt (code exists; the gate has not run)
+
+These are the cheapest closures and the ones an outside reader will check
+first. Do them before writing new code.
+
+| # | gap (measured, 2026-12-15) | done when | size |
+|---|---|---|---|
+| P0-1 | The native `.dll` lifecycle gate (`a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock`, `mods_gates.rs`) is `#[ignore]`d (it shells out to cargo) and has **not** been run since the `Drop`-based shadow-copy cleanup landed | `cargo test -p blackbird-ext-host --test mods_gates -- --ignored` passes on the Dell host; the gate covers load, invoke, rebuild while loaded, reload, unload, and that the shadow dir is gone. Also add a non-ignored unit gate for `NativeBackend::drop` deleting its scratch dir, so the cleanup is tested without cargo. Promote the §6 row to `run-proven` — **DONE**: `--ignored` gate passed with `BLACKBIRD_CARGO_WRAPPER=F:\bb-tools\cargo-ext.cmd`; `dropping_a_backend_removes_its_shadow_copy_and_scratch_dir` added; §6 promoted | S |
+| P0-2 | The UI Extensions Manager, `UiSpec` panels, viewport overlays, custom LUT overlays and the `MODDED` badge are unit-tested only (`blackbird-ui --lib` 157 passed). `--mode-probe` exercises the live steppers, not extensions. The window's visual feel is unverified | `--mode-probe` gains extension steps (or an `--extensions-probe` sibling): load a declarative mod, assert the snapshot/overlay version changes, the `MODDED` badge reports true, `unload` restores the base snapshot **bit-identically**; a screenshot is written and a human looks at it. Record what was seen — **DONE**: `--extensions-probe <log>` sibling built; debug binary run exit 0, `.done` `ok=true`; load → `ver=2, MODDED, 3786 vs 3783 vertices`; unload → same base `Arc` and fingerprint `24f2a4e86bfbb621`; reload (moved triangle) → `fp=5ece3dac74b2848e`, same 3,786 vertices; unload restores base again. Four screenshots viewed: base clean, loaded shows the orange `MODDED` badge + 3D overlay, reloaded shows the manager window with reload/unload ok + moved overlay. The probe also found and fixed `overlay_key()` ignoring geometry and the egui ScrollArea ID clash; the clash has a headless gate (`the_extensions_manager_window_paints_no_id_clash`) | M |
+| P0-3 | `cargo test --workspace --locked` has not been run end-to-end since the new crates and feature flags landed; only `cargo check --locked` on `ext-abi`, `ext-host` and the CLI is exit 0. CI (`.github/workflows/ci.yml`) runs workspace tests on Ubuntu + Windows but has not run this tree | The full `--locked` workspace test passes on the host; confirm the extension crates build and test on Linux (CI's Ubuntu leg), especially `native.rs` shadow-copy code where it is Windows-specific, and fix any `cfg` gap rather than excluding the crate — **MEASURED, extension work complete; one pre-existing failure named**: `cargo test --workspace --locked --no-fail-fast` ran end to end on the Dell host. Every test target passes (ext-abi, ext-host lib 46 passed / 1 ignored, ext-host `mods_gates` 22 passed / 1 ignored, cli, mcp 35, ui 159 + 27, solvers 214 / 3 ignored, structures 126, gpu 62, live 35, circuit, opt, daemon, script 19, data, cad, emag, cluster, and every doc-test) except **one** failure in `blackbird-rigid --lib`: `colliders::tests::ccd_off_mixed_scene_matches_pre_cycle7_golden` (1 of 148 in that crate), a deterministic **2.2e-11** drift in the sliding crate's x (`0.07859029063032344` measured vs `0.07859029065185576` golden) against a bit-exact golden in a test that calls `f64::exp()` per step; no rigid file and no existing locked package version changed in this work, so the cause is outside the extension system (likely a libm/CRT difference in the stored golden) and it is left for its owner rather than re-pinned here. `cfg` review: `mods_gates` uses `std::env::consts::DLL_EXTENSION`, `builder.rs`/`scaffold.rs` use `cfg!(target_os = ...)`, `native.rs` shadow-copy and `process.rs` have Unix arms. Linux cannot be run on this Windows host; CI's Ubuntu leg (`.github/workflows/ci.yml`; branches `main`, `linux-ui`, `rune-scripting`; does not pass `--features wasmtime-jit`) remains the Linux evidence | M |
+
+### 7.2 Priority 1 — promises in §3–§4 that are not wired yet
+
+| # | gap (measured) | done when | size |
+|---|---|---|---|
+| P1-1 | `wasmtime-jit` is declared, pinned and **deliberately not wired**: with the feature on, `WASM_ENGINE` is still `"wasmi"` and `wasm_engine_note()` says so (`lib.rs`, `wasm.rs`). §3.3 and §4 Phase 3 promise `wasmtime` as the near-native engine | The Cargo feature selects a real `wasmtime` engine behind the same `WasmBackend` surface (`StoreLimits` from `memory_budget_mb`, host imports for `sum_f64`/`fill_f64`, `invoke`, bulk). All six §5 WASM gates pass under `--features wasmtime-jit` as well as the default build. `the_reported_wasm_engine_is_the_one_that_runs` asserts the reported engine equals the engine actually running in both builds; `wasm_engine_note()` has a true branch for a wired JIT. Default stays pure `wasmi`. Record startup and binary-size delta — **DONE**: `wasm.rs` facade + `wasm_jit.rs` / `wasm_wasmi.rs` / `wasm_tests.rs`; 47 lib tests pass now (46 at P1-4; 44 when P1-1 landed; 42 before the P1-3 re-entry gates and fuel fix), plus the `#[ignore]`d cost measurement, in default, `--features wasmtime-jit`, and `--features wasmtime-jit,wasm-wasmi`. Measured on the cost module (2,000 invokes): `wasmi` load 1.67 ms / 9.33 µs per invoke / 46,486,528-byte debug test exe; `wasmtime` load 14.83 ms / 5.54 µs per invoke / 67,726,848-byte debug test exe | L |
+| P1-2 | A **user-built** `.wasm` mod is unproven: `rustup target list --installed` shows only `x86_64-pc-windows-msvc`; the runtime is gated with hand-written WAT fixtures | `rustup target add wasm32-wasip1`; scaffold a `wasm` mod (`ext scaffold --backend wasm`), `ext build` it (the builder already names `DEFAULT_WASM_TARGET = "wasm32-wasip1"`), load, call, reload, unload; include one 100k `f64` bulk transfer through a real compiled module. Keep this as an `#[ignore]`d gate like the native one, and record the measured result — **DONE**: `rustup target add wasm32-wasip1` installed; `a_user_built_wasm_mod_loads_answers_reloads_and_unloads` (`mods_gates`, `#[ignore]`) scaffolds a WASM extension with the host's own builder, builds through `BLACKBIRD_CARGO_WRAPPER`, loads, calls, edits the source, rebuilds while loaded, reloads, calls the new module for a 100,000-`f64` `host.fill_f64`/`host.sum_f64` transfer (`written = 100000`, `sum = 4999950000.0`, `first = 0`, `last = 99999`), checks the manifest pin moved, unloads to `Discovered`, and confirms the file is no longer held. Measured on the Dell host: default `wasmi` **8.35 s**, `--features wasmtime-jit` **11.29 s**. Found and fixed two defects along the way: the scaffold emitted the native `export_extension!` for WASM (no `bb_alloc`/`bb_invoke`); the SDK gains `export_wasm_extension!` with a per-call-cleared thread-local arena, and the scaffold uses it. Both engines also gain the four minimal `wasi_snapshot_preview1` shims a Rust `std` wasip1 module imports (`environ_get`, `environ_sizes_get`, `fd_write` into the call log, `proc_exit` logged; no environment/filesystem; any other WASI import is still refused). `blackbird-ext-host --lib` 47 passed / 1 ignored in default and `--features wasmtime-jit`; `mods_gates` 22 passed / 2 ignored | M |
+| P1-3 | `BbHostVTableV1.invoke_capability` re-entry is **not wired**: a native mod calling back into another capability gets `UNKNOWN_CAPABILITY` plus a log pointing at `wrap` (`native.rs:130`). §3.1 lists the slot and the universal-backend goal implies mods composing over other mods | Decide and record. Either (a) wire symmetric re-entry: a depth cap (`MAX_WRAP_DEPTH`-like) and a cycle refusal, reachable from native/wasm/process, with a gate where mod A invokes mod B and a refusal where A invokes A; or (b) amend §3.1/§2.2 to state that `wrap` is the only composition mechanism and re-entry answers `UNKNOWN_CAPABILITY` by design, then pin that documented answer with a gate. Do not leave the current mismatch between plan and code — **DONE (option b)**: §2.2 gains a "Composition is `Wrap`, never synchronous re-entry" rule and §3.1 says the slot answers `UNKNOWN_CAPABILITY` by contract; `native.rs` doc + `c_abi.rs` doc + `wasm_wasmi.rs`/`wasm_jit.rs` comments say the same. Gates: `a_reentry_through_the_host_table_is_refused_by_contract` (native table) and `a_reentry_through_host_invoke_is_refused_by_contract` (WASM `host.invoke`, runs in both engines) assert `-2` and that the log names the id and `wrap`. `blackbird-ext-host --lib` 44 passed / 1 ignored in default and `--features wasmtime-jit`. The WASM gate also caught the wasmtime zero-fuel instantiation defect (fixed in both engines; see §6 audit paragraph). §3.3's `rune.rs` bullet was corrected to the wired behaviour (injected `BB_EXT_CAPABILITY`/`BB_EXT_ARGS` constants, no `bulk_map`/`invoke_inner` bindings) | M |
+| P1-4 | The `process` backend is JSON-lines only. §3.3 promises binary bulk files in `.blackbird/cache/ipc/` for arrays `> 64 KB`. Timeout (`PROCESS_CALL_TIMEOUT = 120 s`), dead-child EOF and unload kill exist in code but have no named gates | Either wire binary bulk files with a gate, or amend §3.3 to say bulk crosses as base64/JSON with a stated size ceiling. Add gates for: timeout kills the child and refuses; a dead child's EOF refuses and stays refused; `unload` kills the child; a cancelled call kills it; a child writing garbage to stdout is refused naming the line — **DONE (option: amend §3.3; no bulk files)**: §3.3's `process.rs` bullet states JSON-lines only with `PROCESS_MAX_LINE_BYTES` (16 MiB, about 0.8 million `f64` as text) as the stated ceiling (a model with more data passes a file path). Code: bounded line reader (`BufRead::lines()` had no bound), request-size refusal before write, wait loop in `CANCEL_POLL_INTERVAL` (20 ms) slices polling `CancelToken`, and `kill_child` (kill + wait + remember) on timeout, cancel, `unload`; `Drop` calls `shutdown`; `ProcessBackend::with_call_timeout` lets tests use a short timeout. Gates: 6 in `mods_gates.rs` — `a_process_mod_answers_and_bad_lines_are_refused_naming_them`, `a_dead_child_is_refused_and_stays_refused`, `a_call_past_its_timeout_kills_the_child_and_refuses` (250 ms, real PID gone), `a_cancelled_call_kills_the_child` (within 5 s against the 120 s timeout, PID gone), `unloading_a_process_extension_kills_its_child` (`unload` and bare `Drop`), `a_line_past_the_budget_is_refused_in_both_directions` — plus 2 unit gates in `process.rs` (`the_line_reader_trims_crlf_and_reports_eof_as_a_closed_pipe`, `a_response_line_past_the_budget_is_refused_by_name`). `blackbird-ext-host --lib` 47 passed / 1 ignored in default and `--features wasmtime-jit` (46 when P1-4 landed; the P1-2 scaffold gate added one); `mods_gates` 22 passed / 2 ignored | M |
+
+### 7.3 Priority 2 — Phase 4 wiring (skeletons exist, behaviour does not)
+
+| # | gap (measured) | done when | size |
+|---|---|---|---|
+| P2-1 | `live_stepper` exists only as a builtin slot (`registry.rs`); there is no `DynamicLiveStepper` bridging a mod `live_stepper` capability into `LiveHandle` / `FixedDtAccumulator`. §3.4 and §4 Phase 4 promise it | A mod stepper can be selected as a live mode, steps with the accumulator, receives `apply_parameter_update`, and `unload` restores the builtin stepper. Gate: a deterministic trajectory comparison against the same mod run directly; a refusal when the mod returns a non-finite state | L |
+| P2-2 | `gpu_kernel`: a mod `.wgsl` is `naga`-validated at load and answered with its resolved source, but **nothing dispatches it through `wgpu`**. §4 Phase 4 says "`naga`-checked WGSL `GpuKernel` mods under `VramBudget`" | `blackbird-gpu` (or the UI kernel action) dispatches a mod kernel through `wgpu` after a governor check (refuse over-budget with shortfall before allocation, per the 5,000 MB ceiling and the 256 MiB default per-extension budget). Gate: a known kernel changes a buffer as predicted, and an over-budget kernel refuses by name. **Until this lands, label the feature "validated, not dispatched" in §6 and the docs** | L |
+| P2-3 | `ColorMap` asset packs: a 256-row RGBA LUT is validated and answerable (`declarative.rs`), and overlay-local `colormap_lut` renders; but the mesh scalar field's palette only accepts the builtin `ColorMap` (`viridis`/`turbo`/`blue_white_red`) | Either a mod's 256-row LUT becomes selectable for the mesh field (and `blackbird-ui`'s palette handling names where it came from), or §3.4 is amended to say LUTs are overlay-only. Pin whichever with a gate | M |
+| P2-4 | Build & Reload runs on a worker thread (`BuildJob`); overlay recomposition is keyed by `overlay_key()`. There is no gate for "reload a mod while its overlay is displayed, then unload, and the base picture returns" (unit-level compose is covered) | A UI-level or headless-harness gate: with an overlay active, `reload` swaps the geometry, `unload` removes it from the viewport composite and the base `DisplaySnapshot` is restored bit-identically; pick nothing from an overlay (picking never enters overlays) | S |
+
+### 7.4 Priority 3 — hardening audit backlog (the loop that found the five defects)
+
+Each line is a refusal path not yet probed on the real binary. The pattern that
+finds real bugs is: a refusal case, a **positive control**, and then the
+corrupt file a real user would produce.
+
+- **Golden scene hashes for every case:** §5.1 says all `cases/*/scene.json`
+  canonical hashes and unmodded `RunReceipt` bytes are unchanged. Today the
+  repeat-hash contract covers the bundled first-flight scene and the scene
+  group; add a gate that walks every `cases/**/scene.json`, records its hash,
+  and fails on any drift.
+- **Manifest and pack fuzz list:** ids with spaces, slashes or non-ASCII;
+  duplicate capability ids; `entry`/`file` path traversal (`..`, absolute);
+  unknown manifest fields; oversized manifest; `wrap` on a sealed target;
+  `wrap` past `MAX_WRAP_DEPTH`; `mode: delete` through every spelling
+  (`Delete`, `DELETE`); a pack that answers with `null` in each coefficient
+  slot (only one is gated today).
+- **CLI/refusal surface:** `--ext` naming an unknown id; `ext disable` then
+  `load`; `enable` on a never-discovered id; `ext validate` across several
+  roots; `ext unload` of something not loaded; `reload` of a discovered but
+  never loaded mod; `ext call` on a capability that is not loaded; `ext
+  inspect` on a rejected manifest; `ext list --filter` with no match.
+- **Accounting:** per-extension resident-memory/VRAM numbers reported by `ext
+  list` and the manager match what the backend holds, and drop to zero on
+  `unload`; the shadow copy is gone after `unload`.
+- **Script/reload timing:** Rune runaway timeout leaves the host healthy and
+  answers the refusal naming the budget; reload-pin mismatch after editing a
+  `.rn` names both hashes.
+
+### 7.5 Order of work and the next milestone
+
+1. **Milestone "no open proof debt":** P0-1, P0-2, P0-3. After this every row
+   in §6 can be read as `run-proven` or an explicit `built`/`draft` with no
+   "must be run by hand" footnote.
+2. **Milestone "the plan's own promises":** P1-1 → P1-2 → P1-3 → P1-4. Close
+   the wasmtime decision and the re-entry decision with code or a recorded
+   amendment; leave no gap between §3 and the code.
+3. **Milestone "Phase 4 wired":** P2-1 → P2-2 → P2-3 → P2-4. Until then keep
+   §6 honest: a validated kernel that nothing dispatches is `built`, not
+   `run-proven`.
+4. **Continuous:** run §7.4 items two at a time against the debug binary the
+   same way the five defects above were found, and update
+   `docs/VALIDATION_GATES.md` in the same change.
+
+After every pass: `ct.cmd clippy --workspace --all-targets -- -D warnings`,
+the crate tests touched, then a release `blackbird verify` (about 18 s) — and
+do not rebuild the core-only CLI over `target/release/blackbird.exe` without
+the lean gate's backup/restore.
+
+### 7.6 Not in this plan
+
+The separate physics/solver open list (RANS drag vs Ladson, S4 cylinder drag,
+h-refinement, AVL numbers, sideslip, gusts outside the VLM, jet propwash,
+volumetric clouds, MCP HTTP transport, and the rest) is its own track and is
+unaffected by the extension work. It is listed in `Plan.md` and the project
+status, not here; do not merge the two.
