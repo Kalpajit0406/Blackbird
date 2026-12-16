@@ -786,6 +786,53 @@ fn branch_delete_rules_and_log_newest_first_with_limit() {
 }
 
 #[test]
+fn log_all_union_includes_other_branch_commits_and_labels_tips() {
+    let p = TempProject::new("log_all");
+    vcs::init(p.path()).unwrap();
+    p.write("scene.json", scene_json(1.0, 1.0).as_bytes());
+    let base = commit_msg(p.path(), "base");
+    vcs::branch_create(p.path(), "feature", None).unwrap();
+    vcs::checkout(p.path(), "feature", false).unwrap();
+    p.write("scene.json", scene_json(2.0, 1.0).as_bytes());
+    let feature = commit_msg(p.path(), "feature work");
+    vcs::checkout(p.path(), "main", false).unwrap();
+    p.write("scene.json", scene_json(3.0, 1.0).as_bytes());
+    let main = commit_msg(p.path(), "main work");
+
+    // `log` sees only what HEAD reaches: base + main.
+    let head_log = vcs::log(p.path(), None).unwrap();
+    assert_eq!(head_log.entries.len(), 2);
+    assert!(head_log
+        .entries
+        .iter()
+        .all(|e| e.id != feature.commit));
+
+    // `log_all` unions every branch tip, labels each tip, marks HEAD.
+    let all = vcs::log_all(p.path(), None).unwrap();
+    assert_eq!(all.entries.len(), 3);
+    assert_eq!(all.total_reachable, 3);
+    assert_eq!(all.entries.iter().filter(|e| e.is_head).count(), 1);
+    let main_entry = all
+        .entries
+        .iter()
+        .find(|e| e.id == main.commit)
+        .expect("main commit");
+    assert!(main_entry.branches.iter().any(|b| b == "main"));
+    assert!(main_entry.is_head);
+    let feature_entry = all
+        .entries
+        .iter()
+        .find(|e| e.id == feature.commit)
+        .expect("feature commit");
+    assert!(feature_entry.branches.iter().any(|b| b == "feature"));
+    assert!(!feature_entry.is_head);
+    assert_eq!(feature_entry.parents, vec![base.commit.clone()]);
+    let limited = vcs::log_all(p.path(), Some(1)).unwrap();
+    assert_eq!(limited.entries.len(), 1);
+    assert_eq!(limited.total_reachable, 3);
+}
+
+#[test]
 fn diff_names_json_paths_with_before_and_after() {
     let p = TempProject::new("diff");
     vcs::init(p.path()).unwrap();
