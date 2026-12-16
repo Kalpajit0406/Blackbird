@@ -42,7 +42,8 @@ pub use ops::{
     RestoreResult, StatusResult,
 };
 pub use repo::{
-    branch_create, branch_delete, branch_list, commit, head_info, init, log, resolve_revision,
+    branch_create, branch_delete, branch_list, commit, head_info, init, log, log_all,
+    resolve_revision,
     BranchInfo, BranchListResult, BranchDeleteResult, CommitOptions, CommitResult, HeadInfo,
     InitResult, LogEntry, LogResult,
 };
