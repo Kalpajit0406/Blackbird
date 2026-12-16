@@ -841,14 +841,14 @@ mod display_wing_tests {
 /// The wind's `length_scale_m` is deliberately *not* used as the cloud
 /// wavelength. It is the Dryden integral length scale of the turbulence, not the
 /// spacing of a cloud pattern, and equating the two would invent a cloud size out
-/// of a gust statistic. The heading is also not the wind's bearing: the shader's
-/// pattern travels on a fixed diagonal, so the note says so rather than implying
-/// the clouds move downwind.
+/// of a gust statistic. The pattern **heading** follows the wind's bearing:
+/// `direction_deg` is blow-from, so `Lighting::bearing_from_wind` turns it into
+/// the travel bearing the shader's `u.cloud_deck.xy` projects the pattern onto.
 fn lighting_from_scene(scene: &CaseScene) -> (Lighting, Option<String>) {
     let mut light = Lighting::default();
     let mut note: Option<String> = None;
 
-    // Cloud drift from the case's own wind, when it declares one.
+    // Cloud drift and heading from the case's own wind, when it declares one.
     if let Some(wind) = scene.wind.as_ref() {
         match wind.to_wind_config(1.0) {
             Ok(cfg) => {
@@ -859,13 +859,15 @@ fn lighting_from_scene(scene: &CaseScene) -> (Lighting, Option<String>) {
                 // flies. Either is a real wind speed; a non-finite one is not, and
                 // is left out rather than drawn.
                 let drift = wind.advection_m_s.unwrap_or(mean);
-                if drift.is_finite() && drift >= 0.0 {
+                let bearing = Lighting::bearing_from_wind(wind.direction_deg);
+                if drift.is_finite() && drift >= 0.0 && bearing.is_finite() {
                     light.cloud_advection_m_s = drift as f32;
+                    light.cloud_bearing_deg = bearing;
                     note = Some(format!(
-                        "Cloud drift {drift:.3} m/s from the scene's wind ({} at\
-                         {z:.1} m); the pattern heading is a display diagonal, not\
-                         the wind bearing ({:.1} deg, which the shadow does not\
-                         follow).",
+                        "Cloud drift {drift:.3} m/s and heading {bearing:.1} deg\
+                         (toward) from the scene's wind ({} at {z:.1} m; wind\
+                         blows from {:.1} deg); the length scale is not used as a\
+                         cloud wavelength.",
                         if wind.advection_m_s.is_some() {
                             "stated advection"
                         } else {
@@ -6408,7 +6410,37 @@ mod aircraft_geometry_tests {
         );
         let note = note.expect("the drift source is stated");
         assert!(note.contains("scene's wind"), "{note}");
-        assert!(note.contains("not"), "the heading limit must be stated: {note}");
+        assert!(note.contains("heading"), "the heading source must be stated: {note}");
+        // Direction 200 deg blows *from* 200, so the pattern travels toward 20.
+        let expect_bearing = blackbird_ui::viewport::Lighting::bearing_from_wind(200.0);
+        assert!(
+            (light.cloud_bearing_deg - expect_bearing).abs() < 1e-4,
+            "cloud heading {} deg, wind from 200 deg travels toward {expect_bearing} deg",
+            light.cloud_bearing_deg
+        );
+        assert!(note.contains("20.0 deg"), "{note}");
+        // The pattern really is rotated: the shadow at a point far off the
+        // default diagonal's crest must differ from the same point under the
+        // default heading. A cloud cover is stated because a clear sky is 1.0
+        // everywhere whatever the bearing.
+        let mut covered = light;
+        covered.cloud_cover = 0.8;
+        let mut default_heading = covered;
+        default_heading.cloud_bearing_deg = blackbird_ui::viewport::Lighting::default().cloud_bearing_deg;
+        // (2000, 0) is ~91 m further along the 20 deg bearing than along the
+        // 26.565 deg diagonal: ~0.23 of the 400 m wavelength, so the two phases
+        // cannot coincide.
+        let (along_wind, along_default) = (covered.pattern_coordinates(2000.0, 0.0).0, default_heading.pattern_coordinates(2000.0, 0.0).0);
+        assert!(
+            (along_wind - along_default).abs() > 80.0,
+            "the two bearings must project (2000, 0) at a different along-distance: {along_wind} vs {along_default}"
+        );
+        assert!(
+            (covered.cloud_shadow(2000.0, 0.0) - default_heading.cloud_shadow(2000.0, 0.0)).abs() > 1e-3,
+            "the wind bearing must rotate the pattern, not only be recorded: {} vs {}",
+            covered.cloud_shadow(2000.0, 0.0),
+            default_heading.cloud_shadow(2000.0, 0.0)
+        );
 
         // The Dryden length scale is a gust statistic, not a cloud size.
         assert_ne!(
@@ -6433,7 +6465,8 @@ mod aircraft_geometry_tests {
             "the log must say which number was used"
         );
 
-        // A scene with no wind keeps the built-in drift, and says nothing.
+        // A scene with no wind keeps the built-in drift and heading, and says
+        // nothing.
         let still = scene_with(
             r#"{"schema_version":"0.1.0","case_name":"still",
 "operating_point":{"angle_of_attack_deg":3.0,"reynolds_number":1000000.0},
@@ -6443,6 +6476,10 @@ mod aircraft_geometry_tests {
         assert_eq!(
             light.cloud_advection_m_s,
             blackbird_ui::viewport::Lighting::default().cloud_advection_m_s
+        );
+        assert_eq!(
+            light.cloud_bearing_deg,
+            blackbird_ui::viewport::Lighting::default().cloud_bearing_deg
         );
         assert!(note.is_none(), "no wind, no claim: {note:?}");
     }

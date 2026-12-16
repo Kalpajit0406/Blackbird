@@ -3712,14 +3712,23 @@ sentence naming what drove the drift:
 - the wind's `length_scale_m` is **not** used as a cloud wavelength. It is the
   Dryden integral scale of the turbulence; reusing it would invent a cloud
   spacing out of a gust statistic;
-- the pattern **heading** is still the shader's fixed diagonal, so the log says
-  the shadow does not follow `direction_deg` rather than implying it does.
+- the pattern **heading** follows the wind's bearing. `direction_deg` is where
+  the wind blows from; `Lighting::bearing_from_wind` adds 180 deg (wrapped to
+  `[0, 360)`) for the travel bearing the shader's `u.cloud_deck.xy` unit vector
+  projects the pattern onto. The default (no wind) remains `26.565 deg`, the
+  fixed diagonal earlier views rendered, so scenes without wind are unchanged.
+  The Dryden `length_scale_m` is still never used as a cloud wavelength.
 
 Gate `the_clouds_drift_at_the_wind_the_solve_used`: a 10 m/s reference wind at
 30 m with `alpha = 0.14` gives `10*(30/10)^0.14 = 11.607 m/s` of drift, the note
-names the source and the heading limit, the override case keeps 2.5 m/s, the
-no-wind case keeps the built-in light and makes no claim, and the wavelength is
-asserted different from `length_scale_m`.
+names the source and the heading (wind from 200 deg -> travel toward 20 deg),
+`cloud_bearing_deg` equals `bearing_from_wind(200.0)`, the shadow at a fixed
+point differs from the default-diagonal heading (the pattern is rotated, not
+just recorded), the override case keeps 2.5 m/s, the no-wind case keeps the
+built-in light and heading and makes no claim, and the wavelength is asserted
+different from `length_scale_m`. `viewport::tests` already pin the shader/CPU
+twin (`the_cloud_pattern_follows_its_bearing_and_its_stated_wavelength`,
+`the_cloud_shadow_preserves_mean_light_and_moves_with_the_wind`).
 
 ## 13. Attached-flow band, one authority — pass
 

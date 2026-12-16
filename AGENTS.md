@@ -1477,12 +1477,17 @@ Fix the doc when you implement the item; do not assume it exists:
   otherwise `mean_speed_at` the flight height, through
   `WindSpec::to_wind_config`), and an explicit `lighting.cloud_advection_m_s`
   still overrides it; the log names which number won (gate
-  `the_clouds_drift_at_the_wind_the_solve_used`). Two things still are not
-  the wind's: the **heading** (the shader's pattern travels on a fixed
-  diagonal, so the note says the shadow does not follow the bearing) and the
-  **wavelength** (`length_scale_m` is the Dryden integral scale of the
-  turbulence, not a cloud spacing, and is deliberately not reused). Do not
-  describe a scene as showing its wind direction or its gust structure.
+  `the_clouds_drift_at_the_wind_the_solve_used`). The **heading** also
+  follows the wind: `lighting_from_scene` sets `cloud_bearing_deg` to
+  `Lighting::bearing_from_wind(direction_deg)` (blow-from -> travel bearing,
+  +180 deg wrapped), which the shader's `u.cloud_deck.xy` unit vector
+  projects the pattern onto; scenes with no wind keep the default 26.565 deg
+  diagonal. The **wavelength** is still not the wind's
+  (`length_scale_m` is the Dryden integral scale of the turbulence, not a
+  cloud spacing, and is deliberately not reused), and the cloud deck is
+  still a single-scatter density field, not a volumetric self-shadowing
+  model; a scene's gust structure is not drawn as cloud structure. Do not
+  describe a scene as showing its wind's gust structure.
 - **The scene's cloud cover is drawn in the sky it shades.**
   `cloud_density(xz, spacing_m)` is the one field: `cloud_shadow_at` takes
   the ground's transmittance from it at the scene's own
