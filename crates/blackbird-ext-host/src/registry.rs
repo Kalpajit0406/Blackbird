@@ -543,6 +543,7 @@ impl ExtensionRegistry {
         self.register_builtin_data();
         self.register_builtin_assets();
         self.register_builtin_verify();
+        self.register_builtin_vcs();
     }
 
     /// `blackbird-core`: the preflight checker, the scene codec, and the two
@@ -664,6 +665,18 @@ impl ExtensionRegistry {
             self.add_builtin_slot(CapabilityKind::VerifyGate, id);
         }
     }
+    /// `blackbird-vcs`: the versioning operations. An extension may add a
+    /// diff renderer or wrap a commit (for example to run verify before
+    /// committing). `builtin.integrity` is sealed: every object read
+    /// verifies SHA-256 and `fsck` walks all refs, so an override or wrap
+    /// of the hash check is refused at discovery (`SEALED_TARGETS`).
+    pub fn register_builtin_vcs(&mut self) {
+        for id in ["builtin.diff_renderer", "builtin.commit"] {
+            self.add_builtin_slot(CapabilityKind::Vcs, id);
+        }
+        self.add_builtin_slot(CapabilityKind::Vcs, "builtin.integrity");
+    }
+
     /// Reads every root and records what it finds.
     ///
     /// A manifest that does not parse is recorded in `rejected` and logged,

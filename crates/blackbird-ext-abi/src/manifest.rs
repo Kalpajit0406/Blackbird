@@ -56,6 +56,13 @@ pub const SEALED_TARGETS: &[&str] = &[
     // Hardware governor (blackbird-core::governor).
     "vram_budget",
     "governor",
+    // Version-store integrity (blackbird-vcs): every read verifies the
+    // object's SHA-256 and `fsck` walks all refs. An extension may render a
+    // diff or wrap a commit, but may not replace the hash check.
+    "vcs.hash_verification",
+    "vcs.object_store",
+    "vcs.fsck",
+    "builtin.integrity",
 ];
 
 /// Where an extension's code lives.
@@ -188,6 +195,10 @@ pub enum CapabilityKind {
     ViewportOverlay,
     /// A `blackbird verify` group.
     VerifyGate,
+    /// A versioning operation (diff renderer, commit wrapper). Hash
+    /// verification (`vcs:builtin.integrity`) is sealed and may not be
+    /// overridden or wrapped.
+    Vcs,
 }
 
 impl CapabilityKind {
@@ -208,6 +219,7 @@ impl CapabilityKind {
             CapabilityKind::UiPanel => "ui_panel",
             CapabilityKind::ViewportOverlay => "viewport_overlay",
             CapabilityKind::VerifyGate => "verify_gate",
+            CapabilityKind::Vcs => "vcs",
         }
     }
 
@@ -230,7 +242,7 @@ impl CapabilityKind {
 
 /// Every kind, in matrix order. `CapabilityKind::parse` walks this, so a
 /// new kind is added in one place.
-pub const ALL_CAPABILITY_KINDS: [CapabilityKind; 15] = [
+pub const ALL_CAPABILITY_KINDS: [CapabilityKind; 16] = [
     CapabilityKind::Preflight,
     CapabilityKind::SceneCodec,
     CapabilityKind::Solver,
@@ -246,6 +258,7 @@ pub const ALL_CAPABILITY_KINDS: [CapabilityKind; 15] = [
     CapabilityKind::UiPanel,
     CapabilityKind::ViewportOverlay,
     CapabilityKind::VerifyGate,
+    CapabilityKind::Vcs,
 ];
 
 /// Formats a capability address: `solver:builtin.vlm`.

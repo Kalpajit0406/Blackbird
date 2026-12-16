@@ -98,7 +98,11 @@ fn render_sides(
 ///
 /// The merged value is meaningful only when `conflicts` is empty; callers
 /// must not commit a partial merge.
-pub fn merge_json(base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> (Value, Vec<(String, ConflictKind, Option<Value>, Option<Value>, Option<Value>)>) {
+/// Raw merge conflict: JSON path, kind, base, ours, theirs.
+/// Named alias so clippy's complexity lint does not flag the tuple.
+pub type RawConflict = (String, ConflictKind, Option<Value>, Option<Value>, Option<Value>);
+
+pub fn merge_json(base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> (Value, Vec<RawConflict>) {
     let mut conflicts = Vec::new();
     let merged = merge_at("", base, ours, theirs, &mut conflicts);
     (merged, conflicts)
@@ -109,7 +113,7 @@ fn merge_at(
     base: Option<&Value>,
     ours: Option<&Value>,
     theirs: Option<&Value>,
-    conflicts: &mut Vec<(String, ConflictKind, Option<Value>, Option<Value>, Option<Value>)>,
+    conflicts: &mut Vec<RawConflict>,
 ) -> Value {
     // Same on both sides: take it, including both-absent.
     if ours == theirs {
@@ -237,7 +241,7 @@ fn merge_at(
 /// Converts raw conflicts into the public `MergeConflict` shape for one file.
 pub fn into_conflicts(
     file: &str,
-    raw: Vec<(String, ConflictKind, Option<Value>, Option<Value>, Option<Value>)>,
+    raw: Vec<RawConflict>,
 ) -> Vec<MergeConflict> {
     raw.into_iter()
         .map(|(json_path, kind, base, ours, theirs)| {

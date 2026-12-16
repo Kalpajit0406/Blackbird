@@ -48,10 +48,6 @@ impl TempProject {
         std::fs::read(self.root.join(rel)).expect("read file")
     }
 
-    fn exists(&self, rel: &str) -> bool {
-        self.root.join(rel).exists()
-    }
-
     fn remove(&self, rel: &str) {
         let _ = std::fs::remove_file(self.root.join(rel));
     }
@@ -796,7 +792,6 @@ fn diff_names_json_paths_with_before_and_after() {
     p.write(
         "scene.json",
         scene_json(5.0, 1.0)
-            .replace("\"n_span\": 24", "\"n_span\": 24")
             .as_bytes(),
     );
     commit_msg(p.path(), "base");
@@ -855,14 +850,13 @@ fn nothing_referenced_outside_the_project_is_written_by_paths() {
     // A scene that references `../outside.dat` is refused by name.
     let p = TempProject::new("escape_ref");
     vcs::init(p.path()).unwrap();
-    let scene = format!(
-        r#"{{
+    let scene = r#"{
   "schema_version": "0.1.0",
   "case_name": "bad_ref",
-  "operating_point": {{"angle_of_attack_deg": 4.0, "reynolds_number": 1000000.0, "mach": 0.0}},
-  "airfoil": {{"kind": "uiuc_dat", "path": "../outside.dat"}}
-}}"#
-    );
+  "operating_point": {"angle_of_attack_deg": 4.0, "reynolds_number": 1000000.0, "mach": 0.0},
+  "airfoil": {"kind": "uiuc_dat", "path": "../outside.dat"}
+}"#
+    .to_string();
     p.write("scene.json", scene.as_bytes());
     match vcs::commit(
         p.path(),

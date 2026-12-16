@@ -471,7 +471,7 @@ fn ext_label(ext: &AppliedExtension) -> String {
     let sha = ext
         .manifest_sha256
         .as_deref()
-        .map(|s| short_id(s))
+        .map(short_id)
         .unwrap_or_else(|| "no-sha".to_string());
     format!("{}@{}+{}", ext.id, ext.version, sha)
 }
