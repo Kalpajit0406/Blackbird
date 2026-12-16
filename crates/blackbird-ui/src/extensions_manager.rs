@@ -179,6 +179,9 @@ pub struct ExtensionsManager {
     /// overlays so a frame does not lock the registry while the live worker
     /// is inside a mod call.
     live_steppers: Vec<LiveStepperChoice>,
+    /// Optional first-show window position (used by the phase-3 probe to
+    /// tile windows; interactive use keeps egui's default placement).
+    pub window_pos: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +210,7 @@ impl ExtensionsManager {
             status: String::new(),
             tab: ManagerTab::Extensions,
             live_steppers: Vec::new(),
+            window_pos: None,
         }
     }
 
@@ -628,12 +632,15 @@ impl ExtensionsManager {
     pub fn show(&mut self, ctx: &egui::Context, open: &mut bool) {
         self.poll_build();
         let running_build = self.build.is_some();
-        egui::Window::new("Extensions")
+        let mut win = egui::Window::new("Extensions")
             .open(open)
             .default_width(880.0)
             .default_height(620.0)
-            .resizable(true)
-            .show(ctx, |ui| {
+            .resizable(true);
+        if let Some(pos) = self.window_pos {
+            win = win.default_pos(pos);
+        }
+        win.show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, ManagerTab::Extensions, "Extensions");
                     ui.selectable_value(
@@ -665,7 +672,7 @@ impl ExtensionsManager {
         // a live `&self.registry` borrow would forbid the `Rescan` button's
         // `discover()`, and a `&mut self` call inside an `egui` closure that
         // also reads `self` is the same conflict one layer down.
-        let Some((profile, loaded, has_edits, roots, slots, rows)) = (|| {
+        let Some((profile, loaded, has_edits, roots, slots, rows, rejected)) = (|| {
             let registry = self.registry.as_ref()?.lock().ok()?;
             Some((
                 registry.profile().as_str().to_string(),
@@ -688,6 +695,11 @@ impl ExtensionsManager {
                     })
                     .collect::<Vec<(String, String, usize, bool)>>(),
                 registry.list(&[]),
+                registry
+                    .rejected()
+                    .iter()
+                    .map(|(path, reason)| (path.display().to_string(), reason.clone()))
+                    .collect::<Vec<(String, String)>>(),
             ))
         })() else {
             ui.label("The registry has not booted yet.");
@@ -900,6 +912,38 @@ impl ExtensionsManager {
                 }
                 None => {}
             }
+        }
+
+        // Refusals are shown with their named errors, not just logged: a
+        // manifest refused at discovery (a sealed-invariant override, a
+        // path-traversal entry, an invalid id) never becomes a row, so the
+        // list above cannot say why it is missing.
+        let mut refusals: Vec<(String, String)> = rejected;
+        if let Some(boot) = &self.boot {
+            for f in boot.refused.iter().chain(boot.rejected_manifests.iter()) {
+                if !refusals
+                    .iter()
+                    .any(|(_, reason)| reason == &f.reason)
+                {
+                    refusals.push((f.id.clone(), f.reason.clone()));
+                }
+            }
+        }
+        if !refusals.is_empty() {
+            ui.separator();
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 176, 32),
+                format!("Refused / sealed-invariant ({})", refusals.len()),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("ext_manager_refusals")
+                .max_height(90.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (id, reason) in &refusals {
+                        ui.label(format!("{id}: {reason}"));
+                    }
+                });
         }
 
         ui.separator();
