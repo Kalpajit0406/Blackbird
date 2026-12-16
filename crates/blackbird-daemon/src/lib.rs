@@ -1695,6 +1695,7 @@ mod tests {
                 },
                 gate_note: None,
                 extensions_applied: Vec::new(),
+                worker: None,
             }),
             results: Some(fixture_results),
             error: None,
@@ -1981,6 +1982,7 @@ mod tests {
             },
             gate_note: None,
             extensions_applied: Vec::new(),
+            worker: None,
         };
         let record = JobRecord {
             job_id: job_id.clone(),

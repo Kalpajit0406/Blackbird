@@ -79,6 +79,17 @@ enum Commands {
         /// Emit single-line JSON progress events on stderr
         #[arg(long)]
         progress: bool,
+        /// Run on a remote worker at HOST:PORT (preflight locally, verify the
+        /// returned result locally; token comes from --token-env, never argv)
+        #[arg(long, value_name = "HOST:PORT")]
+        remote: Option<String>,
+        /// Environment variable holding the worker bearer token
+        /// (default: BLACKBIRD_TOKEN)
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        /// Give up waiting for the remote job after this many seconds
+        #[arg(long, default_value_t = 3600)]
+        timeout_s: u64,
     },
     /// Rune scripting utilities (admission check, formatter)
     Script {
@@ -403,6 +414,107 @@ enum Commands {
     Vcs {
         #[command(subcommand)]
         action: VcsCommands,
+    },
+    /// Serve the remote worker HTTP API (`blackbird-remote`, phase 2)
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCommands,
+    },
+    /// Remote-compute client: health, jobs, cancel, submit, bundle, Colab notebook
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkerCommands {
+    /// Serve bundles on loopback, one job at a time, over the existing run path
+    Serve {
+        /// Address to bind (loopback only by design; put a tunnel in front for remote use)
+        #[arg(long, default_value = "127.0.0.1:7841")]
+        bind: String,
+        /// Bearer token value (prefer --token-env so it is not in shell history)
+        #[arg(long)]
+        token: Option<String>,
+        /// Environment variable holding the bearer token (default: BLACKBIRD_TOKEN)
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        /// Decoded-size cap for one submitted case bundle, in bytes
+        #[arg(long, default_value_t = blackbird_remote::DEFAULT_MAX_BUNDLE_BYTES)]
+        max_bundle_bytes: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCommands {
+    /// GET /health (the only unauthenticated route)
+    Health {
+        #[arg(long)]
+        url: String,
+    },
+    /// List jobs on the worker, or show one with --id
+    Jobs {
+        #[arg(long)]
+        url: String,
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Request cancellation and report how long the worker took to stop
+    Cancel {
+        id: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        /// Give up waiting for the job to reach a terminal state after this many seconds
+        #[arg(long, default_value_t = 60)]
+        timeout_s: u64,
+    },
+    /// Build a self-contained case bundle file from a scene
+    Bundle {
+        scene_file: PathBuf,
+        /// Where to write the bundle JSON
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Submit a bundle file; with --wait, poll, fetch and verify the result
+    Submit {
+        #[arg(long)]
+        url: String,
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Wait for the job, verify the result locally and print it
+        #[arg(long)]
+        wait: bool,
+        /// Give up waiting after this many seconds (with --wait)
+        #[arg(long, default_value_t = 3600)]
+        timeout_s: u64,
+        /// With --wait: write the verified result (or its quarantine) here
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Fetch a job's result bundle and verify it locally
+    Result {
+        id: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        /// Write the verified result (or its quarantine) here
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Generate a Jupyter/Colab notebook that builds and runs a case bundle
+    ColabNotebook {
+        scene_file: PathBuf,
+        /// Where to write the .ipynb JSON
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -1922,9 +2034,25 @@ fn run_cli() -> Result<()> {
             scene,
             seed,
             progress,
-        } => cmd_run(&case_file, scene.as_deref(), seed, progress, &ext_flags),
+            remote,
+            token_env,
+            timeout_s,
+        } => cmd_run(
+            &case_file,
+            scene.as_deref(),
+            seed,
+            progress,
+            RemoteRunOpts {
+                host_port: remote.as_deref(),
+                token_env: token_env.as_deref(),
+                timeout_s,
+            },
+            &ext_flags,
+        ),
         Commands::Ext { action } => cmd_ext(action, &ext_flags),
         Commands::Vcs { action } => cmd_vcs(action),
+        Commands::Worker { action } => cmd_worker(action, &ext_flags),
+        Commands::Remote { action } => cmd_remote(action),
         Commands::Script { action } => match action {
             ScriptCommands::Check { script_file } => cmd_script_check(&script_file),
             ScriptCommands::Fmt { script_file, check } => cmd_script_fmt(&script_file, check),
@@ -2965,13 +3093,39 @@ fn cmd_live_cylinder(frames: usize) -> Result<()> {
     Ok(())
 }
 
+/// The `--remote` options of `blackbird run`, grouped so `cmd_run` keeps a
+/// readable signature.
+struct RemoteRunOpts<'a> {
+    host_port: Option<&'a str>,
+    token_env: Option<&'a str>,
+    timeout_s: u64,
+}
+
 fn cmd_run(
     target_file: &Path,
     scene_override: Option<&Path>,
     seed: u64,
     progress: bool,
+    remote: RemoteRunOpts<'_>,
     ext_flags: &ExtFlags,
 ) -> Result<()> {
+    if let Some(host_port) = remote.host_port {
+        if target_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rn"))
+        {
+            anyhow::bail!("--remote runs a scene JSON file, not a Rune script");
+        }
+        return cmd_run_remote(
+            target_file,
+            seed,
+            progress,
+            host_port,
+            remote.token_env,
+            remote.timeout_s,
+        );
+    }
     if target_file
         .extension()
         .and_then(|e| e.to_str())
@@ -6988,6 +7142,389 @@ fn cmd_vcs(action: VcsCommands) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// Resolves a worker token from `--token-env` (default `BLACKBIRD_TOKEN`).
+/// The error names the variable, never a value.
+fn remote_client(url: &str, token_env: Option<&str>) -> Result<blackbird_remote::WorkerClient> {
+    let env_name = token_env.unwrap_or(blackbird_remote::DEFAULT_TOKEN_ENV);
+    let base = if url.starts_with("http://") || url.starts_with("https://") {
+        url.to_string()
+    } else {
+        format!("http://{url}")
+    };
+    blackbird_remote::WorkerClient::from_env(base, env_name).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn cmd_worker(action: WorkerCommands, ext_flags: &ExtFlags) -> Result<()> {
+    match action {
+        WorkerCommands::Serve {
+            bind,
+            token,
+            token_env,
+            max_bundle_bytes,
+        } => {
+            // Token precedence: --token-env, then --token. The value is never
+            // printed or logged; only a boolean "token_configured" is emitted.
+            let secret = match (&token_env, &token) {
+                (Some(var), _) => std::env::var(var).map_err(|_| {
+                    anyhow::anyhow!(
+                        "--token-env {var} is not set; export the bearer token there \
+                         (never pass it on the command line)"
+                    )
+                })?,
+                (None, Some(v)) => v.clone(),
+                (None, None) => std::env::var(blackbird_remote::DEFAULT_TOKEN_ENV).map_err(|_| {
+                    anyhow::anyhow!(
+                        "no worker token: pass --token-env <VAR> or --token, or set \
+                         {} in the environment",
+                        blackbird_remote::DEFAULT_TOKEN_ENV
+                    )
+                })?,
+            };
+            if secret.trim().is_empty() {
+                anyhow::bail!("worker bearer token is empty; the worker refuses an empty token");
+            }
+            let profile = ext_flags.profile()?;
+            let root = std::env::current_dir().context("resolving the project root")?;
+            let mut cfg = blackbird_remote::WorkerConfig::new(bind, secret.trim(), &root);
+            cfg.profile = profile;
+            cfg.ext_dirs = ext_flags.dirs.clone();
+            cfg.max_bundle_bytes = max_bundle_bytes;
+            let handle = blackbird_remote::start_worker(cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "serving",
+                    "url": handle.url(),
+                    "token_configured": true,
+                    "bundle_cap_bytes": max_bundle_bytes,
+                    "note": "one job at a time; every route except GET /health requires \
+                             `Authorization: Bearer <token>`; Ctrl+C stops the worker",
+                }))?
+            );
+            // Block until the process is stopped. No signal handler crate is
+            // linked, so Ctrl+C terminates the process and its listeners.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+    }
+}
+
+fn cmd_remote(action: RemoteCommands) -> Result<()> {
+    fn emit<T: serde::Serialize>(v: &T) -> Result<()> {
+        println!("{}", serde_json::to_string_pretty(v)?);
+        Ok(())
+    }
+    match action {
+        RemoteCommands::Health { url } => {
+            let base = if url.starts_with("http://") || url.starts_with("https://") {
+                url.clone()
+            } else {
+                format!("http://{url}")
+            };
+            let client = blackbird_remote::WorkerClient::new(base, "");
+            let health = client.health().map_err(|e| anyhow::anyhow!("{e}"))?;
+            emit(&health)
+        }
+        RemoteCommands::Jobs {
+            url,
+            token_env,
+            id,
+        } => {
+            let client = remote_client(&url, token_env.as_deref())?;
+            let out = match id {
+                Some(job_id) => client.status(&job_id).map_err(|e| anyhow::anyhow!("{e}"))?,
+                None => client.jobs().map_err(|e| anyhow::anyhow!("{e}"))?,
+            };
+            emit(&out)
+        }
+        RemoteCommands::Cancel {
+            id,
+            url,
+            token_env,
+            timeout_s,
+        } => {
+            let client = remote_client(&url, token_env.as_deref())?;
+            let started = std::time::Instant::now();
+            let resp = client.cancel(&id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Poll until the job reaches a terminal state, so the reported
+            // latency is the time the worker actually took to stop.
+            let mut final_status = serde_json::Value::Null;
+            let mut last_err: Option<String> = None;
+            loop {
+                match client.status(&id) {
+                    Ok(st) => {
+                        let state = st
+                            .get("status")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        if matches!(state.as_str(), "done" | "failed" | "cancelled") {
+                            final_status = st;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                }
+                if started.elapsed().as_secs() >= timeout_s {
+                    anyhow::bail!(
+                        "job {id} still not terminal {timeout_s} s after the cancel request; \
+                         last cancel response: {resp}"
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let measured_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let state = final_status
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("cancelled");
+            emit(&serde_json::json!({
+                "job_id": id,
+                "cancel_response": resp,
+                "status": state,
+                "cancel_latency_ms": final_status.get("cancel_latency_ms").cloned().unwrap_or(serde_json::Value::Null),
+                "observed_latency_ms": measured_ms,
+                "status_poll_error": last_err,
+            }))
+        }
+        RemoteCommands::Bundle { scene_file, out } => {
+            let bundle = blackbird_remote::CaseBundle::from_scene_file(&scene_file)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let bytes = serde_json::to_vec_pretty(&bundle)?;
+            std::fs::write(&out, &bytes)?;
+            emit(&serde_json::json!({
+                "bundle": out.display().to_string(),
+                "case_name": bundle.case_name,
+                "solver": bundle.solver,
+                "scene_hash": bundle.scene_hash,
+                "files": bundle.files.len(),
+                "extension_pins": bundle.extension_pins.len(),
+                "bytes": bytes.len(),
+                "sha256": sha256_hex(&bytes),
+            }))
+        }
+        RemoteCommands::Submit {
+            url,
+            token_env,
+            bundle,
+            wait,
+            timeout_s,
+            out_dir,
+        } => {
+            let client = remote_client(&url, token_env.as_deref())?;
+            let raw = std::fs::read_to_string(&bundle)
+                .with_context(|| format!("reading bundle {}", bundle.display()))?;
+            let parsed: blackbird_remote::CaseBundle = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("invalid bundle JSON: {e}"))?;
+            let job_id = client.submit(&parsed).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !wait {
+                return emit(&serde_json::json!({
+                    "job_id": job_id,
+                    "status": "queued",
+                    "url": client.base_url,
+                }));
+            }
+            remote_wait_and_print(&client, &job_id, timeout_s, false, out_dir.as_deref())
+        }
+        RemoteCommands::Result {
+            id,
+            url,
+            token_env,
+            out_dir,
+        } => {
+            let client = remote_client(&url, token_env.as_deref())?;
+            remote_fetch_and_verify(&client, &id, false, out_dir.as_deref())
+        }
+        RemoteCommands::ColabNotebook { scene_file, out } => {
+            let label = scene_file.display().to_string();
+            let text = blackbird_remote::notebook_json(&label)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&out, &text)?;
+            emit(&serde_json::json!({
+                "notebook": out.display().to_string(),
+                "scene": label,
+                "bytes": text.len(),
+                "nbformat": 4,
+                "note": "experimental: Colab sessions are ephemeral, the GPU type is not \
+                         guaranteed, Vulkan/wgpu on Colab GPUs is unreliable (CPU solvers \
+                         are the reliable path). No credentials are embedded; the token is \
+                         read via Colab secrets or a masked prompt.",
+            }))
+        }
+    }
+}
+
+/// `blackbird run --remote`: local preflight first (sealed blockers stop
+/// locally with the same messages), then submit, poll with labelled
+/// progress, fetch and verify locally.
+fn cmd_run_remote(
+    scene_file: &Path,
+    seed: u64,
+    progress: bool,
+    host_port: &str,
+    token_env: Option<&str>,
+    timeout_s: u64,
+) -> Result<()> {
+    let raw = std::fs::read_to_string(scene_file)
+        .with_context(|| format!("reading scene {}", scene_file.display()))?;
+    let mut scene = CaseScene::from_json_str(&raw)?;
+    if seed != 0 {
+        scene.seed = seed;
+    }
+    let base_dir = scene_file
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    // The same preflight the local `run` path runs: a sealed blocker stops
+    // here with the identical code and message, and nothing is submitted.
+    let report = blackbird_solvers::preflight_scene(&scene, &base_dir);
+    if let Some(blocker) = report.blockers.first() {
+        anyhow::bail!("preflight blocker {}: {}", blocker.code, blocker.message);
+    }
+    let scene_json = if seed != 0 {
+        serde_json::to_string_pretty(&scene)?
+    } else {
+        raw
+    };
+    let bundle = blackbird_remote::CaseBundle::from_scene_json(&scene_json, &base_dir)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(lbm) = blackbird_solvers::gpu_lbm_params(&scene) {
+        let _ = lbm;
+    }
+    let client = remote_client(host_port, token_env)?;
+    let job_id = match client.submit(&bundle) {
+        Ok(id) => id,
+        Err(blackbird_remote::RemoteError::Unauthorized { status, message, .. }) => {
+            anyhow::bail!("worker rejected the token (HTTP {status}): {message}")
+        }
+        Err(e) => return Err(anyhow::anyhow!("{e}")),
+    };
+    if progress {
+        eprintln!(
+            "{{\"event\":\"remote_submitted\",\"job_id\":\"{job_id}\",\"transport\":\"http-polling\"}}"
+        );
+    }
+    remote_wait_and_print(&client, &job_id, timeout_s, progress, None)
+}
+
+fn remote_wait_and_print(
+    client: &blackbird_remote::WorkerClient,
+    job_id: &str,
+    timeout_s: u64,
+    progress: bool,
+    out_dir: Option<&Path>,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut last_status = String::new();
+    loop {
+        let st = client.status(job_id).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let state = st
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        if progress && state != last_status {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "remote_progress",
+                    "job_id": job_id,
+                    "status": state,
+                    "progress": st.get("progress"),
+                    "transport": "http-polling",
+                })
+            );
+            last_status = state.clone();
+        }
+        if state == "done" {
+            break;
+        }
+        if state == "failed" {
+            let message = st
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("no detail")
+                .to_string();
+            anyhow::bail!("remote job {job_id} failed: {message}");
+        }
+        if state == "cancelled" {
+            let message = st
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("no detail")
+                .to_string();
+            anyhow::bail!("remote job {job_id} was cancelled: {message}");
+        }
+        if started.elapsed().as_secs() >= timeout_s {
+            anyhow::bail!(
+                "remote job {job_id} is still {state} after {timeout_s} s; \
+                 `blackbird remote cancel {job_id}` requests cancellation"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    remote_fetch_and_verify(client, job_id, progress, out_dir)
+}
+
+fn remote_fetch_and_verify(
+    client: &blackbird_remote::WorkerClient,
+    job_id: &str,
+    _progress: bool,
+    out_dir: Option<&Path>,
+) -> Result<()> {
+    let (bundle, raw_json) = match client.result(job_id) {
+        Ok(v) => v,
+        Err(blackbird_remote::RemoteError::JobFailed { message, .. }) => {
+            anyhow::bail!("remote job {job_id} failed: {message}")
+        }
+        Err(blackbird_remote::RemoteError::JobCancelled { message, .. }) => {
+            anyhow::bail!("remote job {job_id} was cancelled: {message}")
+        }
+        Err(blackbird_remote::RemoteError::JobPending { status, .. }) => {
+            anyhow::bail!("remote job {job_id} is still {status}; use --wait or poll `remote jobs --id {job_id}`")
+        }
+        Err(e) => return Err(anyhow::anyhow!("{e}")),
+    };
+    let quarantine = out_dir
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(format!("{job_id}.result.quarantine.json"));
+    match blackbird_remote::verify_result_bundle(&bundle, &raw_json, &quarantine) {
+        Ok(report) => {
+            if let Some(dir) = out_dir {
+                std::fs::create_dir_all(dir)?;
+                std::fs::write(dir.join(format!("{job_id}.result.json")), &raw_json)?;
+            }
+            let output = serde_json::json!({
+                "receipt": bundle.receipt,
+                "results": bundle.results,
+                "verification": report,
+            });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "{e}\nthe worker's raw result was quarantined at {} and is not \n\
+             presented as valid",
+            quarantine.display()
+        )),
     }
 }
 

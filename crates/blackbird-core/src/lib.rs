@@ -56,7 +56,7 @@ pub use scene::{
     CaseScene, ChtParams, GateNote, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup,
     MeshSizeField, LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry,
     RansModelChoice, RansParams, RansWallFunction, RigidBodySpec, RigidParams, RigidShapeSpec,
-    RunReceipt,
+    RunReceipt, WorkerIdentity,
     SceneError, SceneExtensionPin, SolverChoice, TerrainSpec, UnsteadyParams, WindSpec, WingConfig,
     WIND_MAX_TURBULENCE_INTENSITY, ATTACHED_FLOW_BAND_DEG,
 };

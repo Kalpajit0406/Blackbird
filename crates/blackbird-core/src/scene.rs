@@ -1847,6 +1847,26 @@ pub struct RunReceipt {
     /// in `gate_note.gates_skipped` as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions_applied: Vec<AppliedExtension>,
+    /// Where a remote worker ran this solve (`docs/remote-worker.md`).
+    ///
+    /// Absent for a local run and skipped when `None`, so local receipt bytes
+    /// and their SHA-256 do not move. The headline coefficients and
+    /// `results_hash` are the solver's own; this block only says which
+    /// machine and build produced them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerIdentity>,
+}
+
+/// Identity of the remote worker that ran a job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerIdentity {
+    pub host: String,
+    pub blackbird_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackbird_commit: Option<String>,
+    pub gpu_adapter: String,
+    pub profile: String,
 }
 
 /// The gate bookkeeping a receipt carries (S7).
@@ -2552,6 +2572,7 @@ mod tests {
             },
             gate_note: None,
             extensions_applied: Vec::new(),
+            worker: None,
         };
         let back: RunReceipt =
             serde_json::from_str(&serde_json::to_string(&receipt).unwrap()).unwrap();

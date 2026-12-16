@@ -1,0 +1,17 @@
+[package]
+name = "blackbird-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+blackbird-solvers = { path = "../blackbird-solvers" }
+blackbird-gpu = { path = "../blackbird-gpu" }
+blackbird-ext-host = { path = "../blackbird-ext-host" }
+base64 = "0.23.1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq = { version = "3.6.0", features = ["json"] }

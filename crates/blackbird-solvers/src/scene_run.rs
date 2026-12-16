@@ -615,6 +615,7 @@ pub fn build_receipt_with_extensions(
         headline_coefficients: headline,
         gate_note: Some(gate_note),
         extensions_applied: extensions,
+        worker: None,
     })
 }
 

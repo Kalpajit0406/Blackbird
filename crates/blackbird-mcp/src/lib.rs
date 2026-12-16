@@ -2317,6 +2317,11 @@ impl McpServer {
                     { "name": "vcs.status", "description": "Modified / added / deleted files vs HEAD, compared by content hash. Same JSON as `blackbird vcs status --json`" },
                     { "name": "vcs.merge", "description": "Three-way merge of a branch into HEAD: fast-forward when possible, field-level JSON merge for disjoint edits, named conflict list (path, base, ours, theirs) with no commit and HEAD unchanged on conflict; strategy ours|theirs only when passed explicitly and recorded. Same JSON as `blackbird vcs merge --json`" },
                     { "name": "vcs.fsck", "description": "Verify every ref, commit, tree and object hash in the version store; missing or corrupt objects are named. Same JSON as `blackbird vcs fsck --json`" },
+                    { "name": "remote.health", "description": "GET /health on a Blackbird remote worker (the only unauthenticated route): version, profile, loaded extensions, GPU adapter, queue depth, sealed VRAM ceiling" },
+                    { "name": "remote.submit", "description": "Submit a project-relative scene (or a prebuilt bundle with bundle) to a remote worker: local preflight runs first and sealed blockers stop locally; token comes from the environment variable named by token_env (never a literal argument). With wait:true polls, fetches and verifies the result locally and returns receipt/results/verification (or a loud error naming the mismatch and quarantine path)" },
+                    { "name": "remote.status", "description": "Show one remote job (job_id) or list worker jobs: status, progress events, log tail, error, cancel latency" },
+                    { "name": "remote.cancel", "description": "Request cancellation of a remote job and poll until it reaches a terminal state; reports worker and observed cancel latency" },
+                    { "name": "remote.result", "description": "Fetch a completed remote job's result bundle and verify it locally: receipt results_hash recomputed and every artifact sha256 checked; a mismatch is refused by name and quarantined under out_dir" },
                 ]
                 });
                 self.merge_extension_tools(&mut payload);
@@ -3827,6 +3832,9 @@ impl McpServer {
             // Versioning (`blackbird-vcs`): same library calls as
             // `blackbird vcs ...`, scoped to the server's project root.
             name if name.starts_with("vcs.") => self.call_vcs_tool(name, &args),
+            // Remote compute (`blackbird-remote`): same client library as
+            // `blackbird remote ...`, token from the named env var only.
+            name if name.starts_with("remote.") => self.call_remote_tool(name, &args),
             other => self.call_extension_tool(other, &args),
         }
     }
@@ -3967,6 +3975,212 @@ impl McpServer {
                 serde_json::to_value(report)
             }
             other => return Err(format!("unknown vcs tool '{other}'")),
+        }
+        .map_err(|e: serde_json::Error| e.to_string())?;
+        text_content(&out)
+    }
+
+    /// Remote compute tools (`blackbird-remote`): the same client library as
+    /// `blackbird remote ...`.
+    ///
+    /// The bearer token is resolved from the environment variable named by
+    /// `token_env` (default `BLACKBIRD_TOKEN`); a literal token argument is
+    /// not accepted, so it never lands in a tool-call log. Scene and out_dir
+    /// are project-relative and path-scoped like every other tool.
+    fn call_remote_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
+        use blackbird_remote as remote;
+        let root = self.project_root.as_path();
+        let map_err = |e: remote::RemoteError| e.to_string();
+        let worker_url = |args: &Value| -> Result<String, String> {
+            let raw = req_str(args, "url")?;
+            if raw.is_empty() {
+                return Err("'url' must not be empty".to_string());
+            }
+            Ok(if raw.starts_with("http://") || raw.starts_with("https://") {
+                raw.to_string()
+            } else {
+                format!("http://{raw}")
+            })
+        };
+        let client = |args: &Value| -> Result<remote::WorkerClient, String> {
+            let url = worker_url(args)?;
+            let env_name = str_arg(args, "token_env")?.unwrap_or(remote::DEFAULT_TOKEN_ENV);
+            if env_name.is_empty() {
+                return Err("'token_env' must name an environment variable".to_string());
+            }
+            remote::WorkerClient::from_env(url, env_name).map_err(map_err)
+        };
+        let out_dir_arg = |args: &Value| -> Result<Option<PathBuf>, String> {
+            match str_arg(args, "out_dir")? {
+                None => Ok(None),
+                Some(rel) => Ok(Some(resolve_project_script_path(root, rel)?)),
+            }
+        };
+        let fetch_and_verify =
+            |client: &remote::WorkerClient, job_id: &str, out_dir: Option<&PathBuf>| -> Result<Value, String> {
+                let (bundle, raw_json) = match client.result(job_id) {
+                    Ok(v) => v,
+                    Err(remote::RemoteError::JobFailed { message, .. }) => {
+                        return Err(format!("remote job {job_id} failed: {message}"))
+                    }
+                    Err(remote::RemoteError::JobCancelled { message, .. }) => {
+                        return Err(format!("remote job {job_id} was cancelled: {message}"))
+                    }
+                    Err(remote::RemoteError::JobPending { status, .. }) => {
+                        return Err(format!(
+                            "remote job {job_id} is still {status}; call remote.status or remote.result later"
+                        ))
+                    }
+                    Err(e) => return Err(map_err(e)),
+                };
+                let quarantine_dir = out_dir
+                    .cloned()
+                    .unwrap_or_else(|| root.join(".blackbird").join("remote"));
+                let quarantine = quarantine_dir.join(format!("{job_id}.result.quarantine.json"));
+                match remote::verify_result_bundle(&bundle, &raw_json, &quarantine) {
+                    Ok(report) => {
+                        if let Some(dir) = out_dir {
+                            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                            std::fs::write(dir.join(format!("{job_id}.result.json")), &raw_json)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(serde_json::json!({
+                            "receipt": bundle.receipt,
+                            "results": bundle.results,
+                            "verification": report,
+                        }))
+                    }
+                    Err(e) => Err(format!(
+                        "{e}; the worker's raw result was quarantined at {} and is not presented as valid",
+                        quarantine.display()
+                    )),
+                }
+            };
+        let wait_terminal = |client: &remote::WorkerClient,
+                             job_id: &str,
+                             timeout_s: u64|
+         -> Result<Value, String> {
+            let started = std::time::Instant::now();
+            loop {
+                let st = client.status(job_id).map_err(map_err)?;
+                let state = st
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                match state.as_str() {
+                    "done" | "failed" | "cancelled" => return Ok(st),
+                    _ => {}
+                }
+                if started.elapsed().as_secs() >= timeout_s {
+                    return Err(format!(
+                        "remote job {job_id} is still {state} after {timeout_s} s; call remote.cancel to request cancellation"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let timeout_arg = |args: &Value, default: u64| -> Result<u64, String> {
+            match args.get("timeout_s") {
+                None | Some(Value::Null) => Ok(default),
+                Some(_) => count_arg(args, "timeout_s", default),
+            }
+        };
+        let out = match name {
+            "remote.health" => {
+                let url = worker_url(args)?;
+                let anon = remote::WorkerClient::new(url, "");
+                serde_json::to_value(anon.health().map_err(map_err)?)
+            }
+            "remote.submit" => {
+                let client = client(args)?;
+                let scene_arg = req_str(args, "scene")?;
+                let scene_path = resolve_project_script_path(root, scene_arg)?;
+                let raw = std::fs::read_to_string(&scene_path)
+                    .map_err(|e| format!("reading scene '{scene_arg}': {e}"))?;
+                let scene = CaseScene::from_json_str(&raw).map_err(|e| e.to_string())?;
+                let base_dir = scene_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                // Same preflight the local run path runs: a sealed blocker
+                // stops here with its code and message, and nothing is sent.
+                let report = blackbird_solvers::preflight_scene(&scene, &base_dir);
+                if let Some(blocker) = report.blockers.first() {
+                    return Err(format!(
+                        "preflight blocker {}: {}",
+                        blocker.code, blocker.message
+                    ));
+                }
+                let bundle = remote::CaseBundle::from_scene_json(&raw, &base_dir).map_err(map_err)?;
+                let job_id = client.submit(&bundle).map_err(map_err)?;
+                if !bool_arg(args, "wait", false)? {
+                    Ok(serde_json::json!({
+                        "job_id": job_id,
+                        "status": "queued",
+                        "url": client.base_url,
+                    }))
+                } else {
+                    let timeout_s = timeout_arg(args, 3600)?;
+                    let st = wait_terminal(&client, &job_id, timeout_s)?;
+                    match st.get("status").and_then(Value::as_str) {
+                        Some("done") => {
+                            let out_dir = out_dir_arg(args)?;
+                            let mut value =
+                                fetch_and_verify(&client, &job_id, out_dir.as_ref())?;
+                            value["job_id"] = serde_json::json!(job_id);
+                            Ok(value)
+                        }
+                        Some("cancelled") => {
+                            return Err(format!(
+                                "remote job {job_id} was cancelled: {}",
+                                st.get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("no detail")
+                            ))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "remote job {job_id} failed: {}",
+                                st.get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("no detail")
+                            ))
+                        }
+                    }
+                }
+            }
+            "remote.status" => {
+                let client = client(args)?;
+                let value = match str_arg(args, "job_id")? {
+                    Some(job_id) if !job_id.is_empty() => client.status(job_id).map_err(map_err)?,
+                    _ => client.jobs().map_err(map_err)?,
+                };
+                Ok(value)
+            }
+            "remote.cancel" => {
+                let client = client(args)?;
+                let job_id = req_str(args, "job_id")?;
+                let started = std::time::Instant::now();
+                let resp = client.cancel(job_id).map_err(map_err)?;
+                let timeout_s = timeout_arg(args, 60)?;
+                let st = wait_terminal(&client, job_id, timeout_s)?;
+                Ok(serde_json::json!({
+                    "job_id": job_id,
+                    "cancel_response": resp,
+                    "status": st.get("status").cloned().unwrap_or(Value::Null),
+                    "error": st.get("error").cloned().unwrap_or(Value::Null),
+                    "cancel_latency_ms": st.get("cancel_latency_ms").cloned().unwrap_or(Value::Null),
+                    "observed_latency_ms": started.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "remote.result" => {
+                let client = client(args)?;
+                let job_id = req_str(args, "job_id")?;
+                let out_dir = out_dir_arg(args)?;
+                Ok(fetch_and_verify(&client, job_id, out_dir.as_ref())?)
+            }
+            other => return Err(format!("unknown remote tool '{other}'")),
         }
         .map_err(|e: serde_json::Error| e.to_string())?;
         text_content(&out)
