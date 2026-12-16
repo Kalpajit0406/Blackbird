@@ -606,6 +606,7 @@ dependencies = [
  "blackbird-gpu",
  "blackbird-live",
  "blackbird-opt",
+ "blackbird-remote",
  "blackbird-rigid",
  "blackbird-solvers",
  "blackbird-structures",
