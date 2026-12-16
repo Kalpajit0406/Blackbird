@@ -31,12 +31,12 @@ blackbird/
     examples/                   # Rune driver examples (polar_sweep.rn, refine_and_rerun.rn, custom_wind.rn)
   crates/
     blackbird-core/             # scene JSON, SHA-256, journal, ISA, CST, VRAM governor
-    blackbird-solvers/          # Ph0: 2D Panel+IBL & NeuralFoil; Ph1: VLM; Ph2: LBM; Ph3: FVM
+    blackbird-solvers/          # Ph0: 2D Panel+IBL (+ second-opinion surrogate); Ph1: VLM; Ph2: LBM; Ph3: FVM
     blackbird-gpu/              # wgpu context, adapter limits, chunked buffers, WGSL kernels
     blackbird-cad/              # STL/mesh/STEP intake, mandatory validation JSON reports
     blackbird-data/             # Open-Meteo, METAR/TAF, ERA5, terrain (frozen into scene)
-    blackbird-daemon/           # apalis SQLite job queue, GPU-aware scheduler, REST (axum)
-    blackbird-mcp/              # rmcp MCP server (binary: blackbird-mcp)
+    blackbird-daemon/           # in-house JSON job queue, GPU-aware scheduler, stdio/REST (no axum)
+    blackbird-mcp/              # hand-written JSON-RPC MCP server, stdio + HTTP (binary: blackbird-mcp)
     blackbird-script/           # Phase 1.5 sandboxed Rune 0.14.2 scripting layer
     blackbird-cli/              # clap headless CLI (binary: blackbird)
   cases/                        # stored validation cases + reference oracle artefacts
@@ -46,7 +46,7 @@ blackbird/
 ## 3. Multi-Phase Roadmap
 
 ### Phase 0 — Foundation (Current Target)
-- **Goal**: Headless CLI that reads an airfoil, computes an attached-flow polar, cross-checks with NeuralFoil, validates geometry, runs canonical verification cases, and enforces the VRAM governor.
+- **Goal**: Headless CLI that reads an airfoil, computes an attached-flow polar, cross-checks with a calibrated surrogate (second opinion only, not the MIT MLP weights; see Solver), validates geometry, runs canonical verification cases, and enforces the VRAM governor.
 - **Geometry**: NACA 4-digit generator, UIUC `.dat` parser (Selig + Lednicer), STL import (`stl_io`), CST (Kulfan) canonical parameterization.
 - **Atmosphere**: ISA + ΔISA (`temperature_offset_k`), distinct `geometric_altitude_m`, `pressure_altitude_m`, `density_altitude_m`.
 - **Solver**: Clean-room Drela (1989) linear-vorticity panel method + coupled integral boundary layer (Thwaites laminar + `e^N` transition `Ncrit=9` + turbulent closure + Squire–Young wake drag). Stall is explicitly flagged out-of-scope (`attached_flow_only`). The "NeuralFoil" cross-check is a calibrated analytic (thin-airfoil + drag-bucket) surrogate in pure Rust, **not** the MIT MLP weights; label it a second opinion only and flag disagreement beyond `dCl > 0.12` / `dCd > 35%`.
@@ -60,7 +60,7 @@ blackbird/
 ### Phase 1 — Fast Tier (VLM + 3D Panel, Full Aircraft, AI Layer v1)
 - **Goal**: Whole-aircraft polars, stability/control derivatives, neutral point, static margin in seconds (`< 0.1 GB` RAM, CPU-bound).
 - **Method**: Horseshoe-vortex lattice (AVL/AeroSandbox formulation reimplemented in Rust), symmetric-solve optimization, slender-body fuselage, control-surface deflections, trim solve, strip-theory profile drag from Phase 0, Prandtl–Glauert compressibility up to `M 0.6`.
-- **AI / Headless Surface**: `blackbird-daemon` (in-house `PersistentJobQueue` over a JSON state file — **not** `apalis`/SQLite) + `blackbird-mcp` (hand-written stdio JSON-RPC dispatcher — **not** the `rmcp` crate; no HTTP transport yet). A REST (`axum`) surface is still a target, not built.
+- **AI / Headless Surface**: `blackbird-daemon` (in-house `PersistentJobQueue` over a JSON state file — **not** `apalis`/SQLite) + `blackbird-mcp` (hand-written stdio JSON-RPC dispatcher — **not** the `rmcp` crate; stdio by default or HTTP with `--listen`: one JSON-RPC request per `POST /mcp`, `GET /health`, bearer token via `--token-env` for non-loopback binds, plain request/response, no SSE/session id, no TLS). `blackbird-d` also serves a REST surface over its own `--listen`; `axum` is still not used.
 - **Exit Criteria**: Rectangular wing (`AR 4–8`) `CL` within `3%` of AVL/AeroSandbox; full-aircraft polar within `5% CL` / `10% CD` in attached flow; 20-point α-sweep in `< 10 s`; all Phase 0 gates green.
 
 ### Phase 2 — GPU LBM Tier (External Unsteady Flow on RTX 3050)

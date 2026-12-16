@@ -22,7 +22,7 @@ Reference benchmarks (attached flow `-5°` to `+10°`):
 - **NACA 0012**: `Cl,max ~ 1.39 @ 15.5°`, `Cd,min ~ 0.0054`, best `L/D ~ 75 @ 8°`.
 - **NACA 2412**: `Cl,max ~ 1.55–1.60 @ 15–16°`, `Cd,min ~ 0.0055`, best `L/D ~ 101 @ 12°`.
 - **Tier 1 Gate**: `Cl` within `3%` of XFoil in attached flow (`-5°..10°`); `Cd` within `10%` in the drag bucket. Stall is explicitly out of scope and flagged, never faked.
-- **Cross-check**: NeuralFoil (MIT) second opinion runs on every section; disagreements beyond threshold are flagged.
+- **Cross-check**: a calibrated thin-airfoil/drag-bucket surrogate in pure Rust (**not** the MIT NeuralFoil MLP weights) runs on every section as a second opinion; disagreements beyond threshold are flagged. The JSON key stays `neuralfoil` (and `PolarPoint.neuralfoil`, hashed by `sweep::polar`) so existing results and hashes do not change; read the label as "second opinion", never as real NeuralFoil.
 - **Runtime**: Full polar sweep completes in `< 5 s` on CPU.
 
 ## Measured today: scene-path cases (in `verify`)
@@ -4076,7 +4076,7 @@ and §7.3 P2-2 record the contract.
 
 | gate | measured | result |
 |---|---|---|
-| lean core build | `scripts/lean-build-gate.ps1`: the full build reports **52** first-party slots and boots them; the `core-only` build reports **0** slots; a `.dll` and a `.rn` mod load, solve and unload on it; the full release binary is restored in `finally` | pass (last run at 52 slots; `builtin.structures` raises the table to 53 and the lean gate has not been re-run since) |
+| lean core build | `scripts/lean-build-gate.ps1`: the full build reports **56** first-party slots and boots them; the `core-only` build reports **0** slots; a mod loads, solves and unloads on it; the full release binary is restored in `finally` | pass (re-run 2026-12-16 at 56 slots full / 0 core-only: `target\tmp\lean_gate_56.log`, `core-only lifecycle: load 1 -> solve -> unload 0`; fixed in `5dea054`: `blackbird-remote` defaulted to `all-builtins`, which linked the builtin slot table into a `core-only` build) |
 | `verify --ext` | release binary, exit 0 for a passing gate; `{"passed": "true"}` (a string) **fails** with the shape named; a mod with no gate fails with "nothing was checked"; `--ext user.liar,user.nogate` names both; a sealed `verify_gate:builtin.canonical` is refused at discovery; the extension half lives under an `extensions` key, never as a `VerifyGroup` | pass |
 | MCP: `run.submit` reaches the host | `a_submitted_scene_runs_through_the_extension_host`: a declarative override answers cl **0.777**, the receipt carries `extensions_applied[0].id`, the results carry the namespaced `extension_solver`, and `gate_note.gates_skipped` carries `MODDED` | pass |
 | MCP: a bad mod cannot stop the server | `a_broken_mod_is_reported_and_never_stops_the_server_booting`: a manifest that does not parse is listed in `rejected_manifests`, and a sealed-target override is absent from `extensions`, while `McpServer::new` succeeds and `ext.list` answers | pass |
@@ -4207,7 +4207,7 @@ Two queued follow-ups closed after the extension system landed.
 |---|---|---|
 | `blackbird-emag --test emag_suite` | 5 passed: `eddy_current_skin_depth_and_loss_follow_the_scaling_laws` (exact delta/power, f/B/t/sigma/mu_r scaling, all 6 `BadEddyInput` field refusals); `two_layer_2d_slab_matches_the_piecewise_analytic_solution` (40x40 square: A rel 3.9e-3, By 2.0e-2, Bx 7.2e-3, E 2.6e-3, each shrinking with h); `maxwell_stress_force_matches_the_integrated_lorentz_force_and_scales_as_j_squared` (40x40, dense contour, zero self-force on a centred block, off-centre block matched within 5%, `J×2` → 4x); `three_dimensional_charged_slab_matches_analytic_and_converges` (Phi/B errors 1.8e-16 / 2.3e-21, energy rel 2.55e-3 at nx=20 → 6.37e-4 at nx=40); `three_dimensional_inputs_are_refused_by_name` (14 refusals) | pass |
 | `blackbird-data --test data_suite` | 6 passed: `parsers_convert_units_hash_the_source_and_refuse_malformed_payloads`, `freeze_and_load_round_trip_preserves_values_and_detects_tampering`, `frozen_validation_and_live_fetch_entry_points_refuse_bad_inputs_before_io`, `era5_credentials_require_env_key_or_cdsapirc_key_line`, `committed_weather_samples_load_as_verified_records`, `provenance_struct_denies_unknown_fields` | pass |
-| honest limits | the 2D Tri3 solution has O(h^2) nodal error but only O(h) element-constant B error (and a one-diagonal strip triangulation adds an O(h) spurious Bx), so the 2D gate pins measured bounds rather than a tight tolerance; the structural benchmark vs closed-form reference stays the standalone `cases/structures_cantilever` gate, and the shared-path `gates_note` says so; the lean `core-only` gate was last run at 52 slots (now 53) and not re-run | stated |
+| honest limits | the 2D Tri3 solution has O(h^2) nodal error but only O(h) element-constant B error (and a one-diagonal strip triangulation adds an O(h) spurious Bx), so the 2D gate pins measured bounds rather than a tight tolerance; the structural benchmark vs closed-form reference stays the standalone `cases/structures_cantilever` gate, and the shared-path `gates_note` says so; the lean `core-only` gate was re-run 2026-12-16 at 56 slots full / 0 slots core-only (`5dea054`, `target\tmp\lean_gate_56.log`) | stated |
 
 ## MCP HTTP transport (2026-12-16)
 
@@ -4241,3 +4241,204 @@ a TLS terminator / trusted network off-machine. Limits: 1 MiB headers
 | token env | `token_env_reads_the_environment_and_names_a_missing_variable`: missing/blank variable names the variable; value trimmed | pass |
 | binary smoke | `target\tmp\mcp_http_smoke.log`: debug `blackbird-mcp.exe` default loopback no token: health 200, initialize 200, tools/list 51 tools, script.check 200, notification 202 empty, GET /mcp 405; with `--token-env`: health 200 no auth, no-auth POST 401, wrong token 401, right token 200; no `--listen` stdout one line for initialize; unknown argument exit 2 with usage | pass |
 | binary refusal | non-loopback-without-token refusal is covered by the pure `validate_bind` gate, not by opening a public listener in the smoke run | stated |
+
+## Open-list closure: written analyses and stale-doc fixes (2026-12-16)
+
+The remaining AGENTS.md Section 7 open-list items, in the plan's order
+(7.2 physics gates, 7.3 not-built items, 7.4 built-by-test
+confirmations). Nothing below widens a band, moves a reference value, or
+deletes a failing gate: the two drag targets stay **NOT met** and the
+measured reasons are written beside them.
+
+### 7.2 Physics gates (S2/S3 Ladson, S4 cylinder, h-refinement, AVL)
+
+**S2/S3 - NACA 0012 drag vs Ladson TM-4074 at Re 6e6 (target: within 5
+counts of Cd 0.00809; reference and band unchanged). NOT met.**
+
+The wall-face force/moment integration is built (S2 core): pressure force
+`+p * normal_area`, viscous `wall_traction`, moment arm
+`m_z += dx*f_y - dy*f_x`, outputs `cd_pressure`, `cd_viscous`, `cd`, `cl`,
+`cm_z`; `scene_run::gate_note_for` writes the within-5-counts check
+(`LADSON_CD_REFERENCE = 0.00809`) onto the receipt.
+
+Second-order grid study (2026-12-11, documented above): 34,560 cells Cd
+0.01544; 61,440 Cd 0.01425; 112,640 (512x220) Cd 0.01265 = +45.6 counts
+(Cl within 0.007). Pressure drag falls (0.0088 -> 0.0054), viscous drag is
+near-flat (0.0066 -> 0.0073); observed order ~1.2-1.3.
+
+Re-measured 2026-12-16 with the fixed-iteration path
+(`airfoil_rans_drag_grid_study`, default 1200 iterations, release,
+`LADSON_GRID` override; logs `target\tmp\ladson_80x40.log` and
+`target\tmp\ladson_160x80.log` on the Dell host):
+
+| grid | cells | Cd | vs 0.00809 | Cd pressure | wall vs balance | momentum residual | continuity | wall time (test) |
+|---|---|---|---|---|---|---|---|---|
+| 80x40 | 3,200 | 0.027308 | +192.2 counts | 0.025823 | 0.005719, gap 79.1% | 6.142e-2 (not converged) | 2.342e-5 | 33.52 s |
+| 160x80 | 12,800 | 0.015500 | +74.1 counts | 0.013826 | 0.004896, gap 68.4% | 6.418e-2 (not converged) | 3.691e-6 | 197.45 s |
+
+The 80x40 -> 160x80 step (4x cells) still moves Cd by ~1.76x raw (order
+~0.8) and the error by ~2.6x (order ~1.4) - first-order-dominated, as
+documented. The wall-vs-balance gap stays 68-79% because the under-relaxed
+momentum residual stalls at ~6e-2; more sweeps do not close it.
+
+Feasibility (why the target is not pursued further on this host): fitting
+the observed error slope to 5 counts needs about **2,800 surface nodes and
+~3.9M cells**. At the plan's ~1-2 KB/cell that is **~3.9-7.8 GB of host
+RAM** (this CPU solver does not use VRAM; the Dell host has 23.7 GiB
+physical RAM, so it would fit in RAM but not on a small host/CI runner).
+Runtime: the 12,800-cell run took 197.45 s in-test (199.2 s process);
+linear cell-count scaling to 3.9M cells is ~305x, **~17 hours** (order of
+a day; not run here). No coefficient was tuned and the 5-count band and
+0.00809 reference are untouched. The gate stays red.
+
+**S4 - GPU LBM cylinder drag at Re 25,000 (target: within 5% of Cd 1.2).
+NOT met.**
+
+Finest grid 160x128x96 = 1.97M cells (20 cells/D), `tau - 1/2 = 1.20e-4`,
+the Smagorinsky term carries the shear:
+
+| steps | Cd | vs 1.2 | window drift |
+|---|---|---|---|
+| 4,000 | 1.2229 | +1.9% | 17.4% |
+| 8,000 | 1.0954 | -8.7% | 7.3% |
+| 16,000 | 1.0066 | -16.1% | 3.3% |
+
+Longer averaging settles the window and moves Cd away from 1.2; the
+settled value is the miss. Box-height study 1.0 / 1.5 / 2.0 m gives 1.1215
+/ 1.0957 / 1.0964 (spread 2.15%): blockage is not the cause. Resolving the
+shear layer (`tau - 1/2 >= 0.05`) needs **~8,333 cells across the
+diameter**, 417x the 20 cells/D grid. Scaling the domain linearly in all
+three axes is 417^3 = 7.2e7 times the cells (~1.4e14 cells; ~22 PiB at
+the solver's 172 B/cell governor figure), so the grid cannot fit any
+single GPU (or any machine): on the RTX 3050 6 GB the governor's 5,000 MB
+hard ceiling at 172 B/cell admits ~30.5M cells (~18x the current finest
+grid, cubic ~312^3), and the integrated tier's single-run cap min(12.5%
+RAM, 2,048 MB) admits ~12.5M cells (~232^3). A single lattice update over
+the required grid at the measured 856 MLUPS (192^3 / 256^3 FP16 SRT
+bench) would take hours before the 4,000-16,000 steps the study uses.
+Cause is resolution, not averaging time and not box size; the band and
+reference are unchanged. Gate stays red.
+
+**Unstructured RANS h-refinement and GPU wing convergence.**
+
+`parity_p4_p7_verification` is computed inside `verify` under the Scene
+group (not a selectable group; `verify --list-groups` lists 10 groups and
+`report --group parity_p4_p7` fails by name). Its block-in-channel study
+(Re 1e3, boxes at 120 / 480 / 1080 cells) measures Cd 5.481 / 5.785 /
+6.015 (pressure 5.417 / 5.684 / 5.886, |Cl| ~1e-14), mid-to-fine change
+3.82%, which passes its stated rule (counts grow, finite positive drag,
+|Cl| <= 5% of Cd, mid-to-fine change smaller than coarse-to-mid and
+< 35%). The channel Re=1000 grid study runs in the same block. The
+"10.8% between sizes" figure in the plan belongs to the **GPU wing**
+study, not the RANS block study: NACA 0012 at alpha 4 deg gives Cl 0.2645
+-> 0.2252 -> 0.2009 (Cd 0.2410 -> 0.1763 -> 0.1647, drift 1.9% / 0.5% /
+0.7%) on 3.44M / 11.61M / 16.71M cells at 4000 / 6000 / 8000 steps, i.e.
+grid-to-grid Cl change 14.86% then 10.80% against the < 3% target - **NOT
+met**, and the next refinement (320x192x448, 27.5M cells) ran out of
+memory on the 6 GB card. Ladson drag is the S2/S3 gate above; it is not
+this block.
+
+**AVL numbers - deferred.** No citable wing-only AVL output dataset is
+available in the repo; the AVL import gate stays the lifting-line check
+plus the parse/re-emit round trip (`cases/avl_rect_wing/`), and the
+numbers comparison stays deferred rather than faked.
+
+### 7.3 Not-built items - decisions and states
+
+- **Gusts beyond the VLM - keep the named warning, documented.** The VLM
+  is the only solver that consumes `CaseScene.wind` (frozen Dryden/von
+  Karman gust as per-station incidence, mean crosswind as solved sideslip).
+  `unsteady` already has its own gust path
+  (`UnsteadyParams.enable_gust` with required `altitude_m` and
+  `wind_20ft_m_s`, the MIL-F-8785C Dryden filter at one point, RMS gust
+  0.1 x the 20 ft wind) and does not read `CaseScene.wind`; `panel_2d` is
+  a 2-D section with no span. A scene that states `wind` with any solver
+  other than `vlm` therefore warns `wind_not_consumed` (preflight and
+  results; the message names `vlm` as the consumer) and runs the
+  still-air/own-gust answer. Wiring the scene wind into `unsteady` would
+  change the meaning of its gust amplitude and the results of existing
+  unsteady scenes, so it stays a documented refusal, never a silent
+  substitute.
+- **Jet propwash - named refusal; design note only.** `AircraftSolverError::JetEngine`
+  refuses a jet engine in a propwash scene by name (test
+  `jet_engine_propwash_errors_clearly`; preflight repeats it), and
+  `EngineKind::Jet` is recorded data only (`JetNumbers { thrust_n,
+  exhaust_velocity_m_s }`). A jet-wake induction model would need nozzle
+  geometry (diameter/exit area) and an excess-thrust/exhaust profile the
+  engine contract does not carry, plus an empirical jet-wake law; that is
+  new physics, not a missing branch, and is not attempted here.
+- **CGNS/HDF5 - deferred.** `hdf5` (and CGNS crates) are on the
+  do-not-take list and need the user's written lift; no HDF5 CGNS is
+  written. `blackbird-ui/src/q_window.rs` has `export_cgns_adf`, a
+  human-readable field dump explicitly **not** conforming CGNS/ADF, and
+  `export_cgns_adf_binary`, a real fixed-block binary written and read
+  only by its own reader (`cgns_adf_binary_round_trips_exactly`); interop
+  with a reference CGNS reader has **not** been verified (no external
+  CGNS reader on this host). `blackbird-cluster::truth` row 32 records
+  "binary HDF5 CGNS not built".
+- **VTK mesh import - deferred with reason.** Legacy ASCII VTK field
+  export exists (`RansResult.vtk_legacy`, CLI `--vtk-out`), and
+  `blackbird-ui/src/vtu.rs` writes and reads an ASCII `.vtu`
+  UnstructuredGrid (velocity, density, pressure; no HDF5 crate). A VTK
+  **mesh** importer is not built: RANS boundary conditions are matched by
+  Gmsh physical-group names and the scene has no BC-type contract yet
+  (AGENTS.md §8: do not invent one), while legacy VTK cells carry no named
+  boundary groups; importing them needs a BC-sidecar design first.
+- **S6/S7 exact state.** S6: `RansResult` carries `residual_history`
+  (`Vec<f64>`) and `vtk_legacy`; the CLI writes it with `--vtk-out`;
+  `.vtu` write/read exists in the UI crate. Opening a written file in an
+  external viewer is **not** verified on this host (no viewer here), and
+  there is no CGNS/DPW comparison. S7: `gate_note_for` fills `GateNote {
+  mesh_cells, gates_run, gates_skipped, reference }` on every receipt
+  (e.g. "S2 force and moment integrated from the wall faces", "S6 legacy
+  VTK written", the Ladson reference and any unmet gate); old receipts
+  parse with `gate_note: None`. S1's letter is met (Gmsh .msh v2 import
+  from a scene, BCs by physical-group name, required `ref_chord_m` /
+  `ref_area_m2`); an externally meshed file is CLI-only and not in
+  `verify`. S2 accuracy and S3 grid study remain red (above).
+- **`step_brep` - draft/unproven.** Header validation
+  (`validate_step_header`), parameter validation and script generation
+  are unit-tested; the external Gmsh path is exercised against the
+  checked-in unit-box fixture only where `gmsh` is on PATH, and
+  `freecadcmd` (the CLI default converter and the only B-rep edit tool)
+  has not been run on any host here - this session found neither
+  `freecadcmd` nor `gmsh` on PATH, so neither external process ran. Which
+  converter is the supported default remains the user's decision; neither
+  is linked.
+- **NeuralFoil audit.** `neuralfoil.rs` and the docs correctly describe a
+  calibrated thin-airfoil/drag-bucket surrogate in pure Rust, not the MIT
+  NeuralFoil MLP weights. `Plan.md` (solver table, Phase 0 goal) and the
+  top of this file were corrected 2026-12-16 to say "second-opinion
+  surrogate" instead of implying real NeuralFoil. JSON keys (`neuralfoil`
+  in results, `PolarPoint.neuralfoil`, hashed by `sweep::polar`) are
+  **unchanged**; swapping in real weights or tables is a separate user
+  decision and is not done here.
+- **UI pixel oracle - stated, not built.** AGENTS.md §18 already records
+  the open gate: a deterministic screenshot comparison needs a windowing
+  session plus a GPU adapter (`eframe`/`wgpu`), pixels depend on the
+  adapter's rasterisation, and the headless Linux CI leg has no display;
+  a byte-exact oracle would need a software adapter configured in CI and
+  a tolerance stated before measuring. The probes (`--extensions-probe`,
+  `--mode-probe`, `--phase3-probe`) assert state transitions and write
+  PNGs for a person to inspect; no pixel-level regression test exists.
+- **7.4 RANS BC / wall-law built-by-test confirmation.** Re-ran the four
+  built tests in debug (`target\tmp\rans_bc_tests.log`):
+  `pressure_inlet_drives_flow_and_mass_flow_outlet_holds_its_flux`,
+  `wall_function_helper_satisfies_the_log_law`,
+  `the_three_wall_laws_answer_differently_on_one_buffer_layer_cell`,
+  `a_scalable_wall_function_covers_the_buffer_layer_a_classic_one_skips`
+  - all pass. On the 24x20 airfoil mesh (Re 1e5) debug prints: wall law
+  off active 0, max y+ 18.66, cd 0.06281; classic active 0, max y+ 18.66,
+  cd 0.06260; scalable active 24, max y+ 17.94, cd 0.06309 (the release
+  fixture previously documented off/log 0.05790 vs scalable 0.05881 /
+  active 18 of 24 is a different build/fixture - do not mix the two sets
+  of numbers). `pressure_inlet` and `mass_flow_outlet` are built in
+  `unstructured_rans.rs` with named refusals when a driving value is
+  missing; AGENTS.md §6 already lists them as built.
+- **Linux CI verdict - not observable from this host.** `.github/workflows/ci.yml`
+  now installs the `wasm32-wasip1` target, runs the cargo-backed mod
+  lifecycle gates with `BLACKBIRD_RUN_CARGO_MOD_GATES=1`, and runs
+  `blackbird-ext-host --lib --features wasmtime-jit` as its own step; the
+  default build stays pure `wasmi`. Measured on the Windows host:
+  `mods_gates` 38 passed / 0 ignored; `wasmtime-jit` lib 49 passed / 1
+  ignored. The Ubuntu leg itself has not been run from here.

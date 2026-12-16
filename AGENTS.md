@@ -1508,8 +1508,89 @@ Fix the doc when you implement the item; do not assume it exists:
 - Phase exit criteria in `docs/VALIDATION_GATES.md` for Phases 1-3
   (wing CL vs AVL, cylinder drag, Ladson/DPW drag counts, 30M-cell
   timing) are targets, not measured gates. `verify` today measures
-  Phase 0 physics, the XFoil airfoil gates, and 9 scene cases; it does
-  not yet measure those Phase 1-3 targets.
+  Phase 0 physics, the XFoil airfoil gates, 9 scene cases, and (under the
+  Scene group) `parity_p4_p7_verification` (channel/block RANS grid
+  study + S4 box LBM smoke - not a selectable group); the Ladson drag
+  band and the S4 cylinder drag band remain **NOT met** (see the
+  "Open-list closure (2026-12-16)" section of `docs/VALIDATION_GATES.md`
+  for the measured numbers and feasibility analysis).
+
+### Open-list decisions (2026-12-16)
+
+The remaining Section 7 open-list items and the decisions taken; measured
+tables live in `docs/VALIDATION_GATES.md` under "Open-list closure:
+written analyses and stale-doc fixes (2026-12-16)".
+
+- **Gusts beyond the VLM - named warning kept, documented.** The VLM is
+  the only consumer of `CaseScene.wind` (frozen gust as per-station
+  incidence; mean crosswind as solved sideslip). `unsteady` already has
+  its own gust path (`UnsteadyParams.enable_gust`, required `altitude_m`
+  and `wind_20ft_m_s`, MIL-F-8785C Dryden filter, RMS gust 0.1 x the
+  20 ft wind) and does not read `CaseScene.wind`; `panel_2d` is a 2-D
+  section with no span. A scene stating `wind` with any solver other
+  than `vlm` warns `wind_not_consumed` (preflight and results) and runs
+  its still-air/own-gust answer. Wiring the scene wind into `unsteady`
+  would change what its gust amplitude means and change existing unsteady
+  results, so it stays a documented refusal, never a silent substitute.
+- **Jet propwash - named refusal, design note only.**
+  `AircraftSolverError::JetEngine` refuses a jet engine in a propwash
+  scene by name (test `jet_engine_propwash_errors_clearly`; preflight
+  repeats it) and `EngineKind::Jet` is recorded data only
+  (`JetNumbers { thrust_n, exhaust_velocity_m_s }`). No nozzle geometry
+  or jet-wake law exists in the contract; that is new physics, not a
+  missing branch.
+- **CGNS/HDF5 and VTK mesh import - deferred with reasons.** `hdf5` and
+  CGNS crates are on the do-not-take list and need the user's written
+  lift; no HDF5 CGNS is written. `export_cgns_adf` (`blackbird-ui/src/q_window.rs`)
+  is a human-readable dump explicitly NOT conforming CGNS/ADF;
+  `export_cgns_adf_binary` is a fixed-block binary written/read only by
+  its own reader (`cgns_adf_binary_round_trips_exactly`); external CGNS
+  reader interop and external-viewer opening are unverified. Legacy ASCII
+  VTK field export exists (`RansResult.vtk_legacy`, CLI `--vtk-out`) and
+  an ASCII `.vtu` writer/reader exists (`blackbird-ui/src/vtu.rs`). A VTK
+  **mesh** importer is deferred: RANS BCs are matched by Gmsh
+  physical-group names and there is no scene BC-type contract yet
+  (Section 8: do not invent one), while legacy VTK cells carry no named
+  boundary groups.
+- **S6/S7 exact state.** S6: `RansResult.residual_history` (`Vec<f64>`)
+  and `vtk_legacy`; `.vtu` write/read in the UI crate; no CGNS/DPW
+  comparison and no external-viewer verification on this host. S7:
+  `gate_note_for` fills `GateNote { mesh_cells, gates_run, gates_skipped,
+  reference }` on every receipt (old receipts parse as `gate_note: None`).
+  S1's letter is met (Gmsh `.msh` v2 import from a scene; an externally
+  meshed file is CLI-only, not in `verify`); S2 accuracy and S3 grid
+  study are red - Ladson +45.6 counts at 112,640 cells, ~3.9M cells /
+  ~3.9-7.8 GB host RAM / ~17 h needed, and the GPU wing Cl grid change
+  is 14.86% -> 10.80% against < 3%; S4 settled Cd 1.0066 (-16.1%, drift
+  3.3%, tau-1/2 1.20e-4, ~8,333 cells/D needed) - all NOT met, bands and
+  references unchanged. `parity_p4_p7_verification` passes its own block
+  rule (mid-to-fine 3.82%) and is reported inside `verify` under the
+  Scene group, not as its own group. AVL numbers comparison stays
+  deferred (no citable wing-only AVL dataset; lifting-line gate stands).
+- **`step_brep` - draft/unproven.** Header validation
+  (`validate_step_header`), parameter validation and script generation
+  are unit-tested; the external Gmsh path runs only where `gmsh` is on
+  PATH, and `freecadcmd` (CLI default converter and the only B-rep edit
+  tool) has not been run on any host here - neither `freecadcmd` nor
+  `gmsh` was on PATH in this session. Which converter is the supported
+  default remains the user's decision; neither is linked.
+- **NeuralFoil labelling.** `neuralfoil.rs` and the corrected docs
+  (Plan.md, top of `docs/VALIDATION_GATES.md`) state the cross-check is
+  a calibrated thin-airfoil/drag-bucket surrogate in pure Rust, **not**
+  the MIT NeuralFoil MLP weights; second opinion only. JSON keys stay
+  `neuralfoil` (results and `PolarPoint.neuralfoil`, hashed by
+  `sweep::polar`) so no hash changes. No weight/table swap is done here.
+- **UI pixel oracle - open, stated.** Section 18 already records why a
+  deterministic screenshot oracle cannot be byte-exact in headless CI
+  (needs a windowing session + GPU adapter, adapter-dependent
+  rasterisation); the probes assert state transitions and write PNGs for
+  inspection. No pixel-level regression gate exists.
+- **Linux CI verdict - not observable from this host.** CI now installs
+  `wasm32-wasip1`, runs the cargo-backed mod lifecycle gates with
+  `BLACKBIRD_RUN_CARGO_MOD_GATES=1`, and runs
+  `blackbird-ext-host --lib --features wasmtime-jit` as its own step;
+  default build stays pure `wasmi`. Windows-host evidence: `mods_gates`
+  38 passed / 0 ignored; `wasmtime-jit` lib 49 passed / 1 ignored.
 
 ## 11. Validation gates (summary)
 
