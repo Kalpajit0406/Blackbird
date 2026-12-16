@@ -1,4 +1,5 @@
-//! MCP server (`blackbird-mcp`) serving stdio JSON-RPC for:
+//! MCP server (`blackbird-mcp`) serving JSON-RPC over stdio (default) or
+//! HTTP (`--listen`, see [`http`]) for the same tool surface:
 //! - `run.submit`, `run.status`, `run.results`, `run.cancel` (via `PersistentJobQueue`)
 //! - `script.run`, `script.check` (via `blackbird-script`, path-scoped)
 //! - `aircraft.build`, `aircraft.list` (via `blackbird-cad`, path-scoped)
@@ -18,6 +19,8 @@ use blackbird_daemon::{DaemonConfig, PersistentJobQueue};
 use blackbird_script::{check_script, run_script, AdmissionReport, ScriptConfig, ScriptOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+pub mod http;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -4199,3 +4199,36 @@ Two queued follow-ups closed after the extension system landed.
 | `blackbird-emag --test emag_suite` | 5 passed: `eddy_current_skin_depth_and_loss_follow_the_scaling_laws` (exact delta/power, f/B/t/sigma/mu_r scaling, all 6 `BadEddyInput` field refusals); `two_layer_2d_slab_matches_the_piecewise_analytic_solution` (40x40 square: A rel 3.9e-3, By 2.0e-2, Bx 7.2e-3, E 2.6e-3, each shrinking with h); `maxwell_stress_force_matches_the_integrated_lorentz_force_and_scales_as_j_squared` (40x40, dense contour, zero self-force on a centred block, off-centre block matched within 5%, `J×2` → 4x); `three_dimensional_charged_slab_matches_analytic_and_converges` (Phi/B errors 1.8e-16 / 2.3e-21, energy rel 2.55e-3 at nx=20 → 6.37e-4 at nx=40); `three_dimensional_inputs_are_refused_by_name` (14 refusals) | pass |
 | `blackbird-data --test data_suite` | 6 passed: `parsers_convert_units_hash_the_source_and_refuse_malformed_payloads`, `freeze_and_load_round_trip_preserves_values_and_detects_tampering`, `frozen_validation_and_live_fetch_entry_points_refuse_bad_inputs_before_io`, `era5_credentials_require_env_key_or_cdsapirc_key_line`, `committed_weather_samples_load_as_verified_records`, `provenance_struct_denies_unknown_fields` | pass |
 | honest limits | the 2D Tri3 solution has O(h^2) nodal error but only O(h) element-constant B error (and a one-diagonal strip triangulation adds an O(h) spurious Bx), so the 2D gate pins measured bounds rather than a tight tolerance; the structural benchmark vs closed-form reference stays the standalone `cases/structures_cantilever` gate, and the shared-path `gates_note` says so; the lean `core-only` gate was last run at 52 slots (now 53) and not re-run | stated |
+
+## MCP HTTP transport (2026-12-16)
+
+`blackbird-mcp --listen [ADDR] [--token-env VAR]` serves the same
+`McpServer::handle_jsonrpc_line` dispatcher as stdio over plain HTTP:
+`POST /mcp` = one JSON-RPC request -> one JSON-RPC response body; a
+notification (no `id`) -> `202 Accepted` with an empty body; `GET /health`
+-> `{status, transport, route, version}`. Not MCP Streamable HTTP: no SSE
+stream, no session id, no `Mcp-Session-Id`; `rmcp` is still not used.
+
+Auth story: default bind `127.0.0.1:7850` (loopback, no token: same local
+trust boundary as stdio). A non-loopback bind without a token is refused
+at startup by name (`validate_bind`); put the token in an environment
+variable and pass `--token-env VAR` (`read_token_env`; never a literal
+argument, never logged, blank refused). With a token configured every
+route except `GET /health` needs `Authorization: Bearer <token>`
+(case-insensitive scheme, byte compare in constant time via
+`blackbird_remote::tokens_equal`, the Phase 2 worker's helper, exported
+for this reuse); unknown routes are behind the token too. No TLS; behind
+a TLS terminator / trusted network off-machine. Limits: 1 MiB headers
+(431 `header_too_large`), 16 MiB body (413 `payload_too_large` naming
+`MAX_HTTP_BODY_BYTES`), 400 `bad_content_length` / `incomplete_body` /
+`invalid_utf8`, 405 on `GET /mcp`, 404 `no route for ...`.
+
+| gate | measured | result |
+|---|---|---|
+| parity stdio vs HTTP | `blackbird-mcp --lib http` `http_and_stdio_answers_are_identical_for_the_same_jsonrpc`: initialize, tools/list, aircraft.list, script.check, selection.list, unknown method, path escape and malformed JSON all answer byte-equal JSON over HTTP and `handle_jsonrpc_line`; tools/list >= 51 tools incl. `run.submit`, `script.run`, `vcs.status`, `remote.health`; notification 202 empty and direct `None` | pass |
+| auth | `a_configured_token_guards_every_route_but_health`: health open; missing/non-bearer/wrong bearer 401 with token never echoed; unknown route 401 without token, 404 with it; GET /mcp 405; `bearer` case-insensitive; right token matches stdio | pass |
+| startup rule | `non_loopback_without_a_token_is_refused_by_name` (pure `validate_bind`: 0.0.0.0:7850 and [::]:7850 without token refused naming `--token-env` and loopback; loopback alone and with token accepted; blank token refused); no public socket is bound in tests | pass |
+| framing | `bad_framing_and_oversized_bodies_refuse_by_name`: bad Content-Length 400, declared body past cap 413 from headers, early close 400 `incomplete_body`, invalid UTF-8 400 `invalid_utf8`, overlong headers 431 | pass |
+| token env | `token_env_reads_the_environment_and_names_a_missing_variable`: missing/blank variable names the variable; value trimmed | pass |
+| binary smoke | `target\tmp\mcp_http_smoke.log`: debug `blackbird-mcp.exe` default loopback no token: health 200, initialize 200, tools/list 51 tools, script.check 200, notification 202 empty, GET /mcp 405; with `--token-env`: health 200 no auth, no-auth POST 401, wrong token 401, right token 200; no `--listen` stdout one line for initialize; unknown argument exit 2 with usage | pass |
+| binary refusal | non-loopback-without-token refusal is covered by the pure `validate_bind` gate, not by opening a public listener in the smoke run | stated |

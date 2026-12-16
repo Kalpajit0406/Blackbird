@@ -46,6 +46,12 @@ blackbird worker serve --bind 127.0.0.1:7841 --token-env BLACKBIRD_TOKEN [--prof
 Every route except `GET /health` requires `Authorization: Bearer <token>`.
 Missing or wrong token answers `401` with
 `{"code":"unauthorized","error":"..."}`; the token value is never echoed.
+The token comparison is `blackbird_remote::tokens_equal`, a constant-time
+byte compare exported from this crate and shared with the MCP HTTP
+transport (`blackbird-mcp --listen --token-env`, `POST /mcp`, same bearer
+convention and same unauthenticated `GET /health`; loopback needs no token,
+any non-loopback MCP bind refuses without one; see `AGENTS.md` §7) so the
+two HTTP surfaces do not drift.
 
 | Route | Auth | Meaning |
 |---|---|---|

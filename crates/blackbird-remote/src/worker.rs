@@ -654,8 +654,9 @@ fn worker_identity(state: &WorkerState) -> WorkerIdentity {
 
 /// Constant-time byte comparison for the bearer token: every byte of both
 /// sides is examined, so equality takes the same path for a prefix match as
-/// for a full mismatch.
-fn tokens_equal(a: &str, b: &str) -> bool {
+/// for a full mismatch. Shared with the MCP HTTP transport
+/// (`blackbird_mcp::http`) so both servers compare tokens one way.
+pub fn tokens_equal(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let mut diff = (ab.len() ^ bb.len()) as u8;

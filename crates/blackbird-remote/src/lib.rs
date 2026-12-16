@@ -24,5 +24,6 @@ pub use client::{
 pub use error::RemoteError;
 pub use notebook::{generate_colab_notebook, notebook_json, validate_notebook, HONEST_LIMITS};
 pub use worker::{
-    start_worker, JobSnapshot, JobStatus, WorkerConfig, WorkerHandle, MAX_CONCURRENT_JOBS,
+    start_worker, tokens_equal, JobSnapshot, JobStatus, WorkerConfig, WorkerHandle,
+    MAX_CONCURRENT_JOBS,
 };

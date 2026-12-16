@@ -356,7 +356,7 @@ only with the matching gate):
 | `blackbird-vcs` | Local versioning (`blackbird vcs ...`, MCP `vcs.*`): content-addressed object store (scene object id == `CaseScene::canonical_hash()`), refs/branches/checkout/restore, field-level diff, merge with conflict reports, `fsck`; `CapabilityKind::Vcs` with sealed `vcs.hash_verification` / `vcs.object_store` / `vcs.fsck` / `builtin.integrity` targets. `log_all` unions every branch tip for the GUI commit list (newest first, tips labelled). Status: built; 20 acceptance tests |
 | `blackbird-remote` | Phase-2 remote compute (`docs/remote-worker.md`): `CaseBundle` (scene JSON, per-file sha256 + base64, extension pins, resource request with the sealed 5,000 MB VRAM ceiling, 64 MiB default bundle cap, forward-slash relative paths only), HTTP/1.1 worker (`blackbird worker serve --bind --token-env`, `GET /health` unauthenticated, every other route bearer-authenticated with 401 named errors, one job at a time through preflight + `run_scene_with_extensions_events` + `CancelToken`, cancel latency reported), `WorkerClient` (`blackbird remote health|jobs|cancel|bundle|submit|result|colab-notebook`, `run --remote`) with local recompute of `results_hash` plus artifact sha256 verification and quarantine on mismatch, and a Colab `.ipynb` generator (experimental, no credentials, honest limits in cell 1). Receipts gain an additive `RunReceipt.worker: Option<WorkerIdentity>` (absent for local runs, so local receipt bytes are unchanged). Status: built, 7 loopback acceptance tests pass on Windows MSVC; notebook execution on Colab not run here |
 | `blackbird-cli` | The `blackbird` binary; all subcommands in Section 7 |
-| `blackbird-mcp` | Hand-written stdio JSON-RPC MCP server (`src/lib.rs` dispatcher + `src/main.rs` loop); tools in Section 7. Boots the extension host once in `with_daemon_config` (standard profile) into `extensions: Arc<Mutex<ExtensionRegistry>>` + `extension_boot`, and installs the queue's `SceneExecutor` so a `run.submit` reaches the same host an interactive run does — a refused extension is recorded, never fatal |
+| `blackbird-mcp` | Hand-written JSON-RPC MCP server: stdio by default (`src/lib.rs` dispatcher + `src/main.rs` loop) and HTTP with `--listen [ADDR]` (`src/http.rs`: one JSON-RPC request per `POST /mcp`, one response body, notification -> `202` empty; `GET /health`; no SSE/session id/`Mcp-Session-Id`); tools in Section 7. HTTP default bind `127.0.0.1:7850` loopback with no token; non-loopback bind needs `--token-env VAR` (token read from the env at startup, never a literal argument or logged, compared with `blackbird_remote::tokens_equal`, the Phase 2 worker's helper); with a token every route except `GET /health` needs `Authorization: Bearer <token>`; no TLS. `McpHttpServer`/`McpHttpConfig`/`read_token_env`/`validate_bind`/`DEFAULT_HTTP_BIND`/`MCP_HTTP_PATH`. Boots the extension host once in `with_daemon_config` (standard profile) into `extensions: Arc<Mutex<ExtensionRegistry>>` + `extension_boot`, and installs the queue's `SceneExecutor` so a `run.submit` reaches the same host an interactive run does — a refused extension is recorded, never fatal |
 | `blackbird-ui` | `eframe`/`egui-wgpu` viewport: `camera.rs` (orbit/pan/dolly, pick rays), `mesh_field.rs` (display snapshots, RK2 streamlines, picking), `viewport.rs` (wgpu render callback), `workbench.rs` (Phase P8 unified CAD/Multiphysics/DOE/Cluster Studio), `rigid_view.rs` (R9 rigid-body display triangulation + labelled demo scene; Rigid menu → Rigid Bodies (Live) window over `blackbird_rigid::LiveStepper`, `--rigid-live` flag), `versioning_panel.rs` (Versioning menu → branches, commit list with branch labels and MODDED flags, checkout/restore, field-level diff, merge conflict report; backed by `blackbird-vcs`), `remote_panel.rs` (Remote menu → worker URL + token-env name, health, scene submit, job list/status, progress/cancel, verified receipt/result with per-artifact checks, Colab notebook generation and validation; token read from the env var at call time, never stored/displayed), `shaders.wgsl`; binary `blackbird-ui` |
 
 ## 6. Solvers — what is real, and its limits
@@ -835,7 +835,7 @@ version **1** at frame 20, **38** at frame 60, **39** at frame 61 with
 because a window that cannot be opened cannot be screenshotted; before it the
 Materials layout could only be checked by hand.
 
-### MCP server (`blackbird-mcp`, stdio JSON-RPC)
+### MCP server (`blackbird-mcp`, stdio or HTTP JSON-RPC)
 
 Tools: `run.submit`, `run.status`, `run.results`, `run.cancel` (backed by
 `PersistentJobQueue`, state at `.blackbird/jobs.json` under the project
@@ -900,8 +900,45 @@ a `next_seq` that would reissue an id — refuses to start naming the file,
 exactly like unparseable JSON).
 Script and scene paths are project-scoped:
 `resolve_project_script_path` rejects absolute paths and `..` escapes.
-This is a hand-written dispatcher, not the `rmcp` crate, and there is no
-HTTP transport yet.
+This is a hand-written dispatcher, not the `rmcp` crate.
+
+**HTTP transport (`src/http.rs`, built).** `blackbird-mcp` with no flags
+is still the stdio loop. `blackbird-mcp --project DIR --listen [ADDR]
+[--token-env VAR]` starts the same `McpServer` behind HTTP: `POST /mcp`
+carries one JSON-RPC request and answers one JSON-RPC response body; a
+notification (no `id`) answers `202 Accepted` with an empty body; `GET
+/health` answers `{status, transport, route, version}`. The tool surface
+is the same dispatcher `handle_jsonrpc_line`, including hot-loaded
+extension tools. Limits: 1 MiB headers (`431` with code
+`header_too_large`), 16 MiB body (`413 payload_too_large` naming
+`MAX_HTTP_BODY_BYTES`), bad `Content-Length` (`400 bad_content_length`),
+incomplete body (`400 incomplete_body`), non-UTF-8 body (`400
+invalid_utf8`), `GET /mcp` (`405` naming `POST /mcp`), unknown route (`404
+no route for ...`); every refusal is a JSON `{code, error}` naming the
+field or fix. **Auth story:** default bind is `127.0.0.1:7850` (loopback,
+no token: the local user's trust boundary is the same one stdio has). A
+non-loopback bind without a token is refused at startup by name
+(`validate_bind`); put the token in an environment variable and pass
+`--token-env VAR` (read via `read_token_env`, never from a literal
+argument, never logged; empty is refused). With a token configured every
+route except `GET /health` requires `Authorization: Bearer <token>`
+(scheme case-insensitive, token compared byte-for-byte in constant time
+with `blackbird_remote::tokens_equal`, shared with the remote worker);
+unknown routes are behind the token too so a wrong token cannot probe
+them. There is no TLS: off-machine exposure needs a TLS terminator or a
+trusted network. This is plain JSON-RPC-over-HTTP request/response, not
+the MCP Streamable HTTP session protocol: no SSE stream, no session id,
+no `Mcp-Session-Id` header. Gates in `http::tests`: parity (`HTTP` vs
+`handle_jsonrpc_line` byte-equal JSON for initialize, tools/list,
+tools/call including an error and malformed JSON, notification 202 empty,
+51+ tools listed), token guarding (health open; missing/non-bearer/wrong
+token 401 with the token never echoed; unknown route 401 without token
+and 404 with it; 405 on GET /mcp; `Bearer`/`bearer` case-insensitive), framing
+refusals (400/413/431/invalid_utf8/incomplete_body), `read_token_env`
+(missing/blank variable named), and the pure `validate_bind` rule
+(non-loopback without token, blank token refused; loopback and
+loopback+token accepted) — no public socket is bound in tests. Test with
+`ct.cmd test -p blackbird-mcp --lib http --offline --locked` (5 passed).
 
 **Argument contract**: a tool argument that is *present* but of the wrong
 type or value is an error naming the key, never a silent fall back to the
@@ -1409,14 +1446,19 @@ before `run` on a new script. Integration tests live in
 These statements in `Plan.md`/`docs/` describe intent, not current code.
 Fix the doc when you implement the item; do not assume it exists:
 
-- `apalis` + SQLite queue, `axum` REST, `rmcp` crate, Streamable HTTP —
-  **not implemented**. Actual: in-house `PersistentJobQueue` over a JSON
-  file, and a hand-written stdio JSON-RPC MCP dispatcher.
+- `apalis` + SQLite queue, `axum` REST, `rmcp` crate, MCP Streamable HTTP
+  (SSE stream / session ids) — **not implemented**. Actual: in-house
+  `PersistentJobQueue` over a JSON file, and a hand-written JSON-RPC MCP
+  dispatcher that speaks stdio and, since the HTTP transport landed, one
+  JSON-RPC request per `POST /mcp` (`blackbird-mcp --listen [ADDR]`; plain
+  request/response, no SSE, no session id, bearer token via `--token-env`
+  for any non-loopback bind; see Section 7). `axum`/`rmcp` are still not
+  used.
 - `blackbird-d` daemon binary — **built now**. `blackbird-daemon` declares
   `[[bin]] name = "blackbird-d"` at `src/main.rs`, which is the path
   `deploy/systemd/blackbird-d.service` runs, so that unit is no longer
   stale. It speaks stdio JSON-RPC by default and the REST server with
-  `--listen`. (`apalis`/`axum`/`rmcp`/HTTP-MCP below are still absent.)
+  `--listen`.
 - Terrain connectors in `blackbird-data` — only weather (Open-Meteo,
   METAR) exists; ERA5 is a credential check that fails clearly.
 - **Wind is in the scene contract now** (see Section 8): `CaseScene.wind`
