@@ -1478,6 +1478,44 @@ struct BlackbirdApp {
     overlay_drawn: Option<u64>,
     /// Extensions probe state (`--extensions-probe <file>`), if any.
     extensions_probe: Option<ExtensionProbe>,
+    /// Versioning panel window open, and its state (backed by `blackbird-vcs`).
+    versioning_dialog: bool,
+    versioning: blackbird_ui::versioning_panel::VersioningPanel,
+    /// Remote jobs panel window open, and its state (backed by `blackbird-remote`).
+    remote_dialog: bool,
+    remote: blackbird_ui::remote_panel::RemotePanel,
+    /// Phase-3 acceptance probe (`--phase3-probe <file>`), if any.
+    phase3_probe: Option<Phase3Probe>,
+}
+
+/// State of the Phase-3 acceptance harness (`--phase3-probe <file>`).
+///
+/// Drives the two new panels through their real library paths against a
+/// temp two-branch versioning store and a loopback worker, opens the
+/// Extensions Manager, and writes one screenshot per panel plus the
+/// viewport (`ui_phase3_*.png`) beside the log file. See `phase3_probe_ui`.
+struct Phase3Probe {
+    log: PathBuf,
+    project_root: PathBuf,
+    step: u32,
+    /// Frame the current step was entered on (the view is held until its
+    /// screenshot lands, so a late callback cannot capture the next panel).
+    step_frame: u64,
+    finished: bool,
+    failures: Vec<String>,
+    worker: Option<blackbird_remote::WorkerHandle>,
+    token_env: String,
+    start_frame: u64,
+    started: Option<std::time::Instant>,
+    job_id: String,
+    vcs_branches: usize,
+    vcs_commits: usize,
+    vcs_diff_fields: usize,
+    vcs_conflicts: usize,
+    worker_profile: String,
+    adapter: String,
+    shots: Vec<String>,
+    provenance: String,
 }
 
 /// State of the extensions harness (`--extensions-probe <file>`).
@@ -1524,6 +1562,8 @@ struct StartArgs {
     mode_probe: Option<PathBuf>,
     /// Extensions probe log path (`--extensions-probe <file>`).
     extensions_probe: Option<PathBuf>,
+    /// Phase-3 acceptance probe log path (`--phase3-probe <file>`).
+    phase3_probe: Option<PathBuf>,
     open_materials: bool,
     select_material: Option<String>,
     /// `(azimuth_deg, elevation_deg)` for the starting camera.
@@ -1565,6 +1605,7 @@ impl BlackbirdApp {
             scene_path,
             mode_probe,
             extensions_probe,
+            phase3_probe,
             open_materials,
             select_material,
             camera_deg,
@@ -1587,6 +1628,35 @@ impl BlackbirdApp {
                 loaded_vertex_count: 0,
                 finished: false,
                 failures: Vec::new(),
+            }
+        });
+        let phase3_probe = phase3_probe.map(|log| {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(log.with_extension("done"));
+            let project_root = phase3_probe_project(&log);
+            for view in ["viewport", "extensions", "versioning", "remote"] {
+                let _ = std::fs::remove_file(phase3_probe_shot(&log, view));
+            }
+            Phase3Probe {
+                project_root,
+                log,
+                step: 0,
+                step_frame: 0,
+                finished: false,
+                failures: Vec::new(),
+                worker: None,
+                token_env: format!("BLACKBIRD_UI_PHASE3_TOKEN_{}", std::process::id()),
+                start_frame: 0,
+                started: Some(std::time::Instant::now()),
+                job_id: String::new(),
+                vcs_branches: 0,
+                vcs_commits: 0,
+                vcs_diff_fields: 0,
+                vcs_conflicts: 0,
+                worker_profile: String::new(),
+                adapter: String::new(),
+                shots: Vec::new(),
+                provenance: String::new(),
             }
         });
         let extensions_root = extensions_probe
@@ -1729,6 +1799,13 @@ impl BlackbirdApp {
             base_snapshot,
             overlay_drawn: None,
             extensions_probe,
+            versioning_dialog: false,
+            versioning: blackbird_ui::versioning_panel::VersioningPanel::new(
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            ),
+            remote_dialog: false,
+            remote: blackbird_ui::remote_panel::RemotePanel::new(),
+            phase3_probe,
         };
         if let Some(warning) = prefs_warning {
             app.logs.push(warning);
@@ -3216,6 +3293,403 @@ impl BlackbirdApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    fn p3_fail(&mut self, why: &str) {
+        if let Some(p) = self.phase3_probe.as_mut() {
+            p.failures.push(why.to_string());
+        }
+    }
+
+    fn p3_check(&mut self, what: &str, ok: bool) {
+        if !ok {
+            self.p3_fail(&format!("FAILED: {what}"));
+        }
+    }
+
+    fn p3_set_step(&mut self, step: u32) {
+        let frame = self.frames_rendered as u64;
+        if let Some(p) = self.phase3_probe.as_mut() {
+            p.step = step;
+            p.step_frame = frame;
+        }
+    }
+
+    fn p3_record_shot(&mut self, name: &str) {
+        if let Some(p) = self.phase3_probe.as_mut() {
+            p.shots.push(name.to_string());
+        }
+    }
+
+    /// The Phase-3 acceptance harness (`--phase3-probe <file>`).
+    ///
+    /// Builds a real two-branch history in a temp store with
+    /// `blackbird-vcs`, drives the Versioning panel through its library
+    /// path, starts a loopback worker (`blackbird-remote`, core profile),
+    /// drives the Remote panel through health -> submit -> status -> verified
+    /// result -> notebook, opens the Extensions Manager, and writes one
+    /// screenshot per view (`ui_phase3_viewport/extensions/versioning/remote.png`)
+    /// beside the log. The verdict goes to `<file>.done`; any failed check
+    /// exits non-zero.
+    fn phase3_probe_ui(&mut self, ctx: egui::Context) {
+        let Some((step, step_frame, log, root, token_env, start_frame)) = self.phase3_probe.as_ref().map(|p| {
+            (
+                p.step,
+                p.step_frame,
+                p.log.clone(),
+                p.project_root.clone(),
+                p.token_env.clone(),
+                p.start_frame,
+            )
+        }) else {
+            return;
+        };
+        let frame = self.frames_rendered as u64;
+        if frame < 20 {
+            return;
+        }
+        ctx.request_repaint();
+        let elapsed = frame.saturating_sub(if start_frame == 0 { frame } else { start_frame });
+        match step {
+            0 => {
+                if let Some(p) = self.phase3_probe.as_mut() {
+                    p.start_frame = frame;
+                }
+                // 1. Real two-branch history through `blackbird-vcs`.
+                let vcs_root = root.join("vcs_project");
+                let worker_root = root.join("worker_project");
+                let _ = std::fs::remove_dir_all(&vcs_root);
+                let _ = std::fs::remove_dir_all(&worker_root);
+                if let Err(e) = std::fs::create_dir_all(&worker_root) {
+                    self.p3_fail(&format!("create worker project: {e}"));
+                }
+                if let Err(e) = blackbird_ui::versioning_panel::build_two_branch_fixture(&vcs_root) {
+                    self.p3_fail(&format!("vcs fixture: {e}"));
+                }
+                self.versioning.set_root(&vcs_root);
+                self.versioning.diff_a = "main".to_string();
+                self.versioning.diff_b = "feature".to_string();
+                self.versioning.run_diff();
+                self.versioning.merge_branch = "feature".to_string();
+                self.versioning.run_merge();
+                let branches = self.versioning.branches.len();
+                let commits = self.versioning.commits.len();
+                let fields = self.versioning.diff_fields().len();
+                let conflicts = self
+                    .versioning
+                    .merge_result
+                    .as_ref()
+                    .map(|m| m.conflicts.len())
+                    .unwrap_or(0);
+                if let Some(p) = self.phase3_probe.as_mut() {
+                    p.vcs_branches = branches;
+                    p.vcs_commits = commits;
+                    p.vcs_diff_fields = fields;
+                    p.vcs_conflicts = conflicts;
+                }
+                self.p3_check("vcs store initialized", self.versioning.initialized);
+                self.p3_check("vcs shows two branches", branches == 2);
+                self.p3_check("vcs shows three commits", commits == 3);
+                self.p3_check("vcs field diff names a changed scene field", fields > 0);
+                self.p3_check("vcs merge reports a real conflict", conflicts > 0);
+                self.p3_check(
+                    "vcs commit list labels both branches",
+                    self.versioning
+                        .commits
+                        .iter()
+                        .any(|c| c.branches.iter().any(|b| b == "main"))
+                        && self
+                            .versioning
+                            .commits
+                            .iter()
+                            .any(|c| c.branches.iter().any(|b| b == "feature")),
+                );
+
+                // 2. Loopback worker through `blackbird-remote`.
+                let token = "ui-phase3-probe-loopback-token-xyz";
+                std::env::set_var(&token_env, token);
+                let mut config =
+                    blackbird_remote::WorkerConfig::new("127.0.0.1:0", token, &worker_root);
+                config.profile = blackbird_ext_host::BootProfile::CoreOnly;
+                match blackbird_remote::start_worker(config) {
+                    Ok(handle) => {
+                        self.remote.url = format!("http://{}", handle.addr);
+                        self.remote.token_env = token_env.clone();
+                        let scene = std::env::current_dir()
+                            .unwrap_or_else(|_| PathBuf::from("."))
+                            .join("cases")
+                            .join("aircraft_trainer")
+                            .join("scene.json");
+                        if !scene.exists() {
+                            self.p3_fail(&format!(
+                                "trainer scene not found at {}",
+                                scene.display()
+                            ));
+                        }
+                        self.remote.scene_path = scene.display().to_string();
+                        self.remote.out_dir = root.join("remote_out").display().to_string();
+                        self.remote.notebook_out = root.join("colab.ipynb").display().to_string();
+                        if let Some(p) = self.phase3_probe.as_mut() {
+                            p.worker = Some(handle);
+                        }
+                        let health_ok = self.remote.check_health_sync();
+                        self.p3_check("worker health ok", health_ok);
+                        let profile = self
+                            .remote
+                            .health
+                            .as_ref()
+                            .and_then(|h| h.get("profile"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(p) = self.phase3_probe.as_mut() {
+                            p.worker_profile = profile.clone();
+                        }
+                        self.p3_check("worker profile is core", profile == "core");
+                        let submit_ok = self.remote.submit_sync();
+                        self.p3_check("remote submit accepted", submit_ok);
+                        let jid = self.remote.selected_job.clone();
+                        if let Some(p) = self.phase3_probe.as_mut() {
+                            p.job_id = jid;
+                        }
+                    }
+                    Err(e) => self.p3_fail(&format!("start loopback worker: {e}")),
+                }
+
+                // 3. The viewport must be showing a detailed assembly model,
+                // and every displayed number carries its provenance.
+                let bodies = self.snapshot.bodies.len();
+                let verts = self.snapshot.mesh_vertices.len();
+                self.p3_check(
+                    "viewport shows a detailed assembly model",
+                    bodies > 0 && verts > 100,
+                );
+                let adapter = probe_gpu()
+                    .map(|r| r.name)
+                    .unwrap_or_else(|e| format!("cpu ({e})"));
+                let scene_hash = self
+                    .run
+                    .as_ref()
+                    .map(|r| r.receipt.scene_hash.clone())
+                    .or_else(|| {
+                        self.matched_scene
+                            .as_ref()
+                            .and_then(|m| m.scene.canonical_hash().ok())
+                    })
+                    .unwrap_or_else(|| {
+                        self.demo_scene.canonical_hash().unwrap_or_default()
+                    });
+                let solver = self
+                    .run
+                    .as_ref()
+                    .map(|r| r.receipt.solver.clone())
+                    .unwrap_or_else(|| format!("{:?}", self.demo_scene.solver));
+                let modded = self.extensions.modded();
+                let provenance = format!(
+                    "solver={solver} scene_hash={} modded={modded} model_bodies={bodies} mesh_vertices={verts}",
+                    &scene_hash[..scene_hash.len().min(16)]
+                );
+                if let Some(p) = self.phase3_probe.as_mut() {
+                    p.adapter = adapter;
+                    p.provenance = provenance;
+                }
+                self.p3_record_shot("viewport");
+                let shot = phase3_probe_shot(&log, "viewport");
+                self.probe_shot(ctx.clone(), &shot);
+                self.p3_set_step(10);
+            }
+            // Each screenshot request is held until the PNG actually exists:
+            // egui's screenshot callback lands a frame or more after the
+            // request, so switching windows in the same frame captured the
+            // wrong panel.
+            10 if frame.saturating_sub(step_frame) >= 4 => {
+                self.extensions.ensure_booted();
+                self.extensions.window_pos = Some([60.0, 70.0]);
+                self.extensions_dialog = true;
+                self.versioning_dialog = false;
+                self.remote_dialog = false;
+                self.p3_set_step(11);
+            }
+            11 if frame.saturating_sub(step_frame) >= 8 => {
+                self.p3_record_shot("extensions");
+                let shot = phase3_probe_shot(&log, "extensions");
+                self.probe_shot(ctx.clone(), &shot);
+                self.p3_set_step(12);
+            }
+            12 if frame.saturating_sub(step_frame) >= 3 => {
+                let shot = phase3_probe_shot(&log, "extensions");
+                if shot.exists() {
+                    self.extensions_dialog = false;
+                    self.versioning.window_pos = Some([60.0, 70.0]);
+                    self.versioning_dialog = true;
+                    self.p3_set_step(13);
+                }
+            }
+            13 if frame.saturating_sub(step_frame) >= 8 => {
+                self.p3_record_shot("versioning");
+                let shot = phase3_probe_shot(&log, "versioning");
+                self.probe_shot(ctx.clone(), &shot);
+                self.p3_set_step(14);
+            }
+            14 if frame.saturating_sub(step_frame) >= 3 => {
+                let shot = phase3_probe_shot(&log, "versioning");
+                if shot.exists() {
+                    self.versioning_dialog = false;
+                    self.remote.window_pos = Some([60.0, 70.0]);
+                    self.remote_dialog = true;
+                    self.p3_set_step(15);
+                }
+            }
+            15 if frame.saturating_sub(step_frame) >= 8 => {
+                self.p3_set_step(16);
+            }
+            16 => {
+                let _ = elapsed;
+                let state = self
+                    .remote
+                    .job_status
+                    .as_ref()
+                    .and_then(|v| v.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if state != "done" && state != "failed" && state != "cancelled" {
+                    let waited = self
+                        .phase3_probe
+                        .as_ref()
+                        .and_then(|p| p.started)
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    if waited > 120.0 {
+                        self.p3_fail("timeout waiting for remote job to finish");
+                        self.p3_set_step(18);
+                    } else if frame.is_multiple_of(4) || self.remote.job_status.is_none() {
+                        let _ = self.remote.status_sync();
+                    }
+                } else {
+                    self.p3_check("remote job finished done", state == "done");
+                    if state == "done" {
+                        self.p3_check("progress reached 1.0", self.remote.progress >= 1.0);
+                        let ok = self.remote.fetch_result_sync();
+                        self.p3_check("result fetched and verified", ok);
+                        if let Some(v) = self.remote.verified.clone() {
+                            self.p3_check(
+                                "receipt names the remote worker",
+                                v.bundle.receipt.worker.is_some(),
+                            );
+                            self.p3_check(
+                                "verification reports two standard artifacts",
+                                v.verification.artifacts.len() == 2
+                                    && v.verification.artifacts.iter().all(|a| a.ok),
+                            );
+                            self.p3_check(
+                                "results hash matches the receipt",
+                                v.bundle.receipt.results_hash == v.verification.results_hash,
+                            );
+                            self.p3_check(
+                                "saved verified result exists",
+                                v.saved_path.as_ref().is_some_and(|p| p.exists()),
+                            );
+                        }
+                        let nb_ok = self.remote.generate_notebook_sync();
+                        self.p3_check("colab notebook generated", nb_ok);
+                        let nb_path = PathBuf::from(&self.remote.notebook_out);
+                        if let Ok(text) = std::fs::read_to_string(&nb_path) {
+                            match blackbird_ui::remote_panel::validate_notebook_text(&text) {
+                                Ok(summary) => {
+                                    self.remote.notebook_validation = Some(summary);
+                                }
+                                Err(e) => self.p3_fail(&format!("notebook validation: {e}")),
+                            }
+                        } else {
+                            self.p3_fail("notebook output file missing after generation");
+                        }
+                    }
+                    self.p3_record_shot("remote");
+                    let shot = phase3_probe_shot(&log, "remote");
+                    self.probe_shot(ctx.clone(), &shot);
+                    self.p3_set_step(17);
+                }
+            }
+            17 if frame.saturating_sub(step_frame) >= 3 => {
+                let shot = phase3_probe_shot(&log, "remote");
+                if shot.exists() {
+                    self.p3_set_step(18);
+                }
+            }
+            18 if frame.saturating_sub(step_frame) >= 3 => {
+                self.finish_phase3_probe(ctx.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_phase3_probe(&mut self, ctx: egui::Context) {
+        let Some(p) = self.phase3_probe.as_ref() else { return };
+        if p.finished {
+            return;
+        }
+        let log = p.log.clone();
+        let failures = p.failures.clone();
+        let ok = failures.is_empty();
+        let v = self.remote.verified.as_ref();
+        let verified = v.map(|r| r.verification.verified).unwrap_or(false);
+        let results_hash = v
+            .map(|r| r.verification.results_hash.clone())
+            .unwrap_or_default();
+        let artifacts = v.map(|r| r.verification.artifacts.len()).unwrap_or(0);
+        let solver = v
+            .map(|r| r.bundle.receipt.solver.clone())
+            .unwrap_or_default();
+        let scene_hash = v
+            .map(|r| r.bundle.receipt.scene_hash.clone())
+            .unwrap_or_default();
+        let receipt_modded = v
+            .map(|r| !r.bundle.receipt.extensions_applied.is_empty())
+            .unwrap_or(false);
+        let log_tail = self.remote.log.iter().rev().take(4).cloned().collect::<Vec<_>>();
+        let line = format!(
+            "phase3_probe done ok={ok} vcs_branches={} vcs_commits={} vcs_diff_fields={} vcs_conflicts={} \
+             worker_profile={} worker_job={} worker_verified={verified} results_hash={results_hash} \
+             artifacts={artifacts} solver={solver} scene_hash={} receipt_modded={receipt_modded} \
+             adapter={} {} shots={} notebook={} log_tail={} failures={}\n",
+            p.vcs_branches,
+            p.vcs_commits,
+            p.vcs_diff_fields,
+            p.vcs_conflicts,
+            p.worker_profile,
+            p.job_id,
+            if scene_hash.len() > 16 { &scene_hash[..16] } else { &scene_hash },
+            p.adapter,
+            p.provenance,
+            p.shots.join(","),
+            self.remote.notebook_validation.as_deref().unwrap_or("none"),
+            log_tail.join(" | "),
+            if failures.is_empty() { "none".to_string() } else { failures.join(" | ") },
+        );
+        if let Some(probe) = self.phase3_probe.as_mut() {
+            probe.finished = true;
+        }
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(log.with_extension("done"), &line);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+        if let Some(p) = self.phase3_probe.as_mut() {
+            // Drop the worker handle explicitly before exit so its threads stop.
+            p.worker = None;
+        }
+        if !ok {
+            std::process::exit(1);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// Stops the live solver. Safe to call when no solver runs.
     fn stop_live_mode(&mut self) {
         self.live_running = false;
@@ -3836,6 +4310,31 @@ impl eframe::App for BlackbirdApp {
                         self.extensions.loaded_count()
                     ));
                 });
+                ui.menu_button("Versioning", |ui| {
+                    if ui.button("Versioning...").clicked() {
+                        self.versioning.refresh();
+                        self.versioning_dialog = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if self.versioning.initialized {
+                        ui.label(format!(
+                            "{} branch(es), {} commit(s) loaded",
+                            self.versioning.branches.len(),
+                            self.versioning.commits.len()
+                        ));
+                    } else {
+                        ui.label("No versioning store at the repository root");
+                    }
+                });
+                ui.menu_button("Remote", |ui| {
+                    if ui.button("Remote Jobs...").clicked() {
+                        self.remote_dialog = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label("Bearer token is read from an environment variable");
+                });
             });
         });
 
@@ -4041,6 +4540,17 @@ impl eframe::App for BlackbirdApp {
         // that drew something leaves the scene as it was.
         if self.sync_overlay_snapshot() {
             ctx.request_repaint();
+        }
+
+        // Versioning panel (backed by `blackbird-vcs`): branches, commit log
+        // with branch labels and MODDED flags, field diff, merge conflicts.
+        if self.versioning_dialog {
+            self.versioning.show(&ctx, &mut self.versioning_dialog);
+        }
+        // Remote jobs panel (backed by `blackbird-remote`): worker health,
+        // submit, progress, cancel, verified result, Colab notebook.
+        if self.remote_dialog {
+            self.remote.show(&ctx, &mut self.remote_dialog);
         }
 
         // Drain live monitor & frame channels (non-blocking, at most latest frame per repaint)
@@ -4879,6 +5389,7 @@ impl eframe::App for BlackbirdApp {
 
         self.probe_ui(ctx.clone());
         self.extensions_probe_ui(ctx.clone());
+        self.phase3_probe_ui(ctx.clone());
 
         if let Some(out_path) = self.screenshot_out.clone() {
             if !self.screenshot_requested && self.frames_rendered >= 4 {
@@ -5021,6 +5532,7 @@ fn main() -> eframe::Result<()> {
     let mut scene_path = None;
     let mut mode_probe: Option<PathBuf> = None;
     let mut extensions_probe: Option<PathBuf> = None;
+    let mut phase3_probe: Option<PathBuf> = None;
     let mut open_materials = false;
     let mut select_material: Option<String> = None;
     let mut camera_deg: Option<(f32, f32)> = None;
@@ -5083,6 +5595,13 @@ fn main() -> eframe::Result<()> {
         };
         extensions_probe = Some(PathBuf::from(p));
     }
+    if let Some(pos) = args.iter().position(|a| a == "--phase3-probe") {
+        let Some(p) = args.get(pos + 1) else {
+            eprintln!("blackbird-ui: --phase3-probe needs a log file path");
+            std::process::exit(2);
+        };
+        phase3_probe = Some(PathBuf::from(p));
+    }
     let rigid_live_flag = args.iter().any(|a| a == "--rigid-live");
 
     // Item 20: an explicit capture size, so a screenshot gate can state
@@ -5128,6 +5647,16 @@ fn main() -> eframe::Result<()> {
         );
         std::process::exit(2);
     }
+    if phase3_probe.is_some()
+        && (screenshot_out.is_some() || mode_probe.is_some() || extensions_probe.is_some())
+    {
+        eprintln!(
+            "blackbird-ui: --phase3-probe drives the frame loop and closes the window, so it \
+             cannot run with --screenshot-out, --mode-probe or --extensions-probe. Run it as a \
+             separate launch."
+        );
+        std::process::exit(2);
+    }
 
     // Verification path: open a window so `--screenshot-out` can capture it.
     if args.iter().any(|a| a == "--open-materials") {
@@ -5156,6 +5685,7 @@ fn main() -> eframe::Result<()> {
                     scene_path: scene_path.clone(),
                     mode_probe: mode_probe.clone(),
                     extensions_probe: extensions_probe.clone(),
+                    phase3_probe: phase3_probe.clone(),
                     open_materials,
                     select_material: select_material.clone(),
                     camera_deg,
@@ -5197,6 +5727,35 @@ fn extensions_probe_project(log: &Path) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(format!("extensions_probe_project_{stem}"))
+}
+
+/// Where the phase-3 probe writes its fixture projects, beside its log.
+fn phase3_probe_project(log: &Path) -> PathBuf {
+    let stem: String = log
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("probe")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    log.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(format!("phase3_probe_project_{stem}"))
+}
+
+/// Screenshot path for one phase-3 probe view, beside the probe log.
+fn phase3_probe_shot(log: &Path, view: &str) -> PathBuf {
+    log.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+        .join(format!("ui_phase3_{view}.png"))
 }
 
 /// Screenshot path for one extensions-probe step, beside the probe log.
@@ -5443,6 +6002,11 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         base_snapshot: Arc::clone(&snap_base),
         overlay_drawn: None,
         extensions_probe: None,
+        versioning_dialog: false,
+        versioning: blackbird_ui::versioning_panel::VersioningPanel::new("."),
+        remote_dialog: false,
+        remote: blackbird_ui::remote_panel::RemotePanel::new(),
+        phase3_probe: None,
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
