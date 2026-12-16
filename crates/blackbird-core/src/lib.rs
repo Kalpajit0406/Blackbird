@@ -8,6 +8,7 @@ pub mod aircraft;
 pub mod cancel;
 pub mod airfoil;
 pub mod atmosphere;
+pub mod flight;
 pub mod governor;
 pub mod ground;
 pub mod lattice;
@@ -30,6 +31,11 @@ pub use aircraft::{
 
 pub use airfoil::{Airfoil, CstAirfoil};
 pub use atmosphere::{AtmosphereCondition, AtmosphereState};
+pub use flight::{
+    evaluate_aero, AeroDerivativeTable, AeroForces, Attitude, ControlInputs, ControlStep,
+    ControlSurface, FlightDerivative, FlightEnvironment, FlightError, FlightModel, FlightState,
+    MassProperties, PropulsionModel, SimpleEngine, TrimResult, FLIGHT_GRAVITY_M_S2,
+};
 pub use governor::{AllocationPlan, GovernorError, HardwareTier, VramBudget};
 pub use named_selection::{
     selection_list_json, selection_target_problem, MaterialAssignment, NamedSelection,

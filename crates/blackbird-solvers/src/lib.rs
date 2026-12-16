@@ -7,6 +7,7 @@ pub mod acoustics;
 pub mod aircraft;
 pub mod avl;
 pub mod cht;
+pub mod compressible;
 pub mod d2q9_mrt;
 pub mod demo;
 pub mod extension;
@@ -34,6 +35,11 @@ pub use aircraft::{
 pub use avl::{
     AvlBody, AvlControl, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json,
     avl_to_vlm_config, avl_to_vlm_stations, emit_avl, parse_avl,
+};
+pub use compressible::{
+    Boundary1d, CompressibleError, Conserved, DEFAULT_CFL, Euler1dConfig, Euler1dSnapshot,
+    Euler1dSolver, GAMMA_AIR, IdealGas, Primitive, Quasi1dArea, R_AIR_J_PER_KG_K, RiemannStar,
+    exact_riemann_sample, exact_riemann_star, hllc_flux, run_1d_euler,
 };
 pub use demo::{
     DEMO_SOLVER_NAMES, DemoSolverOutcome, DemoSuiteResult, run_demo_suite,

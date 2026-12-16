@@ -4442,3 +4442,63 @@ numbers comparison stays deferred rather than faked.
   default build stays pure `wasmi`. Measured on the Windows host:
   `mods_gates` 38 passed / 0 ignored; `wasmtime-jit` lib 49 passed / 1
   ignored. The Ubuntu leg itself has not been run from here.
+
+## v2 workstreams A and C — first slices (2026-12-17)
+
+Two new, isolated modules landed; both are library seams with no `scene`
+integration yet, so no existing scene hash or receipt changes.
+
+- **Workstream A — 1D compressible Euler (`blackbird-solvers::compressible`).**
+  Status: **built, unit-gated**. Design note: `docs/COMPRESSIBLE.md`.
+  Formulation: calorically perfect gas (`gamma = 1.4`, `R = 287.05`),
+  conserved `[rho, rho*u, E]`, HLLC flux (Toro 2009 ch. 10), MUSCL +
+  minmod (ch. 13), SSP-RK2 (Shu & Osher 1988), quasi-1D source
+  `[0, p dA/dx, 0]` (ch. 16), positivity by dt-halving/first-order retry
+  up to 12 times then named refusal (never a density/pressure clamp).
+  Measured (`cargo test -p blackbird-solvers --lib compressible`, 7
+  passed; full `blackbird-solvers --lib` 226 passed / 0 failed / 3
+  ignored):
+  - exact Sod star `p* = 0.30313`, `u* = 0.92745`, `rho*_L = 0.42632`,
+    `rho*_R = 0.26557` within `1e-4` of the published table;
+  - Sod density L1 error `7.72698e-3` (n=100) -> `4.21685e-3` (n=200),
+    ratio `1.83`, mass and total energy conserved to relative `1e-12`,
+    zero positivity retries;
+  - M=3 normal shock: numeric `rho = 2.87249` vs exact `2.88032`,
+    numeric `p = 5.19985` vs exact `5.21911`;
+  - quasi-1D nozzle: exit Mach exact `0.5739`, mass-flux spread
+    `5.867e-5`, pressure relative L2 `1.615e-4`, 23786 steps;
+  - pulse reflection at the probe: wall `0.807`, characteristic outlet
+    `0.000` (an earlier fixed-pressure-only outlet reflected `0.797`
+    like a wall and was split into `SubsonicOutlet` + a separate
+    `CharacteristicOutlet`);
+  - invalid gas/grid/state/area/CFL/schedule inputs refused by name.
+  - **Not met / not built**: 2D inviscid external flow and forces, laminar
+    viscous terms and heat flux, flat-plate skin-friction/heat-transfer
+    gate, transonic airfoil comparison, 3-mesh grid convergence,
+    turbulence closure, implicit/steady acceleration, GPU kernels. No
+    scene `SolverChoice` variant or preflight blocker exists yet.
+- **Workstream C — 6-DoF flight dynamics (`blackbird-core::flight`).**
+  Status: **built, unit-gated** for state/integration/trim; linearisation
+  and mode analysis **design-only**. Design note:
+  `docs/FLIGHT_DYNAMICS.md`. Measured (`cargo test -p blackbird-core
+  --lib flight::tests`, 9 passed; full core `--lib` 176 passed / 0
+  failed):
+  - quaternion/Euler round-trip and `R^T R = I`, `det R = 1` to `1e-12`;
+  - torque-free momentum and rotational KE conserved to relative `1e-9`
+    over 0.5 s; gravity-only ballistic parabola to `1e-8` position over
+    2 s;
+  - coordinated-turn state: body accelerations and rate accelerations
+    `< 1e-8`; 2 s integration heading rate within `1e-4` rad/s,
+    altitude within 0.05 m, speed within `1e-4` m/s (axisymmetric
+    inertia);
+  - trim at 120 m/s, 2000 m, 1500 kg fuel: `alpha = 3.1239 deg`,
+    `elevator = -2.6033 deg`, `throttle = 0.0237`, 3 iterations,
+    residual `< 1e-7`;
+  - stability derivative signs and finite-difference `CL_alpha` match to
+    `1e-6`; control saturation/rate/lag; envelope and bad-input refusals
+    by name; bit-identical replay; RK4 refinement ratio `16.20`;
+  - **Not met / not built**: published-model short-period/phugoid/
+    Dutch-roll/roll-mode comparison (linearisation removed before commit
+    as unsound and labelled design-only), long-run boundedness, gust
+    transport, payload inertia changes, JSBSim mapping, autopilot layer,
+    scene/CLI integration.
