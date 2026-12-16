@@ -1060,6 +1060,20 @@ fn known_arg_keys(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
         "ext.validate" => &["id"],
         "ext.load" | "ext.unload" | "ext.reload" => &["id"],
         "ext.test" => &["id", "capability", "args", "scene"],
+        "vcs.init" => &[],
+        "vcs.commit" => &["message", "author", "allow_empty", "timestamp"],
+        "vcs.log" => &["limit"],
+        "vcs.branch" => &["name", "start", "delete", "force"],
+        "vcs.checkout" => &["target", "force"],
+        "vcs.restore" => &["commit", "paths"],
+        "vcs.diff" => &["a", "b"],
+        "vcs.status" => &[],
+        "vcs.merge" => &["branch", "strategy", "message", "author"],
+        "vcs.fsck" => &[],
+        "remote.health" | "remote.submit" | "remote.status" | "remote.cancel"
+        | "remote.result" => &[
+            "url", "token_env", "scene", "job_id", "out_dir", "wait", "timeout_s",
+        ],
         _ => return None,
     })
 }
@@ -2293,6 +2307,16 @@ impl McpServer {
                     { "name": "ext.unload", "description": "Unload an extension, restoring the base implementation and releasing any mapped library" },
                     { "name": "ext.reload", "description": "Unload then load an extension, for a rebuilt artefact (the manifest is re-read from disk first)" },
                     { "name": "ext.test", "description": "Test an extension: with scene, load it (if needed) and solve the project-relative scene through the extension host, returning receipt and results (MODDED flagged); without scene, invoke one capability (capability defaults to the extension's first declared one) with args and return its answer" },
+                    { "name": "vcs.init", "description": "Initialise the project's .blackbird/vcs store (idempotent; refuses a store of a different format). Same JSON as `blackbird vcs init --json`" },
+                    { "name": "vcs.commit", "description": "Snapshot the project's scenes, models, referenced files and receipts into a content-addressed commit (message required; allow_empty to record an identical tree). Same JSON as `blackbird vcs commit --json`" },
+                    { "name": "vcs.log", "description": "Show commits newest-first with short id, parents, author, time, message, receipt count and MODDED flag (optional limit). Same JSON as `blackbird vcs log --json`" },
+                    { "name": "vcs.branch", "description": "List branches when no name is given; create a branch with name (optional start revision); delete with delete:true (refuses the checked-out branch and unmerged tips unless force:true). Same JSON as `blackbird vcs branch --json`" },
+                    { "name": "vcs.checkout", "description": "Materialise a branch or commit into the working directory; refuses to overwrite locally modified files unless force:true, listing every path it would overwrite. Detached HEAD is reported. Same JSON as `blackbird vcs checkout --json`" },
+                    { "name": "vcs.restore", "description": "Restore named project-relative paths from a commit without moving HEAD. Same JSON as `blackbird vcs restore --json`" },
+                    { "name": "vcs.diff", "description": "Field-by-field diff (JSON paths for scenes/aircraft, mesh stat deltas, receipt coefficient deltas, extensions_applied diff) between two revisions or HEAD and the working tree. Same JSON as `blackbird vcs diff --json`" },
+                    { "name": "vcs.status", "description": "Modified / added / deleted files vs HEAD, compared by content hash. Same JSON as `blackbird vcs status --json`" },
+                    { "name": "vcs.merge", "description": "Three-way merge of a branch into HEAD: fast-forward when possible, field-level JSON merge for disjoint edits, named conflict list (path, base, ours, theirs) with no commit and HEAD unchanged on conflict; strategy ours|theirs only when passed explicitly and recorded. Same JSON as `blackbird vcs merge --json`" },
+                    { "name": "vcs.fsck", "description": "Verify every ref, commit, tree and object hash in the version store; missing or corrupt objects are named. Same JSON as `blackbird vcs fsck --json`" },
                 ]
                 });
                 self.merge_extension_tools(&mut payload);
@@ -3800,8 +3824,152 @@ impl McpServer {
                     }
                 }
             }
+            // Versioning (`blackbird-vcs`): same library calls as
+            // `blackbird vcs ...`, scoped to the server's project root.
+            name if name.starts_with("vcs.") => self.call_vcs_tool(name, &args),
             other => self.call_extension_tool(other, &args),
         }
+    }
+
+    /// `vcs.*` tools. Every one calls the same `blackbird_vcs` function the
+    /// CLI calls, on the server's project root, so CLI `--json` and MCP
+    /// results are the same value. Argument presence/type is checked here;
+    /// path and revision validation lives in `blackbird-vcs` (typed errors).
+    fn call_vcs_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
+        use blackbird_vcs as vcs;
+        let root = self.project_root.as_path();
+        let map_err = |e: vcs::VcsError| e.to_string();
+        let out = match name {
+            "vcs.init" => serde_json::to_value(vcs::init(root).map_err(map_err)?),
+            "vcs.commit" => {
+                let message = req_str(args, "message")?.to_string();
+                let opts = vcs::CommitOptions {
+                    author: str_arg(args, "author")?.map(str::to_string),
+                    message,
+                    allow_empty: bool_arg(args, "allow_empty", false)?,
+                    timestamp: str_arg(args, "timestamp")?.map(str::to_string),
+                };
+                serde_json::to_value(vcs::commit(root, &opts).map_err(map_err)?)
+            }
+            "vcs.log" => {
+                let limit = match args.get("limit") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(
+                        usize::try_from(count_arg(args, "limit", 0)?)
+                            .map_err(|_| "'limit' is too large".to_string())?,
+                    ),
+                };
+                serde_json::to_value(vcs::log(root, limit).map_err(map_err)?)
+            }
+            "vcs.branch" => {
+                if let Some(delete) = str_arg(args, "delete")? {
+                    if delete.is_empty() {
+                        return Err("'delete' must name a branch".to_string());
+                    }
+                    let kind = delete.to_string();
+                    if args.get("name").is_some_and(|v| !v.is_null()) {
+                        return Err(
+                            "'name' and 'delete' cannot be combined; pass 'name' to create or \
+                             'delete' to remove a branch"
+                                .to_string(),
+                        );
+                    }
+                    serde_json::to_value(
+                        vcs::branch_delete(root, &kind, bool_arg(args, "force", false)?)
+                            .map_err(map_err)?,
+                    )
+                } else if let Some(branch) = str_arg(args, "name")? {
+                    let start = str_arg(args, "start")?;
+                    serde_json::to_value(
+                        vcs::branch_create(root, branch, start).map_err(map_err)?,
+                    )
+                } else {
+                    serde_json::to_value(vcs::branch_list(root).map_err(map_err)?)
+                }
+            }
+            "vcs.checkout" => {
+                let target = req_str(args, "target")?;
+                let force = bool_arg(args, "force", false)?;
+                serde_json::to_value(vcs::checkout(root, target, force).map_err(map_err)?)
+            }
+            "vcs.restore" => {
+                let commit = req_str(args, "commit")?;
+                let paths = match args.get("paths") {
+                    Some(Value::Array(items)) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for (i, item) in items.iter().enumerate() {
+                            match item.as_str() {
+                                Some(p) => out.push(p.to_string()),
+                                None => {
+                                    return Err(format!(
+                                        "'paths[{i}]' must be a string, got {}",
+                                        value_kind(item)
+                                    ))
+                                }
+                            }
+                        }
+                        out
+                    }
+                    Some(v) => {
+                        return Err(format!(
+                            "'paths' must be an array of project-relative paths, got {}",
+                            value_kind(v)
+                        ))
+                    }
+                    None => {
+                        return Err(
+                            "missing 'paths' (an array of project-relative paths, for example \
+                             [\"cases/a/scene.json\"])"
+                                .to_string(),
+                        )
+                    }
+                };
+                serde_json::to_value(vcs::restore(root, commit, &paths).map_err(map_err)?)
+            }
+            "vcs.diff" => {
+                let a = str_arg(args, "a")?;
+                let b = str_arg(args, "b")?;
+                if a.is_none() && b.is_some() {
+                    return Err(
+                        "'b' was given without 'a': pass a revision to compare against the \
+                         working tree (a), or both a and b"
+                            .to_string(),
+                    );
+                }
+                serde_json::to_value(vcs::diff(root, a, b).map_err(map_err)?)
+            }
+            "vcs.status" => serde_json::to_value(vcs::status(root).map_err(map_err)?),
+            "vcs.merge" => {
+                let branch = req_str(args, "branch")?;
+                let strategy = str_arg(args, "strategy")?.map(str::to_string);
+                let opts = vcs::MergeOptions {
+                    message: str_arg(args, "message")?.map(str::to_string),
+                    author: str_arg(args, "author")?.map(str::to_string),
+                    timestamp: None,
+                    strategy,
+                };
+                serde_json::to_value(vcs::merge(root, branch, &opts).map_err(map_err)?)
+            }
+            "vcs.fsck" => {
+                let report = vcs::fsck(root).map_err(map_err)?;
+                if !report.ok {
+                    return Err(format!(
+                        "vcs fsck found {} problem(s): {}",
+                        report.problems.len(),
+                        report
+                            .problems
+                            .iter()
+                            .map(|p| format!("{}: {}", p.kind, p.message))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ));
+                }
+                serde_json::to_value(report)
+            }
+            other => return Err(format!("unknown vcs tool '{other}'")),
+        }
+        .map_err(|e: serde_json::Error| e.to_string())?;
+        text_content(&out)
     }
 }
 
