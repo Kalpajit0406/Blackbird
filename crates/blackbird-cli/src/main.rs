@@ -399,6 +399,159 @@ enum Commands {
         #[command(subcommand)]
         action: ExtCommands,
     },
+    /// Git-style versioning for models, scenes and results (`blackbird-vcs`)
+    Vcs {
+        #[command(subcommand)]
+        action: VcsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum VcsCommands {
+    /// Create `.blackbird/vcs/` (idempotent; refuses a store of a different format)
+    Init {
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Snapshot the project's scenes, models, referenced files and receipts
+    Commit {
+        /// Commit message (required: a commit must say what changed)
+        #[arg(short, long)]
+        message: String,
+        /// Author recorded on the commit
+        #[arg(long)]
+        author: Option<String>,
+        /// Record an empty commit (tree identical to the parent)
+        #[arg(long)]
+        allow_empty: bool,
+        /// RFC 3339 UTC timestamp override (default: now, UTC)
+        #[arg(long)]
+        timestamp: Option<String>,
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show commits newest-first
+    Log {
+        /// Maximum number of entries
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// List, create or delete branches
+    Branch {
+        /// Branch name to create
+        name: Option<String>,
+        /// Commit the branch starts at (default: HEAD)
+        #[arg(long)]
+        start: Option<String>,
+        /// List branches
+        #[arg(long)]
+        list: bool,
+        /// Delete a branch whose tip is merged into HEAD
+        #[arg(short = 'd')]
+        delete: Option<String>,
+        /// Force-delete a branch whose tip is not merged
+        #[arg(short = 'D')]
+        force_delete: Option<String>,
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Materialise a branch or commit into the working directory
+    Checkout {
+        /// Branch name or commit id
+        target: String,
+        /// Overwrite locally modified files
+        #[arg(long)]
+        force: bool,
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore named paths from a commit without moving HEAD
+    Restore {
+        /// Commit or branch to restore from
+        commit: String,
+        /// Project-relative paths to restore (after `--`)
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Field-level diff of scenes, mesh stats, receipts, or the working tree
+    Diff {
+        /// First revision (default: HEAD, or the working tree when both absent)
+        a: Option<String>,
+        /// Second revision (default: working tree when only one is given)
+        b: Option<String>,
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Modified / added / deleted files vs HEAD, by content hash
+    Status {
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Three-way merge of a branch into HEAD
+    Merge {
+        /// Branch name or revision to merge
+        branch: String,
+        /// Resolve conflicts to one side explicitly (`ours` or `theirs`)
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Merge commit message
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Author recorded on the merge commit
+        #[arg(long)]
+        author: Option<String>,
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify every ref, commit, tree and object hash in the store
+    Fsck {
+        /// Project root (default: the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1771,6 +1924,7 @@ fn run_cli() -> Result<()> {
             progress,
         } => cmd_run(&case_file, scene.as_deref(), seed, progress, &ext_flags),
         Commands::Ext { action } => cmd_ext(action, &ext_flags),
+        Commands::Vcs { action } => cmd_vcs(action),
         Commands::Script { action } => match action {
             ScriptCommands::Check { script_file } => cmd_script_check(&script_file),
             ScriptCommands::Fmt { script_file, check } => cmd_script_fmt(&script_file, check),
@@ -6693,6 +6847,148 @@ fn cmd_ext_run(flags: &ExtFlags, scene_file: &Path, load: &[String], keep: bool)
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+/// `blackbird vcs <subcommand>`: every subcommand prints pretty JSON on
+/// stdout (tracing stays on stderr) and exits non-zero naming the refusal
+/// when the library returns a typed `VcsError`. `--json` is accepted on
+/// every subcommand so a script can pass it uniformly; the output is the
+/// same JSON either way, matching the rest of the CLI.
+fn cmd_vcs(action: VcsCommands) -> Result<()> {
+    fn root(root: Option<PathBuf>) -> Result<PathBuf> {
+        let r = root.unwrap_or_else(|| PathBuf::from("."));
+        anyhow::ensure!(
+            r.is_dir(),
+            "--root {} is not a directory; the version store lives at <root>/.blackbird/vcs",
+            r.display()
+        );
+        Ok(r)
+    }
+    fn emit<T: serde::Serialize>(v: &T) -> Result<()> {
+        println!("{}", serde_json::to_string_pretty(v)?);
+        Ok(())
+    }
+    match action {
+        VcsCommands::Init { root: r, json: _ } => {
+            let r = root(r)?;
+            emit(&blackbird_vcs::init(&r)?)
+        }
+        VcsCommands::Commit {
+            message,
+            author,
+            allow_empty,
+            timestamp,
+            root: r,
+            json: _,
+        } => {
+            let r = root(r)?;
+            emit(&blackbird_vcs::commit(
+                &r,
+                &blackbird_vcs::CommitOptions {
+                    author,
+                    message,
+                    allow_empty,
+                    timestamp,
+                },
+            )?)
+        }
+        VcsCommands::Log {
+            limit,
+            root: r,
+            json: _,
+        } => {
+            let r = root(r)?;
+            emit(&blackbird_vcs::log(&r, limit)?)
+        }
+        VcsCommands::Branch {
+            name,
+            start,
+            list,
+            delete,
+            force_delete,
+            root: r,
+            json: _,
+        } => {
+            let r = root(r)?;
+            if let Some(name) = delete {
+                emit(&blackbird_vcs::branch_delete(&r, &name, false)?)
+            } else if let Some(name) = force_delete {
+                emit(&blackbird_vcs::branch_delete(&r, &name, true)?)
+            } else if let Some(name) = name {
+                emit(&blackbird_vcs::branch_create(&r, &name, start.as_deref())?)
+            } else {
+                let _ = list;
+                emit(&blackbird_vcs::branch_list(&r)?)
+            }
+        }
+        VcsCommands::Checkout {
+            target,
+            force,
+            root: r,
+            json: _,
+        } => {
+            let r = root(r)?;
+            let res = blackbird_vcs::checkout(&r, &target, force)?;
+            emit(&res)
+        }
+        VcsCommands::Restore {
+            commit,
+            paths,
+            root: r,
+            json: _,
+        } => {
+            let r = root(r)?;
+            emit(&blackbird_vcs::restore(&r, &commit, &paths)?)
+        }
+        VcsCommands::Diff {
+            a,
+            b,
+            root: r,
+            json: _,
+        } => {
+            let r = root(r)?;
+            emit(&blackbird_vcs::diff(&r, a.as_deref(), b.as_deref())?)
+        }
+        VcsCommands::Status { root: r, json: _ } => {
+            let r = root(r)?;
+            emit(&blackbird_vcs::status(&r)?)
+        }
+        VcsCommands::Merge {
+            branch,
+            strategy,
+            message,
+            author,
+            root: r,
+            json: _,
+        } => {
+            let r = root(r)?;
+            emit(&blackbird_vcs::merge(
+                &r,
+                &branch,
+                &blackbird_vcs::MergeOptions {
+                    message,
+                    author,
+                    timestamp: None,
+                    strategy,
+                },
+            )?)
+        }
+        VcsCommands::Fsck { root: r, json: _ } => {
+            let r = root(r)?;
+            let report = blackbird_vcs::fsck(&r)?;
+            let ok = report.ok;
+            emit(&report)?;
+            if !ok {
+                let first = report
+                    .problems
+                    .first()
+                    .map(|p| format!("{}: {}", p.kind, p.message))
+                    .unwrap_or_else(|| "unknown problem".to_string());
+                anyhow::bail!("vcs fsck failed: {first}");
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
