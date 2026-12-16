@@ -2771,7 +2771,7 @@ fn ext_list_names_the_engine_and_the_first_party_slot_table() {
             .as_array()
             .expect("capabilities is a list")
             .len(),
-        53,
+        56,
         "the standard build carries one slot per first-party capability"
     );
     let caps = report["capabilities"].as_array().expect("list");
@@ -2779,6 +2779,11 @@ fn ext_list_names_the_engine_and_the_first_party_slot_table() {
         caps.iter()
             .any(|c| c["address"] == "solver:builtin.structures"),
         "structures is a first-party solver slot"
+    );
+    assert!(
+        caps.iter()
+            .any(|c| c["address"] == "vcs:builtin.integrity"),
+        "the vcs capability kind carries its first-party slots"
     );
     assert!(
         report["extensions"].as_array().expect("list").is_empty(),
