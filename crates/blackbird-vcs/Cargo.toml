@@ -1,0 +1,20 @@
+[package]
+name = "blackbird-vcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+# Mesh statistics in `diff` come from the same validator the solvers
+# use (`blackbird-cad`). It is a standalone crate with no workspace
+# dependency beyond serde/serde_json/sha2/stl_io/thiserror, so adding
+# it here adds no external crate and no cycle.
+blackbird-cad = { path = "../blackbird-cad" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+blackbird-vcs = { path = "." }
