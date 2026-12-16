@@ -4158,7 +4158,7 @@ Two queued follow-ups closed after the extension system landed.
 | CLI shared path | `cli_integration::structures_solver_runs_through_the_shared_scene_path`: validate + run on `cases/structures_parity/scene.json`; receipt solver `structures`; tip displacement ≈ 4.0e-4 m; deterministic rerun; `--profile core` bit-identical; non-object → `bad_structures_scene`; unknown material → `missing_material` on both validate and run | pass |
 | MCP `run.submit` | `blackbird-mcp --lib` `run_submit_solves_a_structures_scene_and_refuses_bad_payloads`: submit + poll + results, zero cl/cd/cm, `attached_flow=false`, `max_displacement_m` ≈ 4.0e-4, headline note names "no aero coefficients"; bad material job fails with `missing_material` | pass |
 | scripting + daemon + MCP | `script_submits_a_structures_scene_through_the_shared_run_path` (`blackbird-script`, 21 passed) and `structures_scene_runs_and_fails_through_the_job_queue` (`blackbird-daemon`, 17 passed) both solve through the queue/bridge and refuse an unknown material with `missing_material`; `blackbird-mcp --lib` 40 passed including `run_submit_solves_a_structures_scene_and_refuses_bad_payloads` | pass |
-| slot table | `ext_list_names_the_engine_and_the_first_party_slot_table` asserts the standard build carries 53 first-party slots and `solver:builtin.structures` is present | pass |
+| slot table | `ext_list_names_the_engine_and_the_first_party_slot_table` asserts the standard build carries 56 first-party slots and `solver:builtin.structures` and `vcs:builtin.integrity` are present | pass |
 | golden hashes | `cases/scene_hashes.json` 16 entries; existing 15 unchanged; `blackbird-cli --test scene_hashes` 2 passed | pass |
 
 ### `blackbird-emag` / `blackbird-data` public-API suites
