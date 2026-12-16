@@ -1305,9 +1305,12 @@ impl TerrainSpec {
 /// A wing fixed in space does not feel a steady uniform wind, which is why this
 /// is not a cosmetic block: the wind vector changes the *relative* air velocity
 /// the lattice sees, so it changes the incidence and the effective airspeed.
-/// The gust profile changes it per span station. Both are reported with the
-/// answer, and the part the model cannot express (sideslip) is named rather
-/// than folded in.
+/// The gust profile changes the incidence per span station, and the mean
+/// crosswind is a sideslip `atan2(lateral, airspeed + axial)` that the VLM
+/// solves inside its stated band (`WING_SIDESLIP_BAND_DEG`); a wind that asks
+/// for more sideslip than that is refused by preflight. What the model still
+/// cannot express (wake skew, sideforce, crossflow drag) is named in the
+/// results rather than folded in.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindSpec {
@@ -1318,6 +1321,12 @@ pub struct WindSpec {
     /// horizontal plane (meteorological convention). `0` is a headwind for a
     /// model flying toward `+x`; `180` is a tailwind; `90` is a crosswind from
     /// `+z`.
+    ///
+    /// The `z` component of the mean wind is the VLM's sideslip
+    /// (`atan2(lateral, airspeed + axial)`, positive crossflow toward the
+    /// lattice's `+y` semispan, which the scene's `+z` span maps to); a scene
+    /// whose wind asks for more than `WING_SIDESLIP_BAND_DEG` is refused by
+    /// preflight before any solve.
     #[serde(default)]
     pub direction_deg: f64,
     /// Height the mean speed refers to [m].

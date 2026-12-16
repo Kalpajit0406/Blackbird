@@ -88,7 +88,9 @@ pub use verify::{
     RIGID_CASE_IDS, SCENE_CASE_IDS,
 };
 pub use vlm::{
-    VlmError, VlmGust, VlmResult, VlmStation, VlmWingConfig, solve_vlm_wing,
-    solve_vlm_wing_with_gust, solve_vlm_wing_with_station_incidence,
-    solve_vlm_wing_with_stations, stations_from_planform,
+    VLM_SIDESLIP_BAND_DEG, VlmError, VlmGust, VlmResult, VlmStation, VlmWingConfig,
+    solve_vlm_wing, solve_vlm_wing_with_gust, solve_vlm_wing_with_options,
+    solve_vlm_wing_with_sideslip, solve_vlm_wing_with_sideslip_and_hooks,
+    solve_vlm_wing_with_station_incidence, solve_vlm_wing_with_stations,
+    stations_from_planform,
 };

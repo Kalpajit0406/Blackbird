@@ -50,6 +50,42 @@ pub const WING_SWEEP_BAND_DEG: (f64, f64) = (-45.0, 45.0);
 /// component a real dihedral produces is not modelled.
 pub const WING_DIHEDRAL_BAND_DEG: (f64, f64) = (-20.0, 20.0);
 
+/// Sideslip band the flat-panel VLM lattice solves, degrees.
+///
+/// Mirrors `blackbird_solvers::vlm::VLM_SIDESLIP_BAND_DEG`. A scene's steady
+/// crosswind is turned into a sideslip `atan2(lateral, airspeed + axial)` by
+/// `blackbird-solvers::scene_run::wind_effects`, and the VLM solves it in its
+/// boundary condition and force projection. Past this band the attached-flow
+/// linearisation no longer describes a wing, so preflight refuses the scene by
+/// name before any solve instead of letting `scene validate` admit a wind that
+/// `run` then rejects.
+pub const WING_SIDESLIP_BAND_DEG: (f64, f64) = (-30.0, 30.0);
+
+/// The root and tip chord of the wing a VLM scene solves.
+///
+/// An aircraft assembly wins over the inline wing in both the solver
+/// (`aircraft_to_vlm_config` uses the first wing component) and here, so the
+/// sideslip preflight check measures the same wing the solve will. `None` when
+/// there is no wing to measure; the missing-wing blocker owns that case.
+fn vlm_wing_chords(scene: &CaseScene) -> Option<(f64, f64)> {
+    if let Some(aircraft) = scene.aircraft.as_ref() {
+        return aircraft.components.iter().find_map(|component| {
+            match &component.params {
+                ComponentParams::Wing {
+                    root_chord_m,
+                    tip_chord_m,
+                    ..
+                } => Some((*root_chord_m, *tip_chord_m)),
+                _ => None,
+            }
+        });
+    }
+    match &scene.solver {
+        SolverChoice::Vlm { wing } => Some((wing.root_chord_m, wing.tip_chord_m)),
+        _ => None,
+    }
+}
+
 /// A single pre-flight issue, with a machine-readable code and a message naming the fix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3402,11 +3438,68 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                         message: format!(
                             "the case states a wind, but solver '{}' does not read it: the run \
                              is the still-air answer. The solver that consumes wind is vlm \
-                             (frozen gust as a per-station incidence; the mean wind's axial \
-                             and lateral components and the sideslip are reported, not solved)",
+                             (frozen gust as a per-station incidence; the mean wind's crosswind \
+                             as a solved sideslip inside the lattice band, while its axial \
+                             component only scales the forces)",
                             scene.solver.name()
                         ),
                     });
+                }
+                // The VLM solves the crosswind's sideslip, so a steady wind
+                // that puts the wing outside the lattice's sideslip band must
+                // stop the scene here, with the same `atan2(lateral, airspeed +
+                // axial)` the solver uses (`scene_run::wind_effects`). One
+                // authority for the band is the constant above; this only
+                // moves its refusal to validate time.
+                if matches!(scene.solver, SolverChoice::Vlm { .. }) {
+                    if let Some((root_chord_m, tip_chord_m)) = vlm_wing_chords(scene) {
+                        let mean_chord = 0.5 * (root_chord_m + tip_chord_m);
+                        let re = scene.operating_point.reynolds_number;
+                        if let Ok(atmosphere) = scene.atmosphere.evaluate() {
+                            let nu = atmosphere.kinematic_viscosity_m2_s;
+                            if re.is_finite()
+                                && re > 0.0
+                                && nu.is_finite()
+                                && nu > 0.0
+                                && mean_chord.is_finite()
+                                && mean_chord > 0.0
+                            {
+                                let airspeed = re * nu / mean_chord;
+                                if let Ok(wind_cfg) = spec.to_wind_config(airspeed) {
+                                    let speed = wind_cfg.mean_speed_at(spec.flight_height_m);
+                                    let theta = spec.direction_deg.to_radians();
+                                    let axial = -speed * theta.cos();
+                                    let lateral = -speed * theta.sin();
+                                    let beta_deg =
+                                        lateral.atan2(airspeed + axial).to_degrees();
+                                    if beta_deg < WING_SIDESLIP_BAND_DEG.0
+                                        || beta_deg > WING_SIDESLIP_BAND_DEG.1
+                                    {
+                                        blockers.push(PreflightIssue {
+                                            code: "wing_sideslip_deg_outside_band".to_string(),
+                                            message: format!(
+                                                "wind direction {:.1} deg at {:.2} m/s ({:.2} m/s \
+                                                 at the flight height) with airspeed {:.2} m/s \
+                                                 asks the vlm lattice for {:.2} deg of sideslip, \
+                                                 outside the {:.0}..{:.0} degree band the \
+                                                 flat-panel lattice solves; reduce the crosswind \
+                                                 speed, turn the wind more along the flight \
+                                                 direction, or use a solver that does not model \
+                                                 sideslip",
+                                                spec.direction_deg,
+                                                spec.mean_speed_m_s,
+                                                speed,
+                                                airspeed,
+                                                beta_deg,
+                                                WING_SIDESLIP_BAND_DEG.0,
+                                                WING_SIDESLIP_BAND_DEG.1
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3897,6 +3990,90 @@ mod tests {
             report.warnings.iter().any(|w| w.code == "wind_not_consumed"),
             "propwash has no station list, so it must warn: {:?}",
             report.warnings
+        );
+    }
+
+    /// A crosswind the VLM can solve is admitted; one past the sideslip band is
+    /// a blocker naming the field and the band before any solve runs.
+    ///
+    /// The VLM solves a scene's crosswind as `beta = atan2(lateral, airspeed +
+    /// axial)` and refuses a `beta` outside `VLM_SIDESLIP_BAND_DEG` inside the
+    /// solver. Without this blocker `scene validate` would admit a wind `run`
+    /// then rejects - the disagreement this checker exists to prevent. The
+    /// wing measured is the one the solve uses: the assembly's first wing when
+    /// there is an assembly, otherwise the inline wing.
+    #[test]
+    fn a_crosswind_past_the_sideslip_band_is_a_blocker() {
+        let scene = |wind: &str| -> CaseScene {
+            let raw = format!(
+                r#"{{"schema_version":"0.1.0","case_name":"sideslip",
+                    "operating_point":{{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0}},
+                    "solver":{{"kind":"vlm","wing":{{"span_m":6.0,"root_chord_m":1.0,
+                    "tip_chord_m":1.0,"n_span":12,"n_chord":4}}}},"wind":{wind}}}"#
+            );
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // 5 m/s from +z on the ~14.6 m/s airspeed is about -18.9 deg: inside.
+        let mild = scene(
+            r#"{"mean_speed_m_s":5.0,"direction_deg":90.0,"flight_height_m":10.0}"#,
+        );
+        let report = preflight(&mild);
+        assert!(report.blockers.is_empty(), "blockers: {:?}", report.blockers);
+        assert!(!report.warnings.iter().any(|w| w.code.contains("sideslip")));
+
+        // 100 m/s from +z is past -80 deg: refused by name and band.
+        let strong = scene(
+            r#"{"mean_speed_m_s":100.0,"direction_deg":90.0,"flight_height_m":10.0}"#,
+        );
+        let report = preflight(&strong);
+        let blocker = report
+            .blockers
+            .iter()
+            .find(|b| b.code == "wing_sideslip_deg_outside_band")
+            .unwrap_or_else(|| panic!("expected sideslip blocker, got {:?}", report.blockers));
+        println!("sideslip blocker: {}", blocker.message);
+        assert!(blocker.message.contains("-30..30"), "{}", blocker.message);
+        assert!(!report.ok);
+
+        // A tailwind straight along the flight direction has zero lateral
+        // component: no sideslip, however strong.
+        let tail = scene(
+            r#"{"mean_speed_m_s":100.0,"direction_deg":180.0,"flight_height_m":10.0}"#,
+        );
+        let report = preflight(&tail);
+        assert!(
+            !report
+                .blockers
+                .iter()
+                .any(|b| b.code == "wing_sideslip_deg_outside_band"),
+            "a pure tailwind has no sideslip: {:?}",
+            report.blockers
+        );
+
+        // The assembly's wing chord is what the solver measures; the same
+        // crosswind against the same 1 m chord must be blocked the same way
+        // when the wing comes from the assembly.
+        let assembled: CaseScene = serde_json::from_str(
+            r#"{"schema_version":"0.1.0","case_name":"sideslip",
+                "operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},
+                "solver":{"kind":"vlm"},
+                "aircraft":{"name":"trainer","components":[
+                    {"name":"main_wing","kind":"wing","params":{"kind":"wing",
+                     "span_m":10.0,"root_chord_m":1.5,"tip_chord_m":1.0,
+                     "thickness_ratio":0.12,"span_stations":9,"chord_points":24}}]},
+                "wind":{"mean_speed_m_s":200.0,"direction_deg":90.0,
+                        "flight_height_m":10.0}}"#,
+        )
+        .unwrap();
+        let report = preflight(&assembled);
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.code == "wing_sideslip_deg_outside_band"),
+            "an assembly wing must be measured too: {:?}",
+            report.blockers
         );
     }
 

@@ -3653,17 +3653,48 @@ its hash and is solved in still air exactly as before.
 `WindSpec::validate` names each refusal; `to_wind_config(airspeed)` delegates to
 `WindConfig::validate`, so there is one authority for what a wind may be.
 Preflight: `bad_wind` blocker, `wind_not_consumed` warning for the solvers that
-have no span-station list (it fires for propwash; it does **not** fire for vlm).
+have no span-station list (it fires for propwash; it does **not** fire for vlm),
+and `wing_sideslip_deg_outside_band` blocker for a vlm scene whose steady wind
+asks for a sideslip past `WING_SIDESLIP_BAND_DEG` (mirrors the solver's
+`VLM_SIDESLIP_BAND_DEG = (-30, 30)`; measured as `atan2(lateral, airspeed +
+axial)` against the same chord the solve uses — assembly first wing, else
+inline wing).
 
 `wind_effects` walks the span at `dy / advection`, turns each station's vertical
-gust `w` into `atan(w / V)`, and reports what it cannot model instead of folding
-it into the coefficients. The scene's reference airspeed is
+gust `w` into `atan(w / V)`, and computes the mean wind's sideslip
+`beta = atan2(lateral, airspeed + axial)`. The scene's reference airspeed is
 `V = Re * nu / c` with `nu` from the scene's own atmosphere, not a sea-level
 constant.
 
+Sideslip is solved (not reported-only): the VLM entry points
+`solve_vlm_wing_with_sideslip*` / `solve_vlm_wing_with_options` apply the
+normal wash `-sin(alpha)*cos(beta)`, the Kutta-Joukowski vertical force
+`g*(cos(beta)*dy - sin(beta)*dx)` (which rolls a swept wing), Trefftz-plane
+spacing `cos(beta)*dy` and `cdi` projected by `cos(beta)`. Measured identities
+(AR 24, beta 10 deg, within 1e-11): `CL(beta)/CL(0) = cos^2(beta)`
+(0.969846310) and `(CDi/CL^2)(beta)/(CDi/CL^2)(0) = 1/cos^2(beta)`
+(1.031091204). Swept wing (10 m span, 1.5/1.0 chords, 15 deg sweep, 24x4,
+alpha 5 deg): roll `-1.971496e-3` / `+1.971496e-3` at beta `-5` / `+5` deg, odd
+in beta. Trailing legs stay straight-aft: skewing them through the
+quarter-chord / three-quarter-chord lattice was measured mesh-dependent
+(CL ratio at 10 deg sideslip swung 0.96 -> 0.92 -> 1.02 as `n_span` went
+32 -> 64 -> 128 on an AR 24 wing), so wake skew, the sideforce coefficient,
+lateral crossflow drag and dihedral crossflow coupling are not modelled and are
+named in `not_modelled`. `beta == 0.0` takes the old arithmetic bit-identically
+and writes no `sideslip_deg` key.
+
 - Gate `a_scene_wind_reaches_the_vlm_and_reports_what_it_cannot_model`: still
   air equals no wind bit for bit; the seeded gust is reproducible and varies
-  across the span; a 90 deg crosswind leaves `cl` unchanged and says so.
+  across the span; a 90 deg crosswind is solved as `beta = atan2(lateral,
+  airspeed + axial)` and scales rectangular-wing `cl` by `cos^2(beta)` to 1e-9,
+  the `wind` and `vlm` blocks report the same beta, the incidence block reports
+  the cone angle, `not_modelled` names wake skew/sideforce, a pure headwind has
+  beta 0 and `cl`/`spanwise_cl` bit-identical to still air, and a crosswind on a
+  swept station-lattice scene rolls it antisymmetrically.
+- Gate `a_crosswind_past_the_sideslip_band_is_a_blocker`: 5 m/s from +z
+  (~-18.9 deg) is admitted; 100 m/s from +z (~-80 deg) and an assembly-wing
+  scene at 200 m/s are blocked as `wing_sideslip_deg_outside_band` naming the
+  -30..30 band; a 100 m/s pure tailwind is not blocked.
 
 ### The drawn weather is the solved weather (this cycle)
 

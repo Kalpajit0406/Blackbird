@@ -41,10 +41,7 @@ use crate::unstructured_rans::{
     UnstructuredFluidMesh, UnstructuredRansConfig, UnstructuredRansError,
     solve_unstructured_rans_cancellable_with_hooks,
 };
-use crate::vlm::{
-    VlmWingConfig, solve_vlm_wing_with_hooks, solve_vlm_wing_with_station_incidence_and_hooks,
-    solve_vlm_wing_with_stations_and_hooks,
-};
+use crate::vlm::{VlmWingConfig, solve_vlm_wing_with_options};
 
 #[derive(Debug, Error)]
 pub enum SceneRunError {
@@ -377,8 +374,10 @@ pub struct WindEffects {
     pub lateral_m_s: f64,
     /// Relative airspeed `|V_flight - V_wind|` [m/s].
     pub relative_speed_m_s: f64,
-    /// Sideslip the crosswind imposes, degrees. Reported, not solved: a
-    /// single-trace spanwise lattice has no sideslip degree of freedom.
+    /// Sideslip the mean crosswind imposes, degrees, positive crossflow toward
+    /// the lattice's `+y` semispan. This is the `beta` the VLM solves with; a
+    /// value outside `VLM_SIDESLIP_BAND_DEG` is a preflight blocker
+    /// (`wing_sideslip_deg_outside_band`).
     pub sideslip_deg: f64,
     /// Peak `|w|` the frozen gust field produced over the span [m/s].
     pub peak_gust_w_m_s: f64,
@@ -402,13 +401,16 @@ pub struct WindEffects {
 ///   `dy / U` seconds earlier. Each sample's vertical component `w` becomes an
 ///   incidence increment `atan(w / V)`, which is what a gust physically does to
 ///   the local flow angle.
-/// - **The mean wind is reported, not solved.** A steady horizontal wind shifts
-///   the relative velocity vector but does not change the *angle of attack* of a
-///   wing flying along `+x`; it changes the airspeed (which leaves the
-///   dimensionless coefficients alone) and, across `z`, the sideslip. This
-///   lattice has one trace along the span and no sideslip degree of freedom, so
-///   the sideslip angle is reported in the results instead of being folded in as
-///   a fake incidence.
+/// - **The mean wind is split into its parts.** A steady horizontal wind shifts
+///   the relative velocity vector. Its axial component changes the airspeed,
+///   which leaves the dimensionless coefficients unchanged and scales the
+///   forces; its lateral component is a sideslip `beta = atan2(lateral,
+///   airspeed + axial)`, which the lattice solves in its boundary condition,
+///   Kutta-Joukowski force and Trefftz-plane projection (its stated limits live
+///   on [`crate::vlm::VLM_SIDESLIP_BAND_DEG`]). The sideslip is measured against
+///   the forward component of the relative flow, not the total relative speed,
+///   so it is the angle the wing actually meets the air at. A steady mean wind
+///   still does not change the *pitch* incidence; only the vertical gust does.
 ///
 /// `Ok(None)` for a scene with no wind block, so a case that never mentioned
 /// wind takes the exact same code path and lands on the same bits.
@@ -492,9 +494,16 @@ fn wind_effects(
     let w_z = -speed_at_height * theta.sin();
     let axial = w_x; // flight is along +x
     let lateral = w_z;
-    let relative = ((airspeed + axial).powi(2) + lateral.powi(2)).sqrt();
+    let forward = airspeed + axial;
+    let relative = (forward.powi(2) + lateral.powi(2)).sqrt();
+    // Sideslip is the angle between the relative flow and the flight direction:
+    // `atan2(lateral, forward)`, not `atan(lateral / relative)` (which
+    // understates it and has no answer when the forward component is zero or
+    // negative). `atan2` returns the full angle, so a tailwind stronger than
+    // the airspeed lands outside the lattice band and is refused by preflight
+    // instead of being folded in as a small angle.
     let sideslip = if relative > 0.0 {
-        (lateral / relative).atan().to_degrees()
+        lateral.atan2(forward).to_degrees()
     } else {
         0.0
     };
@@ -1266,28 +1275,45 @@ where
             };
             let (reported_sweep, reported_dihedral) =
                 reported_wing_angles(scene, (wing.sweep_deg, wing.dihedral_deg))?;
-            let res = match (&planform, &station_incidence) {
-                (Some(stations), inc) => {
-                    solve_vlm_wing_with_stations_and_hooks(&cfg, stations, inc.as_deref(), &vlm_hooks)
-                }
-                (None, Some(inc)) => {
-                    solve_vlm_wing_with_station_incidence_and_hooks(&cfg, inc, &vlm_hooks)
-                }
-                (None, None) => solve_vlm_wing_with_hooks(&cfg, &vlm_hooks),
-            }
+            // The crosswind's sideslip is solved by the lattice. With no
+            // sideslip (`beta == 0.0`) the solver takes its exact no-sideslip
+            // path, so a wind-free scene and a head/tail-wind scene keep their
+            // bit-identical arithmetic and JSON shape.
+            let beta_deg = wind.as_ref().map(|w| w.sideslip_deg).unwrap_or(0.0);
+            let res = solve_vlm_wing_with_options(
+                &cfg,
+                planform.as_deref(),
+                station_incidence.as_deref(),
+                beta_deg,
+                &vlm_hooks,
+            )
             .map_err(|e| SceneRunError::Vlm(e.to_string()))?;
             // The total angle each station is asked to fly at. `res.cl` is the
             // correct solution of the linear lattice either way; this number
-            // decides whether that solution describes a wing.
+            // decides whether that solution describes a wing. With sideslip the
+            // flow leaves the chord plane, so the angle the wing meets the air
+            // at is the cone angle `acos(cos(alpha_local) * cos(beta))`; at
+            // zero sideslip it reduces exactly to `|alpha_local|`.
             let alpha_deg = scene.operating_point.angle_of_attack_deg;
+            let cos_beta = beta_deg.to_radians().cos();
+            let total_angle_deg = |alpha_local_deg: f64| -> f64 {
+                if beta_deg == 0.0 {
+                    alpha_local_deg.abs()
+                } else {
+                    (alpha_local_deg.to_radians().cos() * cos_beta)
+                        .clamp(-1.0, 1.0)
+                        .acos()
+                        .to_degrees()
+                }
+            };
             let peak_total_deg = station_incidence
                 .as_ref()
                 .map(|inc| {
                     inc.iter().fold(0.0_f64, |m, v| {
-                        m.max((alpha_deg + v.to_degrees()).abs())
+                        m.max(total_angle_deg(alpha_deg + v.to_degrees()))
                     })
                 })
-                .unwrap_or(alpha_deg.abs());
+                .unwrap_or_else(|| total_angle_deg(alpha_deg));
             let attached_flow = peak_total_deg <= crate::vlm::VLM_ATTACHED_FLOW_BAND_DEG;
             let headline = HeadlineCoefficients {
                 cl: res.cl,
@@ -1301,7 +1327,7 @@ where
             // Say which geometry was integrated. A swept case and an unswept one
             // differ by more than a label, and a reader comparing two runs needs
             // to see which lattice produced the number.
-            r["incidence"] = json!({
+            let mut incidence_block = json!({
                 "alpha_deg": alpha_deg,
                 "peak_total_deg": peak_total_deg,
                 "attached_flow_band_deg": crate::vlm::VLM_ATTACHED_FLOW_BAND_DEG,
@@ -1312,6 +1338,12 @@ where
                     "at least one station is past the attached-flow band: the lattice still                      returns the linear solution, but it is not the lift of an attached                      wing there, and the headline's attached_flow is false for that reason"
                 },
             });
+            // Additive only when a sideslip is actually solved, so a no-wind
+            // result keeps its exact bytes.
+            if beta_deg != 0.0 {
+                incidence_block["sideslip_deg"] = json!(beta_deg);
+            }
+            r["incidence"] = incidence_block;
             r["planform"] = json!({
                 "sweep_deg": reported_sweep,
                 "dihedral_deg": reported_dihedral,
@@ -1325,10 +1357,9 @@ where
             });
             if let Some(w) = &wind {
                 // Say exactly which part of the wind reached the lattice and
-                // which part did not. A crosswind is a real effect on a real
-                // aircraft and this model has no sideslip degree of freedom, so
-                // the number is reported beside the answer rather than silently
-                // dropped or silently faked as incidence.
+                // which part did not. The vertical gust and the mean crosswind's
+                // sideslip are solved; the wake skew and sideforce sideslip
+                // would bring are not, and saying so is part of the result.
                 let deg: Vec<f64> = w.station_incidence_rad.iter().map(|v| v.to_degrees()).collect();
                 r["wind"] = json!({
                     "consumed_by": "vlm",
@@ -1336,7 +1367,12 @@ where
                               from the seeded Dryden field, stations walked at dy / advection \
                               (Taylor's frozen-field hypothesis), so the span sees the field's \
                               streamwise sequence over the time it takes to fly one span, not a \
-                              simultaneous 3-D z-slice; terrain upwash adds to it",
+                              simultaneous 3-D z-slice; terrain upwash adds to it. The mean \
+                              wind's lateral component is sideslip beta = atan2(lateral, \
+                              airspeed + axial), solved by the lattice in its boundary \
+                              condition (normal wash -sin(alpha)*cos(beta)), its \
+                              Kutta-Joukowski force (cos(beta)*dy - sin(beta)*dx) and its \
+                              Trefftz-plane projection (cos(beta)*dy spacing)",
                     "airspeed_m_s": w.airspeed_m_s,
                     "mean_at_flight_height_m_s": w.mean_at_flight_height_m_s,
                     "axial_m_s": w.axial_m_s,
@@ -1346,7 +1382,19 @@ where
                     "peak_incidence_deg": w.peak_incidence_deg,
                     "station_incidence_deg": deg,
                     "sideslip_deg": w.sideslip_deg,
-                    "not_modelled": "sideslip: this lattice has one trace along the span and                                      no sideways degree of freedom, so a crosswind's sideslip                                      angle is reported, not solved; the mean wind also leaves                                      the dimensionless coefficients unchanged and only scales                                      the forces",
+                    "sideslip_band_deg": [
+                        crate::vlm::VLM_SIDESLIP_BAND_DEG.0,
+                        crate::vlm::VLM_SIDESLIP_BAND_DEG.1
+                    ],
+                    "not_modelled": "wake skew: the trailing legs stay parallel to the chord \
+                                     direction instead of rotating with the wake, so the \
+                                     sideslip redistribution of downwash and the sideforce \
+                                     coefficient are not modelled; flat panels also have no \
+                                     lateral crossflow drag or dihedral crossflow coupling. \
+                                     The mean wind's axial component leaves the dimensionless \
+                                     coefficients unchanged and only scales the forces, the \
+                                     vertical variation of the mean wind across the span is \
+                                     not modelled, and gusts reach only the vlm solver",
                 });
             }
             if let Some(terrain_upwash) = &terrain_incidence {
@@ -2234,10 +2282,14 @@ mod tests {
     ///    way.** The gust is a frozen seeded field, so the difference must be
     ///    real and reproducible - not a random number that would make a receipt
     ///    meaningless.
-    /// 3. **A crosswind is reported, not faked.** The lattice has no sideslip
-    ///    degree of freedom, so a 90 degree crosswind must leave `cl` alone and
-    ///    appear as a `sideslip_deg` number plus a `not_modelled` string. Folding
-    ///    it in as incidence would look like physics and be an invention.
+    /// 3. **A crosswind is solved as sideslip, and the result says what that
+    ///    does not include.** The lattice solves the crosswind's sideslip in
+    ///    its boundary condition and force projection, so a 90 degree crosswind
+    ///    scales the lift of this rectangular wing by `cos^2(beta)` (the exact
+    ///    projected-aspect-ratio identity), reports the same `beta` in the
+    ///    `wind` and `vlm` blocks, and still names what is not modelled (wake
+    ///    skew, sideforce, crossflow drag). It must not leave `cl` untouched or
+    ///    silently fold the angle in as incidence.
     #[test]
     fn a_scene_wind_reaches_the_vlm_and_reports_what_it_cannot_model() {
         let scene_for = |wind: &str| {
@@ -2311,23 +2363,114 @@ mod tests {
             "a frozen field varies along the span; every station is identical here"
         );
 
-        // 3. A pure crosswind must not touch the incidence: it is reported.
-        let cross = r#"{"mean_speed_m_s":10.0,"direction_deg":90.0,
+        // 3. A pure crosswind is a sideslip the lattice solves. The wind is
+        // from +z, so its velocity is toward -z: negative lateral component
+        // and a negative beta. The rectangular wing's lift scales by
+        // cos^2(beta) exactly (projected aspect ratio), and the gust column is
+        // untouched because a steady crosswind is no vertical gust.
+        let cross = r#"{"mean_speed_m_s":5.0,"direction_deg":90.0,
                         "turbulence_intensity":0.0,"flight_height_m":10.0}"#;
         let c = run_scene(&scene_for(cross), &root()).unwrap();
         let cl_cross = c.results["vlm"]["cl"].as_f64().unwrap();
-        assert_eq!(
-            cl_cross, cl_still,
-            "a steady crosswind must not change the angle of attack; it changes sideslip"
-        );
         let w = &c.results["wind"];
         let sideslip = w["sideslip_deg"].as_f64().unwrap();
         let lateral = w["lateral_m_s"].as_f64().unwrap();
-        assert!(lateral.abs() > 1.0, "a 90 deg wind is all crosswind: {lateral}");
-        assert!(sideslip.abs() > 1.0, "the sideslip must be reported: {sideslip}");
+        let forward = w["airspeed_m_s"].as_f64().unwrap() + w["axial_m_s"].as_f64().unwrap();
+        assert!(lateral < -1.0, "a 90 deg wind blows toward -z: {lateral}");
+        let expected_beta = lateral.atan2(forward).to_degrees();
         assert!(
-            w["not_modelled"].as_str().unwrap().contains("sideslip"),
-            "the result must name sideslip as unmodelled rather than implying it was solved"
+            (sideslip - expected_beta).abs() < 1e-12,
+            "the sideslip must be atan2(lateral, airspeed + axial): \
+             {sideslip} vs {expected_beta}"
+        );
+        let cos2 = sideslip.to_radians().cos().powi(2);
+        let expected_cl = cl_still * cos2;
+        println!(
+            "crosswind: sideslip {sideslip:.4} deg, cl {cl_cross:.9} vs still {cl_still:.9}, \
+             expected cl*cos^2 {expected_cl:.9}"
+        );
+        assert!(
+            (cl_cross - expected_cl).abs() <= 1e-9 * expected_cl.abs(),
+            "a rectangular wing in sideslip must scale lift by cos^2(beta): \
+             {cl_cross} vs {expected_cl}"
+        );
+        assert!(
+            cl_cross < cl_still,
+            "sideslip must reduce the lift of this wing: {cl_cross} vs {cl_still}"
+        );
+        assert_eq!(
+            c.results["vlm"]["sideslip_deg"].as_f64().unwrap(),
+            sideslip,
+            "the wind block and the vlm result report the same solved beta"
+        );
+        let inc = &c.results["incidence"];
+        assert_eq!(inc["sideslip_deg"].as_f64().unwrap(), sideslip);
+        let expected_peak =
+            (5.0_f64.to_radians().cos() * cos2.sqrt()).acos().to_degrees();
+        assert!(
+            (inc["peak_total_deg"].as_f64().unwrap() - expected_peak).abs() < 1e-9,
+            "the incidence block reports the cone angle to the relative flow"
+        );
+        let wind_model = w["model"].as_str().unwrap();
+        assert!(
+            wind_model.contains("sideslip"),
+            "the wind model must say the sideslip was solved: {wind_model}"
+        );
+        let not_modelled = w["not_modelled"].as_str().unwrap();
+        assert!(
+            not_modelled.contains("wake skew") && not_modelled.contains("sideforce"),
+            "the result must name what sideslip still does not model: {not_modelled}"
+        );
+
+        // 4. A pure headwind is axial only, so beta is zero and the incidence
+        // path is the exact old arithmetic: cl is bit-identical to still air.
+        let head = r#"{"mean_speed_m_s":10.0,"direction_deg":0.0,
+                       "turbulence_intensity":0.0,"flight_height_m":10.0}"#;
+        let h = run_scene(&scene_for(head), &root()).unwrap();
+        assert_eq!(
+            h.results["vlm"]["cl"].as_f64().unwrap(),
+            cl_still,
+            "a headwind with no gust and no crosswind leaves the lattice's coefficients \
+             bit-identical; it only scales the forces through the airspeed"
+        );
+        assert!(
+            h.results["vlm"].get("sideslip_deg").is_none(),
+            "zero sideslip takes the plain path and writes no sideslip slot"
+        );
+        assert_eq!(
+            h.results["vlm"]["spanwise_cl"],
+            still.results["vlm"]["spanwise_cl"],
+            "zero-sideslip span loading is bit-identical to still air"
+        );
+
+        // 5. A crosswind on a swept VLM scene reaches the station lattice as a
+        // solved sideslip and rolls the wing, with the roll odd in the wind's
+        // sign. This is the station + sideslip + hooks path together.
+        let swept_for = |direction: f64| {
+            let json = format!(
+                r#"{{"schema_version":"0.1.0","case_name":"swept-wind","operating_point":
+                   {{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0,"mach":0.0}},
+                   "solver":{{"kind":"vlm","wing":{{"span_m":10.0,"root_chord_m":1.5,
+                   "tip_chord_m":1.0,"sweep_deg":15.0,"n_span":24,"n_chord":4}}}},
+                   "wind":{{"mean_speed_m_s":5.0,"direction_deg":{direction},
+                   "turbulence_intensity":0.0,"flight_height_m":10.0}}}}"#
+            );
+            run_scene(&CaseScene::from_json_str(&json).unwrap(), &root()).unwrap()
+        };
+        let plus = swept_for(90.0);
+        let minus = swept_for(270.0);
+        let roll_p = plus.results["vlm"]["roll_moment_coeff"].as_f64().unwrap();
+        let roll_m = minus.results["vlm"]["roll_moment_coeff"].as_f64().unwrap();
+        let beta_p = plus.results["vlm"]["sideslip_deg"].as_f64().unwrap();
+        let beta_m = minus.results["vlm"]["sideslip_deg"].as_f64().unwrap();
+        println!(
+            "swept wind: beta {beta_p:.3} / {beta_m:.3} deg -> roll {roll_p:.6e} / {roll_m:.6e}"
+        );
+        assert!(beta_p * beta_m < 0.0, "the wind directions are opposite sideslip");
+        assert!(roll_p.abs() > 1e-6, "a swept wing in sideslip must roll: {roll_p}");
+        assert!(
+            (roll_p + roll_m).abs() < 1e-9 * roll_p.abs(),
+            "roll must be odd in sideslip: {roll_p} vs {roll_m}"
         );
     }
 

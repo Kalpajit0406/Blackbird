@@ -321,6 +321,16 @@ pub struct VlmResult {
     /// measurement it did not take.
     #[serde(default)]
     pub roll_moment_coeff: Option<f64>,
+    /// Sideslip angle the lattice solved with, degrees (positive crossflow
+    /// toward the `+y` semispan, where `y` is the span coordinate).
+    ///
+    /// `None` when the solve took the plain no-sideslip path, so an existing
+    /// result serializes byte-identically. With sideslip the reported `cl` and
+    /// `cdi` are the wing-normal force and the wake-aligned induced drag in
+    /// wind axes; `cl` scales as `cos^2(beta)` in the strip limit, which is
+    /// equivalent to the projected aspect ratio `AR * cos^2(beta)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sideslip_deg: Option<f64>,
     /// What a sub-solver hook changed, when one ran.
     ///
     /// Absent on an unmodded solve, so an unmodded result keeps its exact bytes.
@@ -339,6 +349,14 @@ struct HorseshoePanel {
 }
 
 /// Biot-Savart induced velocity of a unit-strength horseshoe vortex (`a -> b` + trailing legs `+x`).
+///
+/// The trailing legs stay parallel to the chord direction for every solve,
+/// including a sideslipped one: skewing them through this quarter-chord /
+/// quarter-to-three-quarter lattice puts wake legs close to collocation points
+/// in a mesh-dependent way (measured CL ratio at 10 deg sideslip swung
+/// 0.96 -> 0.92 -> 1.02 as `n_span` went 32 -> 64 -> 128 on an AR 24 wing),
+/// so sideslip instead enters the boundary condition, the Kutta-Joukowski
+/// force and the Trefftz-plane projection (see [`solve_vlm_wing_with_sideslip`]).
 fn horseshoe_velocity(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     let v_ab = vortex_segment_vel(p, a, b);
     let far_a = [a[0] + 1000.0, a[1], a[2]];
@@ -420,6 +438,48 @@ pub const VLM_SWEEP_BAND_DEG: (f64, f64) = (-45.0, 45.0);
 /// to hold. Typical transport and trainer dihedral sits well inside it.
 pub const VLM_DIHEDRAL_BAND_DEG: (f64, f64) = (-20.0, 20.0);
 
+/// Sideslip band the flat-panel lattice solves, degrees.
+///
+/// Sideslip is a first-class input: the normal wash becomes
+/// `-sin(local) * cos(beta)` (the penalty plane perpendicular to the span sees
+/// speed `V * cos(beta)`), the Kutta-Joukowski force on each bound vortex
+/// carries `cos(beta) * dy - sin(beta) * dx` (the crossflow term rolls a swept
+/// wing), and the induced drag is taken in the Trefftz plane perpendicular to
+/// the wake, whose spanwise spacing is `cos(beta) * dy`.
+///
+/// Stated model limit: the lattice's trailing legs stay parallel to the chord
+/// direction rather than rotating with the wake. The wake-skew redistribution
+/// of downwash is therefore not modelled (the sideforce and the lateral shift
+/// of the downwash sheet are absent). Skewing the legs through this
+/// quarter-chord / three-quarter-chord lattice was measured to be
+/// mesh-dependent, which is why it was not adopted. The flat-sheet model also
+/// assumes a vertical panel normal and has no lateral crossflow drag or
+/// dihedral crossflow coupling; past roughly 30 deg the attached-flow
+/// linearisation stops describing a real wing, so the band is a stated
+/// validity limit (the same kind as sweep and dihedral) and a solve past it is
+/// refused by name rather than answered.
+pub const VLM_SIDESLIP_BAND_DEG: (f64, f64) = (-30.0, 30.0);
+
+/// Refuse a sideslip outside the lattice's stated band, naming the field.
+fn validate_sideslip(beta_deg: f64) -> Result<(), VlmError> {
+    if !beta_deg.is_finite() {
+        return Err(VlmError::BadConfig {
+            field: "sideslip_deg",
+            value: beta_deg,
+            reason: "must be a finite sideslip angle in degrees",
+        });
+    }
+    if beta_deg < VLM_SIDESLIP_BAND_DEG.0 || beta_deg > VLM_SIDESLIP_BAND_DEG.1 {
+        return Err(VlmError::BadConfig {
+            field: "sideslip_deg",
+            value: beta_deg,
+            reason: "outside the lattice's sideslip band (-30..=30 deg); past it the \
+                     flat-panel attached-flow linearisation is not a model of the wing",
+        });
+    }
+    Ok(())
+}
+
 /// Number of span stations a scene planform is handed to the lattice as.
 ///
 /// Three is enough for a linear taper and a linear sweep, and it is not more
@@ -487,6 +547,7 @@ pub fn solve_vlm_wing_with_stations(
         None,
         station_incidence_rad,
         Some(&edges),
+        None,
         VlmHooks::none(),
     )
 }
@@ -506,7 +567,7 @@ pub fn solve_vlm_wing_with_hooks(
     cfg: &VlmWingConfig,
     hooks: &VlmHooks<'_>,
 ) -> Result<VlmResult, VlmError> {
-    solve_vlm_wing_impl_with(cfg, None, None, None, *hooks)
+    solve_vlm_wing_impl_with(cfg, None, None, None, None, *hooks)
 }
 
 /// [`solve_vlm_wing_with_stations`] with typed sub-solver hooks attached.
@@ -521,7 +582,7 @@ pub fn solve_vlm_wing_with_stations_and_hooks(
     hooks: &VlmHooks<'_>,
 ) -> Result<VlmResult, VlmError> {
     let edges = sample_stations(cfg, stations)?;
-    solve_vlm_wing_impl_with(cfg, None, station_incidence_rad, Some(&edges), *hooks)
+    solve_vlm_wing_impl_with(cfg, None, station_incidence_rad, Some(&edges), None, *hooks)
 }
 
 /// Solve a wing under a per-station incidence increment, in radians.
@@ -551,7 +612,7 @@ pub fn solve_vlm_wing_with_station_incidence_and_hooks(
     hooks: &VlmHooks<'_>,
 ) -> Result<VlmResult, VlmError> {
     validate_station_incidence(cfg, incidence_rad)?;
-    solve_vlm_wing_impl_with(cfg, None, Some(incidence_rad), None, *hooks)
+    solve_vlm_wing_impl_with(cfg, None, Some(incidence_rad), None, None, *hooks)
 }
 
 /// One authority for what a station-incidence slice may be.
@@ -590,6 +651,66 @@ pub fn solve_vlm_wing_with_gust(
     gust: &VlmGust,
 ) -> Result<VlmResult, VlmError> {
     solve_vlm_wing_impl(cfg, Some(gust), None)
+}
+
+/// Solve a wing in sideslip `beta_deg` (positive crossflow toward `+y`).
+///
+/// Additive beside [`solve_vlm_wing`] so existing callers and result bytes
+/// are untouched. Sideslip enters the boundary condition as `-sin(local) *
+/// cos(beta)`, puts the Kutta-Joukowski crossflow term `cos(beta) * dy -
+/// sin(beta) * dx` on each bound vortex (which rolls a swept wing), and
+/// measures induced drag across the Trefftz plane perpendicular to the wake
+/// (`cos(beta) * dy` station spacing, `cdi` projected by `cos(beta)`). The
+/// lattice's trailing legs stay straight-aft; the wake-skew redistribution of
+/// downwash is not modelled (see [`VLM_SIDESLIP_BAND_DEG`]). Refused by name
+/// outside the band. `0.0` reproduces the plain solve numerically and reports
+/// `sideslip_deg: Some(0.0)`.
+pub fn solve_vlm_wing_with_sideslip(
+    cfg: &VlmWingConfig,
+    beta_deg: f64,
+) -> Result<VlmResult, VlmError> {
+    solve_vlm_wing_impl_with(cfg, None, None, None, Some(beta_deg), VlmHooks::none())
+}
+
+/// [`solve_vlm_wing_with_sideslip`] with typed sub-solver hooks attached.
+pub fn solve_vlm_wing_with_sideslip_and_hooks(
+    cfg: &VlmWingConfig,
+    beta_deg: f64,
+    hooks: &VlmHooks<'_>,
+) -> Result<VlmResult, VlmError> {
+    solve_vlm_wing_impl_with(cfg, None, None, None, Some(beta_deg), *hooks)
+}
+
+/// One additive entry point for a lattice with an optional station planform,
+/// optional per-station incidence, sideslip and hooks.
+///
+/// `beta_deg == 0.0` takes the exact no-sideslip path (the result has no
+/// `sideslip_deg` key and the arithmetic is the old arithmetic), so a caller
+/// holding a scene with no crosswind gets byte-identical results.
+pub fn solve_vlm_wing_with_options(
+    cfg: &VlmWingConfig,
+    stations: Option<&[VlmStation]>,
+    station_incidence_rad: Option<&[f64]>,
+    beta_deg: f64,
+    hooks: &VlmHooks<'_>,
+) -> Result<VlmResult, VlmError> {
+    let edges = match stations {
+        Some(s) => Some(sample_stations(cfg, s)?),
+        None => None,
+    };
+    let beta = if beta_deg == 0.0 {
+        None
+    } else {
+        Some(beta_deg)
+    };
+    solve_vlm_wing_impl_with(
+        cfg,
+        None,
+        station_incidence_rad,
+        edges.as_deref(),
+        beta,
+        *hooks,
+    )
 }
 
 /// One lattice edge (a span station boundary) after interpolation.
@@ -686,7 +807,7 @@ fn solve_vlm_wing_impl(
     gust: Option<&VlmGust>,
     station_incidence_rad: Option<&[f64]>,
 ) -> Result<VlmResult, VlmError> {
-    solve_vlm_wing_impl_with(cfg, gust, station_incidence_rad, None, VlmHooks::none())
+    solve_vlm_wing_impl_with(cfg, gust, station_incidence_rad, None, None, VlmHooks::none())
 }
 
 fn solve_vlm_wing_impl_with(
@@ -694,13 +815,27 @@ fn solve_vlm_wing_impl_with(
     gust: Option<&VlmGust>,
     station_incidence_rad: Option<&[f64]>,
     edges: Option<&[StationEdge]>,
+    beta_deg: Option<f64>,
     hooks: VlmHooks<'_>,
 ) -> Result<VlmResult, VlmError> {
     cfg.validate()?;
     if let Some(g) = gust {
         g.validate()?;
     }
+    if let Some(b) = beta_deg {
+        validate_sideslip(b)?;
+    }
     cfg.check_mach(VLM_PG_MACH_LIMIT)?;
+    // Sideslip trigonometry. `None` is the plain solve: cos = 1, sin = 0, and
+    // every expression below branches back to its original arithmetic so the
+    // no-sideslip result stays bit-identical.
+    let (cos_b, sin_b) = match beta_deg {
+        Some(b) => {
+            let r = b.to_radians();
+            (r.cos(), r.sin())
+        }
+        None => (1.0, 0.0),
+    };
     let s_ref = 0.5 * (cfg.root_chord_m + cfg.tip_chord_m) * cfg.span_m;
     let ar = cfg.span_m * cfg.span_m / s_ref;
     let mac = s_ref / cfg.span_m;
@@ -850,7 +985,14 @@ fn solve_vlm_wing_impl_with(
             if let Some(inc) = &hook_increment {
                 local += inc[p.span_idx];
             }
-            r[i] = -local.sin();
+            // The normal wash a sideslip leaves on a flat panel is
+            // `-sin(local) * cos(beta)`: the flow's spanwise component is
+            // parallel to the panel and does not cross it, while the
+            // chord-plane normal component shrinks with cos(beta).
+            r[i] = match beta_deg {
+                Some(_) => -local.sin() * cos_b,
+                None => -local.sin(),
+            };
         }
         r
     };
@@ -871,7 +1013,16 @@ fn solve_vlm_wing_impl_with(
         span_chord[p.span_idx] = p.chord;
         span_y[p.span_idx] = p.colloc[1];
         let mid_x = 0.5 * (p.a[0] + p.b[0]);
-        let d_lift = g * p.dy;
+        // Kutta-Joukowski normal force on the bound vortex: for a panel along
+        // `(dx, dy, dz)` and a freestream `(cos(beta), sin(beta), -sin(alpha)
+        // cos(beta))`, the vertical force is `Gamma V (cos(beta) dy - sin(beta)
+        // dx)`. The `sin(beta) dx` term is the crossflow lift on swept panel
+        // edges and is what produces a rolling moment for a swept wing in
+        // sideslip; at zero sideslip it is the old `d_lift` expression.
+        let d_lift = match beta_deg {
+            Some(_) => g * (cos_b * p.dy - sin_b * (p.b[0] - p.a[0])),
+            None => g * p.dy,
+        };
         total_lift += d_lift;
         total_moment += -d_lift * mid_x;
         // Spanwise lever arm for the rolling moment. A symmetric wing integrates
@@ -879,18 +1030,27 @@ fn solve_vlm_wing_impl_with(
         total_roll += d_lift * p.colloc[1];
     }
 
-    // Exact Trefftz-plane induced drag over spanwise circulation distribution
+    // Exact Trefftz-plane induced drag over spanwise circulation distribution.
+    // With sideslip the Trefftz plane is perpendicular to the wake, so two
+    // trailing lines separated by `dy` along the span are `cos(beta) * dy`
+    // apart there; the downwash kernel's distances are multiplied by
+    // `cos(beta)`. The projection of the body-x induced force onto the
+    // freestream direction brings one `cos(beta)` back below.
     for j in 0..cfg.n_span {
         let y_mid = span_y[j];
         let mut w_trefftz = 0.0_f64;
         for (k, gamma_k) in span_gamma.iter().enumerate() {
             let y1 = -half_b + (k as f64) * dy;
             let y2 = y1 + dy;
-            let mut dw = (1.0 / (y_mid - y1) - 1.0 / (y_mid - y2)) / (4.0 * std::f64::consts::PI);
+            let (r1, r2) = match beta_deg {
+                Some(_) => (cos_b * (y_mid - y1), cos_b * (y_mid - y2)),
+                None => (y_mid - y1, y_mid - y2),
+            };
+            let mut dw = (1.0 / r1 - 1.0 / r2) / (4.0 * std::f64::consts::PI);
             if let Some(h) = h_eff {
-                let d1 = (y_mid - y1).powi(2) + (2.0 * h).powi(2);
-                let d2 = (y_mid - y2).powi(2) + (2.0 * h).powi(2);
-                dw -= ((y_mid - y1) / d1 - (y_mid - y2) / d2) / (4.0 * std::f64::consts::PI);
+                let d1 = r1.powi(2) + (2.0 * h).powi(2);
+                let d2 = r2.powi(2) + (2.0 * h).powi(2);
+                dw -= (r1 / d1 - r2 / d2) / (4.0 * std::f64::consts::PI);
             }
             w_trefftz += gamma_k * dw;
         }
@@ -906,13 +1066,19 @@ fn solve_vlm_wing_impl_with(
             cl *= VLM_GROUND_LIFT_FACTOR;
         }
     }
-    let cdi = (2.0 * total_drag_i / s_ref).max(VLM_CDI_MIN);
+    let cdi = match beta_deg {
+        Some(_) => (2.0 * total_drag_i * cos_b / s_ref).max(VLM_CDI_MIN),
+        None => (2.0 * total_drag_i / s_ref).max(VLM_CDI_MIN),
+    };
     let cm_le = 2.0 * total_moment / (s_ref * mac * beta);
 
     let spanwise_cl = span_gamma
         .iter()
         .zip(span_chord.iter())
-        .map(|(&g, &c)| 2.0 * g / (c * beta))
+        .map(|(&g, &c)| match beta_deg {
+            Some(_) => 2.0 * g * cos_b / (c * beta),
+            None => 2.0 * g / (c * beta),
+        })
         .collect();
 
     Ok(VlmResult {
@@ -924,8 +1090,11 @@ fn solve_vlm_wing_impl_with(
         spanwise_y: span_y,
         spanwise_cl,
         ground_effect_active: cfg.ground_height_m.is_some(),
-        roll_moment_coeff: (gust.is_some() || station_incidence_rad.is_some())
-            .then_some(2.0 * total_roll / (s_ref * cfg.span_m * beta)),
+        roll_moment_coeff: (gust.is_some()
+            || station_incidence_rad.is_some()
+            || beta_deg.is_some())
+        .then_some(2.0 * total_roll / (s_ref * cfg.span_m * beta)),
+        sideslip_deg: beta_deg,
         hook_note,
     })
 }
@@ -1471,6 +1640,10 @@ mod tests {
             blackbird_core::preflight::WING_DIHEDRAL_BAND_DEG,
             VLM_DIHEDRAL_BAND_DEG
         );
+        assert_eq!(
+            blackbird_core::preflight::WING_SIDESLIP_BAND_DEG,
+            VLM_SIDESLIP_BAND_DEG
+        );
     }
 
     /// A 30 degree swept wing must lose lift slope against the unswept wing at
@@ -2006,5 +2179,178 @@ mod hook_tests {
             }
         ));
         assert!(err.to_string().contains("station_incidence_rad"), "{err}");
+    }
+
+    /// Sideslip is additive: zero sideslip takes the exact old arithmetic and
+    /// leaves the old JSON shape (no `sideslip_deg` key), while a call that
+    /// states `0.0` reports that zero.
+    #[test]
+    fn sideslip_zero_reproduces_the_plain_solve_and_keeps_the_plain_json() {
+        let cfg = VlmWingConfig {
+            span_m: 6.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 0.6,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 5.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+        let plain = solve_vlm_wing(&cfg).unwrap();
+        let zero = solve_vlm_wing_with_sideslip(&cfg, 0.0).unwrap();
+        assert_eq!(plain.cl.to_bits(), zero.cl.to_bits());
+        assert_eq!(plain.cdi.to_bits(), zero.cdi.to_bits());
+        assert_eq!(plain.cm_le.to_bits(), zero.cm_le.to_bits());
+        assert_eq!(plain.sideslip_deg, None);
+        assert_eq!(zero.sideslip_deg, Some(0.0));
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(
+            !plain_json.contains("sideslip_deg"),
+            "an unsideslipped result must keep the old JSON shape: {plain_json}"
+        );
+    }
+
+    /// Sideslip scales the normal wash `-sin(local) * cos(beta)` and the
+    /// bound-vortex Kutta-Joukowski force `Gamma * cos(beta) * dy` by
+    /// `cos(beta)`, and the lattice's influence matrix is unchanged (straight
+    /// wake). The lift therefore splits exactly as `cos^2(beta)` at every grid
+    /// and aspect ratio, and the Trefftz-plane downwash at the same
+    /// circulation is unchanged because the `1/cos(beta)` kernel is applied to
+    /// a circulation already down by `cos(beta)`. That leaves the induced-drag
+    /// parameter `CDi / CL^2` growing exactly as `1 / cos^2(beta)`.
+    /// These are the model's analytic identities, not fitted numbers.
+    #[test]
+    fn sideslip_matches_the_projected_aspect_ratio_limit() {
+        let cfg = VlmWingConfig {
+            span_m: 24.0,
+            root_chord_m: 1.0,
+            tip_chord_m: 1.0,
+            n_span: 64,
+            n_chord: 4,
+            alpha_deg: 5.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+        let beta_deg = 10.0_f64;
+        let beta = beta_deg.to_radians();
+        let plain = solve_vlm_wing(&cfg).unwrap();
+        let slipped = solve_vlm_wing_with_sideslip(&cfg, beta_deg).unwrap();
+        let cl_ratio = slipped.cl / plain.cl;
+        let cos2 = beta.cos().powi(2);
+        let drag_ratio =
+            (slipped.cdi / slipped.cl.powi(2)) / (plain.cdi / plain.cl.powi(2));
+        println!(
+            "sideslip test: AR {:.1}, cos^2(beta) {:.6}, CL ratio {:.9}, \
+             CDi/CL^2 ratio {:.9} (want {:.9})",
+            plain.aspect_ratio,
+            cos2,
+            cl_ratio,
+            drag_ratio,
+            1.0 / cos2
+        );
+        assert!(
+            (cl_ratio - cos2).abs() <= 1.0e-12 * cos2,
+            "CL(beta) / CL(0) must be cos^2(beta): {cl_ratio} vs {cos2}"
+        );
+        assert!(
+            (drag_ratio - 1.0 / cos2).abs() <= 1.0e-11 / cos2,
+            "CDi / CL^2 must grow as 1 / cos^2(beta): {drag_ratio} vs {}",
+            1.0 / cos2
+        );
+        assert_eq!(slipped.sideslip_deg, Some(beta_deg));
+        // A sideslip produces a rolling-moment slot even on a rectangular wing.
+        assert!(slipped.roll_moment_coeff.is_some());
+        // And a rectangular wing has no dihedral/sweep roll from a symmetric
+        // crossflow: the roll stays at roundoff.
+        let roll = slipped.roll_moment_coeff.unwrap();
+        assert!(
+            roll.abs() < 1.0e-6,
+            "an unswept flat rectangular wing must not roll in sideslip: {roll}"
+        );
+    }
+
+    /// A swept wing in sideslip rolls because the bound-vortex Kutta-Joukowski
+    /// force carries `-sin(beta) * dx`; the roll is antisymmetric in beta and
+    /// vanishes at zero sideslip. (Measured against the lattice's own linear
+    /// answer; no published reference exists for this fixture, so this is a
+    /// symmetry/consistency gate, not a validation against external data.)
+    #[test]
+    fn a_swept_wing_rolls_in_sideslip_antisymmetrically() {
+        let cfg = VlmWingConfig {
+            span_m: 10.0,
+            root_chord_m: 1.5,
+            tip_chord_m: 1.0,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: 5.0,
+            mach: 0.0,
+            ground_height_m: None,
+        };
+        let stations = stations_from_planform(10.0, 1.5, 1.0, 15.0, 0.0);
+        let solve = |beta_deg: f64| {
+            solve_vlm_wing_with_options(
+                &cfg,
+                Some(&stations),
+                None,
+                beta_deg,
+                &VlmHooks::none(),
+            )
+            .unwrap()
+        };
+        let zero = solve(0.0);
+        let plus = solve(5.0);
+        let minus = solve(-5.0);
+        let roll = |r: &VlmResult| r.roll_moment_coeff.expect("sideslip reports a roll slot");
+        let r_p = roll(&plus);
+        let r_m = roll(&minus);
+        println!(
+            "swept sideslip: CL {:.6} -> {:.6} / {:.6}; roll {:.6e} / {:.6e}",
+            zero.cl, plus.cl, minus.cl, r_p, r_m
+        );
+        // With beta omitted the solve takes the plain path and reports no roll
+        // slot at all; a stated zero beta would report a measured zero.
+        assert!(
+            zero.roll_moment_coeff.is_none(),
+            "the beta = 0 options path must keep the plain result shape"
+        );
+        assert!(
+            solve_vlm_wing_with_options(&cfg, Some(&stations), None, 0.0001, &VlmHooks::none())
+                .unwrap()
+                .roll_moment_coeff
+                .unwrap()
+                .abs()
+                < 1.0e-7,
+            "a near-zero sideslip must not roll the swept wing"
+        );
+        assert!(
+            r_p.abs() > 1.0e-4,
+            "a 15 deg swept wing at 5 deg sideslip must roll: {r_p}"
+        );
+        assert!(
+            r_p * r_m < 0.0,
+            "reversing beta must reverse the roll: {r_p} vs {r_m}"
+        );
+        assert!(
+            (r_p + r_m).abs() < 0.05 * r_p.abs(),
+            "the roll must be odd in beta: {r_p} vs {r_m}"
+        );
+        assert_eq!(plus.sideslip_deg, Some(5.0));
+        assert_eq!(minus.sideslip_deg, Some(-5.0));
+    }
+
+    #[test]
+    fn a_sideslip_outside_the_band_or_not_finite_is_refused_by_name() {
+        let cfg = VlmWingConfig::default();
+        for beta in [30.0001, -30.0001, f64::NAN, f64::INFINITY] {
+            match solve_vlm_wing_with_sideslip(&cfg, beta) {
+                Err(VlmError::BadConfig { field, .. }) => assert_eq!(
+                    field, "sideslip_deg",
+                    "beta {beta} was refused under the wrong name"
+                ),
+                other => panic!("beta {beta} must be refused, got {other:?}"),
+            }
+        }
+        assert!(solve_vlm_wing_with_sideslip(&cfg, 30.0).is_ok());
+        assert!(solve_vlm_wing_with_sideslip(&cfg, -30.0).is_ok());
     }
 }

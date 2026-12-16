@@ -1060,17 +1060,38 @@ before `run` on a new script. Integration tests live in
   (unset = Taylor's hypothesis at the model airspeed), `seed`.
   `WindSpec::validate` names every refusal and `to_wind_config(airspeed)`
   delegates to `WindConfig::validate`, so one authority decides what a wind
-  may be. Preflight: `bad_wind` blocker; `wind_not_consumed` warning for
-  the solvers without a span-station list (it fires for propwash and does
-  not fire for vlm). Consumer: `scene_run::wind_effects` walks the span at
-  `dy / advection`, turns each station's vertical gust `w` into
-  `atan(w / V)` with `V = Re * nu / c` from the scene's own atmosphere, and
-  stacks it on the terrain term. The results carry a `wind` block with
-  `peak_gust_w_m_s`, `peak_incidence_deg`, the mean shear at the flight
-  height, `relative_speed_m_s` and `sideslip_deg`, and a `not_modelled`
-  string naming sideslip - the lattice has no sideways degree of freedom,
-  so a crosswind's angle is reported, not solved, and the mean wind leaves
-  the dimensionless coefficients unchanged. Example:
+  may be. Preflight: `bad_wind` blocker; `wing_sideslip_deg_outside_band`
+  blocker for a VLM scene whose steady wind puts the wing outside
+  `WING_SIDESLIP_BAND_DEG` (mirrors the solver's
+  `VLM_SIDESLIP_BAND_DEG = (-30, 30)`, measured as
+  `beta = atan2(lateral, airspeed + axial)` with the same chord the solve
+  uses — the assembly's first wing, else the inline wing);
+  `wind_not_consumed` warning for the solvers without a span-station list
+  (it fires for propwash and does not fire for vlm). Consumer:
+  `scene_run::wind_effects` walks the span at `dy / advection`, turns each
+  station's vertical gust `w` into `atan(w / V)` with `V = Re * nu / c`
+  from the scene's own atmosphere, and stacks it on the terrain term. The
+  mean wind's lateral component is solved as sideslip by the VLM (additive
+  entry points `solve_vlm_wing_with_sideslip*` / `solve_vlm_wing_with_options`):
+  normal wash `-sin(alpha)*cos(beta)`, Kutta-Joukowski vertical force
+  `g*(cos(beta)*dy - sin(beta)*dx)` (which rolls a swept wing), Trefftz
+  spacing `cos(beta)*dy` and `cdi` projected by `cos(beta)`; a rectangular
+  wing scales `cl` by `cos^2(beta)` exactly and `cdi/cl^2` by
+  `1/cos^2(beta)`. Trailing legs stay straight-aft because skewing them
+  through the quarter-chord lattice was measured mesh-dependent, so wake
+  skew, the sideforce coefficient, lateral crossflow drag and dihedral
+  crossflow coupling are not modelled and are named in `not_modelled`; the
+  axial mean wind leaves the dimensionless coefficients unchanged/scales
+  forces, vertical variation of the mean wind across the span is not
+  modelled, and gusts reach only the VLM. `beta == 0.0` takes the exact
+  old no-sideslip path (no `sideslip_deg` key, bit-identical arithmetic).
+  The results carry a `wind` block with `peak_gust_w_m_s`,
+  `peak_incidence_deg`, the mean shear at the flight height,
+  `relative_speed_m_s`, `sideslip_deg`, `sideslip_band_deg` and
+  `not_modelled`; the VLM result and the `incidence` block gain
+  `sideslip_deg` only when nonzero, and `peak_total_deg` with sideslip is
+  the cone angle `acos(cos(alpha_local)*cos(beta))` (exactly
+  `|alpha_local|` at zero sideslip). Example:
   `cases/wing_gust_wind_re1e6/scene.json`.
 - **Named selections (F12)**: a scene may carry `named_selections`
   (`[{name, target}]`, target `{"kind": "physical_group", "group"}` or
@@ -1399,12 +1420,14 @@ Fix the doc when you implement the item; do not assume it exists:
 - Terrain connectors in `blackbird-data` — only weather (Open-Meteo,
   METAR) exists; ERA5 is a credential check that fails clearly.
 - **Wind is in the scene contract now** (see Section 8): `CaseScene.wind`
-  feeds `scene_run::wind_effects` for the VLM. What is still *not* modelled:
-  sideslip (the lattice has one trace along the span, so a crosswind angle
-  is reported and not solved), the mean wind's force contribution (it
-  scales the forces and leaves the coefficients unchanged, and `cl`/`cd`
-  are reported against the airspeed), a gust on any solver other than the
-  VLM, and vertical variation of the mean wind across the span. The cloud
+  feeds `scene_run::wind_effects` for the VLM. Sideslip is now solved
+  (inside `VLM_SIDESLIP_BAND_DEG`, see Section 8). What is still *not*
+  modelled: wake skew / the sideforce coefficient / lateral crossflow drag
+  and dihedral crossflow coupling for sideslip, the mean wind's axial
+  force contribution (it scales the forces and leaves the dimensionless
+  coefficients unchanged, and `cl`/`cd` are reported against the
+  airspeed), a gust on any solver other than the VLM, and vertical
+  variation of the mean wind across the span. The cloud
   drift the viewport draws came from `lighting.cloud_advection_m_s` — a
   display parameter, unrelated to the scene's wind — so the view showed
   weather the solve was not using. `main::lighting_from_scene` now takes the
