@@ -403,6 +403,70 @@ pub fn log(root: &Path, limit: Option<usize>) -> Result<LogResult, VcsError> {
     })
 }
 
+/// `log --all`: commits reachable from HEAD and from every branch tip,
+/// newest first.
+///
+/// [`log`] walks only what HEAD reaches, so a commit on another branch is
+/// invisible until merged. The GUI's commit list needs the whole two-branch
+/// history, so this variant unions the walks and labels each tip with the
+/// branches pointing at it (the same `branches` field `log` fills).
+pub fn log_all(root: &Path, limit: Option<usize>) -> Result<LogResult, VcsError> {
+    let head = head_info(root)?;
+    let mut starts: Vec<String> = Vec::new();
+    if let Some(id) = head.commit.clone() {
+        starts.push(id);
+    }
+    let branch_names = refs::list_branches(root)?;
+    let mut tips: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for b in branch_names {
+        if let Some(tip) = refs::read_branch(root, &b)? {
+            starts.push(tip.clone());
+            tips.entry(tip).or_default().push(b);
+        }
+    }
+    let mut by_id: BTreeMap<String, Commit> = BTreeMap::new();
+    for start in &starts {
+        for c in reachable_commits(root, start)? {
+            let id = model::put_commit(root, &c)?;
+            by_id.entry(id).or_insert(c);
+        }
+    }
+    let mut commits: Vec<(String, Commit)> = by_id.into_iter().collect();
+    commits.sort_by(|a, b| {
+        b.1.timestamp
+            .cmp(&a.1.timestamp)
+            .then_with(|| a.1.tree.cmp(&b.1.tree))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let total = commits.len();
+    let head_id = head.commit.clone();
+    let entries = commits
+        .into_iter()
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|(id, c)| LogEntry {
+            short_id: short_id(&id),
+            parents: c.parents.clone(),
+            tree: c.tree.clone(),
+            author: c.author.clone(),
+            timestamp: c.timestamp.clone(),
+            message: c.message.clone(),
+            receipt_count: c.receipts.len(),
+            modded: !c.extensions_applied.is_empty(),
+            extensions_applied: c.extensions_applied.clone(),
+            branches: tips.get(&id).cloned().unwrap_or_default(),
+            is_head: head_id.as_deref() == Some(id.as_str()),
+            id,
+        })
+        .collect();
+    Ok(LogResult {
+        head,
+        entries,
+        limit,
+        graph_style: "parent_listing".to_string(),
+        total_reachable: total,
+    })
+}
+
 /// Resolves a revision string: `HEAD`, a branch name, or a commit id
 /// (full or a unique prefix of at least 4 hex characters).
 pub fn resolve_revision(root: &Path, rev: &str) -> Result<String, VcsError> {
