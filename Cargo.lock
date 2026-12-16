@@ -354,6 +354,7 @@ dependencies = [
  "blackbird-script",
  "blackbird-solvers",
  "blackbird-structures",
+ "blackbird-vcs",
  "clap",
  "serde",
  "serde_json",
@@ -498,6 +499,7 @@ dependencies = [
  "blackbird-opt",
  "blackbird-script",
  "blackbird-solvers",
+ "blackbird-vcs",
  "serde",
  "serde_json",
 ]
@@ -589,6 +591,7 @@ dependencies = [
  "blackbird-rigid",
  "blackbird-solvers",
  "blackbird-structures",
+ "blackbird-vcs",
  "bytemuck",
  "eframe",
  "egui",
@@ -598,6 +601,19 @@ dependencies = [
  "naga 31.0.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "blackbird-vcs"
+version = "0.1.0"
+dependencies = [
+ "blackbird-cad",
+ "blackbird-core",
+ "blackbird-vcs",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
