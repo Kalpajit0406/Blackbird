@@ -20,6 +20,7 @@ members = [
     "crates/blackbird-rigid",
     "crates/blackbird-ext-abi",
     "crates/blackbird-ext-host",
+    "crates/blackbird-vcs",
 ]
 
 [workspace.package]
