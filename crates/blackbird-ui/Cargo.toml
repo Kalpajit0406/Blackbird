@@ -26,6 +26,7 @@ blackbird-ext-host = { path = "../blackbird-ext-host", default-features = false,
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-live = { path = "../blackbird-live" }
 blackbird-opt = { path = "../blackbird-opt" }
+blackbird-remote = { path = "../blackbird-remote" }
 blackbird-rigid = { path = "../blackbird-rigid" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 blackbird-structures = { path = "../blackbird-structures" }
