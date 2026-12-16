@@ -24,6 +24,7 @@ blackbird-live = { path = "../blackbird-live" }
 blackbird-opt = { path = "../blackbird-opt" }
 blackbird-script = { path = "../blackbird-script" }
 blackbird-solvers = { path = "../blackbird-solvers" }
+blackbird-vcs = { path = "../blackbird-vcs" }
 serde.workspace = true
 serde_json.workspace = true
 
