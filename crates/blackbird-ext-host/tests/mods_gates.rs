@@ -540,13 +540,22 @@ fn walk_files(dir: &Path) -> Vec<String> {
 /// rebuild of its own artefact, `reload` maps the new bytes, and `unload`
 /// releases the library so nothing is locked.
 ///
-/// Ignored by default because it runs cargo to produce a real `cdylib`
-/// (about 15 s on the Dell host) and needs a cargo that can link a `cdylib`.
-/// Run it with:
-/// `BLACKBIRD_CARGO_WRAPPER=F:\bb-tools\cargo-ext.cmd cargo test -p blackbird-ext-host --test mods_gates -- --ignored`.
+/// Opt-in because it runs cargo to produce a real `cdylib` (about 15 s on the
+/// Dell host) and needs a cargo that can link a `cdylib`. It is **not**
+/// `#[ignore]`d: an ordinary `cargo test` prints the skip line and continues,
+/// and CI's dedicated leg sets `BLACKBIRD_RUN_CARGO_MOD_GATES=1` to actually
+/// build and run it. Locally:
+/// `BLACKBIRD_RUN_CARGO_MOD_GATES=1 BLACKBIRD_CARGO_WRAPPER=F:\bb-tools\cargo-ext.cmd cargo test -p blackbird-ext-host --test mods_gates a_loaded_native_dll`.
 #[test]
-#[ignore = "builds a cdylib with cargo; run with --ignored"]
 fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
+    if std::env::var_os("BLACKBIRD_RUN_CARGO_MOD_GATES").is_none() {
+        eprintln!(
+            "skipped a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock: \
+             set BLACKBIRD_RUN_CARGO_MOD_GATES=1 to build the cdylib with cargo and run it \
+             (CI does; the gate shells out to cargo)"
+        );
+        return;
+    }
     let root = test_root("native_hot_reload");
     let abi = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -656,12 +665,22 @@ fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
 /// carries a 100,000-element `f64` field through the host's bulk imports, and
 /// unloads.
 ///
-/// Ignored by default because it runs cargo for `--target wasm32-wasip1`
-/// (needs `rustup target add wasm32-wasip1`). Run it with:
-/// `BLACKBIRD_CARGO_WRAPPER=F:\bb-tools\cargo-ext.cmd cargo test -p blackbird-ext-host --test mods_gates -- --ignored`.
+/// Opt-in because it runs cargo for `--target wasm32-wasip1` (needs
+/// `rustup target add wasm32-wasip1`). It is **not** `#[ignore]`d: an
+/// ordinary `cargo test` prints the skip line and continues, and CI's
+/// dedicated leg (which installs the `wasm32-wasip1` target) sets
+/// `BLACKBIRD_RUN_CARGO_MOD_GATES=1` to actually build and run it. Locally:
+/// `BLACKBIRD_RUN_CARGO_MOD_GATES=1 BLACKBIRD_CARGO_WRAPPER=F:\bb-tools\cargo-ext.cmd cargo test -p blackbird-ext-host --test mods_gates a_user_built_wasm`.
 #[test]
-#[ignore = "builds a wasm module with cargo; run with --ignored"]
 fn a_user_built_wasm_mod_loads_answers_reloads_and_unloads() {
+    if std::env::var_os("BLACKBIRD_RUN_CARGO_MOD_GATES").is_none() {
+        eprintln!(
+            "skipped a_user_built_wasm_mod_loads_answers_reloads_and_unloads: set \
+             BLACKBIRD_RUN_CARGO_MOD_GATES=1 to build the wasm32-wasip1 module with cargo and \
+             run it (CI does; the gate shells out to cargo)"
+        );
+        return;
+    }
     let root = test_root("wasm_lifecycle");
     let abi = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

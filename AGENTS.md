@@ -1770,9 +1770,11 @@ direct calls with `FixedDtAccumulator` on the mod's `dt_s` and a logged AoA
 update; null metric refused by address and path; override unload restores
 the builtin slot) and 2 `live_mod_tests` in `blackbird-ui` (selection,
 worker start, and unload fallback to the builtin, additive and override);
-`blackbird-live --lib` 38, `mods_gates` 27 passed / 2 ignored,
-`blackbird-ui` bin 29, `blackbird-ui --lib` 161 (159 before the two P2-3
-palette gates), `blackbird-gpu --lib` 67.
+`blackbird-live --lib` 38, `mods_gates` 38 passed / 0 ignored (the two
+cargo-backed lifecycle gates print a skip note and pass unless
+`BLACKBIRD_RUN_CARGO_MOD_GATES=1` is set; CI's dedicated step sets it),
+`blackbird-ui` bin 29, `blackbird-ui --lib` 165 (161 + 2 versioning_panel +
+2 remote_panel), `blackbird-gpu --lib` 67.
 
 **UI is described, not drawn, by mods.** A mod returns a `UiSpec` /
 `UiOverlayOutput`; `blackbird-ui` renders it natively
@@ -1793,8 +1795,8 @@ bindings `@binding(0)` `src` read, `@binding(1)` `dst` read_write,
 "bytes_allocated", "adapter", "output"}`. Gates: `blackbird-gpu --lib`
 `kernel::tests::*` (67 passed in the crate) and `mods_gates`
 `a_declarative_mod_kernel_is_dispatched_through_wgpu_as_predicted` /
-`an_over_budget_mod_kernel_is_refused_by_name_before_allocation` (27 passed /
-2 ignored). Overlays compose on the **base** snapshot, never on the
+`an_over_budget_mod_kernel_is_refused_by_name_before_allocation` (38 tests,
+0 ignored; the two cargo-backed lifecycle gates are env-gated skips). Overlays compose on the **base** snapshot, never on the
 previous composite, and they never enter picking; they do extend
 `bbox_min`/`bbox_max`. The P2-4 probe re-run (2026-12-16) confirms a
 reload moves an active overlay's geometry (same 3,786 vertices,
@@ -1900,7 +1902,7 @@ as well as `cl`/`cd`/`cm`/`residual`. Gates: the seven P3 fuzz tests in
 `a_pack_with_null_in_each_answer_slot_is_refused_by_field_name`) plus the
 P3 accounting/timing gates (`loaded_extensions_report_resident_memory_and_unload_releases_it`,
 `reload_refuses_a_changed_pinned_module_naming_both_hashes_and_keeps_the_mod_loaded`);
-36 passed / 2 ignored. The runaway Rune test asserts the refusal names the
+`mods_gates` 38 passed / 0 ignored. The runaway Rune test asserts the refusal names the
 configured limit (`instruction_budget: 10000000` or `5000 ms`) and that a
 healthy module answers afterwards. Shipped scenes:
 `crates/blackbird-cli/tests/scene_hashes.rs` against
@@ -1914,10 +1916,19 @@ build stays pure `wasmi`). Measured on the cost module (2,000 invokes of
 WAT): `wasmi` load 1.67 ms and 9.33 µs/invoke; `wasmtime` load 14.83 ms
 and 5.54 µs/invoke; debug unit-test executable 46,486,528 vs 67,726,848
 bytes. A user-built `.wasm` mod (host scaffold -> `build_extension` -> load ->
-call -> rebuild with reload -> unload) passes as an `#[ignore]`d gate on this
-host with `wasm32-wasip1` installed (`wasmi` 8.35 s, `wasmtime-jit` 11.29 s),
-including a 100,000-`f64` `host.fill_f64`/`host.sum_f64` transfer through the
-compiled module; CI does not run the ignored gate. Both engines provide four
+call -> rebuild with reload -> unload) passes as a cargo-backed opt-in gate on
+this host with `wasm32-wasip1` installed (`wasmi` 8.35 s, `wasmtime-jit`
+11.29 s), including a 100,000-`f64` `host.fill_f64`/`host.sum_f64` transfer
+through the compiled module. The native `.dll` rebuild/reload gate and this
+`.wasm` gate are no longer `#[ignore]`d: without
+`BLACKBIRD_RUN_CARGO_MOD_GATES=1` each prints a named skip line and returns;
+CI's "Run cargo-backed mod lifecycle gates" step sets the variable and installs
+the `wasm32-wasip1` target, so both run on the Ubuntu and Windows legs
+(measured on the Dell host with the variable set: native 11.45 s, wasm
+11.32 s; the Linux CI verdict itself is not observable from this host). The
+`cargo test -p blackbird-ext-host --lib` leg under `wasmtime-jit` is also a
+CI step by decision (the default build stays pure `wasmi`; evidence table in
+`docs/VALIDATION_GATES.md`). Both engines provide four
 minimal `wasi_snapshot_preview1` shims (`environ_get`, `environ_sizes_get`,
 `fd_write` into the call log, `proc_exit` logged; no environment or
 filesystem, any other WASI import refused at load). The `process` backend is
@@ -1934,4 +1945,16 @@ export and STEP import run external FreeCAD/Gmsh as separate processes,
 never linked (Section 4). The Extensions Manager window's visual feel has
 been looked at through `--extensions-probe` screenshots (badge, overlay,
 manager window); there is no pixel-level regression oracle, only the
-headless ID-clash gate and the probe's state assertions.
+headless ID-clash gate and the probe's state assertions. The same holds for
+the Phase-3 views (`--phase3-probe`): the four PNGs are for a person to look
+at. A deterministic pixel gate is still open: the capture needs a windowing
+session plus a GPU adapter (`eframe`/`wgpu`), the pixels depend on that
+adapter's rasterisation, and the headless Linux CI leg has no display, so a
+byte-exact oracle would need a software adapter configured in CI and a
+tolerance stated before measuring. Not attempted here — recorded as open, not
+claimed green. `--phase3-probe` holds each view until its PNG exists (a
+screenshot callback lands a frame or more after the request) and was
+measured on the release build with the NVIDIA RTX 3050 6GB adapter: `ok=true`,
+2 branches / 3 commits / 1 diff field / 1 conflict, core-profile loopback
+worker, `job-1` verified with 2 artifacts (results hash `dabcc2f2…`), 8
+display bodies / 2469 vertices, notebook validated (nbformat 4, 6 cells).

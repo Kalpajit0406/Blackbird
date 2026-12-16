@@ -4,11 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Same split as `blackbird-cli` / `blackbird-mcp`: the shipped build carries
+# the first-party slot table, and a `core-only` CLI build (which disables
+# this crate's default features) must not drag `builtins` back in through
+# Cargo feature unification — the worker would otherwise report 56 slots in
+# a microkernel build.
+default = ["all-builtins"]
+all-builtins = ["blackbird-ext-host/builtins"]
+
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 blackbird-gpu = { path = "../blackbird-gpu" }
-blackbird-ext-host = { path = "../blackbird-ext-host" }
+blackbird-ext-host = { path = "../blackbird-ext-host", default-features = false, features = ["wasm-wasmi", "native-dll"] }
 base64 = "0.23.1"
 serde.workspace = true
 serde_json.workspace = true

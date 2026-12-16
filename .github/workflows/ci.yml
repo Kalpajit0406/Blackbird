@@ -17,10 +17,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy
+          targets: wasm32-wasip1
       - name: Build headless workspace (no UI/display deps)
         run: cargo build --workspace --exclude blackbird-ui
       - name: Run workspace tests
         run: cargo test --workspace --locked
+      - name: Run cargo-backed mod lifecycle gates (user-built .dll and .wasm)
+        env:
+          BLACKBIRD_RUN_CARGO_MOD_GATES: "1"
+        run: |
+          cargo test -p blackbird-ext-host --test mods_gates --locked a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock
+          cargo test -p blackbird-ext-host --test mods_gates --locked a_user_built_wasm_mod_loads_answers_reloads_and_unloads
+      - name: Run extension-host tests with the wasmtime JIT feature
+        run: cargo test -p blackbird-ext-host --lib --features wasmtime-jit --locked
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Phase 0 verification gates
