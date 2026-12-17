@@ -23,7 +23,10 @@ use blackbird_gpu::{probe_gpu, tier_banner, validate_lattice_budget};
 use blackbird_live::cylinder::CylinderLiveStepper;
 use blackbird_live::verify::run_live_verification;
 use blackbird_live::{LiveFieldSnapshot, LiveStepper};
-use blackbird_script::{ScriptConfig, check_script, format_script, run_script};
+use blackbird_script::{
+    ScriptConfig, check_script, format_script, load_design_study_file, run_design_study_file,
+    run_script,
+};
 use blackbird_solvers::{
     run_airfoil_gates, run_scene, solve_airfoil_2d, NeuralFoilPrediction, NeuralFoilSurrogate,
     Panel2dConfig, Panel2dResult,
@@ -95,6 +98,11 @@ enum Commands {
     Script {
         #[command(subcommand)]
         action: ScriptCommands,
+    },
+    /// Design studies: validate a JSON study or run its samples
+    Study {
+        #[command(subcommand)]
+        action: StudyCommands,
     },
     /// Run an angle-of-attack polar sweep for an airfoil
     Polar {
@@ -1190,6 +1198,27 @@ enum ScriptCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum StudyCommands {
+    /// Validate a study document against its base scene, naming every issue
+    Validate {
+        /// Path to the study JSON file (its `base_scene` resolves relative
+        /// to the study file's directory)
+        study_file: PathBuf,
+    },
+    /// Solve every sample of a study and print the deterministic report
+    Run {
+        /// Path to the study JSON file
+        study_file: PathBuf,
+        /// Write the report JSON to this path (it is printed either way)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Print the summary counts only, not the full report
+        #[arg(long)]
+        quiet: bool,
+    },
+}
+
 #[derive(Serialize)]
 struct PolarPoint {
     panel_2d: Panel2dResult,
@@ -2056,6 +2085,14 @@ fn run_cli() -> Result<()> {
         Commands::Script { action } => match action {
             ScriptCommands::Check { script_file } => cmd_script_check(&script_file),
             ScriptCommands::Fmt { script_file, check } => cmd_script_fmt(&script_file, check),
+        },
+        Commands::Study { action } => match action {
+            StudyCommands::Validate { study_file } => cmd_study_validate(&study_file),
+            StudyCommands::Run {
+                study_file,
+                out,
+                quiet,
+            } => cmd_study_run(&study_file, out.as_deref(), quiet),
         },
         Commands::Polar {
             airfoil,
@@ -3358,6 +3395,76 @@ fn cmd_script_fmt(script_file: &Path, check_only: bool) -> Result<()> {
             "file": script_file.display().to_string(),
         }))?
     );
+    Ok(())
+}
+
+fn cmd_study_validate(study_file: &Path) -> Result<()> {
+    let root = project_root()?;
+    // Load and validate share the runner's one resolution path, so what
+    // `study validate` admits is exactly what `study run` will solve.
+    let (study, scene, _root) = load_design_study_file(study_file, &root)
+        .map_err(|e| anyhow::anyhow!("{}: {}", study_file.display(), e))?;
+    let issues = blackbird_core::design_study::validate_study(&study, &scene);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "study": study_file.display().to_string(),
+            "name": study.name,
+            "base_scene": study.base_scene,
+            "valid": issues.is_empty(),
+            "issues": issues,
+        }))?
+    );
+    // A refused study is a report now, like `script check`; the exit code
+    // still says no, with the named codes on stderr.
+    if !issues.is_empty() {
+        anyhow::bail!(
+            "study validation failed: {}",
+            issues
+                .iter()
+                .map(|i| format!("{}: {}", i.code, i.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_study_run(study_file: &Path, out: Option<&Path>, quiet: bool) -> Result<()> {
+    let root = project_root()?;
+    let report = run_design_study_file(study_file, &root)
+        .map_err(|e| anyhow::anyhow!("{}: {}", study_file.display(), e))?;
+    let value = serde_json::to_value(&report)?;
+    if quiet {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "study": report.study_name,
+                "samples": report.sample_count,
+                "solved": report.solved_count,
+                "refused": report.refused_count,
+                "failed": report.failed_count,
+                "samples_hash": report.samples_hash,
+            }))?
+        );
+    } else {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    }
+    if let Some(out) = out {
+        std::fs::write(out, serde_json::to_string_pretty(&value)?)
+            .with_context(|| format!("writing study report {}", out.display()))?;
+    }
+    // A `refused` sample is a named exploration result, not a failure: it
+    // says the geometry or preflight says no, with its codes. Only a solver
+    // failure (or a study that could not run at all) exits non-zero, and the
+    // report is always printed before the exit.
+    if report.failed_count > 0 {
+        anyhow::bail!(
+            "{} of {} samples failed",
+            report.failed_count,
+            report.sample_count
+        );
+    }
     Ok(())
 }
 
