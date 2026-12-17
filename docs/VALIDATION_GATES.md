@@ -4443,12 +4443,12 @@ numbers comparison stays deferred rather than faked.
   `mods_gates` 38 passed / 0 ignored; `wasmtime-jit` lib 49 passed / 1
   ignored. The Ubuntu leg itself has not been run from here.
 
-## v2 workstreams A and C — first slices (2026-12-17)
+## v2 workstreams A and C â€” first slices (2026-12-17)
 
 Two new, isolated modules landed; both are library seams with no `scene`
 integration yet, so no existing scene hash or receipt changes.
 
-- **Workstream A — 1D compressible Euler (`blackbird-solvers::compressible`).**
+- **Workstream A â€” 1D compressible Euler (`blackbird-solvers::compressible`).**
   Status: **built, unit-gated**. Design note: `docs/COMPRESSIBLE.md`.
   Formulation: calorically perfect gas (`gamma = 1.4`, `R = 287.05`),
   conserved `[rho, rho*u, E]`, HLLC flux (Toro 2009 ch. 10), MUSCL +
@@ -4477,7 +4477,7 @@ integration yet, so no existing scene hash or receipt changes.
     gate, transonic airfoil comparison, 3-mesh grid convergence,
     turbulence closure, implicit/steady acceleration, GPU kernels. No
     scene `SolverChoice` variant or preflight blocker exists yet.
-- **Workstream C — 6-DoF flight dynamics (`blackbird-core::flight`).**
+- **Workstream C â€” 6-DoF flight dynamics (`blackbird-core::flight`).**
   Status: **built, unit-gated** for state/integration/trim; linearisation
   and mode analysis **design-only**. Design note:
   `docs/FLIGHT_DYNAMICS.md`. Measured (`cargo test -p blackbird-core
