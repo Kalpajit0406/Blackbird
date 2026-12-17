@@ -64,6 +64,16 @@ keep working and keep their hash. Examples:
 `cases/naca0012_rans_re3e6/scene.json` (RANS). The GPU LBM variant is a
 benchmark, not a validated body-flow solve.
 
+## Design studies
+
+A study JSON varies named wing geometry parameters on a base scene,
+samples them (sweep or seeded Latin hypercube), solves every sample
+through the VLM, and records a deterministic report — the same
+study/scene/seed gives the same `samples_hash` across the CLI, MCP, and
+Rune adapters. Example:
+`blackbird study run cases/design_study_trainer/study.json --out report.json`
+(schema and Rune module: `docs/SCRIPTING.md`).
+
 ## License & Attribution
 
 Project Blackbird is dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).

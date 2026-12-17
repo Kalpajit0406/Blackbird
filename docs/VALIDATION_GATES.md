@@ -4502,3 +4502,60 @@ integration yet, so no existing scene hash or receipt changes.
     as unsound and labelled design-only), long-run boundedness, gust
     transport, payload inertia changes, JSBSim mapping, autopilot layer,
     scene/CLI integration.
+
+## v2 Workstream B — design study slice (2026-12-17)
+
+The parametric design-study system (v2.md §5 B1, priority order 3)
+landed end to end: schema + validation in `blackbird-core::design_study`,
+the runner in `blackbird-script`, and three adapters (CLI `study`, MCP
+`design.study`, Rune `study.validate` / `study.run`). A study is a
+separate JSON document that references a base scene, so scene hashes,
+receipts, and the one-scene-one-run contract are unchanged.
+
+- **Status: built, gated end to end.** The v2.md order-3 exit condition
+  ("parameter sweep produces deterministic geometry and receipt") is
+  met: the trainer fixture (`cases/design_study_trainer/study.json`;
+  span 8–12 baseline 10, sweep_deg 5–25 baseline 15, 3 levels) solves
+  7/7 samples on all three adapters, and the CLI, MCP, and Rune return
+  a bit-identical `samples_hash`
+  `2d3e4516653d46d8039ce939e417b71316086d9973b702be81eba5d902dc0cbb`
+  for the same study/scene/seed.
+- **Schema and validation** (`blackbird-core::design_study`):
+  `DesignStudy` / `DesignVariable` / `DesignSampling` (Sweep or seeded
+  Latin hypercube via `blackbird_opt::latin_hypercube_sample`),
+  `deny_unknown_fields`, `MAX_DESIGN_SAMPLES = 4096`,
+  `MAX_SWEEP_LEVELS = 100`. Only the six VLM-consumed wing planform
+  fields are design variables (`WING_DESIGN_FIELDS`: span_m,
+  root_chord_m, tip_chord_m, sweep_deg, dihedral_deg, thickness_ratio);
+  anything else is refused by named code (`design_unknown_field`,
+  `design_field_not_consumed`, `design_no_aircraft`,
+  `design_solver_not_consumed`, `design_no_wing`, `design_bad_geometry`,
+  `design_degenerate_wing`, …). One mutation path,
+  `set_design_parameter`, writes the `ComponentParams::Wing` fields, so
+  CAD, VLM, and the viewport all read the same geometry.
+- **Runner** (`blackbird-script::design_study`): per-sample statuses
+  `solved` / `refused` (named code) / `failed` (solver error or
+  `design_output_missing`); each report row carries `parameters`,
+  `outputs` (cl/cdi/cm_le), `receipt`, `results_hash`, `scene_hash`,
+  and `derived_geometry`. The Rune host enforces the wall clock
+  per sample through the runner's `on_sample` hook; a study outlasting
+  the deadline interrupts by name (`StudyError::Interrupted`) and never
+  emits a half-study report.
+- **Measured** (debug build, Windows host): blackbird-core 184 lib + 2
+  integration passed; blackbird-script 7 lib + 22 suite passed
+  (including `design_study_module_validates_and_runs_a_study_file`);
+  blackbird-cli 61 passed (9 + 50 + 2 across targets); blackbird-mcp 45
+  passed. CLI: `study validate` exits 0 on the fixture and 1 on a bad
+  study naming every code; `study run --out --quiet` exits 0 (7 solved /
+  0 refused / 0 failed; ~7–9 s debug). MCP runtime smoke over stdio:
+  `tools/list` carries `design.study`; the same 7/7 report and hash as
+  the CLI; a bad study yields JSON-RPC `-32000` naming all stable
+  codes; a missing file yields a named I/O error. Physical spot
+  checks: span 8/10/12 → AR 6.4/8.0/9.6, cl 0.4316/0.4552/0.4716;
+  sweep 5/15/25 → cl 0.4612/0.4552/0.4392; mid-level samples that
+  coincide with the baseline are bit-identical (expected, not a bug).
+- **Not met / not built**: OpenVSP import/export (v2.md B2), design
+  variables beyond the six VLM-consumed wing fields (twist, hinge/
+  deflection, fuselage, engine position), non-VLM solvers inside a
+  study, optimisation loops (studies sample and record; they do not
+  search), and surrogate/DoE uncertainty calibration.
