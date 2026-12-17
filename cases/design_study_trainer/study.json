@@ -1,0 +1,26 @@
+{
+  "schema_version": "0.1.0",
+  "name": "trainer_wing_planform_study",
+  "base_scene": "../complex_trainer_vlm/scene.json",
+  "variables": [
+    {
+      "name": "span",
+      "component": "main_wing",
+      "field": "span_m",
+      "unit": "m",
+      "bounds": [8.0, 12.0],
+      "baseline": 10.0
+    },
+    {
+      "name": "sweep",
+      "component": "main_wing",
+      "field": "sweep_deg",
+      "unit": "deg",
+      "bounds": [5.0, 25.0],
+      "baseline": 15.0
+    }
+  ],
+  "sampling": { "kind": "sweep", "levels": 3 },
+  "seed": 0,
+  "outputs": ["cl", "cdi", "cm_le", "aspect_ratio"]
+}
