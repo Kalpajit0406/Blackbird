@@ -550,6 +550,7 @@ dependencies = [
  "blackbird-core",
  "blackbird-daemon",
  "blackbird-data",
+ "blackbird-opt",
  "blackbird-solvers",
  "rune",
  "serde",
