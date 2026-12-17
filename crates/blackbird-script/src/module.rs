@@ -250,7 +250,7 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
             .build()?;
     }
     {
-        let h = host;
+        let h = host.clone();
         log_mod
             .function("warn", move |msg: &str| -> VmResult<()> {
                 let mut guard = match h.lock() {
@@ -341,7 +341,53 @@ pub fn build_blackbird_modules(host: SharedHost) -> Result<Vec<Module>, rune::co
         })
         .build()?;
 
+    // 8. study::*
+    //
+    // Design studies run host-side: `std::fs` stays uninstalled in the
+    // script, so a study file is read through the same scoped path
+    // resolution as every other host file access, and the wall-clock
+    // budget is enforced per sample (a study that outlasts the deadline
+    // refuses by name instead of running past it).
+    let mut study_mod = Module::with_crate("study")?;
+    {
+        let h = host.clone();
+        study_mod
+            .function("validate", move |path: &str| -> VmResult<rune::Value> {
+                let guard = match h.lock() {
+                    Ok(g) => g,
+                    Err(e) => return VmResult::panic(e.to_string()),
+                };
+                match guard.study_validate(path) {
+                    Ok(res) => json_to_rune(&res),
+                    Err(e) => VmResult::panic(e),
+                }
+            })
+            .build()?;
+    }
+    {
+        let h = host.clone();
+        study_mod
+            .function("run", move |path: &str| -> VmResult<rune::Value> {
+                let mut guard = match h.lock() {
+                    Ok(g) => g,
+                    Err(e) => return VmResult::panic(e.to_string()),
+                };
+                match guard.study_run(path) {
+                    Ok(res) => json_to_rune(&res),
+                    Err(e) => VmResult::panic(e),
+                }
+            })
+            .build()?;
+    }
+
     Ok(vec![
-        scene_mod, run_mod, sweep_mod, data_mod, log_mod, math_mod, json_mod,
+        scene_mod,
+        run_mod,
+        sweep_mod,
+        data_mod,
+        log_mod,
+        math_mod,
+        json_mod,
+        study_mod,
     ])
 }
