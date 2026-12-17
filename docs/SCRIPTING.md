@@ -22,6 +22,8 @@ Scripts use standard Rune syntax (Rust-like `fn`, `let`, `if/else`, `for`, `loop
 | `run` | `run::results(id)` | Returns `{ receipt, results }` for a stored run; fails loudly if the run was cancelled. |
 | `run` | `run::cancel(id)` | Marks a run cancelled and **releases its results** (nothing is executing, so this is a discard, not an interrupt); returns `false` for an unknown id. |
 | `sweep` | `sweep::polar(scene, aoa_start, aoa_end, step)` | Runs a parametric α-sweep and returns `{ airfoil, results_hash, alpha_step_deg, cl_max, alpha_at_cl_max, cd_min, points }`. The step is honoured exactly (a 0.05° step sweeps at 0.05°) and reported back, never rounded up; a zero or non-finite step, a non-finite bound or a reversed range is refused with the argument named. Panel solver only, by design. |
+| `study` | `study::validate(path)` | Validates a project-relative design-study JSON against its base scene (same path scoping as `scene::load`; the study's `base_scene` resolves relative to the study file's directory). Returns `{ valid, study_name, base_scene, planned_samples, issues }`; every issue is a named `{ code, message }` pair — an invalid study is never a bare `false`. |
+| `study` | `study::run(path)` | Samples the study's wing-planform variables (sweep or seeded Latin hypercube), solves every sample through the VLM, and returns the deterministic report (same study/scene/seed ⇒ same `samples_hash`). The wall-clock budget is enforced **per sample** via the runner's `on_sample` hook, so a study that would outlast the deadline refuses by name instead of running past it; `refused`/`failed` samples are report data, not errors. Journal entry `study.run` records the counts and hash. |
 | `data` | `data::weather(lat, lon, time_iso)` | Returns a frozen weather record within 0.05° of the request, plus `requested_time_iso`. If none exists it tries one live Open-Meteo import and freezes it, reporting where: `frozen_path` on success, or `frozen_note` saying `NOT saved (...)` with the `blackbird weather` command that fixes it. The numbers are never invented, and a failed freeze is not silent. |
 | `log` | `log::info(msg)` / `log::warn(msg)` | Bridged into `tracing` and captured in `ScriptOutcome.logs`. |
 | `math` | `min`, `max`, `clamp`, `lerp`, `ln` | Minimal scalar math helpers for driver/profile expressions. |
@@ -54,6 +56,8 @@ Defaults in `ScriptConfig` (`DaemonConfig.scripts`):
 ```powershell
 .\scripts\cargo-msvc.ps1 run --release --bin blackbird -- script check scripts/examples/polar_sweep.rn
 .\scripts\cargo-msvc.ps1 run --release --bin blackbird -- run scripts/examples/polar_sweep.rn
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- study validate cases/design_study_trainer/study.json
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- study run cases/design_study_trainer/study.json --out report.json
 ```
-- **MCP hooks (`blackbird-mcp`)**: `script.run` (task-based, returns `task_id` immediately) and `script.check` (admission check), with project-directory path scoping.
+- **MCP hooks (`blackbird-mcp`)**: `script.run` (task-based, returns `task_id` immediately) and `script.check` (admission check), with project-directory path scoping; plus `design.study`, which runs a project-relative study JSON and returns the same deterministic report as the CLI.
 - **UI hook**: Future desktop UI script-editor panel calls `blackbird_script::{check_script, format_script, run_script}`.
