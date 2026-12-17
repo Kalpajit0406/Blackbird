@@ -6,6 +6,7 @@
 
 pub mod aircraft;
 pub mod cancel;
+pub mod design_study;
 pub mod airfoil;
 pub mod atmosphere;
 pub mod flight;
@@ -26,7 +27,13 @@ pub mod wind;
 pub use cancel::CancelToken;
 pub use aircraft::{
     AircraftAssembly, AircraftComponent, AircraftError, ComponentKind, ComponentParams,
-    EngineKind, JetNumbers, NacelleNumbers, PropellerNumbers,
+    EngineKind, JetNumbers, NacelleNumbers, PropellerNumbers, WingDerivedGeometry,
+};
+pub use design_study::{
+    design_parameter_value, set_design_parameter, validate_sample_geometry, validate_study,
+    DesignField, DesignIssue, DesignSampling, DesignStudy, DesignStudyError, DesignVariable,
+    DESIGN_OUTPUT_KEYS, DESIGN_STUDY_SCHEMA_VERSION, MAX_DESIGN_SAMPLES, MAX_SWEEP_LEVELS,
+    WING_DESIGN_FIELDS,
 };
 
 pub use airfoil::{Airfoil, CstAirfoil};
