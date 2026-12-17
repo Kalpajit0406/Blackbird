@@ -18,6 +18,7 @@
 //! briefly after the timeout. Native functions that call long solves also cannot be interrupted
 //! mid-call; the deadline is only checked between them.
 
+pub mod design_study;
 pub mod host;
 pub mod module;
 
@@ -30,6 +31,10 @@ use rune::termcolor::{ColorChoice, StandardStream};
 use rune::{Context, Diagnostics, Source, Sources, ToTypeHash, Unit, Vm};
 use serde::{Deserialize, Serialize};
 
+pub use design_study::{
+    load_design_study_file, run_design_study, run_design_study_file, run_design_study_with_hook,
+    StudyError, StudyReport, StudySample,
+};
 pub use host::{ScriptConfig, ScriptError, ScriptHostState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
