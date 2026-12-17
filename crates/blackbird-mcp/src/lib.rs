@@ -16,7 +16,9 @@ use std::sync::{
 
 use blackbird_core::{selection_list_json, AircraftAssembly, CancelToken, CaseScene};
 use blackbird_daemon::{DaemonConfig, PersistentJobQueue};
-use blackbird_script::{check_script, run_script, AdmissionReport, ScriptConfig, ScriptOutcome};
+use blackbird_script::{
+    check_script, run_design_study_file, run_script, AdmissionReport, ScriptConfig, ScriptOutcome,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -983,6 +985,7 @@ fn known_arg_keys(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
             Some("path") => &["kind", "path", "seed"],
             _ => &["kind", "source", "path", "seed"],
         },
+        "design.study" => &["study", "out"],
         "aircraft.build" => &["assembly_path", "out_dir"],
         "vehicle.build" => &[
             "kind",
@@ -1569,6 +1572,36 @@ fn vehicle_density_closure(
         }
         by_key.get(material).copied().or(global)
     }))
+}
+
+/// Run one project-relative design study: the study and its base scene go
+/// through the same one resolution path the CLI uses (relative-only,
+/// base scene stays inside the project root), every sample is solved
+/// through the VLM, and the deterministic report comes back. A study with
+/// validation issues is an error naming the codes (it could not run); a
+/// study that ran reports `refused`/`failed` samples inside the report,
+/// which is data, not an error. An `out` path (project-relative) writes
+/// the same report JSON there.
+pub fn mcp_design_study(
+    project_root: &Path,
+    rel_study: &str,
+    rel_out: Option<&str>,
+) -> Result<Value, String> {
+    let full = resolve_project_script_path(project_root, rel_study)?;
+    let report = run_design_study_file(&full, project_root).map_err(|e| e.to_string())?;
+    let value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    if let Some(rel) = rel_out {
+        let out_full = resolve_project_script_path(project_root, rel)?;
+        if let Some(parent) = out_full.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("creating study report directory '{}': {e}", parent.display())
+            })?;
+        }
+        let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+        std::fs::write(&out_full, text)
+            .map_err(|e| format!("writing study report '{}': {e}", out_full.display()))?;
+    }
+    Ok(value)
 }
 
 /// Validate one project-relative mesh file (STL/PLY/OBJ/3MF/STEP)
@@ -2280,6 +2313,7 @@ impl McpServer {
                     { "name": "run.cancel", "description": "Cancel a queued/running job or async external-LBM task by task_id. Queued jobs cancel immediately; a running RANS/LBM solve polls the cancel flag at its iteration/step boundary and stops (GPU step ranges submit in bounded ~100 ms chunks, so at most the chunk in flight finishes), while a short direct solve (panel/VLM/propwash/unsteady) finishes first — until the worker exits the status is 'cancelling', then 'cancelled' with no results and partial coefficients discarded. Script tasks cannot be cancelled once started" },
                     { "name": "script.check", "description": "Admission-check a Rune script without executing it (a refused script returns {valid:false, diagnostics}, not an error; I/O and path failures are errors)" },
                     { "name": "script.run", "description": "Submit a Rune script as an async task (returns task_id immediately; poll it with run.status / run.results; outcomes persist in .blackbird/script_tasks.json across server restarts, and a task running at shutdown is recovered as interrupted, never left running)" },
+                    { "name": "design.study", "description": "Run a project-relative design-study JSON: sample its wing-planform variables (sweep or seeded Latin hypercube), solve every sample through the VLM, and return the deterministic report (same study/scene/seed gives the same samples_hash); optional project-relative out writes the same report JSON. An invalid study is an error naming the codes; refused and failed samples are report data, never silent skips" },
                     { "name": "aircraft.build", "description": "Build every component of a project-relative aircraft assembly JSON into validated STL meshes (returns the build report; no mass — materials resolution is CLI-only)" },
                     { "name": "aircraft.list", "description": "List the components of a project-relative aircraft assembly JSON by name" },
                     { "name": "vehicle.build", "description": "Build a full vehicle (drone/airplane/blueprint-airplane from strict params JSON) into a project-relative out_dir: GLB + per-part STLs + mass_report.json, optional three-view drawing.svg and native STEP export model.step (step_error named when the export or its 1% round-trip volume gate fails); optional density_kg_m3 / densities {part: kg/m3} for mass (absent = parts named missing_density, never guessed)" },
@@ -3070,6 +3104,12 @@ impl McpServer {
             "cad.step.import" => {
                 let path = req_str(&args, "path")?;
                 let rep = mcp_cad_step_import(&self.project_root, path)?;
+                text_content(&rep)
+            }
+            "design.study" => {
+                let study = req_str(&args, "study")?;
+                let out = str_arg(&args, "out")?.map(|s| s.to_string());
+                let rep = mcp_design_study(&self.project_root, study, out.as_deref())?;
                 text_content(&rep)
             }
             "aircraft.list" => {
