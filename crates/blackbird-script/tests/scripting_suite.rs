@@ -679,3 +679,24 @@ fn log_flood_and_huge_sweep_refuse_by_name() {
         "error does not name the point budget: {err}"
     );
 }
+
+#[test]
+fn design_study_module_validates_and_runs_a_study_file() {
+    let src = r#"
+        pub fn main() {
+            let v = study::validate("cases/design_study_trainer/study.json");
+            let r = study::run("cases/design_study_trainer/study.json");
+            #{ valid: v.valid, solved: r.solved_count, failed: r.failed_count }
+        }
+    "#;
+    // Solving the study's 7 VLM samples in a debug build outlasts the
+    // default 5 s budget; the study budget belongs to the test.
+    let cfg = ScriptConfig {
+        wall_clock_timeout_ms: 120_000,
+        ..default_cfg()
+    };
+    let out = run_script(src, None, &cfg).expect("study module test failed");
+    assert_eq!(out.return_value["valid"], true);
+    assert_eq!(out.return_value["solved"], 7);
+    assert_eq!(out.return_value["failed"], 0);
+}
