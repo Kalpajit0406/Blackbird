@@ -608,6 +608,85 @@ impl ScriptHostState {
             )),
         }
     }
+
+    /// Validates a project-relative design-study file without solving.
+    ///
+    /// The path goes through the same scoping as every script file access
+    /// (relative-only, no `..`/absolute), the base scene is resolved the
+    /// one way the CLI resolves it, and the issues returned are the
+    /// validation report itself — codes and messages, never a bare
+    /// `false`.
+    pub fn study_validate(&self, rel: &str) -> Result<serde_json::Value, String> {
+        self.check_deadline()?;
+        let full = self.resolve_scoped_path(rel)?;
+        let (study, scene, _root) =
+            crate::design_study::load_design_study_file(&full, &self.config.project_root)
+                .map_err(|e| e.to_string())?;
+        let issues = blackbird_core::design_study::validate_study(&study, &scene);
+        let issue_vals: Vec<serde_json::Value> = issues
+            .iter()
+            .map(|i| {
+                serde_json::json!({ "code": i.code, "message": i.message })
+            })
+            .collect();
+        let planned_samples = match &study.sampling {
+            blackbird_core::design_study::DesignSampling::Sweep { levels } => {
+                1 + study.variables.len() * levels
+            }
+            blackbird_core::design_study::DesignSampling::LatinHypercube { samples } => *samples,
+        };
+        Ok(serde_json::json!({
+            "valid": issues.is_empty(),
+            "study_name": study.name,
+            "base_scene": study.base_scene,
+            "planned_samples": planned_samples,
+            "issues": issue_vals,
+        }))
+    }
+
+    /// Runs a project-relative design study under the wall-clock budget.
+    ///
+    /// The budget is checked before loading and again before every sample
+    /// via the runner's `on_sample` hook, so a study that would outlast
+    /// the deadline refuses by name instead of running past it. A study
+    /// that ran reports its `refused`/`failed` samples inside the report —
+    /// that is data, not an error; only an invalid study or a breached
+    /// deadline is one.
+    pub fn study_run(&mut self, rel: &str) -> Result<serde_json::Value, String> {
+        self.check_deadline()?;
+        let full = self.resolve_scoped_path(rel)?;
+        let (study, scene, root) =
+            crate::design_study::load_design_study_file(&full, &self.config.project_root)
+                .map_err(|e| e.to_string())?;
+        let timeout_ms = self.config.wall_clock_timeout_ms;
+        let deadline = self.deadline;
+        let mut on_sample = move |index: usize| -> Result<(), String> {
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "wall-clock timeout exceeded ({timeout_ms} ms) at study sample {index}"
+                ));
+            }
+            Ok(())
+        };
+        let report =
+            crate::design_study::run_design_study_with_hook(&study, &scene, &root, Some(&mut on_sample))
+                .map_err(|e| e.to_string())?;
+        let value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        self.journal.push(JournalEntry {
+            actor: format!("rune:{}", &self.script_sha256[..12]),
+            operation: "study.run".to_string(),
+            parameters: serde_json::json!({
+                "path": rel,
+                "sample_count": report.sample_count,
+                "solved_count": report.solved_count,
+                "refused_count": report.refused_count,
+                "failed_count": report.failed_count,
+                "samples_hash": report.samples_hash,
+            }),
+            resulting_scene_hash: report.base_scene_hash.clone(),
+        });
+        Ok(value)
+    }
 }
 
 fn load_airfoil(scene: &CaseScene, project_root: &Path) -> Result<Airfoil, String> {
