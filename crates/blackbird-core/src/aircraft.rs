@@ -360,6 +360,112 @@ impl AircraftAssembly {
     }
 }
 
+/// The geometry the first wing component implies, derived in one place (v2.md B1).
+///
+/// The CAD builder (`blackbird-cad::build_wing`), the VLM station list
+/// (`blackbird-solvers::aircraft::aircraft_wing_stations`) and the viewport
+/// (`blackbird-ui::display_wing`) all read the same [`ComponentParams::Wing`]
+/// numbers. This is the derived-quantity companion: what a receipt or a design
+/// study report records beside the raw parameters.
+///
+/// Every number here is the formula its consumer already uses, not a new one:
+///
+/// - `reference_area_m2 = 0.5 * (root + tip) * span` and
+///   `aspect_ratio = span^2 / S` are the lattice's own expressions
+///   (`blackbird-solvers::vlm`);
+/// - `mean_chord_lattice_m = S / span` is the chord the lattice's `cm_le` is
+///   referenced to (`total_moment / (S * mac)` with `mac = S / span`);
+/// - `mean_aerodynamic_chord_m = (2/3) c_r (1 + lambda + lambda^2) / (1 + lambda)`
+///   is the Reynolds-number reference chord
+///   (`blackbird-solvers::aircraft::mean_aerodynamic_chord_m`);
+/// - `tip_x_offset_m = (span/2) * tan(sweep)` and
+///   `tip_z_offset_m = (span/2) * tan(dihedral)` are where the leading edge
+///   sits at the tip, `x = |y| * tan(sweep)`, `z = |y| * tan(dihedral)`.
+///
+/// A wing whose numbers are not finite or not positive has no geometry to
+/// derive; `None` is returned instead of a fabricated value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WingDerivedGeometry {
+    /// Wing component name.
+    pub component: String,
+    pub span_m: f64,
+    pub root_chord_m: f64,
+    pub tip_chord_m: f64,
+    /// Tip-to-root chord ratio.
+    pub taper_ratio: f64,
+    pub sweep_deg: f64,
+    pub dihedral_deg: f64,
+    pub thickness_ratio: f64,
+    /// Reference area the lattice uses, m^2.
+    pub reference_area_m2: f64,
+    /// Wing aspect ratio `b^2 / S`.
+    pub aspect_ratio: f64,
+    /// Mean chord the lattice references `cm_le` to (`S / b`).
+    pub mean_chord_lattice_m: f64,
+    /// Spanwise mean aerodynamic chord used as the Reynolds reference.
+    pub mean_aerodynamic_chord_m: f64,
+    /// Streamwise offset of the tip leading edge from the root leading edge, m.
+    pub tip_x_offset_m: f64,
+    /// Vertical offset of the tip leading edge from the root leading edge, m.
+    pub tip_z_offset_m: f64,
+}
+
+impl AircraftAssembly {
+    /// Derived wing geometry of the first wing component, or `None` when there
+    /// is no wing or its planform is not a finite positive wing.
+    pub fn wing_derived_geometry(&self) -> Option<WingDerivedGeometry> {
+        let wing = self.first_wing()?;
+        let ComponentParams::Wing {
+            span_m,
+            root_chord_m,
+            tip_chord_m,
+            thickness_ratio,
+            sweep_deg,
+            dihedral_deg,
+            ..
+        } = &wing.params
+        else {
+            return None;
+        };
+        let vals = [
+            *span_m,
+            *root_chord_m,
+            *tip_chord_m,
+            *thickness_ratio,
+            *sweep_deg,
+            *dihedral_deg,
+        ];
+        if vals.iter().any(|v| !v.is_finite()) || *span_m <= 0.0 || *root_chord_m <= 0.0
+            || *tip_chord_m < 0.0
+        {
+            return None;
+        }
+        let reference_area_m2 = 0.5 * (root_chord_m + tip_chord_m) * span_m;
+        let aspect_ratio = span_m * span_m / reference_area_m2;
+        let mean_chord_lattice_m = reference_area_m2 / span_m;
+        let lambda = tip_chord_m / root_chord_m;
+        let mean_aerodynamic_chord_m =
+            (2.0 / 3.0) * root_chord_m * (1.0 + lambda + lambda * lambda) / (1.0 + lambda);
+        let half_b = 0.5 * span_m;
+        Some(WingDerivedGeometry {
+            component: wing.name.clone(),
+            span_m: *span_m,
+            root_chord_m: *root_chord_m,
+            tip_chord_m: *tip_chord_m,
+            taper_ratio: lambda,
+            sweep_deg: *sweep_deg,
+            dihedral_deg: *dihedral_deg,
+            thickness_ratio: *thickness_ratio,
+            reference_area_m2,
+            aspect_ratio,
+            mean_chord_lattice_m,
+            mean_aerodynamic_chord_m,
+            tip_x_offset_m: half_b * sweep_deg.to_radians().tan(),
+            tip_z_offset_m: half_b * dihedral_deg.to_radians().tan(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
